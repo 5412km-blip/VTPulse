@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VTPulse</title>
+  <style>
+    :root { color-scheme: light; font-family: "Microsoft JhengHei UI", "Noto Sans TC", sans-serif; }
+    body { width: 340px; margin: 0; padding: 14px; color: #1f2937; background: #f8fafc; overflow-x: hidden; box-sizing: border-box; }
+    h1 { margin: 0 0 8px; font-size: 16px; display: flex; align-items: center; gap: 8px; }
+    h1 img { width: 24px; height: 24px; border-radius: 5px; }
+    .status { display: flex; align-items: center; gap: 7px; margin-bottom: 8px; font-size: 13px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: #9ca3af; flex-shrink: 0; }
+    .dot.connected { background: #16a34a; box-shadow: 0 0 0 3px #dcfce7; }
+    .dot.disconnected { background: #dc2626; box-shadow: 0 0 0 3px #fee2e2; }
+    .hint { min-height: 16px; color: #64748b; font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere; }
+    .card { background: #ffffff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 9px 10px; margin: 8px 0; }
+    .card-title { font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 6px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px; }
+    .url-row { display: flex; gap: 5px; align-items: center; }
+    .url-row input { flex: 1; min-width: 0; margin-top: 0; padding: 6px 7px; font-size: 12px; }
+    .mini-btn { padding: 5px 7px; font-size: 11.5px; white-space: nowrap; text-align: center; }
+    .icon-btn { padding: 4px 8px; font-size: 14px; font-weight: 700; line-height: 1.2; min-width: 28px; text-align: center; flex-shrink: 0; }
+    .actions { display: grid; grid-template-columns: 1fr; gap: 6px; margin: 8px 0; }
+    .row2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin-top: 6px; }
+    .range-row { display: grid; grid-template-columns: 36px 1fr auto; gap: 6px; align-items: center; margin-bottom: 6px; }
+    .range-tag { font-size: 11.5px; font-weight: 700; color: #1d4ed8; background: #eff6ff; border-radius: 4px; padding: 3px 0; text-align: center; }
+    .range-tag.out { color: #b45309; background: #fef3c7; }
+    .range-row input { margin-top: 0; padding: 5px 7px; font-size: 12px; font-variant-numeric: tabular-nums; }
+    .range-meta { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px; margin: 4px 0 6px; font-size: 11.5px; }
+    .range-warn { color: #b45309; background: #fffbeb; border: 1px solid #fde68a; border-radius: 5px; padding: 5px 7px; font-size: 11.5px; line-height: 1.4; margin-bottom: 6px; display: none; }
+    .range-err { color: #b91c1c; font-weight: 600; }
+    input.input-err { border-color: #dc2626 !important; background: #fef2f2 !important; }
+    .range-list { max-height: 150px; overflow-y: auto; margin: 6px 0; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; padding: 4px; display: none; }
+    .range-item { display: flex; align-items: center; justify-content: space-between; gap: 4px; padding: 4px 6px; font-size: 11.5px; font-variant-numeric: tabular-nums; border-bottom: 1px solid #e2e8f0; color: #1e293b; cursor: context-menu; }
+    .range-item:hover { background: #eff6ff; }
+    .range-item:last-child { border-bottom: none; }
+    .range-item-actions { display: flex; align-items: center; gap: 2px; flex-shrink: 0; }
+    .range-edit-row { display: flex; align-items: center; gap: 4px; width: 100%; }
+    .range-edit-row input { flex: 1; min-width: 0; margin-top: 0; padding: 3px 5px; font-size: 11.5px; font-variant-numeric: tabular-nums; }
+    .range-del { border: none; background: transparent; color: #64748b; cursor: pointer; padding: 1px 5px; font-size: 12px; border-radius: 4px; }
+    .range-del:hover { background: #fee2e2; color: #dc2626; }
+    .range-edit-btn { border: none; background: transparent; color: #2563eb; cursor: pointer; padding: 1px 5px; font-size: 12px; border-radius: 4px; }
+    .range-edit-btn:hover { background: #dbeafe; }
+    button { border: 1px solid #cbd5e1; border-radius: 6px; padding: 7px 9px; color: #1e293b; background: white; cursor: pointer; text-align: left; font-size: 12px; white-space: normal; word-break: break-word; line-height: 1.3; }
+    button:hover:not(:disabled) { background: #eff6ff; border-color: #93c5fd; }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    button.live-locked { background: #e2e8f0 !important; border-color: #cbd5e1 !important; color: #475569 !important; opacity: 0.65 !important; cursor: not-allowed !important; }
+    .row2.stacked { grid-template-columns: 1fr; }
+    button.primary { color: white; border-color: #2563eb; background: #2563eb; }
+    button.primary:hover:not(:disabled) { background: #1d4ed8; }
+    button.launch { color: white; border-color: #059669; background: #059669; width: 100%; margin: 6px 0; text-align: center; }
+    button.launch:hover:not(:disabled) { background: #047857; }
+    button.danger { color: white; border-color: #dc2626; background: #dc2626; width: 100%; text-align: center; font-weight: 700; }
+    button.danger:hover:not(:disabled) { background: #b91c1c; border-color: #991b1b; }
+    button.danger-soft { color: #b91c1c; border-color: #fecaca; background: #fef2f2; text-align: center; font-weight: 600; }
+    button.danger-soft:hover:not(:disabled) { background: #fee2e2; border-color: #f87171; }
+    .task-list { display: flex; flex-direction: column; gap: 5px; margin-top: 4px; }
+    .task-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 7px; border: 1px solid #e2e8f0; border-radius: 6px; background: #f8fafc; font-size: 11.5px; }
+    .task-item.live { border-color: #fecaca; background: #fef2f2; }
+    .task-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #1e293b; font-variant-numeric: tabular-nums; }
+    .task-empty { color: #64748b; font-size: 11.5px; padding: 2px 0; }
+    .stop-mini-btn { padding: 3px 7px; font-size: 11px; color: #b91c1c; border-color: #fca5a5; background: #ffffff; flex-shrink: 0; white-space: nowrap; }
+    .stop-mini-btn:hover:not(:disabled) { background: #fee2e2; border-color: #dc2626; }
+    details { border-top: 1px solid #e2e8f0; padding-top: 8px; margin-top: 8px; }
+    summary { cursor: pointer; font-size: 12px; color: #475569; }
+    label { display: block; margin-top: 8px; font-size: 12px; }
+    input { box-sizing: border-box; width: 100%; margin-top: 3px; padding: 6px; border: 1px solid #cbd5e1; border-radius: 5px; }
+    #message { min-height: 16px; margin-top: 8px; color: #475569; font-size: 12px; line-height: 1.45; }
+  </style>
+</head>
+<body>
+  <h1 style="justify-content: space-between;">
+    <span style="display:flex; align-items:center; gap:8px;"><img src="icons/icon32.png" alt="VTPulse"><span>VTPulse</span></span>
+    <select id="langSelect" aria-label="Language" style="font-size:11px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:5px; background:#fff; color:#334155;">
+      <option value="zh-TW">繁體中文</option>
+      <option value="en">English</option>
+      <option value="ja">日本語</option>
+      <option value="ko">한국어</option>
+    </select>
+  </h1>
+  <div class="status"><span id="dot" class="dot"></span><span id="connection">正在檢查連線…</span></div>
+  <div id="streamInfo" class="hint"></div>
+  <button id="launchApp" class="launch" style="display:none;">🚀 啟動 VTPulse 主程式</button>
+  <button id="stopCurrentLiveBtn" class="danger" style="display:none; margin: 6px 0;">⏹ 停止錄製此直播（安全存檔）</button>
+
+  <div class="card">
+    <div class="card-title"><span id="cardTargetUrlTitle">🔗 目標網址</span></div>
+    <div class="url-row">
+      <input id="targetUrlInput" type="url" placeholder="留空即下載目前分頁，或貼上其他網址連續送出..." autocomplete="off">
+      <button id="pasteUrlBtn" class="mini-btn" title="從剪貼簿貼上網址">📋 貼上</button>
+      <button id="resetUrlBtn" class="icon-btn" title="清空網址欄並同步目前分頁" aria-label="清空網址欄並同步目前分頁">↻</button>
+    </div>
+  </div>
+
+  <div class="actions">
+    <button id="load" class="primary">🎬 直播一條龍（背景執行）</button>
+    <button id="downloadDirect">⬇️ 直接下載影片</button>
+    <button id="media">🖼️ 直接下載圖片／GIF</button>
+  </div>
+
+  <div class="card">
+    <div class="card-title">
+      <span id="cardRangeTitle">✂️ 影片 IN / OUT 區間截取</span>
+      <span id="cardRangeSub" style="font-weight:400; color:#64748b; font-size:11px;">Alt＋M 單鍵循環標記</span>
+    </div>
+    <div id="urlMismatchWarn" class="range-warn">⚠️ 目標網址與目前分頁不同，請手動輸入時間碼或按「↻」改回目前分頁</div>
+    <div class="range-row">
+      <span class="range-tag">IN</span>
+      <input id="inTimeInput" type="text" placeholder="HH:MM:SS / MM:SS / 秒數" autocomplete="off">
+      <button id="grabInBtn" class="mini-btn">📍 抓目前時間</button>
+    </div>
+    <div class="range-row">
+      <span class="range-tag out">OUT</span>
+      <input id="outTimeInput" type="text" placeholder="HH:MM:SS / MM:SS / 秒數" autocomplete="off">
+      <button id="grabOutBtn" class="mini-btn">📍 抓目前時間</button>
+    </div>
+    <div class="range-meta">
+      <span id="rangeDurationInfo" class="hint">尚未設定區間</span>
+      <div style="display:flex; gap:4px;">
+        <button id="addRangeBtn" class="mini-btn" title="將目前 IN / OUT 加入多段清單並自動合併重疊區間">➕ 加入清單</button>
+        <button id="clearRangeBtn" class="mini-btn">🧹 清除</button>
+      </div>
+    </div>
+    <div id="rangeListBox" class="range-list"></div>
+    <div id="rangeActionRow" class="row2">
+      <button id="downloadRangeBtn" class="primary" style="text-align:center;">✂️ 背景下載全部區間</button>
+      <button id="loadRangeBtn" style="text-align:center;">🎬 載入主程式處理全部區間</button>
+    </div>
+  </div>
+
+  <div class="card" id="activeTasksCard">
+    <div class="card-title">
+      <span id="cardTasksTitle">⏹ 進行中任務與停止控制</span>
+      <span id="queuedCountBadge" style="font-weight:400; color:#64748b; font-size:11px;"></span>
+    </div>
+    <div id="activeTasksList" class="task-list">
+      <div class="task-empty">目前無進行中任務</div>
+    </div>
+    <div style="margin-top: 6px;">
+      <button id="stopAllTasksBtn" class="danger-soft" style="width:100%;" disabled>⏹ 全部停止</button>
+    </div>
+  </div>
+
+  <div id="bgQueueHint" class="hint">下載中可隨時切換到其他網頁繼續點選，所有任務會自動排入背景佇列依序處理。</div>
+  <div class="row2">
+    <button id="focusApp">🪟 顯示主視窗</button>
+    <button id="openSettings">⚙️ 開啟主程式設定</button>
+  </div>
+  <details>
+    <summary id="advSummary">進階手動設定</summary>
+    <label><span id="advPortLabel">本機埠號</span><input id="port" inputmode="numeric" value="17865"></label>
+    <label><span id="advTokenLabel">主程式 Token</span><input id="token" type="password" autocomplete="off" placeholder="僅在自動配對檔無法讀取時使用"></label>
+    <button id="save" style="margin-top: 8px;">使用手動設定</button>
+    <button id="automatic" style="margin-top: 6px;">恢復自動配對</button>
+  </details>
+  <div id="message" role="status"></div>
+  <script src="i18n.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>

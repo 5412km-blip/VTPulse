@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "VTPulse Browser Bridge",
+    "description": "Extension display name in English."
+  },
+  "extDesc": {
+    "message": "Send livestream URLs, batch downloads, watch markers, and video IN/OUT segments to VTPulse.",
+    "description": "Extension description in English."
+  }
+}

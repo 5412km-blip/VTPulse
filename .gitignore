@@ -1,0 +1,87 @@
+# ============================================================
+# VTPulse (.gitignore) — 防敏感資料外洩與大型二進位分離規則
+# ============================================================
+
+# 1. 個人金鑰、憑證、設定與狀態檔（嚴禁提交或打包分享）
+cookies.txt
+*.cookies.txt
+vtclip_ck_*.txt
+.gemini_api_key
+.env
+.env.*
+!.env.example
+config.json
+custom_asr_models.json
+browser_extension/bridge_config.json
+!browser_extension/bridge_config.example.json
+sheet_batch_state.json
+sheet_batch_state_*.json
+sheet_profiles.json
+streamer_memory.json
+clips_drafts.json
+last_clips_draft.json
+chrome_profile/
+edge_profile/
+browser_profile/
+
+# 2. 下載素材、切片成品、索引資料庫與快取（含會限影片與個人紀錄）
+downloads/
+clips/
+cache/
+video_downloads/
+image_downloads/
+vocal_separated/
+search_index.db
+search_index.db-wal
+search_index.db-shm
+
+# 3. 備份、暫存與日誌檔
+*.bak
+*.bak.*
+*.tmp
+*.temp
+*.part
+*.ytdl
+*.log
+
+# 4. Python / Rust 虛擬環境、編譯產物與本機啟動器
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.so
+rust_core/target/
+VTPulse.exe
+
+# 5. bin/ 大型預編譯二進位檔與獨立隔離 AI 環境（改由 GitHub Releases 或啟動指引取得）
+bin/*.exe
+bin/*.dll
+bin/*.so
+bin/*.dylib
+bin/whisper-cli.exe
+bin/whisper.dll
+bin/ggml*.dll
+bin/llama.dll
+bin/parakeet.dll
+bin/SDL2.dll
+bin/whisper_gpu/
+bin/cohere_transcribe/
+bin/custom_asr/
+bin/audio_separator/
+!bin/README.md
+!bin/cohere_transcribe/README.md
+
+# 6. 模型權重檔（體積龐大，請由官方來源或程式內下載）
+models/
+ggml-*.bin
+*.onnx
+*.safetensors
+*.gguf
+
+# 7. 開發審查工作檔與本機雜項測試檔
+code_artifact.md
+test.py
+test_vod.live_chat.json
+虛擬機.txt

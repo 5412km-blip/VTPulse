@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "VTPulse 瀏覽器橋接",
+    "description": "Extension display name in Traditional Chinese (Taiwan)."
+  },
+  "extDesc": {
+    "message": "將直播網址、多網址批次下載、看台時間標記與影片 IN／OUT 區間傳送至 VTPulse。",
+    "description": "Extension description in Traditional Chinese (Taiwan)."
+  }
+}

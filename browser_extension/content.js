@@ -1,0 +1,615 @@
+(() => {
+  "use strict";
+
+  let host = null;
+  let quickToastHost = null;
+  let quickToastTimer = null;
+  let rangeStart = null;
+  let toastTimer = null;
+  let timeTimer = null;
+  let rangeUrl = location.href;
+  let storageQueue = Promise.resolve();
+
+  function enqueueStorageOp(task) {
+    const run = storageQueue.then(task, task);
+    storageQueue = run.catch(() => {});
+    return run;
+  }
+
+  const IGNORED_QUERY_KEYS = new Set([
+    "t", "time_continue", "si", "pp", "feature", "index", "start_radio",
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "spm_id_from"
+  ]);
+
+  function normalizeUrlKey(rawUrl) {
+    try {
+      const u = new URL(String(rawUrl || "").trim());
+      if (u.protocol !== "http:" && u.protocol !== "https:") return "";
+      u.hash = "";
+      const kept = [];
+      u.searchParams.forEach((val, key) => {
+        if (!IGNORED_QUERY_KEYS.has(key.toLowerCase())) {
+          kept.push([key, val]);
+        }
+      });
+      kept.sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]));
+      u.search = "";
+      for (const [k, v] of kept) u.searchParams.append(k, v);
+      return u.toString();
+    } catch (_err) {
+      return "";
+    }
+  }
+
+  function activeVideo() {
+    const videos = Array.from(document.querySelectorAll("video"));
+    if (!videos.length) return null;
+    const playing = videos.find((video) => !video.paused && !video.ended && Number.isFinite(video.currentTime));
+    if (playing) return playing;
+    return videos
+      .filter((video) => Number.isFinite(video.currentTime))
+      .sort((a, b) => (b.clientWidth * b.clientHeight) - (a.clientWidth * a.clientHeight))[0] || null;
+  }
+
+  function currentTime() {
+    const video = activeVideo();
+    return video ? Math.max(0, Number(video.currentTime) || 0) : null;
+  }
+
+  function clock(seconds) {
+    const value = Math.max(0, Math.floor(seconds));
+    const hours = Math.floor(value / 3600);
+    const minutes = Math.floor((value % 3600) / 60);
+    const rest = value % 60;
+    return [hours, minutes, rest].map((part) => String(part).padStart(2, "0")).join(":");
+  }
+
+  const _tC = (key, vars) => (window.VTPulseI18n ? window.VTPulseI18n.t(key, vars) : key);
+
+  function send(type, payload) {
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type, payload }, (response) => {
+        const error = chrome.runtime.lastError;
+        resolve(error ? { ok: false, error: error.message } : (response || { ok: false, error: _tC("no_app_reply") }));
+      });
+    });
+  }
+
+  function showQuickToast(text, isError = false) {
+    if (!quickToastHost || !quickToastHost.isConnected) {
+      quickToastHost = document.createElement("div");
+      quickToastHost.id = "vtpulse-quick-toast-host";
+      quickToastHost.style.cssText = "all:initial;position:fixed;top:16px;right:18px;z-index:2147483647;pointer-events:none;";
+      const shadow = quickToastHost.attachShadow({ mode: "open" });
+      shadow.innerHTML = `
+        <style>
+          .qtoast { font-family: "Microsoft JhengHei UI", "Noto Sans TC", sans-serif; padding: 9px 14px; color: #fff; background: rgba(15, 23, 42, 0.94); border: 1px solid #3b82f6; border-radius: 8px; box-shadow: 0 8px 24px rgba(0,0,0,0.32); font-size: 13px; font-weight: 600; opacity: 0; transform: translateY(-6px); transition: opacity .15s, transform .15s; }
+          .qtoast.visible { opacity: 1; transform: translateY(0); }
+          .qtoast.error { background: rgba(153, 27, 27, 0.95); border-color: #f87171; }
+        </style>
+        <div class="qtoast" role="status"></div>`;
+      document.documentElement.appendChild(quickToastHost);
+    }
+    const el = quickToastHost.shadowRoot.querySelector(".qtoast");
+    el.textContent = text;
+    el.classList.toggle("error", Boolean(isError));
+    el.classList.add("visible");
+    if (quickToastTimer) clearTimeout(quickToastTimer);
+    quickToastTimer = setTimeout(() => {
+      if (el) el.classList.remove("visible");
+    }, 1500);
+  }
+
+  function mergeRanges(list) {
+    const valid = (Array.isArray(list) ? list : [])
+      .map((r) => ({
+        start_sec: Math.max(0, Math.floor(Number(r.start_sec))),
+        end_sec: Math.max(0, Math.floor(Number(r.end_sec)))
+      }))
+      .filter((r) => Number.isFinite(r.start_sec) && Number.isFinite(r.end_sec) && r.end_sec > r.start_sec)
+      .sort((a, b) => a.start_sec - b.start_sec || a.end_sec - b.end_sec);
+    const out = [];
+    for (const seg of valid) {
+      if (!out.length) {
+        out.push({ ...seg });
+      } else {
+        const prev = out[out.length - 1];
+        if (seg.start_sec <= prev.end_sec) {
+          prev.end_sec = Math.max(prev.end_sec, seg.end_sec);
+        } else {
+          out.push({ ...seg });
+        }
+      }
+    }
+    return out.slice(0, 50);
+  }
+
+  async function commitCurrentRangeToList(urlStr) {
+    const key = normalizeUrlKey(urlStr);
+    if (!key) return { ok: false, error: _tC("toast_invalid_url") };
+    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
+      ? { ...stored.clipperRangesByUrl }
+      : {};
+    const prev = map[key] && typeof map[key] === "object"
+      ? { ...map[key] }
+      : { in_sec: null, out_sec: null, ranges: [] };
+    if (prev.in_sec === null || prev.in_sec === undefined || prev.out_sec === null || prev.out_sec === undefined) {
+      return { ok: false, error: _tC("err_need_in_out_keys") };
+    }
+    const s = Math.floor(Number(prev.in_sec));
+    const e = Math.floor(Number(prev.out_sec));
+    if (!(e > s)) {
+      return { ok: false, error: _tC("err_out_gt_in_add") };
+    }
+    const beforeCnt = Array.isArray(prev.ranges) ? prev.ranges.length : 0;
+    const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: s, end_sec: e }]);
+    map[key] = {
+      in_sec: null,
+      out_sec: null,
+      ranges: merged,
+      updated_at: Date.now()
+    };
+    const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+    await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    return { ok: true, count: merged.length, mergedOverlap: merged.length <= beforeCnt, start_sec: s, end_sec: e };
+  }
+
+  async function saveRangePointForUrl(urlStr, field, secValue) {
+    const key = normalizeUrlKey(urlStr);
+    if (!key) return;
+    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
+      ? { ...stored.clipperRangesByUrl }
+      : {};
+    const prev = map[key] && typeof map[key] === "object" ? { ...map[key] } : { in_sec: null, out_sec: null };
+    prev[field] = Math.floor(Math.max(0, Number(secValue)));
+    prev.updated_at = Date.now();
+    map[key] = prev;
+    // 僅保留最近 50 筆網址紀錄，避免 storage 膨脹
+    const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+    const trimmed = Object.fromEntries(entries.slice(0, 50));
+    await chrome.storage.local.set({ clipperRangesByUrl: trimmed });
+  }
+
+  function showToast(text, isError = false) {
+    if (!host || !host.shadowRoot) return;
+    const toast = host.shadowRoot.querySelector(".toast");
+    toast.textContent = text;
+    toast.classList.toggle("error", isError);
+    toast.classList.add("visible");
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove("visible"), 2400);
+  }
+
+  function closeBar() {
+    if (host) host.remove();
+    host = null;
+    if (timeTimer) clearInterval(timeTimer);
+    timeTimer = null;
+  }
+
+  function createBar() {
+    if (host && host.isConnected) {
+      const input = host.shadowRoot.querySelector("input");
+      input.focus();
+      return;
+    }
+    host = document.createElement("div");
+    host.id = "vtuber-clipper-marker-host";
+    host.style.cssText = "all:initial;position:fixed;top:14px;right:16px;z-index:2147483647";
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.innerHTML = `
+      <style>
+        * { box-sizing: border-box; font-family: "Microsoft JhengHei UI", "Noto Sans TC", sans-serif; }
+        .panel { width: 360px; padding: 12px; color: #e2e8f0; background: rgba(15,23,42,.96); border: 1px solid #475569; border-radius: 10px; box-shadow: 0 10px 34px rgba(0,0,0,.38); }
+        .heading { display:flex; align-items:center; justify-content:space-between; margin-bottom:8px; font-size:13px; font-weight:700; }
+        .time { color:#93c5fd; font-variant-numeric:tabular-nums; }
+        .close { border:0; color:#cbd5e1; background:transparent; font-size:18px; cursor:pointer; }
+        .note { display:flex; gap:6px; }
+        input { min-width:0; flex:1; padding:8px; color:#0f172a; background:#fff; border:1px solid #94a3b8; border-radius:6px; font-size:13px; }
+        button { padding:7px 9px; color:#f8fafc; background:#334155; border:1px solid #64748b; border-radius:6px; font-size:12px; cursor:pointer; white-space:nowrap; }
+        button:hover { background:#475569; }
+        button.mark { color:#fff; background:#2563eb; border-color:#3b82f6; }
+        .ranges { display:flex; align-items:center; gap:6px; margin-top:8px; font-size:11px; color:#cbd5e1; }
+        .range-label { flex:1; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+        .toast { position:absolute; top:calc(100% + 8px); right:0; max-width:360px; padding:8px 11px; color:#fff; background:#166534; border-radius:7px; opacity:0; transform:translateY(-4px); transition:.15s; pointer-events:none; font-size:12px; }
+        .toast.visible { opacity:1; transform:translateY(0); }
+        .toast.error { background:#991b1b; }
+      </style>
+      <div class="panel" role="dialog" aria-label="VTPulse">
+        <div class="heading"><span><span class="title-txt"></span>　<span class="time"></span></span><button class="close" aria-label="Close">×</button></div>
+        <div class="note"><input type="text" maxlength="500" placeholder=""><button class="mark"></button></div>
+        <div class="ranges"><button class="in"></button><button class="out"></button><span class="range-label"></span></div>
+      </div>
+      <div class="toast" role="status"></div>`;
+    document.documentElement.appendChild(host);
+    const input = shadow.querySelector("input");
+    const closeButton = shadow.querySelector(".close");
+    const markButton = shadow.querySelector(".mark");
+    const inButton = shadow.querySelector(".in");
+    const outButton = shadow.querySelector(".out");
+    const timeLabel = shadow.querySelector(".time");
+    const rangeLabel = shadow.querySelector(".range-label");
+    applyInjectedBarI18n();
+    closeButton.addEventListener("click", closeBar);
+
+    async function addMarker() {
+      const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+      const timestamp = currentTime();
+      if (timestamp === null) {
+        showToast(_tC("toast_no_video"), true);
+        return;
+      }
+      const response = await send("bridge.add_marker", {
+        url: location.href,
+        title: document.title || "",
+        timestamp_sec: timestamp,
+        note: input.value.trim(),
+        pre_sec: 30,
+        post_sec: 45
+      });
+      if (!response.ok) {
+        const rawErr = String(response.error || "");
+        const friendly = (!rawErr || rawErr.includes("Failed to fetch") || rawErr.includes("開啟 VTPulse") || rawErr.includes("連線"))
+          ? _tC("toast_need_main_app")
+          : rawErr;
+        showToast(friendly, true);
+        return;
+      }
+      showToast(`✓ ${clock(timestamp)}`);
+      input.value = "";
+      input.focus();
+    }
+
+    markButton.addEventListener("click", addMarker);
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        event.stopPropagation();
+        addMarker();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeBar();
+      }
+    });
+    inButton.addEventListener("click", () => {
+      rangeStart = currentTime();
+      if (rangeStart === null) {
+        showToast(_tC("toast_no_video"), true);
+        return;
+      }
+      rangeLabel.textContent = _tC("bar_in_label", { time: clock(rangeStart) });
+      saveRangePointForUrl(location.href, "in_sec", rangeStart);
+      showToast(_tC("bar_in_set", { time: clock(rangeStart) }));
+    });
+    outButton.addEventListener("click", async () => {
+      const end = currentTime();
+      if (end === null) {
+        showToast(_tC("toast_no_video"), true);
+        return;
+      }
+      if (rangeStart === null) {
+        showToast(_tC("bar_need_in_first"), true);
+        return;
+      }
+      if (end <= rangeStart) {
+        showToast(_tC("bar_out_after_in"), true);
+        return;
+      }
+      saveRangePointForUrl(location.href, "out_sec", end);
+      const response = await send("bridge.send_range", {
+        url: location.href,
+        title: document.title || "",
+        action: "download_video",
+        mode: "direct",
+        start_sec: rangeStart,
+        end_sec: end
+      });
+      if (!response.ok) {
+        showToast(response.error || _tC("bar_send_range_fail"), true);
+        return;
+      }
+      rangeLabel.textContent = _tC("bar_range_label", { start: clock(rangeStart), end: clock(end) });
+      showToast(_tC("bar_range_sent", { start: clock(rangeStart), end: clock(end) }));
+      rangeStart = null;
+    });
+    const updateTime = () => {
+      if (!host || !host.isConnected) {
+        if (timeTimer) clearInterval(timeTimer);
+        timeTimer = null;
+        return;
+      }
+      if (location.href !== rangeUrl) {
+        rangeUrl = location.href;
+        rangeStart = null;
+        rangeLabel.textContent = _tC("bar_no_in_yet");
+      }
+      const value = currentTime();
+      timeLabel.textContent = value === null ? _tC("bar_video_not_ready") : clock(value);
+    };
+    updateTime();
+    timeTimer = setInterval(updateTime, 500);
+    input.focus();
+  }
+
+  function detectPageIsLive() {
+    const hostName = (location.hostname || "").toLowerCase();
+    const pathName = (location.pathname || "").toLowerCase();
+    try {
+      // YouTube：檢查播放器 .ytp-live 與可見的直播徽章，並排除已結束的直播重播（含 endDate）
+      if (hostName.includes("youtube.com")) {
+        const player = document.querySelector(".html5-video-player");
+        const hasYtpLive = Boolean(player && player.classList.contains("ytp-live"));
+        const liveBadge = document.querySelector(".ytp-live-badge");
+        const badgeVisible = Boolean(
+          liveBadge &&
+          liveBadge.offsetParent !== null &&
+          window.getComputedStyle(liveBadge).display !== "none"
+        );
+        if (hasYtpLive || badgeVisible) return true;
+        const metaLive = document.querySelector('meta[itemprop="isLiveBroadcast"][content="True"]');
+        const metaEnd = document.querySelector('meta[itemprop="endDate"]');
+        if (metaLive && !metaEnd) return true;
+        return false;
+      }
+      // Twitch：排除 VOD（/videos/）與剪輯（/clip/），檢查直播狀態標記
+      if (hostName.includes("twitch.tv")) {
+        if (pathName.includes("/videos/") || pathName.includes("/clip/")) return false;
+        if (document.querySelector(".live-indicator-container, [data-a-target='animated-channel-viewers-count']")) {
+          return true;
+        }
+        const statusEl = document.querySelector(".tw-channel-status-text-indicator");
+        if (statusEl && /live|直播/i.test(statusEl.textContent || "")) return true;
+        return false;
+      }
+      // Bilibili 直播間
+      if (hostName.includes("live.bilibili.com")) {
+        const v = activeVideo();
+        return Boolean(v && v.readyState > 0 && !v.ended);
+      }
+    } catch (_err) {
+      // ignore
+    }
+    return false;
+  }
+
+  // 供 Popup 抓取目前頁面 <video> 播放時間與進行中直播狀態
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || typeof message.type !== "string") return false;
+    if (message.type === "GET_PAGE_LIVE_STATUS") {
+      sendResponse({ ok: true, isLive: detectPageIsLive(), url: location.href });
+      return false;
+    }
+    if (message.type !== "GET_VIDEO_CURRENT_TIME") return false;
+    const video = activeVideo();
+    if (!video) {
+      sendResponse({ ok: false, error: _tC("toast_no_video") });
+      return false;
+    }
+    const cur = Math.max(0, Number(video.currentTime) || 0);
+    const dur = Number.isFinite(video.duration) ? Math.max(0, Number(video.duration)) : null;
+    sendResponse({
+      ok: true,
+      currentTime: cur,
+      duration: dur,
+      formatted: clock(cur),
+      url: location.href
+    });
+    return false;
+  });
+
+  async function cycleAltMMark(urlStr) {
+    const t = currentTime();
+    if (t === null) {
+      showQuickToast(_tC("toast_no_video"), true);
+      return;
+    }
+    const key = normalizeUrlKey(urlStr);
+    if (!key) {
+      showQuickToast(_tC("toast_invalid_url"), true);
+      return;
+    }
+    const nowSec = Math.floor(Math.max(0, Number(t)));
+    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
+      ? { ...stored.clipperRangesByUrl }
+      : {};
+    const prev = map[key] && typeof map[key] === "object"
+      ? { ...map[key] }
+      : { in_sec: null, out_sec: null, ranges: [] };
+
+    // 情況 1：尚未設定 IN 點 -> 設為 IN
+    if (prev.in_sec === null || prev.in_sec === undefined) {
+      rangeStart = nowSec;
+      map[key] = {
+        in_sec: nowSec,
+        out_sec: null,
+        ranges: mergeRanges(prev.ranges || []),
+        updated_at: Date.now()
+      };
+      const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+      await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+      const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+      const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+      if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
+      showQuickToast(_tC("toast_in_set", { time: clock(nowSec) }));
+      return;
+    }
+
+    const inSec = Math.floor(Number(prev.in_sec));
+    // 情況 3：已有 IN 點，但當前時間 <= inTime -> 攔截並提示
+    if (nowSec <= inSec) {
+      const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+      const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+      if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
+      showQuickToast(_tC("toast_out_invalid", { inTime: clock(inSec) }), true);
+      return;
+    }
+
+    // 情況 2：已有 IN 點且當前時間 > inTime -> 自動合併加入清單並清空 in_sec
+    const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: inSec, end_sec: nowSec }]);
+    rangeStart = null;
+    map[key] = {
+      in_sec: null,
+      out_sec: null,
+      ranges: merged,
+      updated_at: Date.now()
+    };
+    const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+    await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+    const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+    if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
+    showQuickToast(_tC("toast_out_added", { time: clock(nowSec), count: merged.length }));
+  }
+
+  async function applyAltIOToEditingOrDraft(urlStr, whichField, secValue) {
+    const key = normalizeUrlKey(urlStr);
+    if (!key) return;
+    const nowSec = Math.floor(Math.max(0, Number(secValue)));
+    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
+      ? { ...stored.clipperRangesByUrl }
+      : {};
+    const prev = map[key] && typeof map[key] === "object"
+      ? { ...map[key] }
+      : { in_sec: null, out_sec: null, ranges: [], editing_idx: null };
+
+    const ranges = Array.isArray(prev.ranges) ? prev.ranges.map((r) => ({ ...r })) : [];
+    const editIdx = prev.editing_idx;
+    if (Number.isInteger(editIdx) && editIdx >= 0 && editIdx < ranges.length) {
+      const targetSeg = ranges[editIdx];
+      if (whichField === "in_sec") {
+        if (nowSec >= targetSeg.end_sec) {
+          showQuickToast(_tC("toast_seg_in_lt_out", { idx: editIdx + 1, end: clock(targetSeg.end_sec) }), true);
+          return;
+        }
+        targetSeg.start_sec = nowSec;
+      } else {
+        if (nowSec <= targetSeg.start_sec) {
+          showQuickToast(_tC("toast_seg_out_gt_in", { idx: editIdx + 1, start: clock(targetSeg.start_sec) }), true);
+          return;
+        }
+        targetSeg.end_sec = nowSec;
+      }
+      prev.ranges = mergeRanges(ranges);
+      prev.updated_at = Date.now();
+      map[key] = prev;
+      const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+      await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+      const lbl = whichField === "in_sec" ? "IN" : "OUT";
+      showQuickToast(_tC("toast_seg_updated", { idx: editIdx + 1, which: lbl, time: clock(nowSec) }));
+      return;
+    }
+
+    // 一般模式（非編輯特定區間）：寫入目前草稿 IN / OUT
+    if (whichField === "in_sec") {
+      rangeStart = nowSec;
+    }
+    prev[whichField] = nowSec;
+    prev.updated_at = Date.now();
+    map[key] = prev;
+    const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+    await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+    const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+    if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
+    showQuickToast(_tC("toast_single_set", { which: whichField === "in_sec" ? "IN" : "OUT", time: clock(nowSec) }));
+  }
+
+  // 監聽 Alt+M（單鍵循環標記 IN -> OUT 並自動加入清單）、Alt+Shift+M（看台文字標記列）、Alt+I/O/A
+  document.addEventListener("keydown", (event) => {
+    if (event.repeat) return;
+    if (!event.altKey || event.ctrlKey || event.metaKey) return;
+    const target = event.target;
+    if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+    const key = event.key.toLowerCase();
+    if (key === "m") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.shiftKey) {
+        createBar();
+      } else {
+        enqueueStorageOp(() => cycleAltMMark(location.href));
+      }
+    } else if (key === "i") {
+      event.preventDefault();
+      event.stopPropagation();
+      const t = currentTime();
+      if (t === null) {
+        const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+        showQuickToast(_tC("toast_no_video"), true);
+        return;
+      }
+      enqueueStorageOp(() => applyAltIOToEditingOrDraft(location.href, "in_sec", t));
+    } else if (key === "o") {
+      event.preventDefault();
+      event.stopPropagation();
+      const t = currentTime();
+      if (t === null) {
+        const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+        showQuickToast(_tC("toast_no_video"), true);
+        return;
+      }
+      enqueueStorageOp(() => applyAltIOToEditingOrDraft(location.href, "out_sec", t));
+    } else if (key === "a") {
+      event.preventDefault();
+      event.stopPropagation();
+      enqueueStorageOp(() => commitCurrentRangeToList(location.href)).then((res) => {
+        const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+        if (!res.ok) {
+          showQuickToast(`VTPulse: ${res.error}`, true);
+          return;
+        }
+        showQuickToast(_tC("toast_out_added", { time: "", count: res.count }));
+      });
+    }
+  }, true);
+
+  function applyInjectedBarI18n() {
+    if (!host || !host.isConnected || !host.shadowRoot) return;
+    const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
+    const sr = host.shadowRoot;
+    const titleEl = sr.querySelector(".title-txt");
+    const inputEl = sr.querySelector("input");
+    const markEl = sr.querySelector(".mark");
+    const inEl = sr.querySelector(".in");
+    const outEl = sr.querySelector(".out");
+    const rngEl = sr.querySelector(".range-label");
+    if (titleEl) titleEl.textContent = _tC("bar_title");
+    if (inputEl) inputEl.placeholder = _tC("bar_note_placeholder");
+    if (markEl) markEl.textContent = _tC("bar_mark_btn");
+    if (inEl) inEl.textContent = _tC("bar_in_btn");
+    if (outEl) outEl.textContent = _tC("bar_out_btn");
+    if (rngEl && rangeStart === null) rngEl.textContent = _tC("range_empty");
+  }
+
+  function syncContentLanguage(lang) {
+    if (!lang || !window.VTPulseI18n) return;
+    window.VTPulseI18n.setLang(lang);
+    applyInjectedBarI18n();
+  }
+
+  // 載入時主動讀取目前語系並向 background.js 拉取一次主程式最新語系
+  chrome.storage.local.get({ uiLang: "zh-TW" }).then((st) => {
+    syncContentLanguage(st.uiLang || "zh-TW");
+  }).catch(() => {});
+  chrome.runtime.sendMessage({ type: "bridge.status" }).then((detail) => {
+    if (detail && detail.ui_language) {
+      syncContentLanguage(detail.ui_language);
+    }
+  }).catch(() => {});
+
+  // 監聽主程式或彈窗觸發的語系變更，免重整網頁即刻重繪所有注入元件
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === "local" && changes.uiLang && changes.uiLang.newValue) {
+      syncContentLanguage(changes.uiLang.newValue);
+    }
+  });
+  chrome.runtime.onMessage.addListener((message) => {
+    if (message && message.type === "vtpulse.langChanged" && message.uiLang) {
+      syncContentLanguage(message.uiLang);
+    }
+  });
+})();

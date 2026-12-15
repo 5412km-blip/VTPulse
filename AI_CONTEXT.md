@@ -1,0 +1,126 @@
+# VTPulse 專案現況總覽（供協作 AI 快速上手）
+
+> **最後更新**：2026-12-15  
+> **專案路徑**：`D:\vtuber_clipper\`  
+> **品牌名稱**：**VTPulse**（向後相容既有 `downloads/`、`clips/`、`cache/`、`config.json` 路徑與結構）  
+> **目標平台**：Windows 10 / 11（已實機驗證；`macOS`／`Linux` 啟動腳本屬未實機測試之參考檔）  
+> **主虛擬環境**：**Python 3.9.9（`.venv\Scripts\python.exe`／`pythonw.exe`）**
+
+---
+
+## 一、硬性開發規範（修改前必讀）
+
+1. **Python 3.9.9 嚴格相容**：
+   - 禁止使用 Python 3.10+ 語法（如 `match/case`，或未加 `from __future__ import annotations` 的 `str | None`）。
+   - **嚴禁在主 `.venv` 安裝新的第三方大型套件**；選配重型 AI 工具一律隔離於 `bin/<tool>/.venv`。
+2. **UI、視窗層級與執行緒安全**：
+   - 維持主畫面既有核心按鈕與開關文案穩定，不隨意更動既有習慣動線。
+   - 所有新增或修改之彈窗統一呼叫 `_fit_dialog_to_content()`（並透過 `ui_theme.center_window_on_parent()` 置中）。
+   - **獨立置頂預覽視窗規範**：需要浮在外部瀏覽器網頁之上的視窗（如 `converter.py` 的 `_open_cloud_clip_trim_dialog` 瀏覽器空降預覽），必須明確呼叫 `dlg.transient("")` 解除與主視窗的 Windows owner 綁定、**不可呼叫 `dlg.transient(self)` 或 `dlg.grab_set()`**，且點擊／拖曳／更新／關閉回呼絕不可觸發 `self.lift()` 或 `self.focus_force()`，確保視窗層級維持「空降預覽視窗 > 瀏覽器網頁 > VTP 主視窗」。
+   - 維持清單快捷鍵（`Ctrl+A`、`Delete`、`BackSpace`、`Ctrl+Z`、`F2`）。
+   - **所有背景執行緒與本機橋接請求**，嚴禁直接讀寫 Tkinter 變數或元件，一律於主執行緒先取純 Python 值，回寫介面必須透過 `after(0, ...)`（主視窗 `withdraw()` 隱藏於系統匣運行期間不可報錯）。
+   - Windows 所有 `subprocess` 呼叫一律帶入 `CREATE_NO_WINDOW`（`0x08000000`），徹底零 CMD 黑窗；直播側錄另帶 `CREATE_NEW_PROCESS_GROUP`（`0x00000200`）。
+3. **四國語言與文案規範**：
+   - 繁中預設文案、日誌、錯誤提示與文件一律使用**台灣繁體中文（zh-TW）與全形中文標點**。
+   - 新增介面文字、狀態欄、模式欄與進度列必須同步補齊 `locales/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 四份語系檔，狀態與模式一律採**整詞精確語系 Key**（禁止靠子字串拆字拼接），確保 `en`/`ko` 零殘留中文、`ja` 零偽日文、四語零疊字且 `tr_log()`／`tr_text()` 100% 冪等。
+   - 4 個 VTuber 特殊舉例 Key（`VTUBER_PRESERVE_ORIGINAL_KEYS`）維持原文白名單。
+4. **每次修改後必跑驗證**：
+   - 全專案 `.py`（目前 37 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`。
+   - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
+   - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **107 / 107 通過**）。
+   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（目前 **68 / 68 通過**）。
+   - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
+
+---
+
+## 二、介面架構與五大主分頁（由左到右）
+
+主程式為 Tkinter（`ttk`）桌面應用，採自研主題引擎 [ui_theme.py](file:///D:/vtuber_clipper/ui_theme.py)，支援 **6 套四字對齊現代主題**（四語顯示名稱與內部鍵值分離，含 Windows 原生深淺標題列與圓角卡片分組）：
+- `輕鬆明亮（Light Pro）`、`舒適黑暗（Dark Pro）`、`溫潤奶油（Warm Cream，咖啡可可 #6B5344／淺拿鐵選取 #E6DCD2）`、`自然大地（Earth Tone）`、`悠閒海藍（Ocean Blue，#F0F4F8／#2B6CB0／#D9E6F2）`、`質感暮紫（Modern Purple）`。
+
+### 五大主分頁順序
+1. **🎬 直播精華剪輯**（主流程）：網址載入／免載原片／多段 IN-OUT 區間管理（右鍵／雙擊編輯＋自動排序合併＋`⚡ 套用並載入`／`★ 套用並一條龍`）、拆歌模式（預設上鎖防誤觸，解鎖後可選歌回／僅拆歌，完成後自動上鎖歸位）、Step 1 熱點預篩（Rust 加速 `rust_core`／音訊補點／歌回聲學偵測＋雙截圖與歌詞補救）→ Step 2 AI 精華分析（Gemini／OpenAI 相容／本機 Ollama，輸出語系隨 UI 語言自動同步）→ 無損或精準重編碼切片、試聽微調（`trim_qt.py` PySide6 硬體加速／`ui_trim_tk.py` 內建備援／無本機原片自動開啟獨立置頂瀏覽器空降預覽視窗）、NLE 時間軸匯出（FCPXML／EDL／XML）。
+2. **🎙️ 人聲 / 背景分離**（`ui_vocal_sep.py` + `vocal_separator.py`）：排在字幕頁之前（先去 BGM 再轉字幕）。整合隔離環境 `bin/audio_separator/`（BS-RoFormer／Mel-Band RoFormer／HTDemucs 預設方案），並支援 **OBS 多音軌（`.mkv`／`.mp4`／`.mka`）自動偵測、指定單軌分離與一鍵無損抽出全部音軌**（`COPY`／`FLAC`／`WAV`／`MP3`）。
+3. **📝 影片轉 SRT 字幕**（`whisper_engine.py` + `lyrics_aligner.py` + `custom_asr.py`）：
+   - 支援多種 ASR 引擎：`faster-whisper`（CUDA／CPU）、`Const-me DirectCompute` 全顯卡 GPU、`whisper.cpp`、`openai-whisper`、隔離環境 `Cohere Transcribe 2`（已解除語言白名單限制）與使用者自訂 ASR 模型（無 `shell=True`、`trust_remote_code` 預設關閉、不經命令列傳遞 `HF_TOKEN`）。
+   - 來源語言首項為純文字 **`自動偵測`**（後端一律傳 `None`／`auto`，交由模型原生判定完整語言庫，不限制於介面常用語言）。
+   - 支援 **🎵 歌詞／純文字對齊時間軸（Forced Alignment）**、雙語／多語 AI 字幕翻譯（完整相容 `gemini`、`openai` 與 `openai_compat`）與專名詞庫智慧挑選。
+4. **📥 全平台純下載影片**：支援多平台 VOD／清單／頻道下載、背景多任務佇列（支援拖曳排序、中斷續傳、防重複下載檢查，X／Twitter 貼文影片走快速通道不阻塞 UI）。
+5. **🖼️ 圖片 / GIF 下載**：支援多網址批次圖片／GIF 抓取。
+
+### 頂部共用工具與系統匣
+- 工具列提供：系統設定、🧩 瀏覽器插件管理、本機直播庫、表格批次、關鍵字搜尋、主題切換、🌐 四語切換（任務進行中自動上鎖）、`🔒 僅本機模式`（右側附說明問號）。
+- 支援**關閉主視窗改為背景運行（`windows_tray.py`）**、Windows 單一實例 Mutex、全域與 Tkinter 例外捕捉（寫入 `cache/ui_crash.log`）、無主控台原生啟動器 `VTPulse.exe`（由 `csc.exe /target:winexe` 編譯並綁定 `assets/vtpulse.ico` 與 `HKCU\Software\Classes\vtpulse` 協定，瀏覽器喚醒顯示「要開啟 VTPulse 嗎？」）。
+
+---
+
+## 三、核心模組總表（根目錄 34 支 `.py`＋測試 2 支＋語系與插件）
+
+| 模組 | 職責 |
+| --- | --- |
+| `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
+| `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **650 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,468 條**執行期日誌四語片語庫） |
+| `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
+| `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
+| `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
+| `media_ops.py` | FFmpeg／FFprobe 媒體操作、跨平台 `stream_key` 正規化、同場直播自動歸庫（`register_stream_recording_to_library`）、`scan_local_vod_library`（嚴格排除 `video_downloads/` 與 `image_downloads/`）、無損分段合併、多音軌偵測與分軌匯出、Step 1 Whisper 局部快取清理 |
+| `whisper_engine.py` | 多引擎 ASR 轉錄、模型單一駐留與 VRAM 釋放、Cohere Transcribe 2 隔離 CLI、AI 字幕翻譯（含 `auto_proofread` 與逾時保護） |
+| `lyrics_aligner.py` | 已知歌詞／純文字強制時間軸對齊（保留原文、平滑補齊間奏、輸出 `.srt`） |
+| `vocal_separator.py` / `ui_vocal_sep.py` | 人聲／背景分離核心與分頁 UI（RoFormer／HTDemucs 隔離執行、多音軌指定與全抽） |
+| `song_detector.py` | 歌回歌曲區間聲學偵測（NumPy 8kHz 串流）、資訊欄／章節歌單解析 |
+| `llm_client.py` | Gemini／OpenAI 相容／本機 Ollama 統一客戶端、`build_batch_system_prompt()` 四語輸出指令、AI 精華分析、歌名雙截圖與歌詞補救、AI 智慧挑詞庫（含行程級 `VTCLIP_LOCAL_ONLY_PRIVACY` 守門） |
+| `custom_asr.py` / `custom_asr_dialog.py` | 自訂 ASR 模型管理（HF／NeMo／外部指令參數陣列、隔離環境變數剝離敏感金鑰） |
+| `ui_vod_library.py` | 本機直播庫（雙分頁：`已切好的精華切片`＋`關聯錄影分段 / 區間`、單段載入、無損合併全部段落） |
+| `ui_tags_groups.py` / `models.py` | 主播與遊戲／類型標籤管理、相似度防重複歸併（防版本代數如 `快打旋風` vs `快打旋風6` 及中文短詞誤併）、資料結構定義 |
+| `ui_sheet_batch.py` / `sheet_sync.py` | Google 試算表批次排程、Apps Script `doGet`/`doPost` 私人讀寫與 403 自動降級、空降預覽超連結、`translate_sheet_status()`／`translate_sheet_mode()` 整詞對應（禁止拆字拼接） |
+| `ui_glossary.py` / `streamer_memory.py` | 專名詞庫與主播剪輯記憶 |
+| `ui_keyword_search.py` / `keyword_search.py` | SQLite FTS 本機逐字稿關鍵字搜尋 |
+| `trim_qt.py` / `ui_trim_tk.py` / `trim_shortcuts.py` | PySide6 硬體加速與 Tkinter 備援剪裁試聽視窗 |
+| `ui_dialogs.py` / `ui_theme.py` / `windows_tray.py` | 共用對話框、六套主題引擎、Windows 系統匣 |
+| `nle_export.py` / `duplicate_guard.py` / `public_extractors.py` / `mcp_client.py` | NLE 時間軸匯出、重複媒體防護、公開社群網址解析、MCP 測試 |
+| `test.py` | 11 行輕量快速啟動煙霧測試腳本（正式回歸測試位於 `tests/`） |
+| `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
+| `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
+| `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` | 自動化回歸測試（**107 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、空降預覽層級與四語插件 Manifest 驗證）與真實啟動 GUI 煙霧壓測（**68 項**，含四語真實像素防裁切驗證） |
+
+---
+
+## 四、近期核心機制與重要行為約定
+
+### 1. 四國語言即時切換與插件雙向同步架構
+- **啟動優先順序**：`converter.py` 於任何啟動日誌輸出前優先讀取 `config.json` 的 `ui_language` 並呼叫 `i18n.set_language(...)`。
+- **任務進行中雙端鎖定**：只要有直播側錄、VOD／影片／圖片下載、Step 1/2、人聲分離、轉字幕或表格批次在執行，主程式語言下拉選單自動上鎖（`state="disabled"`），並透過 `GET /api/status` 回傳 `language_locked: true` 同步鎖定瀏覽器插件語言選單；若插件嘗試呼叫 `POST /api/set_language` 則回傳 HTTP `409`。
+- **三端雙向即時連動**：主程式與插件彈窗任一端切換語言後，透過 `/api/set_language`、`/api/status` 與 `chrome.storage.local` 雙向同步；已開啟的 YouTube／Twitch／X 網頁由 `content.js` 監聽 `chrome.storage.onChanged` 與 `chrome.runtime.onMessage` 免重整即時重繪全部注入元件。
+- **AI 輸出語系連動與草稿隔離**：`llm_client.build_batch_system_prompt()` 依目前介面語系切換對應語言的 System Instruction 與 JSON 範例；`clips_drafts.json` 以 `(vod_key, ui_language)` 隔離草稿，避免跨語系殘留舊標題。
+- **防疊字、防偽日文與 100% 冪等**：表格批次狀態欄、模式欄與頂部即時進度列全面走整詞 Key（`sheet.status_*`、`sheet.mode_*`、`sheet.stage_*`）；`tr_log()` 內建輸出快取與語系早退，確保重複呼叫結果完全一致。
+
+### 2. 瀏覽器空降預覽獨立置頂層級
+- 無本機原片（或已刪除原片）時，雙擊候選精華自動在瀏覽器空降該秒數並開啟「🌐 瀏覽器空降預覽與 IN / OUT 微調」（`_open_cloud_clip_trim_dialog`）。
+- 該視窗強制呼叫 `dlg.transient("")`（不綁定父視窗）、維持 `-topmost=True`、不呼叫 `grab_set()`，拖曳／點擊／關閉絕不抬升 VTP 主視窗，確保視窗堆疊維持「空降預覽視窗 > 瀏覽器網頁 > VTP 主視窗」。
+
+### 3. 平行直播側錄池、安全停止順序與 VOD 禮讓續傳
+- **平行直播側錄池（最多 3 場並發）**：進行中直播直接派發至獨立側錄池同步錄製（加上 `--hls-use-mpegts` 抗斷電）；同時自動優雅暫停正在下載的 VOD（完整保留 `.part`／`.ytdl` 斷點檔），待所有直播側錄結束歸零後自動喚醒 VOD 續傳。
+- **手動停止安全收尾順序（嚴禁先刪暫存檔）**：
+  1. 標記 `user_stopped = True`，抓取 Windows 子孫程序 PID 樹，發送 `q\n`＋`CTRL_BREAK_EVENT` 等待最多 5 秒，再以 `taskkill /F /T` 清除任何殘留孤兒 `yt-dlp`／`ffmpeg`。
+  2. 掃描 `.mkv`、`.ts`、`.mp4`、`.mkv.part`、`.ts.part`、`.mp4.part`：只要 **大於 512 KB** 且通過 `ffprobe` 有效視／音訊串流驗證，立即無損轉正為 `.mkv`（`.mp4.part` 經 `FFmpeg -c copy` 封裝為可拖曳 `.mkv`），清除殘留 `.ytdl`，並自動呼叫 `_register_stream_file_to_library()` 歸入本機直播庫。
+  3. 僅在確認無任何大於 512 KB 有效檔案時，才清理 0 位元組空檔並輸出中性提示 `⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。`（絕不誤報紅字 `[錯誤]` 或 `[失敗]`）。
+
+### 4. 進行中直播分段下載「雙層防呆鎖」與插件操作
+- **前端鎖（插件）**：透過 `GET_PAGE_LIVE_STATUS`（含 `scripting` 免重整備援）偵測直播狀態；直播中保留 `Alt+M`、IN / OUT 清單暫存與整場側錄按鈕，鎖定區間下載按鈕並顯示「`🔒 直播中鎖定區間下載（關台轉檔後自動解鎖）`」。
+- **後端鎖（橋接＋核心）**：`local_bridge.py`（回傳 HTTP `400`）與 `bot.py`（拋出 `LiveRangeBlockedError`）在啟動 `yt-dlp --download-sections` 前直接攔截。
+- **彈窗連續貼上與停止面板**：彈窗網址欄預設留空（空值自動抓目前作用中分頁；手動貼上送出後自動清空並聚焦方便連續輸入，支援 `Enter` 送出）；頂部整合即時停止面板支援依 `stream_key` 精準停止單場直播或全部停止。
+
+### 5. 「🔒 僅本機模式」保護範圍（誠實邊界）
+- 開啟後透過行程級環境變數 `VTCLIP_LOCAL_ONLY_PRIVACY=1` 與各模組守門，攔截 Gemini API、非 `localhost`/`127.0.0.1` 的遠端 OpenAI 端點（以 `urlsplit` 解析 `hostname` 完全比對）、Ollama `:cloud`/`-cloud` 代理模型、Google 試算表讀取與 Webhook 回寫、以及啟動自動同步模型清單。
+- **已知邊界（不可過度宣稱）**：無法在 Python 層攔截使用者自行啟用的外部自訂指令、`trust_remote_code=True` 模型程式碼自行連網、或本機 Ollama 伺服器內部轉送雲端之行為。
+
+### 6. 不可破壞的資料格式約定與維護備註
+- **切片檔名前綴**：`01_(HHMMSS-HHMMSS)標題.mp4`（多段一條龍附 `_seg01`／`_seg02`）為 `_CLIP_TS_RANGE_RE` 還原時間軸與增量補抓的關鍵格式。
+- **局部下載偏移**：`.info.json` 內的 `_range_offset_sec` 供彈幕、字幕、熱力圖與 NLE 匯出共用同一偏移基準。
+- **敏感檔案（分享專案時務必排除）**：`config.json`、`custom_asr_models.json`（含 `hf_token`）、`sheet_profiles.json`（含 Webhook 網址與密鑰）、`sheet_batch_state.json`、`browser_extension/bridge_config.json`、`.gemini_api_key`、`.env`、`cookies.txt`、`streamer_memory.json`、`search_index.db`、專屬瀏覽器登入設定檔、`cache/`、`downloads/`、`clips/`、`video_downloads/`、`image_downloads/`、`vocal_separated/`。
+- **長期維護備註**：
+  - Python 3.9 已達官方支援終點（EOL），且 **`yt-dlp` 自 2025.10.22 起最低需要 Python 3.10**；部署時務必使用獨立封裝版 `yt-dlp.exe`（內嵌新版 Python，不受 `.venv` Python 3.9 限制，本機路徑為 `D:\yt-dlp\yt-dlp.EXE`），不可依賴 `.venv` 內的 pip 版 `yt-dlp`。
+  - 未來若將主環境升級至 Python 3.13+，須替換標準庫 `audioop`。

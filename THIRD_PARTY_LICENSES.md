@@ -1,0 +1,98 @@
+# 開源致謝與第三方授權條款（Third-Party Licenses & Acknowledgments）
+
+本專案 **VTPulse**（向後相容目錄名 `vtuber_clipper`）本身採用 **MIT License**（詳見根目錄 [LICENSE](LICENSE)），並在開發過程中受惠於多個優秀的開源社群專案與工具。以下依「**概念借鏡與靈感致謝**」、「**選配預編譯二進位檔（發行包／手動放置於 `bin/`）**」以及「**外部相依套件與系統工具**」三大類，完整列出各專案來源與其授權條款（License），以遵守所有開源授權規範。
+
+---
+
+## 一、概念借鏡與靈感致謝（未複製原專案程式碼）
+
+下列開源專案為本工具提供了寶貴的功能設計靈感。本專案僅借鏡其架構概念，所有對應功能皆依據 VTuber 長直播場景從零重新設計與撰寫，未直接複製原專案程式碼：
+
+| 專案名稱 | 作者／來源 | 授權條款 | 本專案借鏡與重新實作之功能 |
+| :--- | :--- | :--- | :--- |
+| **AutoClip** | [zhouxiaoka/autoclip](https://github.com/zhouxiaoka/autoclip) | MIT License | 1. 專業剪輯軟體 NLE 時間軸匯出（自行撰寫 `nle_export.py`，支援 `.fcpxml` 與 `.edl`）<br>2. LLM 多後端支援（自行實作 OpenAI 相容介面／本機 Ollama 與 503 退避備援鏈）<br>3. 門檻自動降級保底機制（多維度 Graceful Fallback）<br>4. 整場直播熱點總覽條（Tkinter Canvas 視覺化）<br>5. FFmpeg 硬體編碼器自動探測（`detect_best_h264_encoder`，自動偵測 `h264_nvenc` / `h264_amf` / `h264_qsv` 並無縫退回 `libx264`） |
+| **YouTube Heatmap Clipper** | [naufaljct48/youtube-heatmap-clipper](https://github.com/naufaljct48/youtube-heatmap-clipper) | MIT License | 1. 讀取 YouTube「最多人重播（Most Replayed）」熱力圖（`*.info.json` 內 `heatmap` 欄位）<br>2. 將重播熱力曲線融合進彈幕／音軌熱點加權，並疊加繪製於主畫面熱點總覽條 |
+| **OpenShorts** | [mutonby/openshorts](https://github.com/mutonby/openshorts) | MIT License | 多模態 AI 剪輯流程、本地與雲端 LLM 切換及 MCP 自動化介面設計靈感參考 |
+| **AI YouTube Shorts Generator** | [Anil-matcha/AI-Youtube-Shorts-Generator](https://github.com/Anil-matcha/AI-Youtube-Shorts-Generator) | MIT License | 輕量本機開源 Whisper ＋ LLM 自動剪輯管線設計靈感參考 |
+
+---
+
+## 二、選配預編譯二進位檔（`bin/` 目錄，不直接提交至 Git 原始碼庫）
+
+為維持原始碼庫輕量與授權邊界清晰，`bin/` 內的大型預編譯執行檔與 DLL（已列入 `.gitignore`）**不直接提交於 Git 原始碼庫**，改以 GitHub Releases 預編譯資源包或官方專案頁面下載放置。若您建立含 `bin/` 二進位檔的發行包並分享給他人，**請務必一併保留本檔案**，以符合下列元件之散佈授權要求：
+
+### 1. Const-me/Whisper（DirectCompute 全顯卡 GPU 加速版）
+- **對應檔案**：`bin/whisper_gpu/main.exe`、`bin/whisper_gpu/Whisper.dll`
+- **原始專案**：https://github.com/Const-me/Whisper
+- **授權條款**：**Mozilla Public License 2.0（MPL-2.0）**
+- **合規說明**：本專案僅原封不動使用官方發布之預編譯執行檔，未修改其原始碼。依 MPL-2.0 條款，使用者可隨時透過上述 GitHub 網址取得對應之完整原始碼與授權全文（https://www.mozilla.org/en-US/MPL/2.0/）。
+
+### 2. LZ4 Library（由 Const-me/Whisper 內含）
+- **對應檔案**：`bin/whisper_gpu/lz4.txt`
+- **版權聲明**：Copyright (c) 2011-2020, Yann Collet
+- **授權條款**：**BSD 2-Clause License**（授權全文保留於 `bin/whisper_gpu/lz4.txt`）
+
+### 3. whisper.cpp / ggml（本機備援語音轉錄引擎）
+- **對應檔案**：`bin/whisper-cli.exe`、`bin/whisper.dll`、`bin/ggml*.dll`、`bin/llama.dll`、`bin/parakeet.dll`
+- **原始專案**：https://github.com/ggml-org/whisper.cpp （以及 ggml 相關專案）
+- **授權條款**：**MIT License**
+- **版權聲明**：Copyright (c) Georgi Gerganov and contributors.
+
+### 4. Simple DirectMedia Layer（SDL2）
+- **對應檔案**：`bin/SDL2.dll`
+- **原始專案**：https://github.com/libsdl-org/SDL
+- **授權條款**：**zlib License**
+
+---
+
+## 三、外部相依套件與系統工具（未隨附於程式碼庫，由使用者端環境安裝）
+
+本專案透過獨立子行程呼叫或 Python 虛擬環境（`requirements.txt` 與隔離子環境）載入以下開源專案，感謝各開發團隊的貢獻。
+（註：Windows 系統匣背景運行由 `windows_tray.py` 純以 `ctypes` 呼叫原生 Win32 API 實作，不依賴任何第三方系統匣或影像套件。）
+
+| 專案名稱 | 來源網址 | 授權條款 | 用途 |
+| :--- | :--- | :--- | :--- |
+| **yt-dlp** | https://github.com/yt-dlp/yt-dlp | The Unlicense | 多平台直播、影片、彈幕與中繼資料下載（優先使用獨立封裝版 `yt-dlp.exe`） |
+| **FFmpeg** | https://ffmpeg.org/ | LGPL v2.1+ / GPL v2+（依安裝建置而定） | 影片無損切片、音軌抽離與氣口對齊（以獨立子行程呼叫） |
+| **google-genai** | https://github.com/googleapis/python-genai | Apache License 2.0 | Gemini 雲端 AI 語意精華判斷與字幕校對翻譯 |
+| **NumPy** | https://numpy.org/ | BSD 3-Clause License | 歌回歌曲區間聲學特徵向量化自動偵測（`song_detector.py`） |
+| **zhconv** | https://github.com/gumblex/zhconv | MIT License | 中文繁簡轉換與關鍵字繁簡互通搜尋（確保預設輸出台灣繁體中文） |
+| **chat-downloader** | https://github.com/xenova/chat-downloader | MIT License | Twitch VOD 聊天室彈幕下載 |
+| **requests** | https://github.com/psf/requests | Apache License 2.0 | HTTP 網路相容層（`chat-downloader` 等核心依賴） |
+| **websocket-client** | https://github.com/websocket-client/websocket-client | Apache License 2.0 | WebSocket 連線相容層（CDP 與即時串流依賴） |
+| **faster-whisper** | https://github.com/SYSTRAN/faster-whisper | MIT License | NVIDIA GPU / CPU 高速語音轉錄與字級時間軸 |
+| **OpenAI Whisper** | https://github.com/openai/whisper | MIT License | 語音辨識模型架構與開源權重 |
+| **PySide6 (Qt for Python)** | https://wiki.qt.io/Qt_for_Python | LGPL v3 | 選配之 60fps 硬體加速剪裁預覽視窗（未安裝時自動退回內建 Tkinter） |
+| **PyO3 / maturin** | https://github.com/PyO3/pyo3 | Apache-2.0 / MIT | 選配編譯本專案自製之 `rust_core` 加速擴充模組（未編譯時自動降級為純 Python） |
+| **uv** | https://github.com/astral-sh/uv | Apache-2.0 / MIT | 選配快速建立獨立 AI 隔離環境（`bin/cohere_transcribe/`、`bin/audio_separator/`、`bin/custom_asr/`） |
+| **Cohere Transcribe 2 (2B / 450M Nano)** | https://huggingface.co/CohereLabs/cohere-transcribe-2.0 | Apache License 2.0 | 選配隔離語音轉錄後端（透過獨立隔離子行程於 `bin/cohere_transcribe/` 呼叫，未安裝時自動無縫退回 Whisper） |
+| **ONNX Runtime** | https://github.com/microsoft/onnxruntime | MIT License | 選配隔離子行程推論執行時期（供外部轉錄／分離隔離環境獨立使用） |
+| **python-audio-separator** | https://github.com/nomadkaraoke/python-audio-separator | MIT License | 選配隔離人聲／背景分離引擎（安裝於 `bin/audio_separator/.venv`，不污染主環境） |
+| **Music-Source-Separation-Training (MSST) / BS-RoFormer / Mel-Band-RoFormer** | https://github.com/ZFTurbo/Music-Source-Separation-Training | MIT License | 選配人聲分離、去混響、降噪與去合聲模型架構與權重（經由 `audio-separator` 按需下載於 `bin/audio_separator/models/`） |
+| **Demucs (HTDemucs v4)** | https://github.com/adefossez/demucs | MIT License | 選配四軌／六軌樂器分離模型（經由 `audio-separator` 整合呼叫） |
+| **PyTorch / torchaudio** | https://pytorch.org/ | BSD 3-Clause License | 選配隔離子環境（`bin/cohere_transcribe/`、`bin/audio_separator/`、`bin/custom_asr/`）之深度學習推論框架 |
+| **soundfile (libsndfile)** | https://github.com/bastibe/python-soundfile | BSD 3-Clause / LGPL v2.1+ | 雙模型集成波形融合與無損音檔讀寫（隔離環境使用） |
+
+---
+
+## MIT License 通用條款摘要（適用於本專案及上述 MIT 授權元件）
+
+```text
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

@@ -1,0 +1,704 @@
+"""VTPulse 自動化 GUI 操作壓測腳本（Smoke / Monkey Test）。
+
+啟動真實 ClipperApp，透過 after() 事件排程模擬使用者操作：
+1. 五大主分頁切換與邊界輸入防呆
+2. 拆歌模式「鎖定 -> 解鎖 -> 切換 -> 重鎖」聯動
+3. 主要輔助視窗開啟、排版驗證與銷毀
+4. 背景運行 withdraw() 期間透過 local_bridge 連續送出請求與 /api/focus 還原
+5. 「🔒 僅本機模式」全鏈路攔截驗證
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sys
+import threading
+import time
+import tkinter as tk
+import urllib.error
+import urllib.request
+from pathlib import Path
+from tkinter import messagebox
+from typing import Any, List, Tuple
+from unittest import mock
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+if str(ROOT_DIR) not in sys.path:
+    sys.path.insert(0, str(ROOT_DIR))
+
+
+def _http_json(
+    port: int,
+    method: str,
+    path: str,
+    payload: Any = None,
+    token: str = "",
+    host_header: str = "",
+) -> Tuple[int, str]:
+    url = f"http://127.0.0.1:{port}{path}"
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8") if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    if token:
+        headers["X-Clipper-Token"] = token
+    if host_header:
+        headers["Host"] = host_header
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=4.0) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return int(exc.code), body
+
+
+def run_gui_smoke() -> int:
+    import converter
+    import llm_client
+    import local_bridge
+    import sheet_sync
+    import vocal_separator
+    import whisper_engine
+
+    crash_log = ROOT_DIR / "cache" / "ui_crash.log"
+    initial_crash_size = crash_log.stat().st_size if crash_log.is_file() else 0
+
+    # 保護真實設定檔與配對檔不被壓測改寫
+    cfg_path = ROOT_DIR / "config.json"
+    orig_cfg_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
+    bridge_cfg_path = ROOT_DIR / "browser_extension" / "bridge_config.json"
+    orig_bridge_bytes = bridge_cfg_path.read_bytes() if bridge_cfg_path.is_file() else None
+
+    recorded_dialogs: List[Tuple[str, str, str]] = []
+    failures: List[str] = []
+    passed: List[str] = []
+
+    def _rec_box(kind: str, default_ret: Any):
+        def _fn(title: str = "", message: str = "", *args: Any, **kwargs: Any) -> Any:
+            recorded_dialogs.append((kind, str(title), str(message)))
+            return default_ret
+        return _fn
+
+    # 攔截實際下載工作緒與彈窗，避免壓測期間連網或卡住
+    patches = [
+        mock.patch.object(messagebox, "showinfo", side_effect=_rec_box("info", "ok")),
+        mock.patch.object(messagebox, "showwarning", side_effect=_rec_box("warn", "ok")),
+        mock.patch.object(messagebox, "showerror", side_effect=_rec_box("error", "ok")),
+        mock.patch.object(messagebox, "askyesno", side_effect=_rec_box("yesno", False)),
+        mock.patch.object(messagebox, "askokcancel", side_effect=_rec_box("okcancel", False)),
+        mock.patch.object(messagebox, "askyesnocancel", side_effect=_rec_box("yesnocancel", None)),
+        mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True),
+        mock.patch.object(converter, "write_bridge_pairing_config", return_value=None),
+    ]
+    for p in patches:
+        p.start()
+
+    app: Any = None
+    try:
+        app = converter.ClipperApp()
+        # 禁止壓測期間實際啟動外部下載子程序或系統匣背景圖示
+        app._start_generic_queue_worker = lambda *a, **kw: None
+        app._enqueue_bridge_stream = lambda url, mode="assets_analyze": (True, "已模擬排入直播佇列")
+        app._enqueue_bridge_media_download = lambda url: (True, "已模擬排入圖片佇列")
+        app._start_tray_icon = lambda: None
+        app.save_config = lambda *a, **kw: None
+
+        def _check(name: str, cond: bool, detail: str = "") -> None:
+            if cond:
+                passed.append(name)
+            else:
+                failures.append(f"{name}: {detail}")
+
+        def _close_extra_toplevels() -> None:
+            for w in list(app.winfo_children()):
+                if isinstance(w, tk.Toplevel):
+                    try:
+                        if w.winfo_exists():
+                            w.destroy()
+                    except Exception:
+                        pass
+            app.update()
+
+        def step_1_tabs_and_edge_inputs() -> None:
+            try:
+                tab_count = len(app.notebook.tabs())
+                _check("五大主分頁數量", tab_count == 5, f"實際 {tab_count}")
+                for idx in range(tab_count):
+                    app.notebook.select(idx)
+                    app.update()
+
+                # 分頁 0：直播精華剪輯 — 空網址、不存在路徑、異常範圍
+                app.notebook.select(0)
+                app.update()
+                app.url_var.set("   ")
+                app.video_var.set(r"Z:\non_existent_vtpulse_video_999.mp4")
+                if hasattr(app, "dl_start_var") and hasattr(app, "dl_end_var"):
+                    app.dl_start_var.set("01:00:00")
+                    app.dl_end_var.set("00:10:00")
+                app.update()
+
+                # 分頁 1：人聲／背景分離 — 不存在檔案與帶入直播頁影片
+                app.notebook.select(1)
+                app.update()
+                if hasattr(app, "vocal_sep_tab") and app.vocal_sep_tab is not None:
+                    app.vocal_sep_tab.add_paths([r"Z:\non_existent_vtpulse_audio_999.mp4"])
+                    app.vocal_sep_tab._import_from_tab1_video()
+                    app.update()
+
+                # 分頁 2：影片轉 SRT 字幕 — 不存在檔案
+                app.notebook.select(2)
+                app.update()
+                app._srt_add_paths([Path(r"Z:\non_existent_vtpulse_srt_999.mp4")])
+                app.update()
+
+                # 分頁 3：全平台純下載影片 — 多行無效文字 + 異常時間區間
+                app.notebook.select(3)
+                app.update()
+                app.generic_url_text.delete("1.0", tk.END)
+                app.generic_url_text.insert("1.0", "\n   \n這不是網址\nhttps://example.com/test_vtpulse\n")
+                if hasattr(app, "generic_range_start_var") and hasattr(app, "generic_range_end_var"):
+                    app.generic_range_start_var.set("00:15:00")
+                    app.generic_range_end_var.set("00:02:00")
+                    app._add_generic_range_segment()
+                app.update()
+
+                # 分頁 4：圖片／GIF 下載 — 空行與無效文字
+                app.notebook.select(4)
+                app.update()
+                app.media_url_text.delete("1.0", tk.END)
+                app.media_url_text.insert("1.0", "\n  \n無效網址文字\n")
+                app.update()
+
+                app.notebook.select(0)
+                app.update()
+                _check("五大分頁切換與邊界輸入", True)
+
+                # 測試 5 套現代主題即時切換
+                import ui_theme
+                for tname in ui_theme.THEME_ORDER:
+                    app.ui_theme_var.set(tname)
+                    app._apply_ui_theme(save=False)
+                    app.update()
+                app.ui_theme_var.set(ui_theme.DEFAULT_THEME_NAME)
+                app._apply_ui_theme(save=False)
+                app.update()
+                _check("六套配色主題即時切換", len(ui_theme.THEME_ORDER) == 6, str(ui_theme.THEME_ORDER))
+            except Exception as exc:
+                failures.append(f"step_1_tabs_and_edge_inputs 例外: {exc!r}")
+            app.after(50, step_2_song_lock)
+
+        def step_2_song_lock() -> None:
+            try:
+                # 確認預設上鎖
+                st_init = str(app.song_split_cb.cget("state"))
+                val_init = app.song_split_mode_var.get()
+                _check(
+                    "拆歌模式預設上鎖",
+                    st_init == "disabled" and ("🔒" in val_init or "鎖定" in val_init or "Locked" in val_init),
+                    f"state={st_init}, val={val_init}",
+                )
+                # 解鎖
+                app._toggle_song_split_lock()
+                app.update()
+                st_unlocked = str(app.song_split_cb.cget("state"))
+                _check("拆歌模式解鎖成功", st_unlocked == "readonly", f"state={st_unlocked}")
+                # 切換為僅拆歌曲
+                vals = list(app.song_split_cb.cget("values"))
+                if len(vals) >= 3:
+                    app.song_split_mode_var.set(vals[2])
+                    app.update()
+                # 重新上鎖
+                app._toggle_song_split_lock()
+                app.update()
+                st_relocked = str(app.song_split_cb.cget("state"))
+                val_relocked = app.song_split_mode_var.get()
+                _check(
+                    "拆歌模式重鎖歸位",
+                    st_relocked == "disabled" and ("🔒" in val_relocked or "鎖定" in val_relocked or "Locked" in val_relocked),
+                    f"state={st_relocked}, val={val_relocked}",
+                )
+            except Exception as exc:
+                failures.append(f"step_2_song_lock 例外: {exc!r}")
+            app.after(50, step_3_dialogs)
+
+        def step_3_dialogs() -> None:
+            dialog_openers = [
+                ("系統設定", lambda: app.open_settings_dialog()),
+                ("瀏覽器插件管理", lambda: app.open_browser_bridge_dialog()),
+                ("本機直播庫", lambda: app.open_vod_library_window()),
+                ("標籤管理", lambda: app.open_vod_tags_dialog()),
+                ("專名詞庫", lambda: app.open_whisper_glossary_dialog()),
+                ("關鍵字搜尋", lambda: app.open_keyword_search_window()),
+                ("表格批次處理", lambda: app.open_sheet_batch_window()),
+                ("歌詞對齊對話框", lambda: app._open_lyrics_align_dialog()),
+                ("自訂 ASR 管理", lambda: app.open_custom_asr_manager_dialog()),
+            ]
+            for label, opener in dialog_openers:
+                try:
+                    _close_extra_toplevels()
+                    opener()
+                    app.update()
+                    tops = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]
+                    _check(f"開啟視窗：{label}", len(tops) >= 1, "未偵測到 Toplevel 視窗")
+                    for w in tops:
+                        w.update_idletasks()
+                        req_w, req_h = w.winfo_reqwidth(), w.winfo_reqheight()
+                        _check(f"視窗尺寸正常：{label}", req_w > 100 and req_h > 60, f"{req_w}x{req_h}")
+                    _close_extra_toplevels()
+                except Exception as exc:
+                    failures.append(f"開啟／關閉視窗「{label}」例外: {exc!r}")
+                    _close_extra_toplevels()
+            app.after(50, step_4_background_bridge)
+
+        def step_4_background_bridge() -> None:
+            bridge_srv = None
+            try:
+                app.background_run_var.set(True)
+                token = local_bridge.generate_bridge_token()
+                # 挑選一個閒置埠號啟動獨立橋接測試，避免與既有實例衝突
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                    s.bind(("127.0.0.1", 0))
+                    test_port = int(s.getsockname()[1])
+                bridge_srv = local_bridge.LocalBridgeServer(
+                    port=test_port,
+                    token=token,
+                    on_focus=lambda: app.after(0, app._restore_and_focus_window),
+                    on_add_marker=lambda payload: app._handle_bridge_marker(payload),
+                    on_send_url=lambda payload: app._handle_bridge_url(payload),
+                    get_status=lambda: {"app": "VTPulse", "connected": True},
+                )
+                started = bridge_srv.start()
+                _check("獨立橋接伺服器啟動成功", started, bridge_srv.last_error)
+
+                # 模擬縮至系統匣隱藏
+                app.withdraw()
+                app.update()
+                _check("背景運行 withdraw 隱藏", app.state() == "withdrawn", f"state={app.state()}")
+
+                results: dict[str, Tuple[int, str]] = {}
+
+                def _fire_http() -> None:
+                    results["ping"] = _http_json(test_port, "GET", "/api/ping")
+                    results["dns_rebind"] = _http_json(
+                        test_port, "GET", "/api/ping", host_header="evil.example.com"
+                    )
+                    results["send_url"] = _http_json(
+                        test_port,
+                        "POST",
+                        "/api/send_url",
+                        {
+                            "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                            "action": "download_video",
+                            "mode": "direct",
+                        },
+                        token=token,
+                    )
+                    results["send_batch"] = _http_json(
+                        test_port,
+                        "POST",
+                        "/api/send_urls_batch",
+                        {
+                            "urls": [
+                                "https://www.youtube.com/watch?v=abc12345678",
+                                "https://www.youtube.com/watch?v=def12345678",
+                            ],
+                            "action": "download_video",
+                        },
+                        token=token,
+                    )
+                    results["add_marker"] = _http_json(
+                        test_port,
+                        "POST",
+                        "/api/add_marker",
+                        {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "timestamp_sec": 123.4, "note": "壓測標記"},
+                        token=token,
+                    )
+                    results["focus"] = _http_json(test_port, "POST", "/api/focus", {}, token=token)
+
+                th = threading.Thread(target=_fire_http, daemon=True)
+                th.start()
+                deadline = time.time() + 8.0
+                while th.is_alive() and time.time() < deadline:
+                    app.update()
+                    time.sleep(0.03)
+                th.join(timeout=1.0)
+                # 處理所有排隊的 after(0, ...)
+                for _ in range(10):
+                    app.update()
+                    time.sleep(0.02)
+
+                ping_code, ping_body = results.get("ping", (0, ""))
+                _check("橋接 /api/ping 正常且不洩漏標題", ping_code == 200 and "youtube" not in ping_body.lower(), f"{ping_code}: {ping_body}")
+                _check("橋接 DNS Rebinding 防禦 403", results.get("dns_rebind", (0, ""))[0] == 403, str(results.get("dns_rebind")))
+                _check("隱藏期間 /api/send_url 成功", results.get("send_url", (0, ""))[0] in (200, 202), str(results.get("send_url")))
+                _check("隱藏期間 /api/send_urls_batch 成功", results.get("send_batch", (0, ""))[0] in (200, 202), str(results.get("send_batch")))
+                _check("隱藏期間 /api/add_marker 成功", results.get("add_marker", (0, ""))[0] in (200, 202), str(results.get("add_marker")))
+                _check("橋接 /api/focus 回傳成功", results.get("focus", (0, ""))[0] in (200, 202), str(results.get("focus")))
+                _check("橋接 /api/focus 還原視窗成功", app.state() == "normal", f"state={app.state()}")
+            except Exception as exc:
+                failures.append(f"step_4_background_bridge 例外: {exc!r}")
+            finally:
+                if bridge_srv is not None:
+                    try:
+                        bridge_srv.stop()
+                    except Exception:
+                        pass
+            app.after(50, step_5_local_only_privacy)
+
+        def step_5_local_only_privacy() -> None:
+            try:
+                app.local_only_privacy_var.set(True)
+                app._on_toggle_local_only_privacy()
+                app.update()
+
+                # 1. llm_client 僅本機模式阻擋 Gemini 與遠端 OpenAI 相容端點
+                blocked_llm = False
+                try:
+                    llm_client.analyze_batch_with_gemini(
+                        items=[(1, converter.HotspotCluster(10.0, 20.0, 15.0, 10, 5.0), "test")],
+                        model_name="gemini-2.5-flash",
+                        provider="gemini",
+                    )
+                except RuntimeError as e:
+                    blocked_llm = "僅本機" in str(e)
+                _check("僅本機模式阻擋 Gemini LLM", blocked_llm, "未被攔截")
+
+                blocked_remote_oai = False
+                try:
+                    llm_client._call_openai_compat_chat(
+                        base_url="https://api.openai.com/v1",
+                        api_key="sk-dummy",
+                        model_name="gpt-4o-mini",
+                        system_prompt="sys",
+                        user_prompt="test",
+                    )
+                except RuntimeError as e:
+                    blocked_remote_oai = "僅本機" in str(e)
+                _check("僅本機模式阻擋遠端 OpenAI 端點", blocked_remote_oai, "未被攔截")
+
+                # 2. _select_glossary_for_context 退回本機不拋例外
+                sel = app._select_glossary_for_context(title="測試直播標題")
+                _check("僅本機模式挑詞庫退回本機", isinstance(sel, list), f"ret={type(sel)}")
+
+                # 3. whisper_engine.translate_srt_segments 攔截遠端翻譯
+                blocked_trans = False
+                try:
+                    whisper_engine.translate_srt_segments(
+                        [whisper_engine.SrtSegment(0.0, 2.0, "hello")],
+                        target_lang="繁體中文",
+                        api_key="dummy",
+                        provider="gemini",
+                        local_only=True,
+                    )
+                except RuntimeError as e:
+                    blocked_trans = "僅本機" in str(e)
+                _check("僅本機模式阻擋遠端字幕翻譯", blocked_trans, "未被攔截")
+
+                # 4. sheet_sync 阻擋遠端試算表與 Webhook
+                blocked_sheet = False
+                try:
+                    sheet_sync.load_rows_from_google_sheet("https://docs.google.com/spreadsheets/d/dummy")
+                except RuntimeError as e:
+                    blocked_sheet = "僅本機" in str(e)
+                _check("僅本機模式阻擋 Google 試算表", blocked_sheet, "未被攔截")
+
+                wh_ok, wh_msg = sheet_sync.push_rows_to_webhook(
+                    "https://script.google.com/macros/s/dummy/exec", []
+                )
+                _check("僅本機模式阻擋 Webhook 回寫", (not wh_ok) and ("僅本機" in wh_msg), f"{wh_ok}: {wh_msg}")
+
+                # 5. 確認全域與 Tkinter 異常捕捉鉤子皆已安裝
+                _check(
+                    "異常捕捉鉤子已安裝",
+                    hasattr(converter.ClipperApp, "report_callback_exception")
+                    and getattr(sys.excepthook, "__name__", "") == "_sys_hook",
+                    f"sys.excepthook={sys.excepthook}",
+                )
+            except Exception as exc:
+                failures.append(f"step_5_local_only_privacy 例外: {exc!r}")
+            app.after(50, step_6_four_lang_layout_audit)
+
+        def step_6_four_lang_layout_audit() -> None:
+            try:
+                from tkinter import font as tkfont, ttk
+                import i18n
+
+                style = ttk.Style(app)
+
+                def _get_font(w: tk.Misc) -> tkfont.Font:
+                    cls = w.winfo_class()
+                    fspec: Any = None
+                    try:
+                        fspec = w.cget("font")
+                    except Exception:
+                        fspec = None
+                    if not fspec:
+                        try:
+                            st = str(w.cget("style") or "") or cls
+                            fspec = style.lookup(st, "font")
+                        except Exception:
+                            fspec = None
+                    if not fspec:
+                        fspec = "TkDefaultFont"
+                    try:
+                        if isinstance(fspec, tkfont.Font):
+                            return fspec
+                        return tkfont.nametofont(str(fspec))
+                    except Exception:
+                        try:
+                            return tkfont.Font(root=w, font=fspec)
+                        except Exception:
+                            return tkfont.nametofont("TkDefaultFont")
+
+                def _measure(fnt: tkfont.Font, text: str) -> int:
+                    if not text:
+                        return 0
+                    return max((fnt.measure(ln) for ln in str(text).splitlines()), default=0)
+
+                def _audit_real_pixels(root_widget: tk.Misc, scope: str) -> List[str]:
+                    issues: List[str] = []
+
+                    def _walk(w: tk.Misc) -> None:
+                        try:
+                            if not w.winfo_exists():
+                                return
+                        except Exception:
+                            return
+                        cls = w.winfo_class()
+                        try:
+                            mapped = bool(w.winfo_ismapped())
+                        except Exception:
+                            mapped = False
+                        if mapped and w is not root_widget:
+                            try:
+                                x = w.winfo_x()
+                                width = w.winfo_width()
+                                parent = w.master
+                                pw = parent.winfo_width() if parent is not None else 0
+                                fnt = _get_font(w)
+
+                                # 5. 邊界溢出檢查（右邊界與底部可視邊界）
+                                if pw > 30 and width > 1 and (x + width > pw + 8):
+                                    txt = ""
+                                    try:
+                                        txt = str(w.cget("text"))[:28]
+                                    except Exception:
+                                        pass
+                                    issues.append(f"[{scope}] OVERFLOW_X {cls} '{txt}' x+w={x+width}>pw={pw}")
+                                if cls in ("TButton", "Button") and root_widget.winfo_height() > 100:
+                                    # 若位於可捲動 Canvas 內部則屬正常捲動內容，不誤判為視窗下緣裁切
+                                    in_scroll_canvas = False
+                                    anc = w.master
+                                    while anc is not None and anc is not root_widget:
+                                        if anc.winfo_class() == "Canvas":
+                                            in_scroll_canvas = True
+                                            break
+                                        anc = getattr(anc, "master", None)
+                                    if not in_scroll_canvas:
+                                        wy_bottom = (w.winfo_rooty() - root_widget.winfo_rooty()) + w.winfo_height()
+                                        if wy_bottom > root_widget.winfo_height() + 6:
+                                            txt = str(w.cget("text") or "")[:28]
+                                            issues.append(f"[{scope}] OVERFLOW_Y {cls} '{txt}' bottom={wy_bottom}>win_h={root_widget.winfo_height()}")
+
+                                # 1. Button / Checkbutton / Radiobutton / Label 真實像素寬度
+                                if cls in ("TButton", "Button", "TCheckbutton", "Checkbutton", "TRadiobutton", "Radiobutton"):
+                                    txt = str(w.cget("text") or "")
+                                    if txt and "\n" not in txt and width > 1:
+                                        px = _measure(fnt, txt)
+                                        pad = 18 if ("Check" in cls or "Radio" in cls) else 8
+                                        if px > width - pad:
+                                            issues.append(f"[{scope}] BTN_CLIP {cls} '{txt}' px={px}>avail={width-pad}")
+                                elif cls in ("TLabel", "Label"):
+                                    txt = str(w.cget("text") or "")
+                                    wrap = 0
+                                    try:
+                                        wrap = int(w.cget("wraplength") or 0)
+                                    except Exception:
+                                        wrap = 0
+                                    if txt and "\n" not in txt and wrap <= 0 and width > 1:
+                                        px = _measure(fnt, txt)
+                                        if px > width + 4:
+                                            issues.append(f"[{scope}] LBL_CLIP {cls} '{txt[:32]}' px={px}>w={width}")
+
+                                # 2. Combobox 當前值與全部 values 像素寬度（扣除 30px 下拉箭頭）
+                                elif cls == "TCombobox" and width > 1:
+                                    cur_v = str(w.get() or "")
+                                    vals = tuple(str(v) for v in (w.cget("values") or ()))
+                                    avail = width - 30
+                                    for item in [cur_v] + list(vals):
+                                        if item:
+                                            px = _measure(fnt, item)
+                                            if px > avail:
+                                                issues.append(f"[{scope}] COMBO_CLIP '{item[:30]}' px={px}>avail={avail}")
+                                                break
+
+                                # 3. Notebook 分頁標籤總寬度
+                                elif cls == "TNotebook" and width > 1:
+                                    tot_px = sum(_measure(fnt, str(w.tab(tid, "text") or "")) + 28 for tid in w.tabs())
+                                    if tot_px > width:
+                                        issues.append(f"[{scope}] NB_CLIP tabs_px={tot_px}>w={width}")
+
+                                # 4. Treeview 欄位標題像素寬度
+                                elif cls == "Treeview":
+                                    cols = list(w.cget("columns") or ())
+                                    for col in cols:
+                                        hd = str(w.heading(col, "text") or "")
+                                        cw = int(w.column(col, "width") or 0)
+                                        if hd and cw > 0 and _measure(fnt, hd) > cw - 8:
+                                            issues.append(f"[{scope}] TV_CLIP ({col}) '{hd}' > col_w={cw}")
+                            except Exception:
+                                pass
+                        for ch in w.winfo_children():
+                            _walk(ch)
+
+                    _walk(root_widget)
+                    return issues
+
+                # 還原非僅本機模式，逐語實機量測五大分頁＋主要彈窗
+                app.local_only_privacy_var.set(False)
+                app._on_toggle_local_only_privacy()
+                app.update()
+
+                for code in ("zh-TW", "en", "ja", "ko"):
+                    _close_extra_toplevels()
+                    app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS[code])
+                    app._apply_ui_language(save=False, force=True)
+                    app.update()
+                    app.update_idletasks()
+
+                    # 驗證左上角主視窗標題列與所有分頁名稱皆已隨語系翻譯、零殘留中文
+                    win_title = str(app.title() or "")
+                    tab_texts = [str(app.notebook.tab(tid, "text") or "") for tid in app.notebook.tabs()]
+                    if code in ("en", "ko"):
+                        _check(
+                            f"主視窗標題列零殘留中文（{code}）",
+                            not any("\u4e00" <= c <= "\u9fff" for c in win_title),
+                            f"title={win_title}",
+                        )
+                        leaked_tabs = [tt for tt in tab_texts if any("\u4e00" <= c <= "\u9fff" for c in tt)]
+                        _check(
+                            f"主視窗全部分頁標籤零殘留中文（{code}）",
+                            len(leaked_tabs) == 0,
+                            f"leaked={leaked_tabs}",
+                        )
+                    elif code == "ja":
+                        _check(
+                            "主視窗標題列日文化（ja）",
+                            "VTuber 直播精華" not in win_title and "配信" in win_title,
+                            f"title={win_title}",
+                        )
+                        _check(
+                            "主視窗全部分頁標籤日文化（ja）",
+                            all("直播精華剪輯" not in tt and "純下載影片" not in tt for tt in tab_texts),
+                            f"tabs={tab_texts}",
+                        )
+
+                    # 驗證動態按鈕（自動分類燈）與 Combobox（主題選單）已隨語系連動
+                    badge_txt = str(app.auto_group_badge_lbl.cget("text") or "")
+                    theme_txt = str(app.theme_cb.get() or "")
+                    if code == "en":
+                        _check("英文自動分類按鈕同步", "Auto-Group" in badge_txt, f"badge={badge_txt}")
+                        _check("英文主題下拉選單同步", not any("\u4e00" <= c <= "\u9fff" for c in theme_txt), f"theme={theme_txt}")
+
+                    main_issues: List[str] = []
+                    for tab_idx in range(len(app.notebook.tabs())):
+                        app.notebook.select(tab_idx)
+                        app.update()
+                        app.update_idletasks()
+                        main_issues.extend(_audit_real_pixels(app, f"Tab{tab_idx}"))
+                    _check(
+                        f"四語主視窗五大分頁真實像素防裁切（{code}）",
+                        len(main_issues) == 0,
+                        "; ".join(main_issues[:5]),
+                    )
+
+                    for dlg_label, opener in (
+                        ("系統設定", app.open_settings_dialog),
+                        ("表格批次", app.open_sheet_batch_window),
+                        ("本機直播庫", app.open_vod_library_window),
+                        ("管理標籤", app.open_vod_tags_dialog),
+                    ):
+                        _close_extra_toplevels()
+                        opener()
+                        app.update()
+                        tops = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]
+                        dlg_issues: List[str] = []
+                        for top in tops:
+                            top.update()
+                            top.update_idletasks()
+                            if code == "en" and dlg_label == "表格批次" and hasattr(top, "_update_selection_buttons"):
+                                try:
+                                    items = top.tree.get_children()
+                                    if items:
+                                        top.tree.selection_set(items[0])
+                                    top._update_selection_buttons()
+                                    top.update_idletasks()
+                                    run_txt = str(top.run_sel_btn.cget("text") or "") if hasattr(top, "run_sel_btn") else ""
+                                    _check(
+                                        "英文表格批次點擊列按鈕不彈回中文",
+                                        not any("\u4e00" <= c <= "\u9fff" for c in run_txt),
+                                        f"run_btn={run_txt}",
+                                    )
+                                except Exception as _exc:
+                                    failures.append(f"英文表格批次點選檢查例外: {_exc!r}")
+                            dlg_issues.extend(_audit_real_pixels(top, dlg_label))
+                        _check(
+                            f"四語{dlg_label}真實像素防裁切（{code}）",
+                            len(tops) >= 1 and len(dlg_issues) == 0,
+                            "; ".join(dlg_issues[:5]),
+                        )
+                        _close_extra_toplevels()
+
+                # 還原為繁體中文
+                app.notebook.select(0)
+                app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS["zh-TW"])
+                app._apply_ui_language(save=False, force=True)
+                app.update()
+            except Exception as exc:
+                failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
+            app.after(50, finish_smoke)
+
+        def finish_smoke() -> None:
+            try:
+                _close_extra_toplevels()
+                app._shutdown_started = True
+                if getattr(app, "_bridge_server", None) is not None:
+                    try:
+                        app._bridge_server.stop()
+                    except Exception:
+                        pass
+                app.destroy()
+            except Exception as exc:
+                failures.append(f"finish_smoke 例外: {exc!r}")
+
+        app.after(150, step_1_tabs_and_edge_inputs)
+        app.mainloop()
+    finally:
+        for p in patches:
+            p.stop()
+        # 還原設定檔
+        if orig_cfg_bytes is not None:
+            cfg_path.write_bytes(orig_cfg_bytes)
+        if orig_bridge_bytes is not None:
+            bridge_cfg_path.write_bytes(orig_bridge_bytes)
+
+    # 檢查壓測期間是否寫入任何新的 ui_crash.log
+    final_crash_size = crash_log.stat().st_size if crash_log.is_file() else 0
+    if final_crash_size > initial_crash_size:
+        new_crash = crash_log.read_bytes()[initial_crash_size:].decode("utf-8", errors="replace")
+        failures.append(f"cache/ui_crash.log 新增未捕獲異常:\n{new_crash}")
+
+    print(f"=== VTPulse GUI Smoke Test 結果：通過 {len(passed)} 項，失敗 {len(failures)} 項 ===")
+    for item in passed:
+        print(f"  [PASS] {item}")
+    if failures:
+        print("--- 失敗明細 ---")
+        for fail in failures:
+            print(f"  [FAIL] {fail}")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(run_gui_smoke())

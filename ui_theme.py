@@ -1,0 +1,873 @@
+"""VTPulse 現代多主題配色系統與視覺美化引擎（純標準庫 + Tkinter，相容 Python 3.9.9）。"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import tkinter as tk
+from pathlib import Path
+from tkinter import ttk
+from typing import Any, Dict, List, Optional, Tuple
+
+FONT_FAMILY = "Microsoft JhengHei UI"
+FONT_TITLE = (FONT_FAMILY, 10, "bold")
+FONT_BODY = (FONT_FAMILY, 9)
+FONT_BODY_BOLD = (FONT_FAMILY, 9, "bold")
+FONT_MUTED = (FONT_FAMILY, 8)
+
+THEME_ORDER: List[str] = [
+    "輕鬆明亮（Light Pro）",
+    "舒適黑暗（Dark Pro）",
+    "溫潤奶油（Warm Cream）",
+    "自然大地（Earth Tone）",
+    "悠閒海藍（Ocean Blue）",
+    "質感暮紫（Modern Purple）",
+]
+
+DEFAULT_THEME_NAME = THEME_ORDER[0]
+
+THEME_PALETTES: Dict[str, Dict[str, Any]] = {
+    "舒適黑暗（Dark Pro）": {
+        "key": "dark_pro",
+        "is_dark": True,
+        "bg": "#18181B",
+        "card": "#27272A",
+        "card_alt": "#202024",
+        "input_bg": "#1D1D21",
+        "fg": "#F4F4F5",
+        "muted": "#A1A1AA",
+        "border": "#3F3F46",
+        "border_focus": "#60A5FA",
+        "accent": "#3B82F6",
+        "accent_hover": "#2563EB",
+        "accent_pressed": "#1D4ED8",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#2E2E35",
+        "secondary_hover": "#3B3B45",
+        "secondary_fg": "#F4F4F5",
+        "danger": "#DC2626",
+        "danger_hover": "#B91C1C",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#1F1F23",
+        "tab_active_bg": "#27272A",
+        "sel_bg": "#2563EB",
+        "sel_fg": "#FFFFFF",
+        "trough": "#27272A",
+        "tree_bg": "#1E1E22",
+        "tree_heading_bg": "#27272A",
+        "link": "#60A5FA",
+        "warn": "#F59E0B",
+        "success": "#22C55E",
+    },
+    "輕鬆明亮（Light Pro）": {
+        "key": "macos_light",
+        "is_dark": False,
+        "bg": "#F8FAFC",
+        "card": "#FFFFFF",
+        "card_alt": "#F1F5F9",
+        "input_bg": "#FFFFFF",
+        "fg": "#1E293B",
+        "muted": "#64748B",
+        "border": "#CBD5E1",
+        "border_focus": "#2563EB",
+        "accent": "#2563EB",
+        "accent_hover": "#1D4ED8",
+        "accent_pressed": "#1E40AF",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#FFFFFF",
+        "secondary_hover": "#EFF6FF",
+        "secondary_fg": "#1E293B",
+        "danger": "#DC2626",
+        "danger_hover": "#B91C1C",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#E2E8F0",
+        "tab_active_bg": "#FFFFFF",
+        "sel_bg": "#DBEAFE",
+        "sel_fg": "#1E3A8A",
+        "trough": "#E2E8F0",
+        "tree_bg": "#FFFFFF",
+        "tree_heading_bg": "#F1F5F9",
+        "link": "#1D4ED8",
+        "warn": "#D97706",
+        "success": "#16A34A",
+    },
+    "溫潤奶油（Warm Cream）": {
+        "key": "warm_cream",
+        "is_dark": False,
+        "bg": "#FAF7F2",
+        "card": "#FFFFFF",
+        "card_alt": "#F3EDE4",
+        "input_bg": "#FFFFFF",
+        "fg": "#2C241E",
+        "muted": "#7A6F66",
+        "border": "#DFD6CA",
+        "border_focus": "#6B5344",
+        "accent": "#6B5344",
+        "accent_hover": "#564236",
+        "accent_pressed": "#45342A",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#F3EDE4",
+        "secondary_hover": "#E6DCD2",
+        "secondary_fg": "#2C241E",
+        "danger": "#B84A39",
+        "danger_hover": "#993B2C",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#F3EDE4",
+        "tab_active_bg": "#FFFFFF",
+        "sel_bg": "#E6DCD2",
+        "sel_fg": "#2C241E",
+        "trough": "#EAE2D7",
+        "tree_bg": "#FFFFFF",
+        "tree_heading_bg": "#F3EDE4",
+        "link": "#6B5344",
+        "warn": "#9A5B25",
+        "success": "#3F6E4A",
+    },
+    "自然大地（Earth Tone）": {
+        "key": "earth_tone",
+        "is_dark": False,
+        "bg": "#F2F4F0",
+        "card": "#EAE6DF",
+        "card_alt": "#F6F7F4",
+        "input_bg": "#FAFBF9",
+        "fg": "#2D332B",
+        "muted": "#636B60",
+        "border": "#D3D6CE",
+        "border_focus": "#5C6E58",
+        "accent": "#5C6E58",
+        "accent_hover": "#4B5C48",
+        "accent_pressed": "#3C4B39",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#FAFBF9",
+        "secondary_hover": "#DFE2DA",
+        "secondary_fg": "#2D332B",
+        "danger": "#A66A4C",
+        "danger_hover": "#8E573B",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#E3E5DF",
+        "tab_active_bg": "#F2F4F0",
+        "sel_bg": "#DCE3DA",
+        "sel_fg": "#2D332B",
+        "trough": "#DCE0D8",
+        "tree_bg": "#FAFBF9",
+        "tree_heading_bg": "#EAE6DF",
+        "link": "#4B5C48",
+        "warn": "#A66A4C",
+        "success": "#4B6E47",
+    },
+    "悠閒海藍（Ocean Blue）": {
+        "key": "ocean_blue",
+        "is_dark": False,
+        "bg": "#F0F4F8",
+        "card": "#FFFFFF",
+        "card_alt": "#E4ECF2",
+        "input_bg": "#FFFFFF",
+        "fg": "#102A43",
+        "muted": "#486581",
+        "border": "#BCCCDC",
+        "border_focus": "#2B6CB0",
+        "accent": "#2B6CB0",
+        "accent_hover": "#1E4E8C",
+        "accent_pressed": "#163B6E",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#E4ECF2",
+        "secondary_hover": "#D9E6F2",
+        "secondary_fg": "#102A43",
+        "danger": "#C53030",
+        "danger_hover": "#9B2C2C",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#E4ECF2",
+        "tab_active_bg": "#FFFFFF",
+        "sel_bg": "#D9E6F2",
+        "sel_fg": "#102A43",
+        "trough": "#DCE6F0",
+        "tree_bg": "#FFFFFF",
+        "tree_heading_bg": "#E4ECF2",
+        "link": "#2B6CB0",
+        "warn": "#B7791F",
+        "success": "#2F855A",
+    },
+    "質感暮紫（Modern Purple）": {
+        "key": "modern_purple",
+        "is_dark": True,
+        "bg": "#14121F",
+        "card": "#1F1C30",
+        "card_alt": "#191627",
+        "input_bg": "#171424",
+        "fg": "#F3F0FF",
+        "muted": "#A49EC0",
+        "border": "#322C4D",
+        "border_focus": "#A78BFA",
+        "accent": "#8B5CF6",
+        "accent_hover": "#7C3AED",
+        "accent_pressed": "#6D28D9",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#28243D",
+        "secondary_hover": "#353052",
+        "secondary_fg": "#F3F0FF",
+        "danger": "#E11D48",
+        "danger_hover": "#BE123C",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#1A1728",
+        "tab_active_bg": "#1F1C30",
+        "sel_bg": "#3A3160",
+        "sel_fg": "#F3F0FF",
+        "trough": "#242038",
+        "tree_bg": "#171424",
+        "tree_heading_bg": "#1F1C30",
+        "link": "#A78BFA",
+        "warn": "#FBBF24",
+        "success": "#34D399",
+    },
+}
+
+_THEME_LEGACY_ALIASES: Dict[str, str] = {
+    "macos 明亮白（macos light）": "輕鬆明亮（Light Pro）",
+    "極簡明亮（light pro）": "輕鬆明亮（Light Pro）",
+    "專業暗黑（dark pro）": "舒適黑暗（Dark Pro）",
+    "極致暗黑（dark pro）": "舒適黑暗（Dark Pro）",
+    "海洋藍（ocean blue）": "悠閒海藍（Ocean Blue）",
+    "質感海藍（ocean blue）": "悠閒海藍（Ocean Blue）",
+}
+
+_CURRENT_THEME_NAME: str = DEFAULT_THEME_NAME
+_ICON_PHOTO_CACHE: Optional[tk.PhotoImage] = None
+
+
+def resolve_theme_name(name: Optional[str]) -> str:
+    """將任意語系主題顯示名稱或內部鍵值對應至標準主題鍵名。"""
+    s = str(name or "").strip()
+    if s in THEME_PALETTES:
+        return s
+    try:
+        from i18n import to_canonical_zh
+        canon = to_canonical_zh(s)
+        if canon in THEME_PALETTES:
+            return canon
+    except Exception:
+        pass
+    low = s.lower()
+    if low in _THEME_LEGACY_ALIASES:
+        return _THEME_LEGACY_ALIASES[low]
+    for disp, pal in THEME_PALETTES.items():
+        if pal["key"] == low or low in disp.lower():
+            return disp
+    return DEFAULT_THEME_NAME
+
+
+def get_theme_display_name(name: Optional[str] = None) -> str:
+    """依目前介面語系回傳對應的主題顯示名稱（維持內部主題鍵值不變）。"""
+    canon = resolve_theme_name(name or _CURRENT_THEME_NAME)
+    try:
+        from i18n import tr_text
+        return tr_text(canon)
+    except Exception:
+        return canon
+
+
+def get_theme_palette(name: Optional[str] = None) -> Dict[str, Any]:
+    return THEME_PALETTES[resolve_theme_name(name or _CURRENT_THEME_NAME)]
+
+
+def apply_windows_titlebar_theme(win: tk.Misc, is_dark: bool) -> None:
+    """在 Windows 10/11 上切換視窗原生標題列的深／淺色模式。"""
+    if os.name != "nt":
+        return
+    try:
+        win.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
+        if not hwnd:
+            hwnd = win.winfo_id()
+        val = ctypes.c_int(1 if is_dark else 0)
+        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20 (Win11 / Win10 20H1+), fallback 19
+        for attr in (20, 19):
+            res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                ctypes.c_void_p(hwnd),
+                ctypes.c_int(attr),
+                ctypes.byref(val),
+                ctypes.sizeof(val),
+            )
+            if res == 0:
+                break
+    except Exception:
+        pass
+
+
+def set_windows_app_user_model_id(app_id: str = "VTPulse.DesktopApp.1") -> None:
+    """在建立視窗前設定 Windows AppUserModelID，確保桌面工作列獨立顯示 VTPulse 圖示而非 Python 圖示。"""
+    if os.name != "nt":
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(str(app_id))
+    except Exception:
+        pass
+
+
+def apply_window_icon(win: tk.Misc, project_root: Optional[Path] = None) -> None:
+    """為主視窗或子視窗套用 VTPulse 程式圖示（.ico + .png 雙重支援）。"""
+    global _ICON_PHOTO_CACHE
+    root_dir = Path(project_root) if project_root else Path(__file__).resolve().parent
+    ico_path = root_dir / "assets" / "vtpulse.ico"
+    png_path = root_dir / "assets" / "vtpulse.png"
+    try:
+        if os.name == "nt" and ico_path.is_file() and hasattr(win, "iconbitmap"):
+            win.iconbitmap(default=str(ico_path))
+    except Exception:
+        pass
+    try:
+        if png_path.is_file() and hasattr(win, "iconphoto"):
+            if _ICON_PHOTO_CACHE is None:
+                _ICON_PHOTO_CACHE = tk.PhotoImage(file=str(png_path))
+            win.iconphoto(True, _ICON_PHOTO_CACHE)
+    except Exception:
+        pass
+
+
+def _is_inside_card(widget: tk.Misc) -> bool:
+    """判斷元件是否位於 LabelFrame（卡片容器）內部。"""
+    cur = getattr(widget, "master", None)
+    depth = 0
+    while cur is not None and depth < 6:
+        cls = cur.winfo_class()
+        if cls in ("TLabelframe", "Labelframe"):
+            return True
+        cur = getattr(cur, "master", None)
+        depth += 1
+    return False
+
+
+def style_tk_widget_tree(root: tk.Misc, palette: Dict[str, Any]) -> None:
+    """遞迴為所有原生 tk.* 元件套用主題色票與現代 1px 細邊框。"""
+    bg = palette["bg"]
+    card = palette["card"]
+    input_bg = palette["input_bg"]
+    fg = palette["fg"]
+    muted = palette["muted"]
+    border = palette["border"]
+    border_focus = palette["border_focus"]
+    sel_bg = palette["sel_bg"]
+    sel_fg = palette["sel_fg"]
+    sec_bg = palette["secondary_bg"]
+    sec_hover = palette["secondary_hover"]
+    sec_fg = palette["secondary_fg"]
+
+    def _walk(w: tk.Misc, inside_card: bool = False) -> None:
+        try:
+            cls = w.winfo_class()
+        except Exception:
+            return
+        next_inside_card = inside_card or (cls in ("TLabelframe", "Labelframe"))
+        try:
+            if cls in ("Tk", "Toplevel"):
+                w.configure(bg=bg)
+                apply_windows_titlebar_theme(w, bool(palette["is_dark"]))
+            elif cls == "Frame":
+                w.configure(bg=card if inside_card else bg)
+            elif cls == "Labelframe":
+                w.configure(bg=card, fg=fg, highlightbackground=border, highlightthickness=1, bd=0)
+            elif cls == "Label":
+                # 保留明確標記的狀態範例色塊（如表格批次狀態圖例）不覆寫底色與字色
+                if getattr(w, "_vtp_keep_colors", False):
+                    pass
+                else:
+                    cur_fg = str(w.cget("fg") or "").lower()
+                    # 保留語意化高警示色彩（例如紅字錯誤／亮橘警告／綠字成功），其餘統一套主題色
+                    keep_semantic = cur_fg in (
+                        "#b91c1c", "#dc2626", "#ef4444", "#c0392b", "#d97706", "#b45309",
+                        "#15803d", "#16a34a", "#059669", "#1769aa", "red", "green",
+                    )
+                    target_bg = card if inside_card else bg
+                    if keep_semantic:
+                        w.configure(bg=target_bg)
+                    elif cur_fg in ("#555", "#555555", "#666", "#666666", "#777", "#777777", "gray", "grey"):
+                        w.configure(bg=target_bg, fg=muted)
+                    else:
+                        w.configure(bg=target_bg, fg=fg)
+            elif cls == "Text":
+                w.configure(
+                    bg=input_bg,
+                    fg=fg,
+                    insertbackground=fg,
+                    selectbackground=sel_bg,
+                    selectforeground=sel_fg,
+                    relief="flat",
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=border,
+                    highlightcolor=border_focus,
+                    padx=6,
+                    pady=4,
+                )
+            elif cls == "Listbox":
+                w.configure(
+                    bg=input_bg,
+                    fg=fg,
+                    selectbackground=sel_bg,
+                    selectforeground=sel_fg,
+                    relief="flat",
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=border,
+                    highlightcolor=border_focus,
+                    activestyle="none",
+                )
+            elif cls == "Entry":
+                w.configure(
+                    bg=input_bg,
+                    fg=fg,
+                    insertbackground=fg,
+                    selectbackground=sel_bg,
+                    selectforeground=sel_fg,
+                    relief="flat",
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=border,
+                    highlightcolor=border_focus,
+                )
+            elif cls == "Canvas":
+                # 保留自訂色塊按鈕或進度條以外的捲動容器背景
+                cur_bg = str(w.cget("bg") or "").lower()
+                if cur_bg in ("systembuttonface", "#f0f0f0", "#f5f5f7", "#18181b", "#faf7f2", "#f2f4f0", "#f0f4f8", "#14121f", "white", "#ffffff"):
+                    w.configure(bg=card if inside_card else bg, highlightthickness=0)
+            elif cls == "Button":
+                w.configure(
+                    bg=sec_bg,
+                    fg=sec_fg,
+                    activebackground=sec_hover,
+                    activeforeground=sec_fg,
+                    relief="flat",
+                    bd=0,
+                    highlightthickness=1,
+                    highlightbackground=border,
+                    padx=10,
+                    pady=4,
+                )
+            elif cls in ("Checkbutton", "Radiobutton"):
+                target_bg = card if inside_card else bg
+                w.configure(
+                    bg=target_bg,
+                    fg=fg,
+                    activebackground=target_bg,
+                    activeforeground=fg,
+                    selectcolor=input_bg,
+                )
+            elif cls == "TLabel":
+                cur_fg = str(w.cget("foreground") or "").lower()
+                if cur_fg in ("#555", "#555555", "#666", "#666666", "#777", "#777777", "#888", "gray", "grey"):
+                    w.configure(foreground=muted, font=FONT_MUTED)
+                elif cur_fg in ("#1769aa", "#0066cc", "#1d4ed8"):
+                    w.configure(foreground=palette["link"])
+                elif cur_fg in ("#b45309", "#d97706", "#c2410c"):
+                    w.configure(foreground=palette["warn"])
+        except Exception:
+            pass
+
+        try:
+            children = w.winfo_children()
+        except Exception:
+            return
+        for child in children:
+            _walk(child, next_inside_card)
+
+    _walk(root, False)
+
+
+def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]:
+    """套用指定主題至整個應用程式（含 ttk.Style、Tkinter option_add、原生元件與標題列）。"""
+    global _CURRENT_THEME_NAME
+    resolved = resolve_theme_name(theme_name)
+    _CURRENT_THEME_NAME = resolved
+    p = THEME_PALETTES[resolved]
+
+    style = ttk.Style(root)
+    try:
+        style.theme_use("clam")
+    except Exception:
+        pass
+
+    # 下拉選單與全域預設 option（讓 Combobox 展開清單、Menu 同步變色）
+    try:
+        root.option_add("*TCombobox*Listbox.background", p["input_bg"])
+        root.option_add("*TCombobox*Listbox.foreground", p["fg"])
+        root.option_add("*TCombobox*Listbox.selectBackground", p["sel_bg"])
+        root.option_add("*TCombobox*Listbox.selectForeground", p["sel_fg"])
+        root.option_add("*TCombobox*Listbox.font", FONT_BODY)
+        root.option_add("*Menu.background", p["card"])
+        root.option_add("*Menu.foreground", p["fg"])
+        root.option_add("*Menu.activeBackground", p["accent"])
+        root.option_add("*Menu.activeForeground", p["accent_fg"])
+        root.option_add("*Menu.borderWidth", 1)
+    except Exception:
+        pass
+
+    # 基底通用樣式
+    style.configure(
+        ".",
+        background=p["bg"],
+        foreground=p["fg"],
+        font=FONT_BODY,
+        bordercolor=p["border"],
+        darkcolor=p["border"],
+        lightcolor=p["border"],
+        troughcolor=p["trough"],
+        focuscolor=p["border_focus"],
+    )
+
+    # Frame 與卡片容器
+    style.configure("TFrame", background=p["bg"])
+    style.configure("Card.TFrame", background=p["card"], relief="flat", borderwidth=1)
+    style.configure(
+        "TLabelframe",
+        background=p["card"],
+        bordercolor=p["border"],
+        lightcolor=p["border"],
+        darkcolor=p["border"],
+        borderwidth=1,
+        relief="solid",
+        padding=(12, 8),
+    )
+    style.configure(
+        "TLabelframe.Label",
+        background=p["card"],
+        foreground=p["fg"],
+        font=FONT_TITLE,
+        padding=(4, 0),
+    )
+
+    # 字體階級 Label
+    style.configure("TLabel", background=p["bg"], foreground=p["fg"], font=FONT_BODY)
+    style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=FONT_BODY)
+    style.configure("SectionTitle.TLabel", background=p["bg"], foreground=p["fg"], font=FONT_TITLE)
+    style.configure("Muted.TLabel", background=p["bg"], foreground=p["muted"], font=FONT_MUTED)
+    style.configure("Accent.TLabel", background=p["bg"], foreground=p["accent"], font=FONT_BODY_BOLD)
+
+    # Notebook 分頁頁籤
+    style.configure(
+        "TNotebook",
+        background=p["bg"],
+        borderwidth=0,
+        tabmargins=(4, 6, 4, 0),
+    )
+    style.configure(
+        "TNotebook.Tab",
+        background=p["tab_bg"],
+        foreground=p["muted"],
+        font=FONT_BODY,
+        padding=(14, 7),
+        borderwidth=1,
+        lightcolor=p["border"],
+        bordercolor=p["border"],
+    )
+    style.map(
+        "TNotebook.Tab",
+        background=[("selected", p["tab_active_bg"]), ("active", p["secondary_hover"])],
+        foreground=[("selected", p["accent"]), ("active", p["fg"])],
+        font=[("selected", FONT_BODY_BOLD)],
+        expand=[("selected", (1, 1, 1, 0))],
+    )
+
+    # 按鈕分級：次要輔助按鈕（預設 TButton）
+    style.configure(
+        "TButton",
+        background=p["secondary_bg"],
+        foreground=p["secondary_fg"],
+        bordercolor=p["border"],
+        lightcolor=p["border"],
+        darkcolor=p["border"],
+        borderwidth=1,
+        relief="solid",
+        padding=(10, 5),
+        font=FONT_BODY,
+        anchor="center",
+    )
+    style.map(
+        "TButton",
+        background=[
+            ("disabled", p["card_alt"]),
+            ("pressed", p["border"]),
+            ("active", p["secondary_hover"]),
+        ],
+        foreground=[
+            ("disabled", p["muted"]),
+            ("active", p["fg"]),
+        ],
+        bordercolor=[
+            ("focus", p["border_focus"]),
+            ("active", p["border_focus"]),
+        ],
+    )
+
+    # 按鈕分級：主要執行按鈕（實心高對比強調色 + 粗體）
+    style.configure(
+        "Primary.TButton",
+        background=p["accent"],
+        foreground=p["accent_fg"],
+        bordercolor=p["accent"],
+        lightcolor=p["accent"],
+        darkcolor=p["accent"],
+        borderwidth=1,
+        relief="flat",
+        padding=(12, 6),
+        font=FONT_BODY_BOLD,
+        anchor="center",
+    )
+    style.map(
+        "Primary.TButton",
+        background=[
+            ("disabled", p["border"]),
+            ("pressed", p["accent_pressed"]),
+            ("active", p["accent_hover"]),
+        ],
+        foreground=[
+            ("disabled", p["muted"]),
+            ("active", p["accent_fg"]),
+        ],
+    )
+
+    # 精簡對齊按鈕（與 Combobox 同高，一般平穩框線與文字）
+    style.configure(
+        "Compact.TButton",
+        background=p["secondary_bg"],
+        foreground=p["secondary_fg"],
+        bordercolor=p["border"],
+        lightcolor=p["border"],
+        darkcolor=p["border"],
+        borderwidth=1,
+        relief="solid",
+        padding=(8, 3),
+        font=FONT_BODY,
+        anchor="center",
+    )
+    style.map(
+        "Compact.TButton",
+        background=[
+            ("disabled", p["card_alt"]),
+            ("pressed", p["border"]),
+            ("active", p["secondary_hover"]),
+        ],
+        foreground=[
+            ("disabled", p["muted"]),
+            ("active", p["fg"]),
+        ],
+        bordercolor=[
+            ("focus", p["border_focus"]),
+            ("active", p["border_focus"]),
+        ],
+    )
+
+    # 已解鎖拆歌專用醒目跳黃字按鈕（僅解鎖後套用，與 Combobox 同高）
+    _warn_bg = "#451A03" if p.get("is_dark") else "#FEF3C7"
+    _warn_hover = "#78350F" if p.get("is_dark") else "#FDE68A"
+    _warn_fg = "#FBBF24" if p.get("is_dark") else "#B45309"
+    _warn_bd = "#F59E0B" if p.get("is_dark") else "#D97706"
+    style.configure(
+        "UnlockActive.TButton",
+        background=_warn_bg,
+        foreground=_warn_fg,
+        bordercolor=_warn_bd,
+        lightcolor=_warn_bd,
+        darkcolor=_warn_bd,
+        borderwidth=1,
+        relief="flat",
+        padding=(8, 3),
+        font=FONT_BODY_BOLD,
+        anchor="center",
+    )
+    style.map(
+        "UnlockActive.TButton",
+        background=[("active", _warn_hover), ("pressed", _warn_hover)],
+        foreground=[("active", _warn_fg)],
+    )
+
+    # 按鈕分級：警示／停止按鈕
+    style.configure(
+        "Danger.TButton",
+        background=p["danger"],
+        foreground=p["danger_fg"],
+        bordercolor=p["danger"],
+        borderwidth=1,
+        relief="flat",
+        padding=(10, 5),
+        font=FONT_BODY_BOLD,
+    )
+    style.map(
+        "Danger.TButton",
+        background=[
+            ("disabled", p["card_alt"]),
+            ("active", p["danger_hover"]),
+        ],
+        foreground=[
+            ("disabled", p["muted"]),
+            ("active", p["danger_fg"]),
+        ],
+    )
+
+    # 輸入框與下拉選單（1px 細邊框 + Focus 高亮邊框）
+    style.configure(
+        "TEntry",
+        fieldbackground=p["input_bg"],
+        foreground=p["fg"],
+        insertcolor=p["fg"],
+        bordercolor=p["border"],
+        lightcolor=p["border"],
+        darkcolor=p["border"],
+        borderwidth=1,
+        padding=(6, 4),
+    )
+    style.map(
+        "TEntry",
+        bordercolor=[("focus", p["border_focus"]), ("hover", p["border_focus"])],
+        lightcolor=[("focus", p["border_focus"])],
+        fieldbackground=[("disabled", p["card_alt"])],
+    )
+
+    style.configure(
+        "TCombobox",
+        fieldbackground=p["input_bg"],
+        background=p["secondary_bg"],
+        foreground=p["fg"],
+        arrowcolor=p["muted"],
+        bordercolor=p["border"],
+        lightcolor=p["border"],
+        darkcolor=p["border"],
+        borderwidth=1,
+        padding=(6, 4),
+    )
+    style.map(
+        "TCombobox",
+        fieldbackground=[("readonly", p["input_bg"]), ("disabled", p["card_alt"])],
+        foreground=[("readonly", p["fg"]), ("disabled", p["muted"])],
+        bordercolor=[("focus", p["border_focus"]), ("active", p["border_focus"])],
+        arrowcolor=[("active", p["fg"]), ("disabled", p["muted"])],
+    )
+
+    style.configure(
+        "TSpinbox",
+        fieldbackground=p["input_bg"],
+        background=p["secondary_bg"],
+        foreground=p["fg"],
+        arrowcolor=p["muted"],
+        bordercolor=p["border"],
+        padding=(4, 3),
+    )
+
+    # 勾選框與單選框
+    style.configure(
+        "TCheckbutton",
+        background=p["bg"],
+        foreground=p["fg"],
+        indicatorcolor=p["input_bg"],
+        indicatorrelief="solid",
+        font=FONT_BODY,
+        padding=(2, 2),
+    )
+    style.map(
+        "TCheckbutton",
+        indicatorcolor=[("selected", p["accent"]), ("active", p["secondary_hover"])],
+        foreground=[("disabled", p["muted"])],
+    )
+
+    style.configure(
+        "TRadiobutton",
+        background=p["bg"],
+        foreground=p["fg"],
+        indicatorcolor=p["input_bg"],
+        font=FONT_BODY,
+        padding=(2, 2),
+    )
+    style.map(
+        "TRadiobutton",
+        indicatorcolor=[("selected", p["accent"])],
+    )
+
+    # Treeview 清單元件
+    style.configure(
+        "Treeview",
+        background=p["tree_bg"],
+        fieldbackground=p["tree_bg"],
+        foreground=p["fg"],
+        bordercolor=p["border"],
+        borderwidth=1,
+        rowheight=26,
+        font=FONT_BODY,
+    )
+    style.map(
+        "Treeview",
+        background=[("selected", p["sel_bg"])],
+        foreground=[("selected", p["sel_fg"])],
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=p["tree_heading_bg"],
+        foreground=p["fg"],
+        bordercolor=p["border"],
+        relief="flat",
+        font=FONT_BODY_BOLD,
+        padding=(6, 5),
+    )
+    style.map(
+        "Treeview.Heading",
+        background=[("active", p["secondary_hover"])],
+    )
+
+    # 捲軸、進度條與分隔線
+    style.configure(
+        "TScrollbar",
+        background=p["secondary_bg"],
+        troughcolor=p["trough"],
+        bordercolor=p["trough"],
+        arrowcolor=p["muted"],
+        relief="flat",
+        width=12,
+    )
+    style.map(
+        "TScrollbar",
+        background=[("active", p["border_focus"]), ("pressed", p["accent"])],
+    )
+
+    style.configure(
+        "TProgressbar",
+        background=p["accent"],
+        troughcolor=p["trough"],
+        bordercolor=p["border"],
+        lightcolor=p["accent"],
+        darkcolor=p["accent"],
+        thickness=10,
+    )
+
+    style.configure("TSeparator", background=p["border"])
+    style.configure("TPanedwindow", background=p["bg"])
+
+    # 同步所有原生 tk 元件與開啟中的子視窗
+    style_tk_widget_tree(root, p)
+    return p
+
+
+def center_window_on_parent(win: tk.Toplevel, parent: Optional[tk.Misc] = None) -> None:
+    """將子視窗／彈窗精準置中於主視窗或螢幕正中央（自動略過 tooltip overrideredirect）。"""
+    try:
+        if win.overrideredirect():
+            return
+        win.update_idletasks()
+        w = max(win.winfo_width(), win.winfo_reqwidth())
+        h = max(win.winfo_height(), win.winfo_reqheight())
+        sw = win.winfo_screenwidth()
+        sh = win.winfo_screenheight()
+        if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
+            px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+            py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+        else:
+            px = (sw - w) // 2
+            py = (sh - h) // 2
+        px = max(12, min(px, max(12, sw - w - 12)))
+        py = max(12, min(py, max(12, sh - h - 48)))
+        win.geometry(f"+{px}+{py}")
+    except Exception:
+        pass
+
+
+def style_toplevel_window(win: tk.Toplevel, project_root: Optional[Path] = None) -> None:
+    """為新建立的子視窗套用目前主題配色、原生深淺標題列與 VTPulse 圖示。"""
+    p = get_theme_palette()
+    apply_window_icon(win, project_root)
+    style_tk_widget_tree(win, p)

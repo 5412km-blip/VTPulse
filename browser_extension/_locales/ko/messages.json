@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "VTPulse 브라우저 브리지",
+    "description": "Extension display name in Korean."
+  },
+  "extDesc": {
+    "message": "방송 URL, 일괄 다운로드, 시청 타임스탬프 및 영상 IN/OUT 구간을 VTPulse로 전송합니다.",
+    "description": "Extension description in Korean."
+  }
+}

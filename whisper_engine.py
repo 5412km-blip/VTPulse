@@ -1,0 +1,2030 @@
+"""跨顯卡多引擎語音轉錄與 SRT 字幕產生模組（支援 NVIDIA CUDA / AMD・Intel GGML GPU / 多核心 CPU）"""
+
+from __future__ import annotations
+
+import json
+from i18n import tr_log
+import os
+import random
+import re
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+ENGINE_AUTO = "auto"
+ENGINE_FASTER_WHISPER = "faster_whisper"
+ENGINE_WHISPER_CPP = "whisper_cpp"
+ENGINE_OPENAI_WHISPER = "openai_whisper"
+ENGINE_COHERE_2B = "cohere_transcribe_2b"
+ENGINE_COHERE_NANO = "cohere_transcribe_nano"
+
+COHERE_ENGINES = (ENGINE_COHERE_2B, ENGINE_COHERE_NANO)
+# Cohere Transcribe 2 支援語系（粵語 yue 等未列語系將自動提示並無縫退回 Whisper）
+COHERE_SUPPORTED_LANGS = {
+    "", "en", "zh", "ja", "ko", "fr", "de", "es", "it", "pt", "nl", "pl", "ar", "vi", "id",
+}
+COHERE_MIN_SEGMENT_SEC = 4.0
+
+_SENSITIVE_ENV_NAMES = {
+    "GEMINI_API_KEY", "GOOGLE_API_KEY", "OPENAI_API_KEY", "CLIPPER_OPENAI_API_KEY",
+    "COHERE_API_KEY", "ANTHROPIC_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN",
+    "HUGGINGFACEHUB_API_TOKEN",
+}
+
+
+def _is_local_only_privacy_enabled() -> bool:
+    """回傳行程級「🔒 僅本機模式」是否啟用。"""
+    return os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+
+
+def _terminate_process_tree(proc: subprocess.Popen[Any], wait_sec: float = 3.0) -> None:
+    """優雅終止子行程；逾時未結束時以 taskkill /F /T（Windows）與 kill() 補刀，防止孤兒行程殘留。"""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=max(0.5, float(wait_sec)))
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            if os.name == "nt" and proc.pid:
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        creationflags=subprocess.CREATE_NO_WINDOW,
+                    )
+                except Exception:
+                    pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _sanitized_subprocess_env() -> Dict[str, str]:
+    """ASR worker／模型安裝程序不繼承主程式的 API 與存取 Token；僅本機模式時強制注入離線旗標。"""
+    env = os.environ.copy()
+    for key in list(env):
+        upper = key.upper()
+        if upper in _SENSITIVE_ENV_NAMES or "API_KEY" in upper or upper.endswith("_SECRET"):
+            env.pop(key, None)
+    if _is_local_only_privacy_enabled():
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
+        env["HF_DATASETS_OFFLINE"] = "1"
+    return env
+
+# 轉錄引擎清單：預設「自動適配」置頂，其餘依實測辨識準確度由高到低排序
+_BUILTIN_ENGINE_LABEL_TO_KEY: Dict[str, str] = {
+    "自動適配（依硬體挑最快 Whisper）": ENGINE_AUTO,
+    "Cohere Transcribe 2 (2B)": ENGINE_COHERE_2B,
+    "Cohere Transcribe 2 Nano (450M)": ENGINE_COHERE_NANO,
+    "faster-whisper（N卡 / CPU）": ENGINE_FASTER_WHISPER,
+    "本機 GGML（全顯卡 .bin）": ENGINE_WHISPER_CPP,
+    "openai-whisper（備援）": ENGINE_OPENAI_WHISPER,
+}
+ENGINE_LABEL_TO_KEY: Dict[str, str] = dict(_BUILTIN_ENGINE_LABEL_TO_KEY)
+ENGINE_KEY_TO_LABEL: Dict[str, str] = {v: k for k, v in ENGINE_LABEL_TO_KEY.items()}
+
+
+def sync_custom_asr_engines() -> Dict[str, str]:
+    """將 custom_asr_models.json 中使用者自行安裝的跨世代模型同步至全域引擎對照表"""
+    new_l2k = dict(_BUILTIN_ENGINE_LABEL_TO_KEY)
+    try:
+        from custom_asr import load_custom_asr_models
+
+        for cm in load_custom_asr_models():
+            lbl = cm.engine_label
+            if lbl in new_l2k:
+                lbl = f"{lbl} ({cm.slug()})"
+            new_l2k[lbl] = cm.model_id
+    except Exception:
+        pass
+    ENGINE_LABEL_TO_KEY.clear()
+    ENGINE_LABEL_TO_KEY.update(new_l2k)
+    ENGINE_KEY_TO_LABEL.clear()
+    ENGINE_KEY_TO_LABEL.update({v: k for k, v in new_l2k.items()})
+    return ENGINE_LABEL_TO_KEY
+
+
+sync_custom_asr_engines()
+
+FASTER_WHISPER_MODELS: List[str] = [
+    "large-v3-turbo",
+    "large-v2",
+    "large-v3",
+    "medium",
+    "small",
+    "base",
+]
+
+LANGUAGE_LABEL_TO_CODE: Dict[str, str] = {
+    "自動偵測": "",
+    "中文 (zh)": "zh",
+    "日文 (ja)": "ja",
+    "英文 (en)": "en",
+    "韓文 (ko)": "ko",
+    "粵語 (yue)": "yue",
+    "印尼文 (id)": "id",
+    "德文 (de)": "de",
+    "法文 (fr)": "fr",
+}
+LANGUAGE_CODE_TO_LABEL: Dict[str, str] = {v: k for k, v in LANGUAGE_LABEL_TO_CODE.items()}
+
+TARGET_LANG_NONE = "none"
+TARGET_LANG_LABEL_TO_CODE: Dict[str, str] = {
+    "不翻譯（保持原語言）": TARGET_LANG_NONE,
+    "繁體中文（台灣）": "zh-TW",
+    "簡體中文": "zh-CN",
+    "日文（日本語）": "ja",
+    "英文（English）": "en",
+    "韓文（한국어）": "ko",
+    "粵語（廣東話）": "yue",
+    "印尼文（Bahasa Indonesia）": "id",
+    "德文（Deutsch）": "de",
+    "法文（Français）": "fr",
+}
+TARGET_LANG_CODE_TO_LABEL: Dict[str, str] = {v: k for k, v in TARGET_LANG_LABEL_TO_CODE.items()}
+
+_TARGET_LANG_PROMPT_DESC: Dict[str, str] = {
+    "zh-TW": "台灣繁體中文（使用台灣慣用語與自然口語，不可出現簡體字）",
+    "zh-CN": "中國大陸簡體中文（使用簡體字與自然口語）",
+    "ja": "自然流暢的日文（日本語、VTuber 實況口語風格）",
+    "en": "Natural conversational English suitable for VTuber clip subtitles",
+    "ko": "自然流暢的韓文（한국어、實況口語風格）",
+    "yue": "道地香港繁體粵語（廣東話實況口語字幕，可使用常見粵語字如 喺、唔、佢、啲、咁、咗，一律使用繁體字、不可出現簡體字）",
+    "id": "自然流暢的印尼文（Bahasa Indonesia、輕鬆口語風格）",
+    "de": "Natürliches, umgangssprachliches Deutsch für Livestream-Untertitel",
+    "fr": "Français naturel et courant adapté aux sous-titres de stream",
+    "auto_proofread": "保持每句原本的語言（切勿跨語翻譯，僅修正同音錯字、人名誤植與標點符號）",
+}
+
+GGML_MODELS_DOWNLOAD_URL = "https://huggingface.co/ggerganov/whisper.cpp/tree/main"
+GGML_MODELS_RESOLVE_BASE = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main"
+COHERE_MODELS_REPO_URL = "https://huggingface.co/CohereLabs/cohere-transcribe-2.0"
+GGML_RECOMMENDED_MODELS: List[Tuple[str, str, str]] = [
+    (
+        "ggml-medium.bin",
+        "約 1.5 GB",
+        "【綜合首選】速度與準度最均衡，多數 4~8GB 顯卡／筆電內顯都能順跑",
+    ),
+    (
+        "ggml-large-v2.bin",
+        "約 2.9 GB",
+        "【最高精準】字準最高、抗幻覺最穩（適合顯存 >= 8GB 且追求少改錯字）",
+    ),
+    (
+        "ggml-small.bin",
+        "約 466 MB",
+        "【輕量快速】檔案小、秒開秒轉（適合老電腦或純 CPU 環境）",
+    ),
+]
+
+_MODEL_CACHE: Dict[Tuple[str, str], Any] = {}
+_MODEL_LOCK = threading.Lock()
+_SRT_TIME_RE = re.compile(
+    r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
+)
+
+# 已知 Whisper 訓練集無人聲／純音樂經典幻覺正則（不分大小寫）
+_HALLUCINATION_PATTERNS = [
+    re.compile(r"zither\s*harp", re.IGNORECASE),
+    re.compile(r"j\.?\s*chong", re.IGNORECASE),
+    re.compile(r"amara\.org", re.IGNORECASE),
+    re.compile(r"(subtitles?|transcribed|captioned)\s+by\b", re.IGNORECASE),
+    re.compile(r"thank\s+you\s+for\s+watching", re.IGNORECASE),
+    re.compile(r"please\s+subscribe", re.IGNORECASE),
+    re.compile(r"^\s*(字幕|翻譯|校對|聽打|後期|製作|出品|提供)\s*[:：]", re.IGNORECASE),
+    re.compile(r"(請不吝點讚|點讚訂閱|訂閱轉發|打賞支持|明鏡與點點|李宗盛|字幕組|字幕提供|字幕由)"),
+    re.compile(r"^\s*(謝謝收看|感謝收看|感謝觀看|謝謝觀看|謝謝大家觀看|ご視聴ありがとうございました|mbc\s*뉴스)[。！!.~\s]*$", re.IGNORECASE),
+    re.compile(r"^\s*[\[\(（【]?\s*(music|bgm|applause|laughter|silence|音樂|掌聲|靜音|無人聲|純音樂)\s*[\]\)）】]?\s*$", re.IGNORECASE),
+    re.compile(r"^[\s♪♫♬♩🎵🎶\.。,，!！?？~～\-—_]+$"),
+]
+
+
+def is_hallucination_text(text: str) -> bool:
+    """判斷單句字幕是否為 Whisper 常見無人聲／純音樂幻覺"""
+    t = (text or "").strip()
+    if not t:
+        return True
+    for pat in _HALLUCINATION_PATTERNS:
+        if pat.search(t):
+            return True
+    return False
+
+
+def filter_hallucination_segments(
+    segments: Sequence[SrtSegment],
+    *,
+    log: Optional[Callable[[str], None]] = None,
+) -> List[SrtSegment]:
+    """清除已知幻覺句、異常空碎段與連續重複鬼打牆字幕"""
+    cleaned: List[SrtSegment] = []
+    removed = 0
+    repeat_run = 0
+    last_norm = ""
+
+    for seg in segments:
+        txt = (seg.text or "").strip()
+        if is_hallucination_text(txt):
+            removed += 1
+            continue
+        # 過濾極短純雜訊（< 0.08s 且僅 1 字）
+        if (seg.end_sec - seg.start_sec) < 0.08 and len(txt) <= 1:
+            removed += 1
+            continue
+        norm = re.sub(r"[\s，。！？,.!?]+", "", txt).lower()
+        if norm and norm == last_norm:
+            repeat_run += 1
+            if repeat_run >= 2:
+                # 同一句連續鬼打牆出現第 3 次起自動濾除
+                removed += 1
+                continue
+        else:
+            repeat_run = 0
+            last_norm = norm
+        cleaned.append(SrtSegment(seg.start_sec, max(seg.start_sec + 0.1, seg.end_sec), txt))
+
+    if removed > 0 and log:
+        log(tr_log(f"[防幻覺過濾] 已自動清除 {removed} 條無人聲幻覺／重複字幕。"))
+    return cleaned
+
+
+@dataclass
+class SrtSegment:
+    """單條 SRT 字幕片段"""
+
+    start_sec: float
+    end_sec: float
+    text: str
+
+
+def format_srt_timestamp(sec: float) -> str:
+    """將秒數轉為標準 SRT 時間碼 HH:MM:SS,mmm"""
+    sec = max(0.0, float(sec))
+    total_ms = int(round(sec * 1000.0))
+    ms = total_ms % 1000
+    total_s = total_ms // 1000
+    s = total_s % 60
+    total_m = total_s // 60
+    m = total_m % 60
+    h = total_m // 60
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def _parse_srt_ts(h: str, m: str, s: str, ms: str) -> float:
+    ms_val = int(ms.ljust(3, "0")[:3])
+    return int(h) * 3600.0 + int(m) * 60.0 + int(s) + (ms_val / 1000.0)
+
+
+def parse_srt_text(content: str) -> List[SrtSegment]:
+    """將 SRT 純文字解析為 SrtSegment 清單"""
+    segments: List[SrtSegment] = []
+    cur_start: Optional[float] = None
+    cur_end: Optional[float] = None
+    buf: List[str] = []
+
+    def _flush() -> None:
+        nonlocal cur_start, cur_end, buf
+        if cur_start is not None and cur_end is not None and buf:
+            txt = "\n".join(buf).strip()
+            if txt:
+                segments.append(SrtSegment(cur_start, max(cur_start + 0.1, cur_end), txt))
+        cur_start = None
+        cur_end = None
+        buf = []
+
+    for raw in content.splitlines():
+        line = raw.strip().lstrip("\ufeff")
+        if not line:
+            _flush()
+            continue
+        m = _SRT_TIME_RE.search(line)
+        if m:
+            _flush()
+            cur_start = _parse_srt_ts(m.group(1), m.group(2), m.group(3), m.group(4))
+            cur_end = _parse_srt_ts(m.group(5), m.group(6), m.group(7), m.group(8))
+            continue
+        if cur_start is None:
+            continue
+        buf.append(line)
+    _flush()
+    return segments
+
+
+def make_unique_srt_path(base_path: Path) -> Path:
+    """若同名 SRT 已存在，自動加上編號 (2), (3)... 絕不覆蓋已產出的字幕檔"""
+    if not base_path.exists():
+        return base_path
+    stem = base_path.stem
+    suffix = base_path.suffix or ".srt"
+    parent = base_path.parent
+    idx = 2
+    while True:
+        cand = parent / f"{stem} ({idx}){suffix}"
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+_JP_KANA_RE = re.compile(r"[\u3040-\u30ff]")
+
+
+def _convert_chinese_script(text: str, script: str) -> str:
+    """依指定字體轉換中文：'zh-TW' 轉台灣繁體、'zh-CN' 轉簡體（支援 opencc / zhconv，自動保護日文不誤改）"""
+    if not text or script not in ("zh-TW", "zh-CN"):
+        return text
+    # 若該句含日文平假名／片假名，屬日文句子，避免誤改日文漢字
+    if _JP_KANA_RE.search(text):
+        return text
+    try:
+        import opencc  # type: ignore
+
+        cfg = "s2twp" if script == "zh-TW" else "tw2sp"
+        return str(opencc.OpenCC(cfg).convert(text))
+    except Exception:
+        pass
+    try:
+        import zhconv  # type: ignore
+
+        target = "zh-tw" if script == "zh-TW" else "zh-cn"
+        return str(zhconv.convert(text, target))
+    except Exception:
+        return text
+
+
+def write_segments_to_srt(
+    segments: Sequence[SrtSegment],
+    out_path: Path,
+    *,
+    to_traditional: bool = True,
+    target_script: str = "",
+) -> Path:
+    """將字幕片段輸出為標準 UTF-8（含 BOM）SRT 檔，確保 Windows / DaVinci / PR 不亂碼"""
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_script = target_script if target_script in ("zh-TW", "zh-CN") else ("zh-TW" if to_traditional else "")
+    blocks: List[str] = []
+    idx = 1
+    for seg in segments:
+        txt = _convert_chinese_script((seg.text or "").strip(), eff_script)
+        if not txt:
+            continue
+        s_str = format_srt_timestamp(seg.start_sec)
+        e_str = format_srt_timestamp(max(seg.start_sec + 0.1, seg.end_sec))
+        blocks.append(f"{idx}\n{s_str} --> {e_str}\n{txt}\n")
+        idx += 1
+    out_path.write_text("\n".join(blocks), encoding="utf-8-sig")
+    return out_path
+
+
+def _parse_translation_json(raw_text: str, expected_count: int) -> Optional[Dict[int, str]]:
+    """從 LLM 回應中強健擷取 {序號: 譯文} 對照表"""
+    s = (raw_text or "").strip()
+    if "```" in s:
+        m = re.search(r"```(?:json)?\s*([\s\S]*?)```", s)
+        if m:
+            s = m.group(1).strip()
+    start_b = s.find("{")
+    end_b = s.rfind("}")
+    if start_b != -1 and end_b > start_b:
+        try:
+            obj = json.loads(s[start_b : end_b + 1])
+            if isinstance(obj, dict):
+                out: Dict[int, str] = {}
+                for k, v in obj.items():
+                    if str(k).strip().isdigit() and isinstance(v, str):
+                        out[int(str(k).strip())] = v.strip()
+                if out:
+                    return out
+        except Exception:
+            pass
+    # 備援：解析 "1: 譯文" 或 "[1] 譯文" 逐行格式
+    line_map: Dict[int, str] = {}
+    for ln in s.splitlines():
+        m2 = re.match(r"^\s*[\[\(]?(\d+)[\]\)]?\s*[:：\.\-]\s*(.+?)\s*$", ln)
+        if m2:
+            idx = int(m2.group(1))
+            if 1 <= idx <= expected_count + 5:
+                line_map[idx] = m2.group(2).strip()
+    return line_map or None
+
+
+_GLOSSARY_LANG_TAG_RE = re.compile(r"^(.+?)\[([A-Za-z\-]{2,8})\]$")
+
+
+def parse_glossary_entries(
+    raw_terms: Sequence[str],
+    target_lang: str = "",
+    *,
+    strict_lang_only: bool = False,
+) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """
+    解析專名詞庫條目（支援指定目標語言）：
+    - 純詞彙（如 '灰妲'）→ 加入語音辨識提詞清單
+    - 通用對照（如 '灰妲=Da'）→ 所有目標語言皆套用（strict_lang_only=True 時略過，避免把外語通用詞套到中文原文）
+    - 指定語言對照（如 '灰妲[en]=Da'、'甚麼[zh-TW]=什麼'）→ 僅在對應 target_lang 時套用，絕不串語言！
+    """
+    asr_terms: List[str] = []
+    trans_pairs: List[Tuple[str, str]] = []
+    seen_asr = set()
+    seen_pair = set()
+    eff_target = (target_lang or "").strip().lower()
+
+    for item in raw_terms:
+        s = (item or "").strip()
+        if not s:
+            continue
+        sep = "=" if "=" in s else ("＝" if "＝" in s else ("->" if "->" in s else ""))
+        if sep:
+            left, right = s.split(sep, 1)
+            l_raw, r_s = left.strip(), right.strip()
+            pair_lang = ""
+            m_tag = _GLOSSARY_LANG_TAG_RE.match(l_raw)
+            if m_tag:
+                l_s = m_tag.group(1).strip()
+                pair_lang = m_tag.group(2).strip().lower()
+            else:
+                l_s = l_raw
+            if l_s and l_s not in seen_asr:
+                seen_asr.add(l_s)
+                asr_terms.append(l_s)
+            if l_s and r_s:
+                if strict_lang_only:
+                    matched = bool(pair_lang and eff_target and pair_lang == eff_target)
+                else:
+                    matched = not pair_lang or not eff_target or pair_lang == eff_target
+                if matched and (l_s, r_s) not in seen_pair:
+                    seen_pair.add((l_s, r_s))
+                    trans_pairs.append((l_s, r_s))
+        else:
+            if s not in seen_asr:
+                seen_asr.add(s)
+                asr_terms.append(s)
+    return asr_terms, trans_pairs
+
+
+def apply_text_replacements(
+    segments: Sequence[SrtSegment],
+    pairs: Sequence[Tuple[str, str]],
+) -> List[SrtSegment]:
+    """對字幕片段執行確定性單次非遞迴本機習慣換字（長詞優先，絕不發生 A↔B 迴圈或疊加污染）"""
+    # 同一個原詞若出現多次，保留先定義者；排序採長詞優先
+    mapping: Dict[str, str] = {}
+    for s, d in pairs:
+        if s and d and s != d and s not in mapping:
+            mapping[s] = d
+    if not mapping or not segments:
+        return list(segments)
+    sorted_keys = sorted(mapping.keys(), key=len, reverse=True)
+    pattern = re.compile("|".join(re.escape(k) for k in sorted_keys))
+    out: List[SrtSegment] = []
+    for seg in segments:
+        txt = pattern.sub(lambda m: mapping[m.group(0)], seg.text)
+        out.append(SrtSegment(seg.start_sec, seg.end_sec, txt))
+    return out
+
+
+def translate_srt_segments(
+    segments: Sequence[SrtSegment],
+    target_lang: str,
+    *,
+    provider: str = "gemini",
+    model_name: str = "gemini-2.5-flash",
+    api_key: str = "",
+    base_url: str = "",
+    glossary_hint: str = "",
+    glossary_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    streamer_memory_prompt: str = "",
+    batch_size: int = 40,
+    local_only: bool = False,
+    cancel_event: Optional[threading.Event] = None,
+    log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[SrtSegment]:
+    """
+    將字幕片段批次翻譯／校對為指定目標語言（zh-TW / zh-CN / ja / ko / id / en / de / fr / auto_proofread），
+    內建「前後文同音錯字自動糾錯＋專有名詞強制對照表」，嚴格保留原句序號與起訖時間軸。
+    """
+    if not segments or not target_lang or target_lang == TARGET_LANG_NONE:
+        return list(segments)
+
+    from llm_client import (
+        LLM_PROVIDER_GEMINI,
+        LLM_PROVIDER_OPENAI,
+        _build_genai_client_with_timeout,
+        _run_with_daemon_timeout,
+        assert_local_only_allowed,
+        is_local_only_privacy_enabled,
+    )
+
+    is_auto_proofread = (target_lang == "auto_proofread")
+    lang_desc = _TARGET_LANG_PROMPT_DESC.get(target_lang, target_lang)
+    total = len(segments)
+    out: List[SrtSegment] = []
+    use_openai = (provider or "gemini").strip().lower() in ("openai", "openai_compat", "ollama")
+
+    eff_local_only = bool(local_only) or is_local_only_privacy_enabled()
+    if eff_local_only:
+        assert_local_only_allowed(
+            LLM_PROVIDER_OPENAI if use_openai else LLM_PROVIDER_GEMINI,
+            base_url=base_url,
+            model_name=model_name,
+            local_only_override=True,
+        )
+
+    client = None
+    if not use_openai:
+        if not api_key:
+            raise RuntimeError(tr_log("尚未設定 Gemini API Key，請先在主畫面「AI 設定」填入金鑰，或改選「不翻譯」。"))
+        from google import genai  # type: ignore
+
+        client = _build_genai_client_with_timeout(genai, api_key, 90.0)
+
+    glossary_lines: List[str] = []
+    if glossary_pairs:
+        if len(glossary_pairs) > 40 and log:
+            log(tr_log(f"[警告] 專有名詞對照表共 {len(glossary_pairs)} 組，AI 翻譯 Prompt 僅注入前 40 組（其餘仍由本機規則套用）。"))
+        pair_str = "；".join(f"「{src}」必須翻為「{dst}」" for src, dst in glossary_pairs[:40])
+        glossary_lines.append(f"【強制專有名詞譯文對照表（最高優先，務必嚴格一致使用）】：{pair_str}")
+    if glossary_hint.strip():
+        glossary_lines.append(f"專有名詞／主播人名參考（請優先正確拼寫）：{glossary_hint.strip()}")
+    if streamer_memory_prompt and streamer_memory_prompt.strip():
+        glossary_lines.append(streamer_memory_prompt.strip())
+    glossary_block = ("\n".join(glossary_lines) + "\n") if glossary_lines else ""
+    eff_batch = max(10, int(batch_size))
+    total_untranslated = 0
+    for start_i in range(0, total, eff_batch):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
+        chunk = segments[start_i : start_i + eff_batch]
+        numbered = {str(i + 1): seg.text for i, seg in enumerate(chunk)}
+        if is_auto_proofread:
+            prompt = (
+                "你是專業 VTuber 影片字幕校對師。請對以下 JSON 物件中的每一句字幕進行原文校對：\n"
+                f"{glossary_block}"
+                "規則：\n"
+                "1. **嚴格保留每句原本的語言**（日文保持日文、英文保持英文、韓文保持韓文、中文保持繁體中文），絕對不可翻譯成其他語言。\n"
+                "2. 原文來自語音辨識（ASR），請結合前後文與專有名詞參考修正同音錯字、人名誤植與標點符號。\n"
+                "3. 若上方提供了「強制專有名詞譯文對照表」，僅於符合原句語系時套用指定寫法。\n"
+                "4. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
+                "5. 只輸出純 JSON 物件，不要加任何解釋文字。\n\n"
+                f"待校對字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
+            )
+        else:
+            prompt = (
+                f"你是專業 VTuber 影片字幕翻譯與校對師。請將以下 JSON 物件中的每一句字幕翻譯／校對為「{lang_desc}」。\n"
+                f"{glossary_block}"
+                "規則：\n"
+                "1. 原文可能來自語音辨識（ASR）而含有同音錯字或人名誤植，請先結合整段前後文與專有名詞參考還原正確原意，修正錯字後再自然翻譯。\n"
+                "2. 若上方提供了「強制專有名詞譯文對照表」，凡出現對應詞彙或其同音誤植，一律必須嚴格使用指定譯文，不可自行換字。\n"
+                "3. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
+                "4. 只輸出純 JSON 物件，不要加任何解釋文字。\n"
+                "5. 語氣自然口語、適合影片字幕閱讀；若原本已是目標語言，請修正同音錯字與標點即可。\n\n"
+                f"待處理字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
+            )
+
+        if log:
+            log(tr_log(f"[字幕翻譯] 正在翻譯第 {start_i + 1}～{start_i + len(chunk)} / {total} 句 → {TARGET_LANG_CODE_TO_LABEL.get(target_lang, target_lang)}..."))
+        if progress_cb:
+            pct = min(98.0, 50.0 + (start_i / max(1, total)) * 48.0)
+            progress_cb(pct, tr_log(f"翻譯字幕中 {start_i}/{total}..."))
+
+        raw_resp = ""
+        _retry_markers = ("429", "503", "resource_exhausted", "unavailable", "overloaded", "too many requests", "high demand")
+        max_retries = 3
+        for attempt in range(max_retries + 1):
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
+            try:
+                if use_openai:
+                    eff_url = (base_url or "http://localhost:11434/v1").rstrip("/")
+                    if not eff_url.endswith("/chat/completions"):
+                        eff_url += "/chat/completions"
+                    req_body = json.dumps(
+                        {
+                            "model": model_name,
+                            "messages": [{"role": "user", "content": prompt}],
+                            "temperature": 0.2,
+                        },
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+                    headers = {"Content-Type": "application/json; charset=utf-8"}
+                    if api_key:
+                        headers["Authorization"] = f"Bearer {api_key}"
+                    req = urllib.request.Request(eff_url, data=req_body, headers=headers, method="POST")
+                    with urllib.request.urlopen(req, timeout=60) as resp:
+                        resp_obj = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    raw_resp = str((((resp_obj.get("choices") or [{}])[0]).get("message") or {}).get("content") or "")
+                else:
+                    assert client is not None
+
+                    def _call_gemini(p_txt: str = prompt) -> str:
+                        r = client.models.generate_content(model=model_name, contents=p_txt)
+                        return str(getattr(r, "text", "") or "")
+
+                    try:
+                        raw_resp = _run_with_daemon_timeout(
+                            _call_gemini,
+                            90.0,
+                            tr_log(f"Gemini 字幕翻譯逾時（超過 90 秒，模型：{model_name}）。"),
+                        )
+                    except TimeoutError as exc:
+                        raise RuntimeError(str(exc)) from exc
+                break
+            except Exception as exc:
+                is_transient = False
+                if isinstance(exc, urllib.error.HTTPError) and exc.code in (429, 503):
+                    is_transient = True
+                else:
+                    low_err = str(exc).lower()
+                    if any(tok in low_err for tok in _retry_markers):
+                        is_transient = True
+                if is_transient and attempt < max_retries:
+                    delay = (2.0 * (2 ** attempt)) + random.uniform(0.2, 0.8)
+                    if log:
+                        log(tr_log(f"[字幕翻譯] 模型暫時限流或高負載（429/503），{delay:.1f} 秒後進行第 {attempt + 1}/{max_retries} 次退避重試..."))
+                    if cancel_event is not None:
+                        if cancel_event.wait(timeout=delay):
+                            raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
+                    else:
+                        time.sleep(delay)
+                    continue
+                raise
+
+        trans_map = _parse_translation_json(raw_resp, len(chunk)) or {}
+        missing_in_chunk = 0
+        for i, seg in enumerate(chunk):
+            raw_val = trans_map.get(i + 1)
+            if raw_val is None or not str(raw_val).strip():
+                missing_in_chunk += 1
+                translated = seg.text
+            else:
+                translated = str(raw_val).strip()
+            if target_lang in ("zh-TW", "zh-CN"):
+                translated = _convert_chinese_script(translated, target_lang)
+            out.append(SrtSegment(seg.start_sec, seg.end_sec, translated))
+        if missing_in_chunk > 0:
+            total_untranslated += missing_in_chunk
+            hit_ratio = (len(chunk) - missing_in_chunk) / max(1, len(chunk))
+            if log and (missing_in_chunk == len(chunk) or hit_ratio < 0.8):
+                log(
+                    tr_log(f"[警告] [字幕翻譯] 第 {start_i + 1}～{start_i + len(chunk)} 句有 {missing_in_chunk}/{len(chunk)} 句未取得有效譯文"
+                    "（AI 回傳非 JSON、截斷或漏鍵），已暫保留原文。")
+                )
+
+    if total_untranslated > 0 and log:
+        log(tr_log(f"[警告] [字幕翻譯] 本次共 {total_untranslated}/{len(out)} 句未能成功翻譯而保留原文，建議檢查模型輸出或調小批次大小。"))
+    if progress_cb:
+        if total_untranslated > 0:
+            progress_cb(100.0, tr_log(f"翻譯完成（⚠️ {total_untranslated}/{len(out)} 句未翻保留原文）"))
+        else:
+            progress_cb(100.0, tr_log(f"翻譯完成（共 {len(out)} 句）"))
+    return out
+
+
+def _find_ffmpeg_bin() -> str:
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    for cand in (
+        Path(__file__).resolve().parent / "ffmpeg.exe",
+        Path(__file__).resolve().parent / "bin" / "ffmpeg.exe",
+    ):
+        if cand.is_file():
+            return str(cand)
+    return "ffmpeg"
+
+
+def _has_nvidia_cuda() -> bool:
+    try:
+        import ctranslate2  # type: ignore
+
+        return int(ctranslate2.get_cuda_device_count()) > 0
+    except Exception:
+        pass
+    try:
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.run(
+            ["nvidia-smi", "-L"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=3,
+            creationflags=creationflags,
+        )
+        return proc.returncode == 0 and b"GPU" in (proc.stdout or b"")
+    except Exception:
+        return False
+
+
+def _is_constme_gpu_cli(cli_path: Path) -> bool:
+    """判斷是否為 Const-me/Whisper DirectCompute 全顯卡 GPU 版 CLI（main.exe + Whisper.dll）"""
+    return cli_path.name.lower() == "main.exe" and (cli_path.parent / "Whisper.dll").is_file()
+
+
+def find_default_ggml_cli(custom_cli: str = "") -> Optional[Path]:
+    """自動尋找本機 GGML CLI（最優先 Const-me DirectCompute 全顯卡 GPU 版，其次 whisper-cli.exe）"""
+    if custom_cli and Path(custom_cli).is_file():
+        return Path(custom_cli)
+    base = Path(__file__).resolve().parent
+    # 1. 最優先：內建 Const-me/Whisper DirectCompute GPU 版（NVIDIA / AMD / Intel 內顯全支援，僅 0.76 MB）
+    gpu_candidates = [
+        base / "bin" / "whisper_gpu" / "main.exe",
+        base / "whisper_gpu" / "main.exe",
+    ]
+    for p in gpu_candidates:
+        if p.is_file():
+            return p
+    # 2. 其次：whisper-cli.exe（系統 PATH 或專案 bin/）
+    for exe in ("whisper-cli", "whisper-cli.exe", "whisper-cpp", "whisper-cpp.exe"):
+        found = shutil.which(exe)
+        if found:
+            return Path(found)
+    cpu_candidates = [
+        base / "bin" / "whisper-cli.exe",
+        base / "whisper-cli.exe",
+        base / "whisper.cpp" / "whisper-cli.exe",
+        base / "whisper.cpp" / "main.exe",
+    ]
+    for p in cpu_candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def detect_whisper_capabilities(
+    custom_cli: str = "",
+    custom_ggml_model: str = "",
+) -> Dict[str, Any]:
+    """偵測目前電腦的 Whisper 硬體與引擎可用狀態（供 UI 顯示與自動選引擎）"""
+    has_fw = False
+    try:
+        import importlib.util
+
+        has_fw = importlib.util.find_spec("faster_whisper") is not None
+    except Exception:
+        has_fw = False
+
+    has_oai = False
+    try:
+        import importlib.util
+
+        has_oai = importlib.util.find_spec("whisper") is not None
+    except Exception:
+        has_oai = False
+
+    has_cuda = _has_nvidia_cuda()
+    cli_path = find_default_ggml_cli(custom_cli)
+    ggml_model = find_default_ggml_model(custom_ggml_model)
+
+    if has_cuda and has_fw:
+        summary = "偵測到 NVIDIA CUDA + faster-whisper（自動使用 GPU float16 最高速加速）"
+        recommended = ENGINE_FASTER_WHISPER
+    elif cli_path is not None and ggml_model is not None:
+        summary = f"偵測到本機 GGML 引擎 ({cli_path.name}) + {ggml_model.name}（支援 AMD / Intel / NVIDIA 跨顯卡加速）"
+        recommended = ENGINE_WHISPER_CPP
+    elif has_fw:
+        summary = f"偵測到 faster-whisper（無 NVIDIA 獨顯，自動使用 CPU int8 多核心；若為 AMD/Intel 顯卡可填本機 GGML CLI）"
+        recommended = ENGINE_FASTER_WHISPER
+    elif has_oai:
+        summary = "偵測到 openai-whisper（標準備援模式）"
+        recommended = ENGINE_OPENAI_WHISPER
+    else:
+        summary = "尚未安裝 faster-whisper，也未設定本機 whisper-cli.exe（請安裝 requirements-whisper.txt 或指定本機 GGML 工具）"
+        recommended = ENGINE_AUTO
+
+    return {
+        "has_faster_whisper": has_fw,
+        "has_openai_whisper": has_oai,
+        "has_cuda": has_cuda,
+        "ggml_cli": str(cli_path) if cli_path else "",
+        "ggml_model": str(ggml_model) if ggml_model else "",
+        "cohere": detect_cohere_capabilities(),
+        "recommended": recommended,
+        "summary": summary,
+    }
+
+
+def release_cached_whisper_models(log: Optional[Callable[[str], None]] = None) -> None:
+    """釋放常駐記憶體／VRAM 的 Whisper 模型（維持僅駐留 1 模型防爆 RAM/VRAM 原則）"""
+    import gc
+
+    cleared = False
+    with _MODEL_LOCK:
+        if _MODEL_CACHE:
+            _MODEL_CACHE.clear()
+            cleared = True
+    media_cleared = False
+    try:
+        from media_ops import clear_media_whisper_cache
+
+        media_cleared = clear_media_whisper_cache(log=log)
+    except Exception as exc:
+        if log:
+            log(tr_log(f"[記憶體管理] 清除 Step 1 Whisper 快取失敗：{exc}"))
+    if cleared or media_cleared:
+        gc.collect()
+        try:
+            import torch  # type: ignore
+
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        if log:
+            log(tr_log("[記憶體管理] 已釋放先前駐留的 Whisper 模型記憶體／顯存。"))
+
+
+def find_cohere_transcribe_cli(custom_cli: str = "") -> Optional[Path]:
+    """尋找獨立隔離的 Cohere Transcribe 2 外部 CLI（Rust / ONNX 執行檔，或獨立隔離 Python 3.11 worker）"""
+    candidates: List[Path] = []
+    if custom_cli and custom_cli.strip():
+        candidates.append(Path(custom_cli.strip()))
+    env_cli = os.environ.get("VTCLIP_COHERE_CLI", "").strip()
+    if env_cli:
+        candidates.append(Path(env_cli))
+    base = Path(__file__).resolve().parent
+    cohere_dir = base / "bin" / "cohere_transcribe"
+    exe_names = (
+        "cohere-transcribe-cli.exe",
+        "cohere_transcribe_rs.exe",
+        "cohere_transcribe.exe",
+        "main.exe",
+        "cohere-transcribe-cli",
+        "cohere_transcribe_rs",
+    )
+    for name in exe_names:
+        candidates.append(cohere_dir / name)
+        candidates.append(base / "bin" / name)
+    for p in candidates:
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
+    # 支援一鍵自動建置的獨立隔離 Python 3.11 環境（bin/cohere_transcribe/.venv + cohere_worker.py）
+    iso_py = cohere_dir / ".venv" / "Scripts" / "python.exe"
+    iso_worker = cohere_dir / "cohere_worker.py"
+    if iso_py.is_file() and iso_worker.is_file():
+        return iso_worker
+    for cmd_name in ("cohere-transcribe-cli", "cohere_transcribe_rs", "cohere_transcribe"):
+        found = shutil.which(cmd_name)
+        if found:
+            return Path(found)
+    return None
+
+
+def find_cohere_model_path(variant: str = "2b", custom_dir: str = "") -> Optional[Path]:
+    """尋找 Cohere Transcribe 2（2B 或 450M Nano）本機模型目錄或權重檔"""
+    is_nano = str(variant or "").strip().lower() in ("nano", "450m", ENGINE_COHERE_NANO)
+    folder_names = (
+        ("cohere-transcribe-2-nano", "cohere-transcribe-nano", "cohere-transcribe-450m", "nano", "450m")
+        if is_nano
+        else ("cohere-transcribe-2.0", "cohere-transcribe-2b", "cohere-transcribe-2", "2b", "standard")
+    )
+    base = Path(__file__).resolve().parent
+    search_roots: List[Path] = []
+    if custom_dir and custom_dir.strip():
+        p_c = Path(custom_dir.strip())
+        if p_c.exists():
+            return p_c
+    search_roots.extend([
+        base / "bin" / "cohere_transcribe" / "models",
+        base / "bin" / "cohere_transcribe",
+        base / "models",
+    ])
+    for root in search_roots:
+        if not root.is_dir():
+            continue
+        for name in folder_names:
+            cand = root / name
+            if cand.is_dir() and any(cand.iterdir()):
+                return cand
+            for ext in (".onnx", ".gguf", ".bin", ".safetensors"):
+                f_cand = root / f"{name}{ext}"
+                if f_cand.is_file():
+                    return f_cand
+    return None
+
+
+def detect_cohere_capabilities(custom_cli: str = "", custom_model_dir: str = "") -> Dict[str, Any]:
+    """偵測選配模組 bin/cohere_transcribe/ 與 2B / Nano 模型是否就緒"""
+    cli_p = find_cohere_transcribe_cli(custom_cli)
+    m_2b = find_cohere_model_path("2b", custom_model_dir)
+    m_nano = find_cohere_model_path("nano", custom_model_dir)
+    return {
+        "available": cli_p is not None,
+        "cli": str(cli_p) if cli_p else "",
+        "model_2b": str(m_2b) if m_2b else "",
+        "model_nano": str(m_nano) if m_nano else "",
+    }
+
+
+def download_file_with_progress(
+    url: str,
+    dest_path: Path,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+    timeout_sec: int = 45,
+) -> Path:
+    """
+    串流下載大型模型或執行檔（支援進度回報、取消中止與 .part 原子落盤，不破壞現有檔案）。
+    progress_cb(downloaded_bytes, total_bytes)
+    """
+    if _is_local_only_privacy_enabled():
+        raise RuntimeError(tr_log("🔒 目前已啟用「僅本機模式」，已阻擋連網下載模型或執行檔。"))
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    part_path = dest_path.with_name(dest_path.name + ".part")
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "vtuber_clipper/2.0 (Windows; Python urllib)"},
+    )
+    downloaded = 0
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            if progress_cb:
+                progress_cb(0, total)
+            with open(part_path, "wb") as wf:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError(tr_log("使用者已取消下載。"))
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(downloaded, total)
+        if not part_path.is_file() or part_path.stat().st_size == 0:
+            raise RuntimeError(tr_log("下載後的檔案為空，請檢查網路連線後重試。"))
+        part_path.replace(dest_path)
+        return dest_path
+    except Exception:
+        try:
+            if part_path.is_file():
+                part_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def download_ggml_model(
+    filename: str,
+    dest_dir: Optional[Path] = None,
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    progress_cb: Optional[Callable[[int, int], None]] = None,
+) -> Path:
+    """一鍵從官方 HuggingFace 下載 GGML (.bin) 模型至專案 models/ 資料夾"""
+    clean_name = Path(filename).name
+    target_dir = dest_dir or (Path(__file__).resolve().parent / "models")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest = target_dir / clean_name
+    url = f"{GGML_MODELS_RESOLVE_BASE}/{clean_name}"
+    return download_file_with_progress(
+        url,
+        dest,
+        cancel_event=cancel_event,
+        progress_cb=progress_cb,
+    )
+
+
+def prepare_cohere_install_dir(variant: str = "nano") -> Tuple[Path, Path]:
+    """確保 bin/cohere_transcribe/ 與對應模型目錄存在，回傳 (cli_dir, model_dir)"""
+    base = Path(__file__).resolve().parent
+    cli_dir = base / "bin" / "cohere_transcribe"
+    sub = "cohere-transcribe-2-nano" if str(variant).lower() in ("nano", "450m", ENGINE_COHERE_NANO) else "cohere-transcribe-2.0"
+    model_dir = cli_dir / "models" / sub
+    cli_dir.mkdir(parents=True, exist_ok=True)
+    model_dir.mkdir(parents=True, exist_ok=True)
+    return cli_dir, model_dir
+
+
+_COHERE_UV_WIN_ZIP_URL = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
+
+_COHERE_WORKER_PY = '''"""獨立隔離子進程：執行 Cohere Transcribe 2 (2B / 450M Nano) 官方原生推論與 10ms 詞級時間軸對齊"""
+import argparse
+import gc
+import json
+import sys
+from pathlib import Path
+
+
+def _fmt_srt_ts(sec: float) -> str:
+    sec = max(0.0, float(sec))
+    ms_total = int(round(sec * 1000.0))
+    ms = ms_total % 1000
+    s_total = ms_total // 1000
+    s = s_total % 60
+    m_total = s_total // 60
+    m = m_total % 60
+    h = m_total // 60
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--input", required=True)
+    ap.add_argument("--language", default="auto")
+    ap.add_argument("--variant", default="nano")
+    ap.add_argument("--model", default="")
+    ap.add_argument("--output-srt", default="")
+    ap.add_argument("--output-json", default="")
+    args = ap.parse_args()
+
+    import soundfile as sf
+    import torch
+    from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+
+    default_repo = (
+        "CohereLabs/cohere-transcribe-2.0-nano"
+        if args.variant.lower() in ("nano", "450m")
+        else "CohereLabs/cohere-transcribe-2.0"
+    )
+    model_id = args.model if (args.model and Path(args.model).exists()) else default_repo
+    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else (torch.float16 if torch.cuda.is_available() else torch.float32)
+
+    processor = AutoProcessor.from_pretrained(model_id, trust_remote_code=True)
+    model = AutoModelForSpeechSeq2Seq.from_pretrained(
+        model_id,
+        torch_dtype=dtype,
+        low_cpu_mem_usage=True,
+        trust_remote_code=True,
+    )
+    model.to(device)
+    model.eval()
+
+    audio, sr = sf.read(args.input, dtype="float32")
+    if getattr(audio, "ndim", 1) > 1:
+        audio = audio.mean(axis=1)
+    dur = len(audio) / float(sr or 16000)
+
+    eff_lang = None if (not args.language or args.language == "auto") else args.language
+    words_out = []
+    full_text = ""
+
+    try:
+        if hasattr(processor, "apply_transcription_request"):
+            inputs = processor.apply_transcription_request(audio, language=eff_lang).to(model.device, dtype=model.dtype)
+            with torch.inference_mode():
+                try:
+                    outputs = model.generate(**inputs, return_alignment_logits=True)
+                    transcripts = processor.decode(outputs.sequences, skip_special_tokens=True)
+                    ts_list = processor.align_word_timestamps(
+                        transcripts,
+                        outputs.alignment_logits,
+                        inputs["attention_mask"],
+                        language=eff_lang,
+                        audio_chunk_index=inputs["audio_chunk_index"],
+                    )
+                    chunks = (ts_list[0].get("chunks") if isinstance(ts_list, list) and ts_list else (ts_list.get("chunks") if isinstance(ts_list, dict) else [])) or []
+                    for ch in chunks:
+                        wt = str(ch.get("text") or "").strip()
+                        ts = ch.get("timestamp") or (0.0, 0.0)
+                        if wt:
+                            words_out.append({
+                                "word": wt,
+                                "start": round(float(ts[0] or 0.0), 3),
+                                "end": round(float(ts[1] or (float(ts[0] or 0.0) + 0.1)), 3),
+                            })
+                    full_text = str(transcripts[0] if isinstance(transcripts, list) and transcripts else transcripts).strip()
+                except Exception:
+                    outputs = model.generate(**inputs)
+                    decoded = processor.decode(outputs, skip_special_tokens=True, audio_chunk_index=inputs.get("audio_chunk_index"))
+                    full_text = str(decoded[0] if isinstance(decoded, list) and decoded else decoded).strip()
+        else:
+            inputs = processor(audio, sampling_rate=int(sr), return_tensors="pt")
+            inputs = {k: (v.to(device=device, dtype=dtype) if hasattr(v, "is_floating_point") and v.is_floating_point() else v.to(device)) for k, v in inputs.items()}
+            with torch.inference_mode():
+                outputs = model.generate(**inputs)
+            decoded = processor.batch_decode(outputs, skip_special_tokens=True)
+            full_text = str(decoded[0] if decoded else "").strip()
+    finally:
+        del model
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    payload = {"text": full_text, "words": words_out}
+    if not words_out and full_text:
+        payload["segments"] = [{"start": 0.0, "end": round(max(0.5, dur), 3), "text": full_text}]
+
+    if args.output_json:
+        Path(args.output_json).write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.output_srt and full_text:
+        Path(args.output_srt).write_text(f"1\\n{_fmt_srt_ts(0.0)} --> {_fmt_srt_ts(max(0.5, dur))}\\n{full_text}\\n", encoding="utf-8")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+'''
+
+
+def install_cohere_isolated_backend(
+    variant: str = "nano",
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> Path:
+    """
+    全自動於 bin/cohere_transcribe/ 建立獨立隔離 Python 3.11 環境與模型權重（絕對不碰主 .venv）：
+    1. 自動下載官方免安裝 uv.exe（約 15MB）
+    2. 由 uv 自動下載獨立可攜式 Python 3.11 並建立 bin/cohere_transcribe/.venv
+    3. 安裝 transformers / torch / soundfile / huggingface_hub
+    4. 寫入 cohere_worker.py 並預載對應模型權重（Nano 450M 或 2B）
+    """
+    import zipfile
+
+    if _is_local_only_privacy_enabled():
+        raise RuntimeError(tr_log("🔒 目前已啟用「僅本機模式」，已阻擋連網安裝 Cohere 隔離環境與模型。"))
+
+    def _log(msg: str) -> None:
+        if log_cb:
+            log_cb(msg)
+
+    def _prog(pct: float, msg: str) -> None:
+        if progress_cb:
+            progress_cb(pct, msg)
+
+    def _run_step(cmd: List[str], cwd: Path, step_name: str) -> None:
+        c_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            env=_sanitized_subprocess_env(),
+            creationflags=c_flags,
+        )
+        tail: List[str] = []
+        try:
+            assert proc.stdout is not None
+            for ln in proc.stdout:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process_tree(proc)
+                    raise RuntimeError(tr_log("使用者已取消安裝。"))
+                s = ln.strip()
+                if s:
+                    tail.append(s)
+                    if len(tail) > 20:
+                        tail = tail[-20:]
+                    _log(f"  {s[:140]}")
+            proc.wait(timeout=1800)
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+        if proc.returncode != 0:
+            raise RuntimeError(tr_log(f"{step_name}失敗（exit={proc.returncode}）：{' | '.join(tail[-4:])}"))
+
+    is_nano = str(variant or "").strip().lower() in ("nano", "450m", ENGINE_COHERE_NANO)
+    repo_id = "CohereLabs/cohere-transcribe-2.0-nano" if is_nano else "CohereLabs/cohere-transcribe-2.0"
+    cli_dir, model_dir = prepare_cohere_install_dir("nano" if is_nano else "2b")
+    uv_exe = cli_dir / "uv.exe"
+    iso_venv = cli_dir / ".venv"
+    iso_py = iso_venv / "Scripts" / "python.exe"
+    worker_py = cli_dir / "cohere_worker.py"
+
+    # 1. 下載官方免安裝 uv.exe
+    if not uv_exe.is_file():
+        _prog(5.0, "步驟 1/4：下載輕量獨立安裝器 uv.exe...")
+        _log(tr_log("[1/4] 正在下載官方免安裝 uv.exe（不影響系統環境）..."))
+        uv_zip = cli_dir / "uv_win.zip"
+        try:
+            download_file_with_progress(
+                _COHERE_UV_WIN_ZIP_URL,
+                uv_zip,
+                cancel_event=cancel_event,
+                progress_cb=lambda d, t: _prog(
+                    5.0 + (10.0 * d / t if t > 0 else 5.0),
+                    f"步驟 1/4：下載 uv.exe ({d / (1024 * 1024):.1f} MB)...",
+                ),
+            )
+            with zipfile.ZipFile(uv_zip, "r") as zf:
+                for member in zf.namelist():
+                    if member.lower().endswith("uv.exe"):
+                        uv_exe.write_bytes(zf.read(member))
+                        break
+        finally:
+            try:
+                uv_zip.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if not uv_exe.is_file():
+            raise RuntimeError(tr_log("解壓 uv.exe 失敗，請檢查網路連線後重試。"))
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise RuntimeError(tr_log("使用者已取消安裝。"))
+
+    # 2. 建立獨立隔離 Python 3.11 虛擬環境（絕不更動主 .venv）
+    if not iso_py.is_file():
+        _prog(20.0, "步驟 2/4：建立獨立隔離 Python 3.11 環境...")
+        _log(tr_log("[2/4] 正在建立獨立隔離環境 bin/cohere_transcribe/.venv（不碰主 Python 3.9）..."))
+        _run_step([str(uv_exe), "venv", "--python", "3.11", str(iso_venv)], cli_dir, "建立隔離 Python 3.11 環境")
+
+    # 3. 安裝 Cohere 推論相依套件（若隔離環境已裝妥核心套件則跳過，避免補載另一版模型時重跑數分鐘）
+    need_deps = True
+    try:
+        c_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        chk = subprocess.run(
+            [str(iso_py), "-c", "import transformers, torch, soundfile, huggingface_hub"],
+            capture_output=True,
+            timeout=20,
+            creationflags=c_flags,
+        )
+        if chk.returncode == 0:
+            need_deps = False
+            _prog(65.0, "步驟 3/4：隔離推論套件已就緒，略過重複安裝...")
+            _log(tr_log("[3/4] 偵測到隔離環境已安裝推論套件，直接跳至下載模型權重。"))
+    except Exception:
+        need_deps = True
+
+    if need_deps:
+        _prog(40.0, "步驟 3/4：安裝獨立隔離推論套件（初次需數分鐘）...")
+        has_cuda = _has_nvidia_cuda()
+        _log(tr_log(f"[3/4] 正在安裝隔離套件（{'NVIDIA CUDA GPU 版' if has_cuda else 'CPU 通用版'}）..."))
+        pip_cmd = [
+            str(uv_exe), "pip", "install",
+            "--python", str(iso_py),
+            "transformers>=4.48",
+            "accelerate",
+            "soundfile",
+            "huggingface_hub",
+            "sentencepiece",
+            "protobuf",
+        ]
+        if has_cuda:
+            pip_cmd.extend(["torch", "--extra-index-url", "https://download.pytorch.org/whl/cu124"])
+        else:
+            pip_cmd.append("torch")
+        _run_step(pip_cmd, cli_dir, "安裝隔離推論套件")
+
+    # 4. 寫入獨立子進程腳本並下載模型權重
+    worker_py.write_text(_COHERE_WORKER_PY, encoding="utf-8")
+    _prog(75.0, f"步驟 4/4：從 HuggingFace 下載 {repo_id} 權重...")
+    _log(tr_log(f"[4/4] 正在下載模型權重 {repo_id} 至 {model_dir}..."))
+    dl_code = (
+        "from huggingface_hub import snapshot_download; "
+        f"snapshot_download(repo_id={repo_id!r}, local_dir={str(model_dir)!r})"
+    )
+    _run_step([str(iso_py), "-c", dl_code], cli_dir, f"下載模型權重 {repo_id}")
+
+    _prog(100.0, f"✅ Cohere Transcribe 2 ({'Nano 450M' if is_nano else '2B'}) 安裝完成！")
+    _log(tr_log(f"[完成] Cohere Transcribe 2 獨立隔離後端已就緒：{worker_py}"))
+    return worker_py
+
+
+def merge_short_audio_segments(
+    segments: Sequence[Tuple[float, float]],
+    *,
+    min_sec: float = COHERE_MIN_SEGMENT_SEC,
+    max_gap_sec: float = 1.5,
+) -> List[Tuple[float, float]]:
+    """
+    合併過短語音片段至 >= min_sec（預設 4.0 秒）：
+    Cohere Transcribe 2 對 < 3~4 秒短音訊容易失準，推論前自動合併相鄰語音段以維持辨識準確率。
+    """
+    valid = sorted(
+        ((max(0.0, float(s)), max(float(s), float(e))) for s, e in segments if float(e) > float(s)),
+        key=lambda x: (x[0], x[1]),
+    )
+    if not valid:
+        return []
+    merged: List[List[float]] = [[valid[0][0], valid[0][1]]]
+    for s, e in valid[1:]:
+        cur_s, cur_e = merged[-1]
+        cur_dur = cur_e - cur_s
+        next_dur = e - s
+        gap = s - cur_e
+        if cur_dur < min_sec or (next_dur < min_sec and gap <= max_gap_sec) or gap <= 0.0:
+            merged[-1][1] = max(cur_e, e)
+        else:
+            merged.append([s, e])
+    # 若最後一段仍短於 min_sec 且前面有段落，往回併入前一段
+    if len(merged) >= 2 and (merged[-1][1] - merged[-1][0]) < min_sec:
+        merged[-2][1] = max(merged[-2][1], merged[-1][1])
+        merged.pop()
+    return [(round(a, 3), round(b, 3)) for a, b in merged]
+
+
+def _ensure_wav_min_duration(wav_path: Path, out_dir: Path, min_sec: float = COHERE_MIN_SEGMENT_SEC) -> Tuple[Path, float]:
+    """
+    檢查 16kHz 單聲道 WAV 時長；若小於 min_sec（預設 4.0 秒），補齊尾端靜音至 min_sec，
+    避免 Cohere Transcribe 2 對超短片段辨識異常。回傳 (處理後 WAV 路徑, 原始有效秒數)。
+    """
+    import wave
+
+    ascii_wav = out_dir / "cohere_in_16k.wav"
+    with wave.open(str(wav_path), "rb") as rf:
+        n_ch = rf.getnchannels()
+        sw = rf.getsampwidth()
+        fr = rf.getframerate()
+        n_frames = rf.getnframes()
+        raw = rf.readframes(n_frames)
+    orig_dur = (n_frames / float(fr)) if fr > 0 else 0.0
+    need_frames = int(round(min_sec * fr)) if fr > 0 else 0
+    if n_frames < need_frames and fr > 0:
+        pad_frames = need_frames - n_frames
+        raw = raw + (b"\x00" * (pad_frames * n_ch * sw))
+    with wave.open(str(ascii_wav), "wb") as wf:
+        wf.setnchannels(n_ch)
+        wf.setsampwidth(sw)
+        wf.setframerate(fr)
+        wf.writeframes(raw)
+    return ascii_wav, orig_dur
+
+
+def _parse_cohere_json_output(raw_text: str, max_dur: float = 0.0) -> List[SrtSegment]:
+    """解析 Cohere CLI 輸出的 JSON（支援 segments / words / text 格式）為 SrtSegment 清單"""
+    try:
+        data = json.loads(raw_text)
+    except Exception:
+        return []
+    out: List[SrtSegment] = []
+
+    def _clamp(t: float) -> float:
+        t = max(0.0, float(t))
+        return min(t, max_dur) if max_dur > 0.2 else t
+
+    if isinstance(data, dict) and isinstance(data.get("segments"), list):
+        for seg in data["segments"]:
+            if not isinstance(seg, dict):
+                continue
+            txt = str(seg.get("text") or "").strip()
+            if not txt:
+                continue
+            words = seg.get("words")
+            if isinstance(words, list) and words:
+                s_t = _clamp(float(words[0].get("start", seg.get("start", 0.0))))
+                e_t = _clamp(float(words[-1].get("end", seg.get("end", s_t + 0.5))))
+            else:
+                s_t = _clamp(float(seg.get("start", 0.0)))
+                e_t = _clamp(float(seg.get("end", s_t + 0.5)))
+            out.append(SrtSegment(s_t, max(s_t + 0.1, e_t), txt))
+        return out
+
+    if isinstance(data, dict) and isinstance(data.get("words"), list) and data["words"]:
+        # 依詞級時間軸自動斷句（遇句末標點、停頓 >= 0.6s 或長度達標即斷句；中日文不插多餘空格）
+        cjk_re = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff]")
+
+        def _join_tokens(toks: List[str]) -> str:
+            res = ""
+            for tk in toks:
+                if not res:
+                    res = tk
+                elif cjk_re.search(res[-1]) or cjk_re.search(tk[0]) or tk[0] in ",.!?;:，。！？；：":
+                    res += tk
+                else:
+                    res += " " + tk
+            return res.strip()
+
+        buf_words: List[str] = []
+        seg_s: Optional[float] = None
+        last_e: float = 0.0
+        for w in data["words"]:
+            if not isinstance(w, dict):
+                continue
+            wt = str(w.get("word") or w.get("text") or "").strip()
+            if not wt:
+                continue
+            ws = _clamp(float(w.get("start", last_e)))
+            we = _clamp(float(w.get("end", ws + 0.15)))
+            is_cjk = bool(cjk_re.search(wt))
+            max_toks = 22 if is_cjk else 14
+            if seg_s is not None and ((ws - last_e) >= 0.60 or len(buf_words) >= max_toks or (buf_words and buf_words[-1][-1] in ".!?。！？")):
+                out.append(SrtSegment(seg_s, max(seg_s + 0.1, last_e), _join_tokens(buf_words)))
+                buf_words = []
+                seg_s = None
+            if seg_s is None:
+                seg_s = ws
+            buf_words.append(wt)
+            last_e = max(last_e, we)
+        if buf_words and seg_s is not None:
+            out.append(SrtSegment(seg_s, max(seg_s + 0.1, last_e), _join_tokens(buf_words)))
+        return out
+
+    if isinstance(data, dict) and str(data.get("text") or "").strip():
+        txt = str(data["text"]).strip()
+        end_t = max(0.5, max_dur if max_dur > 0 else 4.0)
+        out.append(SrtSegment(0.0, end_t, txt))
+    return out
+
+
+def _transcribe_via_cohere_cli(
+    wav_path: Path,
+    cli_path: Path,
+    *,
+    variant: str = "2b",
+    model_path: Optional[Path] = None,
+    language: str = "",
+    cancel_event: Optional[threading.Event] = None,
+    log: Optional[Callable[[str], None]] = None,
+) -> List[SrtSegment]:
+    """
+    透過外部隔離子進程呼叫 Cohere Transcribe 2（Rust cohere_transcribe_rs 或 ONNX Runtime CLI）。
+    - 呼叫前先釋放駐留中的 Whisper 模型（單模型駐留原則）。
+    - 自動將 < 4 秒音訊補齊至 >= 4 秒，並明確傳入語系代碼。
+    - 支援解析標準 .srt 或 .json（含詞級時間軸）輸出。
+    """
+    release_cached_whisper_models(log=log)
+    td_path = _make_ascii_temp_dir(prefix="vt_cohere_")
+    try:
+        ascii_wav, orig_dur = _ensure_wav_min_duration(wav_path, td_path, min_sec=COHERE_MIN_SEGMENT_SEC)
+        out_srt = td_path / "out.srt"
+        out_json = td_path / "out.json"
+        eff_lang = (language or "").strip().lower() or "auto"
+        variant_tag = "nano" if str(variant).lower() in ("nano", "450m", ENGINE_COHERE_NANO) else "2b"
+
+        if cli_path.suffix.lower() == ".py":
+            iso_py = cli_path.parent / ".venv" / "Scripts" / "python.exe"
+            if not iso_py.is_file():
+                raise RuntimeError(tr_log(f"找不到隔離環境 Python：{iso_py}"))
+            cmd: List[str] = [
+                str(iso_py),
+                str(cli_path),
+                "--input", str(ascii_wav),
+                "--language", eff_lang,
+                "--variant", variant_tag,
+                "--output-srt", str(out_srt),
+                "--output-json", str(out_json),
+            ]
+        else:
+            cmd = [
+                str(cli_path),
+                "--input", str(ascii_wav),
+                "--language", eff_lang,
+                "--variant", variant_tag,
+                "--output-srt", str(out_srt),
+                "--output-json", str(out_json),
+            ]
+        if model_path is not None and model_path.exists():
+            cmd.extend(["--model", _to_win_short_path(model_path)])
+
+        if log:
+            mdl_note = f"，模型：{model_path.name}" if model_path is not None else ""
+            lang_disp = "自動偵測（完整語言庫）" if eff_lang == "auto" else eff_lang
+            log(tr_log(f"[Cohere Transcribe 2] 啟動隔離子進程 {cli_path.name}（版本：{variant_tag}｜語系：{lang_disp}{mdl_note}）..."))
+
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cli_path.parent),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            env=_sanitized_subprocess_env(),
+            creationflags=creationflags,
+        )
+        out_lines: List[str] = []
+        try:
+            assert proc.stdout is not None
+            for ln in proc.stdout:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process_tree(proc)
+                    raise RuntimeError(tr_log("使用者已中止轉錄。"))
+                s = ln.strip()
+                if s:
+                    out_lines.append(s)
+            proc.wait(timeout=600)
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+
+        if proc.returncode != 0:
+            tail = "\n".join(out_lines[-6:])
+            raise RuntimeError(tr_log(f"Cohere Transcribe 2 子進程執行失敗（exit={proc.returncode}）：{tail}"))
+
+        if out_json.is_file():
+            segs = _parse_cohere_json_output(out_json.read_text(encoding="utf-8", errors="ignore"), max_dur=orig_dur)
+            if segs:
+                return segs
+        if out_srt.is_file():
+            segs = parse_srt_text(out_srt.read_text(encoding="utf-8", errors="ignore"))
+            if segs:
+                if orig_dur > 0.2:
+                    segs = [
+                        SrtSegment(min(s.start_sec, orig_dur), min(max(s.start_sec + 0.1, s.end_sec), orig_dur), s.text)
+                        for s in segs
+                        if s.start_sec < orig_dur
+                    ]
+                return segs
+        # 若 CLI 直接將 JSON 印在 stdout
+        stdout_blob = "\n".join(out_lines).strip()
+        if stdout_blob.startswith("{"):
+            segs = _parse_cohere_json_output(stdout_blob, max_dur=orig_dur)
+            if segs:
+                return segs
+        raise RuntimeError(tr_log("Cohere Transcribe 2 未產出有效的 SRT 或 JSON 轉錄結果。"))
+    finally:
+        shutil.rmtree(td_path, ignore_errors=True)
+
+
+def find_default_ggml_model(custom_model: str = "") -> Optional[Path]:
+    """自動尋找可用的本機 GGML (.bin) 模型檔（優先使用者指定，其次掃描 models/、bin/、專案目錄）"""
+    if custom_model and custom_model.strip():
+        p = Path(custom_model.strip())
+        if p.is_file():
+            return p
+    base = Path(__file__).resolve().parent
+    prefer_names = ("ggml-medium.bin", "ggml-large-v3-turbo.bin", "ggml-large-v2.bin", "ggml-small.bin", "ggml-base.bin")
+    search_dirs = [base / "models", base / "bin" / "whisper_gpu", base / "bin", base]
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for name in prefer_names:
+            cand = d / name
+            if cand.is_file():
+                return cand
+        any_bin = sorted(d.glob("ggml-*.bin"))
+        if any_bin:
+            return any_bin[0]
+    return None
+
+
+def _extract_wav_16k_mono(
+    media_path: Path,
+    out_wav: Path,
+    *,
+    start_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
+) -> Path:
+    ffmpeg_bin = _find_ffmpeg_bin()
+    cmd = [ffmpeg_bin, "-hide_banner", "-loglevel", "error", "-y"]
+    if start_sec is not None and start_sec > 0:
+        cmd.extend(["-ss", f"{start_sec:.3f}"])
+    cmd.extend(["-i", str(media_path)])
+    if duration_sec is not None and duration_sec > 0:
+        cmd.extend(["-t", f"{duration_sec:.3f}"])
+    cmd.extend(["-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", str(out_wav)])
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=300, creationflags=creationflags)
+    if proc.returncode != 0 or not out_wav.is_file():
+        err = (proc.stderr or b"").decode("utf-8", errors="ignore").strip()
+        raise RuntimeError(tr_log(f"FFmpeg 抽取音訊失敗：{err or f'exit={proc.returncode}'}"))
+    return out_wav
+
+
+def _get_cached_faster_whisper(
+    model_size: str,
+    log: Optional[Callable[[str], None]] = None,
+) -> Any:
+    key = ("faster_whisper", model_size)
+    with _MODEL_LOCK:
+        cached = _MODEL_CACHE.get(key)
+    if cached is not None:
+        return cached
+    release_cached_whisper_models(log=log)
+
+    with _MODEL_LOCK:
+        model = _MODEL_CACHE.get(key)
+        if model is None:
+            from faster_whisper import WhisperModel  # type: ignore
+
+            # 避免低記憶體／低顯存電腦連續切換多個模型造成 RAM/VRAM 爆滿：僅駐留最新 1 個模型
+            if _MODEL_CACHE:
+                _MODEL_CACHE.clear()
+
+            if log:
+                log(tr_log(f"[Whisper] 首次載入 faster-whisper ({model_size}) 模型..."))
+            fw_local_only = _is_local_only_privacy_enabled()
+            try:
+                model = WhisperModel(model_size, device="cuda", compute_type="float16", local_files_only=fw_local_only)
+                if log:
+                    log(tr_log("[Whisper] 已啟用 NVIDIA CUDA GPU (float16) 硬體加速。"))
+            except Exception:
+                try:
+                    # 4~6GB 顯存（如 GTX 1650 / RTX 3050）自動降級 int8_float16，顯存用量減半
+                    model = WhisperModel(model_size, device="cuda", compute_type="int8_float16", local_files_only=fw_local_only)
+                    if log:
+                        log(tr_log("[Whisper] 已啟用 NVIDIA CUDA GPU 低顯存模式 (int8_float16)。"))
+                except Exception:
+                    threads = max(2, min(8, os.cpu_count() or 4))
+                    model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=fw_local_only)
+                    if log:
+                        log(tr_log(f"[Whisper] 已啟用 CPU int8 多核心模式（{threads} 執行緒，跨顯卡通用）。"))
+            _MODEL_CACHE[key] = model
+        return model
+
+
+def _to_win_short_path(p: Path) -> str:
+    """Windows 下若路徑含非 ASCII 字元，嘗試轉為 8.3 純英文短路徑以避開 C++ CLI 編碼地雷"""
+    s = str(p)
+    if os.name != "nt" or s.isascii():
+        return s
+    try:
+        import ctypes
+
+        buf = ctypes.create_unicode_buffer(1024)
+        n = ctypes.windll.kernel32.GetShortPathNameW(s, buf, len(buf))
+        if n > 0 and buf.value and buf.value.isascii():
+            return buf.value
+    except Exception:
+        pass
+    return s
+
+
+def _make_ascii_temp_dir(prefix: str = "vt_wcpp_") -> Path:
+    """建立保證純 ASCII 路徑的暫存資料夾（避免 Windows 中文使用者名稱導致 C++ CLI 讀寫失敗）"""
+    sys_tmp = Path(tempfile.gettempdir())
+    if str(sys_tmp).isascii():
+        return Path(tempfile.mkdtemp(prefix=prefix))
+    fallback_root = Path(__file__).resolve().parent / "cache"
+    fallback_root.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=str(fallback_root)))
+
+
+def _transcribe_via_whisper_cpp(
+    wav_path: Path,
+    cli_path: Path,
+    ggml_model: Path,
+    *,
+    language: str = "zh",
+    initial_prompt: str = "",
+    cancel_event: Optional[threading.Event] = None,
+    log: Optional[Callable[[str], None]] = None,
+) -> List[SrtSegment]:
+    """透過 Const-me/Whisper (DirectCompute 全顯卡 GPU) 或 whisper-cli.exe 執行本機 GGML .bin 模型（完全免疫中文路徑）"""
+    td_path = _make_ascii_temp_dir(prefix="vt_wcpp_")
+    try:
+        is_constme = _is_constme_gpu_cli(cli_path)
+        out_prefix = td_path / "out"
+        # 關鍵：將子進程工作目錄 (cwd) 設為模型所在資料夾（走 Win32 Unicode CreateProcessW），
+        # -m 只傳相對檔名（如 ggml-large-v2.bin），徹底避開 C++ CLI 讀取中文資料夾路徑亂碼崩潰！
+        model_arg = ggml_model.name if ggml_model.name.isascii() else _to_win_short_path(ggml_model)
+        ascii_wav = td_path / "in_16k.wav"
+        shutil.copy2(wav_path, ascii_wav)
+
+        if is_constme:
+            # Const-me/Whisper DirectCompute GPU 版：自動使用 NVIDIA / AMD / Intel 顯卡，輸出於 <wav>.srt
+            cmd = [
+                str(cli_path),
+                "-m",
+                model_arg,
+                "-f",
+                str(ascii_wav),
+                "-osrt",
+            ]
+            if language:
+                cmd.extend(["-l", language])
+            else:
+                cmd.extend(["-l", "auto"])
+            if initial_prompt:
+                cmd.extend(["--prompt", initial_prompt[:220]])
+            expected_srts = [Path(f"{ascii_wav}.srt"), ascii_wav.with_suffix(".srt")]
+            engine_tag = "DirectCompute 全顯卡 GPU"
+        else:
+            threads = str(max(2, os.cpu_count() or 4))
+            cmd = [
+                str(cli_path),
+                "-t",
+                threads,
+                "-m",
+                model_arg,
+                "-f",
+                str(ascii_wav),
+                "-osrt",
+                "-of",
+                str(out_prefix),
+            ]
+            if language:
+                cmd.extend(["-l", language])
+            else:
+                cmd.extend(["-l", "auto"])
+            if initial_prompt:
+                cmd.extend(["--prompt", initial_prompt[:220]])
+            expected_srts = [Path(f"{out_prefix}.srt")]
+            engine_tag = f"whisper.cpp ({threads} 執行緒)"
+
+        if log:
+            log(tr_log(f"[Whisper GGML] 啟動 {cli_path.name} [{engine_tag}]（模型：{ggml_model.name}）..."))
+
+        creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(ggml_model.parent),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="ignore",
+            env=_sanitized_subprocess_env(),
+            creationflags=creationflags,
+        )
+        out_lines: List[str] = []
+        try:
+            assert proc.stdout is not None
+            for ln in proc.stdout:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_process_tree(proc)
+                    raise RuntimeError(tr_log("使用者已中止轉錄。"))
+                s = ln.strip()
+                if s:
+                    out_lines.append(s)
+            proc.wait(timeout=3600)
+        finally:
+            try:
+                if proc.stdout is not None:
+                    proc.stdout.close()
+            except Exception:
+                pass
+            if proc.poll() is None:
+                _terminate_process_tree(proc)
+
+        srt_file = next((p for p in expected_srts if p.is_file()), None)
+        if proc.returncode != 0 or srt_file is None:
+            tail = "\n".join(out_lines[-6:])
+            raise RuntimeError(tr_log(f"本機 GGML CLI 轉錄失敗（exit={proc.returncode}）：{tail}"))
+        return parse_srt_text(srt_file.read_text(encoding="utf-8", errors="ignore"))
+    finally:
+        shutil.rmtree(td_path, ignore_errors=True)
+
+
+def transcribe_media_to_segments(
+    media_path: Path,
+    *,
+    engine: str = ENGINE_AUTO,
+    model_size: str = "large-v3-turbo",
+    ggml_cli_path: str = "",
+    ggml_model_path: str = "",
+    language: str = "zh",
+    initial_prompt: str = "",
+    vad_filter: bool = True,
+    start_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
+    log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> List[SrtSegment]:
+    """
+    統一跨顯卡語音轉錄入口：依電腦硬體自動挑選最合適的引擎，回傳時間軸對齊的 SrtSegment 清單。
+    """
+    if not media_path.is_file():
+        raise FileNotFoundError(tr_log(f"找不到媒體檔案：{media_path}"))
+
+    # 若選用使用者自行安裝的跨世代／自訂語音模型（custom:<slug>）
+    try:
+        from custom_asr import get_custom_asr_model, is_custom_engine_key, transcribe_wav_with_custom_model
+    except Exception:
+        is_custom_engine_key = lambda _k: False  # type: ignore[assignment]
+        get_custom_asr_model = lambda _k: None  # type: ignore[assignment]
+        transcribe_wav_with_custom_model = None  # type: ignore[assignment]
+
+    if is_custom_engine_key(engine):
+        cm = get_custom_asr_model(engine)
+        if cm is None or transcribe_wav_with_custom_model is None:
+            raise RuntimeError(tr_log(f"找不到指定的自訂語音模型（{engine}），請先於「🧩 自訂模型」確認設定。"))
+        eff_prompt_c = initial_prompt.strip()
+        if progress_cb:
+            progress_cb(5.0, tr_log(f"正在抽取音訊：{media_path.name}"))
+        with tempfile.TemporaryDirectory(prefix="vt_srt_") as td:
+            wav_path = _extract_wav_16k_mono(
+                media_path,
+                Path(td) / "audio_16k.wav",
+                start_sec=start_sec,
+                duration_sec=duration_sec,
+            )
+            if cancel_event is not None and cancel_event.is_set():
+                raise RuntimeError(tr_log("使用者已中止轉錄。"))
+            if progress_cb:
+                progress_cb(20.0, tr_log(f"使用自訂模型「{cm.name}」轉錄中..."))
+            raw_list = transcribe_wav_with_custom_model(
+                cm,
+                wav_path,
+                language=language,
+                initial_prompt=eff_prompt_c,
+                ggml_cli_path=ggml_cli_path,
+                cancel_event=cancel_event,
+                log=log,
+            )
+            segs = [
+                SrtSegment(
+                    start_sec=float(r["start"]),
+                    end_sec=float(r["end"]),
+                    text=str(r["text"]),
+                )
+                for r in raw_list
+            ]
+            segs = filter_hallucination_segments(segs, log=log)
+            if progress_cb:
+                progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
+            return segs
+
+    caps = detect_whisper_capabilities(ggml_cli_path, ggml_model_path)
+    valid_explicit = (
+        ENGINE_FASTER_WHISPER,
+        ENGINE_WHISPER_CPP,
+        ENGINE_OPENAI_WHISPER,
+        ENGINE_COHERE_2B,
+        ENGINE_COHERE_NANO,
+    )
+    chosen = engine if engine in valid_explicit else caps["recommended"]
+
+    # 若選用 Cohere Transcribe 2（選配隔離子進程）：解除事前語言白名單限制，所有語言皆可直接嘗試，
+    # 僅在尚未安裝執行檔或底層執行期拋出不支援例外時，才記錄錯誤並優雅退回 Whisper
+    cohere_cli: Optional[Path] = None
+    cohere_model: Optional[Path] = None
+    cohere_variant = "nano" if chosen == ENGINE_COHERE_NANO else "2b"
+    if chosen in COHERE_ENGINES:
+        cohere_cli = find_cohere_transcribe_cli()
+        cohere_model = find_cohere_model_path(cohere_variant)
+        if cohere_cli is None:
+            if log:
+                log(
+                    tr_log("[Cohere Transcribe 2] 尚未安裝選配執行檔（bin/cohere_transcribe/），"
+                    "已自動無縫退回原本的 Whisper 轉錄管線。")
+                )
+            chosen = caps["recommended"]
+
+    # 若指定 GGML 引擎但未設定有效檔案，給出明確提示或於 auto 模式退回
+    cli_p = find_default_ggml_cli(ggml_cli_path)
+    mdl_p = find_default_ggml_model(ggml_model_path)
+    if chosen == ENGINE_WHISPER_CPP and (cli_p is None or mdl_p is None):
+        if engine == ENGINE_WHISPER_CPP:
+            raise RuntimeError(
+                tr_log("選擇了「本機 GGML / whisper.cpp」引擎，但尚未指定有效的 whisper-cli.exe 執行檔或 .bin 模型檔！\n"
+                "請先選擇您的 .bin 模型檔（例如 ggml-large-v2.bin）與 whisper-cli.exe 路徑，或改選「自動適配（依硬體挑最快 Whisper）」。")
+            )
+        chosen = ENGINE_FASTER_WHISPER if caps["has_faster_whisper"] else ENGINE_OPENAI_WHISPER
+
+    eff_prompt = initial_prompt.strip()
+    if not eff_prompt and vad_filter and (language or "").strip().lower() in ("zh", "zh-tw"):
+        eff_prompt = "以下是繁體中文的實況對話字幕，中文請一律使用台灣繁體中文與適當標點符號。"
+
+    if progress_cb:
+        progress_cb(5.0, tr_log(f"正在抽取音訊：{media_path.name}"))
+
+    with tempfile.TemporaryDirectory(prefix="vt_srt_") as td:
+        wav_path = _extract_wav_16k_mono(
+            media_path,
+            Path(td) / "audio_16k.wav",
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(tr_log("使用者已中止轉錄。"))
+
+        if chosen in COHERE_ENGINES and cohere_cli is not None:
+            try:
+                if progress_cb:
+                    lbl_v = "Nano (450M)" if cohere_variant == "nano" else "(2B)"
+                    progress_cb(20.0, tr_log(f"使用 Cohere Transcribe 2 {lbl_v} 轉錄中..."))
+                segs = _transcribe_via_cohere_cli(
+                    wav_path,
+                    cohere_cli,
+                    variant=cohere_variant,
+                    model_path=cohere_model,
+                    language=language,
+                    cancel_event=cancel_event,
+                    log=log,
+                )
+                segs = filter_hallucination_segments(segs, log=log)
+                if progress_cb:
+                    progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
+                return segs
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise
+                if log:
+                    log(tr_log(f"[Cohere Transcribe 2] 執行失敗（{exc}），已自動無縫退回 Whisper 引擎繼續處理..."))
+                chosen = caps["recommended"]
+
+        if chosen == ENGINE_WHISPER_CPP and cli_p is not None and mdl_p is not None:
+            if progress_cb:
+                progress_cb(20.0, tr_log(f"使用 GGML ({mdl_p.name}) 轉錄中..."))
+            segs = _transcribe_via_whisper_cpp(
+                wav_path,
+                cli_p,
+                mdl_p,
+                language=language,
+                initial_prompt=eff_prompt,
+                cancel_event=cancel_event,
+                log=log,
+            )
+            segs = filter_hallucination_segments(segs, log=log)
+            if progress_cb:
+                progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
+            return segs
+
+        if chosen == ENGINE_FASTER_WHISPER or (chosen != ENGINE_OPENAI_WHISPER and caps["has_faster_whisper"]):
+            if progress_cb:
+                progress_cb(15.0, tr_log(f"載入 faster-whisper ({model_size}) 中..."))
+            model = _get_cached_faster_whisper(model_size, log=log)
+            kw: Dict[str, Any] = {
+                "beam_size": 5,
+                "vad_filter": bool(vad_filter),
+                "word_timestamps": True,
+                "no_speech_threshold": 0.6 if vad_filter else 0.88,
+                "log_prob_threshold": -1.0 if vad_filter else -1.5,
+                "compression_ratio_threshold": 2.2 if vad_filter else 2.6,
+                "condition_on_previous_text": False,
+            }
+            if vad_filter:
+                kw["hallucination_silence_threshold"] = 2.0
+                kw["vad_parameters"] = {
+                    "min_silence_duration_ms": 450,
+                    "speech_pad_ms": 180,
+                }
+            kw["language"] = language.strip() if (language and language.strip()) else None
+            if eff_prompt:
+                kw["initial_prompt"] = eff_prompt
+            try:
+                seg_iter, info = model.transcribe(str(wav_path), **kw)
+            except TypeError:
+                # 舊版 faster-whisper 若不支援 hallucination_silence_threshold 參數則自動移除重試
+                kw.pop("hallucination_silence_threshold", None)
+                seg_iter, info = model.transcribe(str(wav_path), **kw)
+            total_dur = max(1.0, float(getattr(info, "duration", 0.0) or duration_sec or 1.0))
+            out: List[SrtSegment] = []
+            for seg in seg_iter:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError(tr_log("使用者已中止轉錄。"))
+                txt = str(seg.text or "").strip()
+                if not txt:
+                    continue
+                # 優先採用字級時間戳的第一字起點與最後一字終點，將起訖時間軸誤差壓到 0.1 秒等級
+                words = getattr(seg, "words", None)
+                if words and len(words) > 0:
+                    s_t = float(getattr(words[0], "start", seg.start))
+                    e_t = float(getattr(words[-1], "end", seg.end))
+                else:
+                    s_t = float(seg.start)
+                    e_t = float(seg.end)
+                out.append(SrtSegment(s_t, max(s_t + 0.1, e_t), txt))
+                if progress_cb:
+                    pct = min(98.0, 20.0 + (e_t / total_dur) * 78.0)
+                    progress_cb(pct, tr_log(f"轉錄中 {format_srt_timestamp(e_t)} ({len(out)} 句)..."))
+            out = filter_hallucination_segments(out, log=log)
+            if progress_cb:
+                progress_cb(100.0, tr_log(f"完成（共 {len(out)} 句字幕）"))
+            return out
+
+        if caps["has_openai_whisper"]:
+            if progress_cb:
+                progress_cb(20.0, tr_log(f"使用 openai-whisper ({model_size}) 轉錄中..."))
+            import whisper  # type: ignore
+
+            with _MODEL_LOCK:
+                key = ("openai_whisper", model_size)
+                model = _MODEL_CACHE.get(key)
+            if model is None:
+                release_cached_whisper_models(log=log)
+                loaded_model = whisper.load_model(model_size)
+                with _MODEL_LOCK:
+                    _MODEL_CACHE[key] = loaded_model
+                    model = loaded_model
+            kw = {"task": "transcribe"}
+            kw["language"] = language.strip() if (language and language.strip()) else None
+            if eff_prompt:
+                kw["initial_prompt"] = eff_prompt
+            res = model.transcribe(str(wav_path), **kw)
+            out = [
+                SrtSegment(float(s["start"]), float(s["end"]), str(s.get("text", "")).strip())
+                for s in (res.get("segments") or [])
+                if str(s.get("text", "")).strip()
+            ]
+            out = filter_hallucination_segments(out, log=log)
+            if progress_cb:
+                progress_cb(100.0, tr_log(f"完成（共 {len(out)} 句字幕）"))
+            return out
+
+        raise RuntimeError(
+            tr_log("找不到可用的 Whisper 轉錄引擎！\n"
+            "• NVIDIA 顯卡或一般電腦：請執行 `pip install -r requirements-whisper.txt` 安裝 faster-whisper\n"
+            "• AMD / Intel 顯卡：可下載 whisper.cpp 的 whisper-cli.exe 並搭配您的 ggml-*.bin 模型使用。")
+        )

@@ -1,0 +1,3631 @@
+"""ui_vod_library.py - 本機直播庫管理視窗"""
+
+
+
+from __future__ import annotations
+
+
+
+import os
+from i18n import tr_log
+
+from i18n import tr_text
+import re
+
+import shutil
+
+import subprocess
+
+import threading
+
+import time
+
+import hashlib
+
+import copy
+
+import tkinter as tk
+
+
+
+from bot import format_seconds
+
+from media_ops import (
+
+    format_vod_segment_label,
+
+    load_clips_from_mp4_batch,
+
+    merge_vod_segments_lossless,
+
+    register_stream_recording_to_library,
+
+    sanitize_filename,
+
+    scan_local_vod_library,
+
+)
+
+from models import (
+
+    HighlightClip,
+
+    LocalVodEntry,
+
+    VOD_GROUP_SEP,
+
+    _pick_contrast_fg,
+
+    extract_streamer_from_group_key,
+
+    format_vod_group_key,
+
+    resolve_vod_group_color,
+
+    split_vod_group_key,
+
+    vod_group_matches_filter,
+
+)
+
+from pathlib import Path
+
+from tkinter import (
+
+    colorchooser,
+
+    filedialog,
+
+    messagebox,
+
+    scrolledtext,
+
+    ttk,
+
+)
+
+from typing import (
+
+    Any,
+
+    Callable,
+
+    List,
+
+    Optional,
+
+    Sequence,
+
+)
+
+from ui_tags_groups import (
+
+    VodGroupManagerDialog,
+
+    is_group_descendant_or_self,
+
+    remap_group_subtree_paths,
+
+)
+
+
+
+class VodLibraryWindow(tk.Toplevel):
+
+    """本機舊直播庫與已切精華檢視視窗（支援主播辨識、自訂群組與顏色分類、搜尋舊直播、播放切片、一鍵載回主畫面）"""
+
+
+
+    def __init__(self, app: "ClipperApp") -> None:
+
+        super().__init__(app)
+
+        self.app = app
+
+        self.title(tr_text("本機直播庫與已切精華總覽"))
+
+        sw = self.winfo_screenwidth()
+
+        sh = self.winfo_screenheight()
+
+        dw = min(max(1100, int(sw * 0.74)), max(920, sw - 50))
+
+        dh = min(max(680, int(sh * 0.78)), max(580, sh - 70))
+
+        dx = max(10, (sw - dw) // 2)
+
+        dy = max(10, (sh - dh) // 2)
+
+        self.geometry(f"{dw}x{dh}+{dx}+{dy}")
+
+        self.minsize(900, 560)
+
+        self.transient(app)
+
+
+
+        self._all_entries: List[LocalVodEntry] = []
+
+        self._filtered_entries: List[LocalVodEntry] = []
+
+        self._current_entry: Optional[LocalVodEntry] = None
+
+        self._current_clips: List[tuple[Path, Optional[HighlightClip]]] = []
+
+        self._clip_meta_cache: dict[Path, Optional[HighlightClip]] = {}
+
+        self.search_var = tk.StringVar()
+
+        self.group_filter_var = tk.StringVar(value="全部主播")
+
+        self.tag_filter_var = tk.StringVar(value="全部類型")
+
+        self._syncing_folder_tree: bool = False
+
+        self._vod_drag_indices: List[int] = []
+
+        self._vod_drag_start_xy: tuple[int, int] = (0, 0)
+
+        self._vod_dragging: bool = False
+
+        self._vod_drag_target_iid: Optional[str] = None
+
+        self._vod_ghost_win: Optional[tk.Toplevel] = None
+
+        self._vod_ghost_lbl: Optional[tk.Label] = None
+
+        self._folder_iid_to_key: dict[str, str] = {}
+
+        self._vod_undo_stack: List[tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, dict[str, Any]]]] = []
+
+
+
+        self._build_ui()
+
+        self._refresh_group_controls()
+
+        self.refresh_library()
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+
+
+    def _build_ui(self) -> None:
+
+        top_bar = ttk.Frame(self)
+
+        top_bar.pack(fill="x", padx=10, pady=(8, 4))
+
+        ttk.Label(top_bar, text="搜尋：").pack(side="left")
+
+        search_ent = ttk.Entry(top_bar, textvariable=self.search_var, width=20)
+
+        search_ent.pack(side="left", padx=(4, 8))
+
+        self.search_var.trace_add("write", lambda *_: self._apply_filter())
+
+
+
+        ttk.Label(top_bar, text="主播：").pack(side="left")
+
+        self.group_filter_cb = ttk.Combobox(
+
+            top_bar,
+
+            textvariable=self.group_filter_var,
+
+            state="readonly",
+
+            width=26,
+
+        )
+
+        self.group_filter_cb.pack(side="left", padx=(2, 6))
+
+        self.group_filter_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
+
+
+
+        ttk.Label(top_bar, text="遊戲／類型：").pack(side="left")
+
+        self.tag_filter_cb = ttk.Combobox(
+
+            top_bar,
+
+            textvariable=self.tag_filter_var,
+
+            state="readonly",
+
+            width=16,
+
+        )
+
+        self.tag_filter_cb.pack(side="left", padx=(2, 6))
+
+        self.tag_filter_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
+
+
+
+        ttk.Button(top_bar, text="🏷️ 管理標籤", command=self._edit_selected_vod_tags).pack(side="left", padx=(0, 5))
+
+        ttk.Button(top_bar, text="🎨 管理資料夾", command=self._open_group_manager).pack(side="left", padx=(0, 5))
+
+        ttk.Button(top_bar, text="＋ 匯入外部影片", command=self._import_external_vods).pack(side="left", padx=(0, 5))
+
+        ttk.Button(top_bar, text="↻", width=3, command=self.refresh_library).pack(side="left", padx=(0, 8))
+
+        self.summary_var = tk.StringVar(value="正在掃描本機直播庫...")
+
+        ttk.Label(top_bar, textvariable=self.summary_var, foreground="#555").pack(side="left")
+
+
+
+        # 主工作區左右分割：左側資料夾樹（支援直接把直播拖曳放入）、右側上下分割（舊直播清單＋已切精華）
+
+        main_split = ttk.PanedWindow(self, orient="horizontal")
+
+        main_split.pack(fill="both", expand=True, padx=10, pady=4)
+
+
+
+        folder_frame = ttk.LabelFrame(main_split, text="📁 分類資料夾（可直接拖曳直播放入）")
+
+        folder_box = ttk.Frame(folder_frame)
+
+        folder_box.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self.folder_tree = ttk.Treeview(folder_box, show="tree", selectmode="browse")
+
+        self.folder_tree.column("#0", width=210, minwidth=150, anchor="w")
+
+        f_scroll = ttk.Scrollbar(folder_box, orient="vertical", command=self.folder_tree.yview)
+
+        self.folder_tree.configure(yscrollcommand=f_scroll.set)
+
+        self.folder_tree.pack(side="left", fill="both", expand=True)
+
+        f_scroll.pack(side="right", fill="y")
+
+        self.folder_tree.tag_configure("drop_hover", background="#bfdbfe", foreground="#1e3a8a")
+
+        self.folder_tree.bind("<<TreeviewSelect>>", self._on_folder_tree_select)
+
+        self.folder_tree.bind("<Button-3>", self._on_folder_tree_right_click)
+
+        self.folder_tree.bind("<F2>", lambda _e: (self._quick_rename_selected_folder_from_lib(), "break")[1])
+
+        self.folder_tree.bind("<Delete>", lambda _e: (self._quick_delete_selected_folder_from_lib(), "break")[1])
+
+
+
+        # 右側上下分割：上方舊直播清單、下方對應的所有已切精華
+
+        pane = ttk.PanedWindow(main_split, orient="vertical")
+
+        main_split.add(folder_frame, weight=0)
+
+        main_split.add(pane, weight=1)
+
+
+
+        vod_frame = ttk.LabelFrame(pane, text="1. 本機舊直播清單（支援拖曳至左側資料夾分類｜多選右鍵指派或管理標籤｜雙擊載回主畫面）")
+
+        vod_box = ttk.Frame(vod_frame)
+
+        vod_box.pack(fill="both", expand=True, padx=6, pady=4)
+
+
+
+        v_cols = ("group", "game_tags", "title", "video", "chat", "clips", "updated")
+
+        self.vod_tree = ttk.Treeview(vod_box, columns=v_cols, show="headings", height=8, selectmode="extended")
+
+        self.vod_tree.heading("group", text="主播")
+
+        self.vod_tree.heading("game_tags", text="遊戲／類型")
+
+        self.vod_tree.heading("title", text="直播標題 / 資料夾")
+
+        self.vod_tree.heading("video", text="原片／音訊")
+
+        self.vod_tree.heading("chat", text="彈幕檔")
+
+        self.vod_tree.heading("clips", text="已切精華")
+
+        self.vod_tree.heading("updated", text="最後更新")
+
+
+
+        self.vod_tree.column("group", width=118, anchor="center", stretch=False)
+
+        self.vod_tree.column("game_tags", width=135, anchor="w", stretch=False)
+
+        self.vod_tree.column("title", width=400, anchor="w")
+
+        self.vod_tree.column("video", width=98, anchor="center", stretch=False)
+
+        self.vod_tree.column("chat", width=60, anchor="center", stretch=False)
+
+        self.vod_tree.column("clips", width=70, anchor="center", stretch=False)
+
+        self.vod_tree.column("updated", width=118, anchor="center", stretch=False)
+
+
+
+        v_scroll = ttk.Scrollbar(vod_box, orient="vertical", command=self.vod_tree.yview)
+
+        self.vod_tree.configure(yscrollcommand=v_scroll.set)
+
+        self.vod_tree.pack(side="left", fill="both", expand=True)
+
+        v_scroll.pack(side="right", fill="y")
+
+        self.vod_tree.bind("<<TreeviewSelect>>", self._on_vod_select)
+
+        self.vod_tree.bind("<ButtonPress-1>", self._on_vod_drag_press)
+
+        self.vod_tree.bind("<B1-Motion>", self._on_vod_drag_motion)
+
+        self.vod_tree.bind("<ButtonRelease-1>", self._on_vod_drag_release)
+
+        self.vod_tree.bind("<Double-1>", lambda _e: self._load_selected_to_main())
+
+        self.vod_tree.bind("<Button-3>", self._on_vod_right_click)
+
+        self.vod_tree.bind("<Delete>", lambda _e: (self._delete_from_vod_tree_key(), "break")[1])
+
+        self.vod_tree.bind("<BackSpace>", lambda _e: (self._delete_from_vod_tree_key(), "break")[1])
+
+        self.vod_tree.bind("<F2>", lambda _e: (self._edit_selected_vod_record(), "break")[1])
+
+        self.vod_tree.bind("<Control-z>", lambda _e: (self._undo_vod_list_action(), "break")[1])
+
+        self.vod_tree.bind("<Control-Z>", lambda _e: (self._undo_vod_list_action(), "break")[1])
+
+        self.vod_tree.bind("<Control-a>", lambda _e: (self.vod_tree.selection_set(self.vod_tree.get_children()), "break")[1])
+
+        self.vod_tree.bind("<Control-A>", lambda _e: (self.vod_tree.selection_set(self.vod_tree.get_children()), "break")[1])
+
+
+
+        self.detail_nb = ttk.Notebook(pane)
+
+        clip_frame = ttk.Frame(self.detail_nb)
+
+        seg_frame = ttk.Frame(self.detail_nb)
+
+        self.detail_nb.add(clip_frame, text=tr_text("  ✂️ 已切好的精華切片  "))
+
+        self.detail_nb.add(seg_frame, text=tr_text("  📼 關聯錄影分段 / 區間 (0)  "))
+
+
+
+        clip_box = ttk.Frame(clip_frame)
+
+        clip_box.pack(fill="both", expand=True, padx=6, pady=4)
+
+
+
+        c_cols = ("idx", "start", "end", "dur", "title", "summary")
+
+        self.clip_tree = ttk.Treeview(clip_box, columns=c_cols, show="headings", height=9, selectmode="extended")
+
+        self.clip_tree.heading("idx", text="#")
+
+        self.clip_tree.heading("start", text="起點")
+
+        self.clip_tree.heading("end", text="終點")
+
+        self.clip_tree.heading("dur", text="片長")
+
+        self.clip_tree.heading("title", text="精華標題 / 檔名")
+
+        self.clip_tree.heading("summary", text="前因 / 爆點摘要")
+
+
+
+        self.clip_tree.column("idx", width=36, anchor="center", stretch=False)
+
+        self.clip_tree.column("start", width=72, anchor="center", stretch=False)
+
+        self.clip_tree.column("end", width=72, anchor="center", stretch=False)
+
+        self.clip_tree.column("dur", width=56, anchor="center", stretch=False)
+
+        self.clip_tree.column("title", width=290, anchor="w")
+
+        self.clip_tree.column("summary", width=340, anchor="w")
+
+
+
+        c_scroll = ttk.Scrollbar(clip_box, orient="vertical", command=self.clip_tree.yview)
+
+        self.clip_tree.configure(yscrollcommand=c_scroll.set)
+
+        self.clip_tree.pack(side="left", fill="both", expand=True)
+
+        c_scroll.pack(side="right", fill="y")
+
+        self.clip_tree.bind("<Double-1>", lambda _e: self._play_selected_clip())
+
+        self.clip_tree.bind("<Button-3>", self._on_clip_right_click)
+
+        self.clip_tree.bind("<Delete>", lambda _e: self._delete_selected_clips())
+
+        self.clip_tree.bind("<BackSpace>", lambda _e: self._delete_selected_clips())
+
+        self.clip_tree.bind("<Control-a>", lambda _e: (self.clip_tree.selection_set(self.clip_tree.get_children()), "break")[1])
+
+        self.clip_tree.bind("<Control-A>", lambda _e: (self.clip_tree.selection_set(self.clip_tree.get_children()), "break")[1])
+
+
+
+        # 關聯分段 / 區間管理頁（支援無 DVR 分段時間標示、單段載入與 FFmpeg 無損合併）
+
+        seg_ctrl = ttk.Frame(seg_frame)
+
+        seg_ctrl.pack(fill="x", padx=6, pady=(6, 4))
+
+        self.btn_load_segment = ttk.Button(
+
+            seg_ctrl,
+
+            text="📥 載入此分段至主畫面",
+
+            command=self._load_selected_segment_to_main,
+
+            state="disabled",
+
+        )
+
+        self.btn_load_segment.pack(side="left", padx=(0, 6))
+
+        self.btn_merge_segments = ttk.Button(
+
+            seg_ctrl,
+
+            text="🔗 無損合併全部段落",
+
+            command=self._merge_all_segments_lossless,
+
+            state="disabled",
+
+        )
+
+        self.btn_merge_segments.pack(side="left", padx=(0, 8))
+
+        self.seg_info_var = tk.StringVar(value="（選取同場直播後可檢視所有側錄分段與 IN / OUT 區間；雙擊分段即可載入主畫面）")
+
+        ttk.Label(seg_ctrl, textvariable=self.seg_info_var, style="Muted.TLabel").pack(side="left")
+
+
+
+        seg_box = ttk.Frame(seg_frame)
+
+        seg_box.pack(fill="both", expand=True, padx=6, pady=(0, 4))
+
+        s_cols = ("idx", "desc", "filename", "status")
+
+        self.seg_tree = ttk.Treeview(seg_box, columns=s_cols, show="headings", height=7, selectmode="browse")
+
+        self.seg_tree.heading("idx", text="#")
+
+        self.seg_tree.heading("desc", text="錄製時間／區間與片長")
+
+        self.seg_tree.heading("filename", text="檔案名稱")
+
+        self.seg_tree.heading("status", text="狀態")
+
+        self.seg_tree.column("idx", width=36, anchor="center", stretch=False)
+
+        self.seg_tree.column("desc", width=330, anchor="w")
+
+        self.seg_tree.column("filename", width=360, anchor="w")
+
+        self.seg_tree.column("status", width=86, anchor="center", stretch=False)
+
+        s_scroll = ttk.Scrollbar(seg_box, orient="vertical", command=self.seg_tree.yview)
+
+        self.seg_tree.configure(yscrollcommand=s_scroll.set)
+
+        self.seg_tree.pack(side="left", fill="both", expand=True)
+
+        s_scroll.pack(side="right", fill="y")
+
+        self.seg_tree.bind("<Double-1>", lambda _e: self._load_selected_segment_to_main())
+
+        self._current_segments: List[dict[str, Any]] = []
+
+        self._merging_segments: bool = False
+
+
+
+        pane.add(vod_frame, weight=1)
+
+        pane.add(self.detail_nb, weight=1)
+
+
+
+        btn_bar = ttk.Frame(self)
+
+        btn_bar.pack(fill="x", padx=10, pady=(4, 10))
+
+        self.btn_play_clip = ttk.Button(btn_bar, text="▶ 播放選中切片", command=self._play_selected_clip)
+
+        self.btn_play_clip.pack(side="left", padx=(0, 6))
+
+        self.btn_del_clip = ttk.Button(btn_bar, text="🗑 刪除選中切片", command=self._delete_selected_clips)
+
+        self.btn_del_clip.pack(side="left", padx=(0, 6))
+
+        self.btn_play_vod = ttk.Button(btn_bar, text="▶ 播放原始直播", command=self._play_selected_vod)
+
+        self.btn_play_vod.pack(side="left", padx=(0, 6))
+
+        self.btn_open_clip_dir = ttk.Button(btn_bar, text="開啟切片資料夾", command=self._open_clip_folder)
+
+        self.btn_open_clip_dir.pack(side="left", padx=(0, 6))
+
+        self.btn_open_vod_dir = ttk.Button(btn_bar, text="開啟原片資料夾", command=self._open_vod_folder)
+
+        self.btn_open_vod_dir.pack(side="left", padx=(0, 6))
+
+        ttk.Button(btn_bar, text="關閉", command=self._on_close).pack(side="right", padx=(6, 0))
+
+        self.btn_load_main = ttk.Button(btn_bar, text="★ 載入此直播與所有切片至主畫面", command=self._load_selected_to_main)
+
+        self.btn_load_main.pack(side="right")
+
+
+
+    def _get_group_color_map(self) -> dict[str, str]:
+
+        return {
+
+            format_vod_group_key(g): resolve_vod_group_color(format_vod_group_key(g), self.app.vod_groups)
+
+            for g in self.app.vod_groups
+
+            if g.get("name")
+
+        }
+
+
+
+    def _refresh_group_controls(self) -> None:
+
+        names: List[str] = []
+
+        # 依多層資料夾樹狀遞迴展開篩選清單
+
+        by_key = {format_vod_group_key(g): g for g in self.app.vod_groups if g.get("name")}
+
+        children_by_p: dict[str, List[str]] = {}
+
+        roots: List[str] = []
+
+        for g in self.app.vod_groups:
+
+            if not g.get("name"):
+
+                continue
+
+            k = format_vod_group_key(g)
+
+            p = str(g.get("parent", "")).strip()
+
+            if not p or p not in by_key:
+
+                roots.append(k)
+
+            else:
+
+                children_by_p.setdefault(p, []).append(k)
+
+
+
+        visited: set[str] = set()
+
+        def _walk(key: str, depth: int) -> None:
+
+            if key in visited:
+
+                return
+
+            visited.add(key)
+
+            disp = f"{'  ' * depth}└ {key}" if depth > 0 else key
+
+            if disp not in names:
+
+                names.append(disp)
+
+            for ck in children_by_p.get(key, []):
+
+                _walk(ck, depth + 1)
+
+
+
+        for rk in roots:
+
+            _walk(rk, 0)
+
+        for n in self.app.list_all_known_streamers():
+
+            if n and n not in names:
+
+                names.append(n)
+
+        choices = ["全部主播", "未分類"] + names
+
+        self.group_filter_cb.configure(values=choices)
+
+        if self.group_filter_var.get() not in choices:
+
+            self.group_filter_var.set("全部主播")
+
+
+
+        tag_choices = ["全部類型"] + self.app.list_all_game_tags()
+
+        self.tag_filter_cb.configure(values=tag_choices)
+
+        if self.tag_filter_var.get() not in tag_choices:
+
+            self.tag_filter_var.set("全部類型")
+
+        self._refresh_folder_tree()
+
+
+
+    def _refresh_folder_tree(self) -> None:
+
+        """重建左側多層資料夾樹，並統計每個資料夾（含子資料夾）底下的直播數"""
+
+        if not hasattr(self, "folder_tree"):
+
+            return
+
+        open_state: dict[str, bool] = {}
+
+        def _collect_open(node: str) -> None:
+
+            for ch in self.folder_tree.get_children(node):
+
+                k = self._folder_iid_to_key.get(ch, "")
+
+                if k:
+
+                    open_state[k] = bool(self.folder_tree.item(ch, "open"))
+
+                _collect_open(ch)
+
+        _collect_open("")
+
+
+
+        self._syncing_folder_tree = True
+
+        try:
+
+            for item in self.folder_tree.get_children():
+
+                self.folder_tree.delete(item)
+
+            self._folder_iid_to_key.clear()
+
+
+
+            # 統計每個資料夾的直播數（含所有子孫）
+
+            valid_keys = {format_vod_group_key(g) for g in self.app.vod_groups if g.get("name")}
+
+            total_cnt = len(self._all_entries)
+
+            unassigned_cnt = 0
+
+            assigned_keys: List[str] = []
+
+            for e in self._all_entries:
+
+                grp = self.app.vod_group_map.get(e.folder_name, "")
+
+                if grp and grp in valid_keys:
+
+                    assigned_keys.append(grp)
+
+                else:
+
+                    unassigned_cnt += 1
+
+
+
+            self.folder_tree.insert("", "end", iid="__all__", text=f"📂 全部直播 ({total_cnt})")
+
+            self._folder_iid_to_key["__all__"] = "__all__"
+
+            self.folder_tree.insert("", "end", iid="__unassigned__", text=f"📥 未分類 ({unassigned_cnt})")
+
+            self._folder_iid_to_key["__unassigned__"] = "__unassigned__"
+
+
+
+            key_to_iid: dict[str, str] = {}
+
+            remaining = list(enumerate(self.app.vod_groups))
+
+            max_rounds = len(remaining) + 2
+
+
+
+            def _insert_folder(idx: int, g: dict[str, Any], parent_iid: str) -> None:
+
+                gname = str(g.get("name", "")).strip()
+
+                gkey = format_vod_group_key(g)
+
+                cnt = sum(1 for ak in assigned_keys if vod_group_matches_filter(ak, gkey))
+
+                bg = resolve_vod_group_color(gkey, self.app.vod_groups)
+
+                iid = f"f_{idx}"
+
+                tags: tuple[str, ...] = ()
+
+                if bg:
+
+                    tag = f"fcol_{idx}"
+
+                    self.folder_tree.tag_configure(tag, background=bg, foreground=_pick_contrast_fg(bg))
+
+                    tags = (tag,)
+
+                cnt_txt = f" ({cnt})" if cnt > 0 else ""
+
+                self.folder_tree.insert(
+
+                    parent_iid,
+
+                    "end",
+
+                    iid=iid,
+
+                    text=f"📁 {gname}{cnt_txt}",
+
+                    tags=tags,
+
+                    open=open_state.get(gkey, True),
+
+                )
+
+                key_to_iid[gkey] = iid
+
+                self._folder_iid_to_key[iid] = gkey
+
+
+
+            for _ in range(max_rounds):
+
+                if not remaining:
+
+                    break
+
+                next_rem: List[tuple[int, dict[str, Any]]] = []
+
+                progressed = False
+
+                for idx, g in remaining:
+
+                    if not str(g.get("name", "")).strip():
+
+                        continue
+
+                    parent = str(g.get("parent", "")).strip()
+
+                    if parent and parent not in key_to_iid:
+
+                        next_rem.append((idx, g))
+
+                        continue
+
+                    _insert_folder(idx, g, key_to_iid.get(parent, ""))
+
+                    progressed = True
+
+                if not progressed:
+
+                    for idx, g in next_rem:
+
+                        if str(g.get("name", "")).strip():
+
+                            _insert_folder(idx, g, "")
+
+                    break
+
+                remaining = next_rem
+
+
+
+            # 同步目前選取狀態
+
+            cur_f = re.sub(r"^\s*└\s*", "", self.group_filter_var.get()).strip()
+
+            if cur_f in ("全部主播", "全部群組", ""):
+
+                self.folder_tree.selection_set("__all__")
+
+            elif cur_f == "未分類":
+
+                self.folder_tree.selection_set("__unassigned__")
+
+            elif cur_f in key_to_iid:
+
+                self.folder_tree.selection_set(key_to_iid[cur_f])
+
+                self.folder_tree.see(key_to_iid[cur_f])
+
+        finally:
+
+            self._syncing_folder_tree = False
+
+
+
+    def _on_folder_tree_select(self, _event: object = None) -> None:
+
+        if self._syncing_folder_tree:
+
+            return
+
+        sel = self.folder_tree.selection()
+
+        if not sel:
+
+            return
+
+        key = self._folder_iid_to_key.get(sel[0], "")
+
+        if not key or key == "__all__":
+
+            self.group_filter_var.set("全部主播")
+
+        elif key == "__unassigned__":
+
+            self.group_filter_var.set("未分類")
+
+        else:
+
+            # 尋找下拉選單中最接近的顯示值（含縮排）
+
+            vals = list(self.group_filter_cb.cget("values") or [])
+
+            matched_disp = next((v for v in vals if re.sub(r"^\s*└\s*", "", str(v)).strip() == key), key)
+
+            self.group_filter_var.set(matched_disp)
+
+        self._apply_filter()
+
+
+
+    def _quick_add_folder_from_lib(self, parent_key: str) -> None:
+
+        """從直播庫左側資料夾樹右鍵快速新增子資料夾或頂層資料夾"""
+
+        dlg = tk.Toplevel(self)
+
+        dlg.title(tr_text("新增子資料夾" if parent_key else "新增頂層資料夾"))
+
+        dlg.resizable(False, False)
+
+        dlg.transient(self)
+
+        dlg.grab_set()
+
+        box = ttk.Frame(dlg, padding=12)
+
+        box.pack(fill="both", expand=True)
+
+        loc_txt = f"母資料夾：{parent_key}" if parent_key else "位置：最頂層"
+
+        ttk.Label(box, text=loc_txt, foreground="#1d4ed8", font=("Microsoft JhengHei UI", 9, "bold")).pack(anchor="w", pady=(0, 6))
+
+        name_v = tk.StringVar()
+
+        kw_v = tk.StringVar()
+
+        ttk.Label(box, text="資料夾名稱：").pack(anchor="w")
+
+        ent_name = ttk.Entry(box, textvariable=name_v, width=34)
+
+        ent_name.pack(fill="x", pady=(2, 6))
+
+        ttk.Label(box, text="自動匹配關鍵字（選填，逗號分隔）：").pack(anchor="w")
+
+        ent_kw = ttk.Entry(box, textvariable=kw_v, width=34)
+
+        ent_kw.pack(fill="x", pady=(2, 10))
+
+
+
+        def _submit(_e: object = None) -> None:
+
+            nm = name_v.get().strip()
+
+            if not nm:
+
+                messagebox.showwarning(tr_log("提示"), tr_log("請輸入資料夾名稱。"), parent=dlg)
+
+                return
+
+            if VOD_GROUP_SEP.strip() in nm:
+
+                messagebox.showwarning(tr_log("提示"), tr_log("名稱請勿包含「/」符號。"), parent=dlg)
+
+                return
+
+            new_entry: dict[str, Any] = {"name": nm, "parent": parent_key, "color": "", "keywords": kw_v.get().strip()}
+
+            new_key = format_vod_group_key(new_entry)
+
+            if any(format_vod_group_key(g) == new_key for g in self.app.vod_groups):
+
+                messagebox.showwarning(tr_log("提示"), tr_log(f"已存在同名資料夾「{new_key}」。"), parent=dlg)
+
+                return
+
+            from models import find_similar_tag
+
+            from ui_tags_groups import _confirm_similar_tag_dialog
+
+            existing_names = [str(g.get("name", "")).strip() for g in self.app.vod_groups if g.get("name")]
+
+            sim = find_similar_tag(nm, existing_names, threshold=0.8)
+
+            if sim is not None:
+
+                ex_name, score = sim
+
+                choice = _confirm_similar_tag_dialog(dlg, self.app, "分類資料夾", nm, ex_name, score)
+
+                if choice in ("cancel", "use_existing"):
+
+                    if choice == "use_existing":
+
+                        dlg.destroy()
+
+                    return
+
+            ins_idx = len(self.app.vod_groups)
+
+            if parent_key:
+
+                last_fam = -1
+
+                for i, g in enumerate(self.app.vod_groups):
+
+                    if is_group_descendant_or_self(format_vod_group_key(g), parent_key):
+
+                        last_fam = i
+
+                if last_fam >= 0:
+
+                    ins_idx = last_fam + 1
+
+            self.app.vod_groups.insert(ins_idx, new_entry)
+
+            self.app._save_config()
+
+            dlg.destroy()
+
+            self._refresh_group_controls()
+
+            self._apply_filter()
+
+
+
+        btn_f = ttk.Frame(box)
+
+        btn_f.pack(fill="x")
+
+        ttk.Button(btn_f, text="＋ 新增", command=_submit).pack(side="left")
+
+        ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
+
+        ent_name.bind("<Return>", _submit)
+
+        ent_kw.bind("<Return>", _submit)
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        if hasattr(self.app, "_fit_dialog_to_content"):
+
+            self.app._fit_dialog_to_content(dlg, min_w=400, max_w=560, min_h=190, max_h=300)
+
+        ent_name.focus_set()
+
+
+
+    def _quick_rename_selected_folder_from_lib(self) -> None:
+
+        sel = self.folder_tree.selection()
+
+        if not sel:
+
+            return
+
+        row = sel[0]
+
+        if row.startswith("f_") and row[2:].isdigit():
+
+            self._quick_rename_folder_from_lib(int(row[2:]))
+
+
+
+    def _quick_rename_folder_from_lib(self, idx: int) -> None:
+
+        """從直播庫左側資料夾樹右鍵或 F2 快速重新命名資料夾"""
+
+        if not (0 <= idx < len(self.app.vod_groups)):
+
+            return
+
+        old_g = self.app.vod_groups[idx]
+
+        old_name = str(old_g.get("name", "")).strip()
+
+        old_parent = str(old_g.get("parent", "")).strip()
+
+        old_key = format_vod_group_key(old_g)
+
+
+
+        dlg = tk.Toplevel(self)
+
+        dlg.title(tr_text("重新命名資料夾"))
+
+        dlg.resizable(False, False)
+
+        dlg.transient(self)
+
+        dlg.grab_set()
+
+        box = ttk.Frame(dlg, padding=12)
+
+        box.pack(fill="both", expand=True)
+
+        ttk.Label(box, text=f"目前名稱：{old_key}", foreground="#555").pack(anchor="w", pady=(0, 6))
+
+        name_v = tk.StringVar(value=old_name)
+
+        ttk.Label(box, text="新資料夾名稱：").pack(anchor="w")
+
+        ent = ttk.Entry(box, textvariable=name_v, width=34)
+
+        ent.pack(fill="x", pady=(2, 10))
+
+
+
+        def _submit(_e: object = None) -> None:
+
+            new_name = name_v.get().strip()
+
+            if not new_name:
+
+                messagebox.showwarning(tr_log("提示"), tr_log("資料夾名稱不可空白。"), parent=dlg)
+
+                return
+
+            if VOD_GROUP_SEP.strip() in new_name:
+
+                messagebox.showwarning(tr_log("提示"), tr_log("名稱請勿包含「/」符號。"), parent=dlg)
+
+                return
+
+            if new_name == old_name:
+
+                dlg.destroy()
+
+                return
+
+            new_key = f"{old_parent}{VOD_GROUP_SEP}{new_name}" if old_parent else new_name
+
+            if any(i != idx and format_vod_group_key(g) == new_key for i, g in enumerate(self.app.vod_groups)):
+
+                messagebox.showwarning(tr_log("提示"), tr_log(f"同層已存在同名資料夾「{new_key}」。"), parent=dlg)
+
+                return
+
+            self.app.vod_groups[idx]["name"] = new_name
+
+            remap_group_subtree_paths(self.app.vod_groups, old_key, new_key, group_map=self.app.vod_group_map)
+
+            self.app.rename_vod_label_everywhere(old_name, new_name)
+
+            self.app._save_config()
+
+            dlg.destroy()
+
+            self._refresh_group_controls()
+
+            self._apply_filter()
+
+
+
+        btn_f = ttk.Frame(box)
+
+        btn_f.pack(fill="x")
+
+        ttk.Button(btn_f, text="✓ 確定改名", command=_submit).pack(side="left")
+
+        ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
+
+        ent.bind("<Return>", _submit)
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
+        if hasattr(self.app, "_fit_dialog_to_content"):
+
+            self.app._fit_dialog_to_content(dlg, min_w=380, max_w=540, min_h=150, max_h=260)
+
+        ent.focus_set()
+
+        ent.selection_range(0, "end")
+
+
+
+    def _quick_color_folder_from_lib(self, idx: int, hex_c: Optional[str]) -> None:
+
+        if not (0 <= idx < len(self.app.vod_groups)):
+
+            return
+
+        if hex_c is None:
+
+            init_c = str(self.app.vod_groups[idx].get("color", "")).strip() or "#dbeafe"
+
+            chosen = colorchooser.askcolor(color=init_c, title="變更資料夾顏色", parent=self)
+
+            if not (chosen and chosen[1]):
+
+                return
+
+            hex_c = str(chosen[1])
+
+        self.app.vod_groups[idx]["color"] = (hex_c or "").strip()
+
+        self.app._save_config()
+
+        self._refresh_folder_tree()
+
+        self._apply_filter()
+
+
+
+    def _quick_delete_selected_folder_from_lib(self) -> None:
+
+        sel = self.folder_tree.selection()
+
+        if not sel:
+
+            return
+
+        row = sel[0]
+
+        if row.startswith("f_") and row[2:].isdigit():
+
+            self._quick_delete_folder_from_lib(int(row[2:]))
+
+
+
+    def _quick_delete_folder_from_lib(self, idx: int) -> None:
+
+        """從直播庫左側分類資料夾樹右鍵或 Delete 鍵刪除分類資料夾（不刪影片檔，子資料夾往上一層保留）"""
+
+        if not (0 <= idx < len(self.app.vod_groups)):
+
+            return
+
+        old_g = self.app.vod_groups[idx]
+
+        old_parent = str(old_g.get("parent", "")).strip()
+
+        old_key = format_vod_group_key(old_g)
+
+        child_count = sum(
+
+            1 for g in self.app.vod_groups if str(g.get("parent", "")).strip() == old_key
+
+        )
+
+        extra_note = f"\n（其底下的 {child_count} 個子資料夾會自動往上一層移動，不會遺失）" if child_count > 0 else ""
+
+        if not messagebox.askyesno(
+
+            tr_log("確認刪除資料夾"),
+
+            tr_log(f"確定要刪除分類資料夾「{old_key}」嗎？（已歸類的直播會退回未分類，不會刪任何影片檔）{extra_note}"),
+
+            parent=self,
+
+        ):
+
+            return
+
+        self.app.vod_groups.pop(idx)
+
+        old_prefix = old_key + VOD_GROUP_SEP
+
+        new_prefix = (old_parent + VOD_GROUP_SEP) if old_parent else ""
+
+        for g in self.app.vod_groups:
+
+            gp = str(g.get("parent", "")).strip()
+
+            if gp == old_key:
+
+                g["parent"] = old_parent
+
+            elif gp.startswith(old_prefix):
+
+                g["parent"] = new_prefix + gp[len(old_prefix):]
+
+        for k, v in list(self.app.vod_group_map.items()):
+
+            if v == old_key:
+
+                del self.app.vod_group_map[k]
+
+            elif v.startswith(old_prefix):
+
+                self.app.vod_group_map[k] = new_prefix + v[len(old_prefix):]
+
+        self.app._save_config()
+
+        self._refresh_group_controls()
+
+        self._apply_filter()
+
+
+
+    def _on_folder_tree_right_click(self, event: tk.Event) -> None:
+
+        row = self.folder_tree.identify_row(event.y)
+
+        menu = tk.Menu(self, tearoff=0)
+
+        if not row or row in ("__all__", "__unassigned__"):
+
+            menu.add_command(label=tr_text("＋ 新增頂層資料夾..."), command=lambda: self._quick_add_folder_from_lib(""))
+
+            menu.add_separator()
+
+            menu.add_command(label=tr_text("🎨 開啟分類資料夾管理視窗..."), command=self._open_group_manager)
+
+            try:
+
+                menu.tk_popup(event.x_root, event.y_root)
+
+            finally:
+
+                menu.grab_release()
+
+            return
+
+        self.folder_tree.selection_set(row)
+
+        gkey = self._folder_iid_to_key.get(row, "")
+
+        idx = int(row[2:]) if row.startswith("f_") and row[2:].isdigit() else -1
+
+        gname = split_vod_group_key(gkey)[1] if gkey else ""
+
+        menu.add_command(
+
+            label=tr_text(f"＋ 在「{gname}」底下新增子資料夾..."),
+
+            command=lambda pk=gkey: self._quick_add_folder_from_lib(pk),
+
+        )
+
+        if 0 <= idx < len(self.app.vod_groups):
+
+            menu.add_command(
+
+                label=tr_text(f"✏️ 重新命名「{gname}」..."),
+
+                command=lambda i=idx: self._quick_rename_folder_from_lib(i),
+
+            )
+
+            menu.add_separator()
+
+            menu.add_command(label=tr_text(f"🎨 變更「{gname}」顏色..."), command=lambda i=idx: self._quick_color_folder_from_lib(i, None))
+
+            menu.add_command(label=tr_text("✕ 恢復透明顯色（跟隨背景）"), command=lambda i=idx: self._quick_color_folder_from_lib(i, ""))
+
+            menu.add_separator()
+
+            menu.add_command(label=tr_text(f"🗑 刪除「{gname}」資料夾"), command=lambda i=idx: self._quick_delete_folder_from_lib(i))
+
+        menu.add_separator()
+
+        menu.add_command(label=tr_text("🎨 開啟分類資料夾管理視窗..."), command=self._open_group_manager)
+
+        try:
+
+            menu.tk_popup(event.x_root, event.y_root)
+
+        finally:
+
+            menu.grab_release()
+
+
+
+    # ---------- 拖曳右側直播檔放入左側資料夾（支援單選與多選＋半透明預覽）----------
+
+    def _show_vod_drag_ghost(self, text: str, x_root: int, y_root: int) -> None:
+
+        if self._vod_ghost_win is None or not self._vod_ghost_win.winfo_exists():
+
+            win = tk.Toplevel(self)
+
+            win.overrideredirect(True)
+
+            try:
+
+                win.attributes("-alpha", 0.76)
+
+                win.attributes("-topmost", True)
+
+            except Exception:
+
+                pass
+
+            lbl = tk.Label(
+
+                win,
+
+                text=text,
+
+                bg="#dbeafe",
+
+                fg="#1e3a8a",
+
+                relief="solid",
+
+                bd=1,
+
+                padx=8,
+
+                pady=3,
+
+                font=("Microsoft JhengHei UI", 9, "bold"),
+
+            )
+
+            lbl.pack()
+
+            self._vod_ghost_win = win
+
+            self._vod_ghost_lbl = lbl
+
+        elif self._vod_ghost_lbl is not None:
+
+            self._vod_ghost_lbl.configure(text=text)
+
+        try:
+
+            self._vod_ghost_win.geometry(f"+{x_root + 16}+{y_root + 14}")
+
+        except Exception:
+
+            pass
+
+
+
+    def _hide_vod_drag_ghost(self) -> None:
+
+        if self._vod_ghost_win is not None:
+
+            try:
+
+                if self._vod_ghost_win.winfo_exists():
+
+                    self._vod_ghost_win.destroy()
+
+            except Exception:
+
+                pass
+
+            self._vod_ghost_win = None
+
+            self._vod_ghost_lbl = None
+
+
+
+    def _set_folder_drop_hover(self, target_iid: Optional[str]) -> None:
+
+        if self._vod_drag_target_iid == target_iid:
+
+            return
+
+        if self._vod_drag_target_iid and self.folder_tree.exists(self._vod_drag_target_iid):
+
+            old_tags = [t for t in self.folder_tree.item(self._vod_drag_target_iid, "tags") if t != "drop_hover"]
+
+            self.folder_tree.item(self._vod_drag_target_iid, tags=tuple(old_tags))
+
+        self._vod_drag_target_iid = target_iid
+
+        if target_iid and self.folder_tree.exists(target_iid):
+
+            cur_tags = list(self.folder_tree.item(target_iid, "tags"))
+
+            if "drop_hover" not in cur_tags:
+
+                cur_tags.append("drop_hover")
+
+            self.folder_tree.item(target_iid, tags=tuple(cur_tags))
+
+            # 若懸停在收合的母資料夾上，自動展開方便直接拖進子資料夾
+
+            try:
+
+                if self.folder_tree.get_children(target_iid):
+
+                    self.folder_tree.item(target_iid, open=True)
+
+            except Exception:
+
+                pass
+
+
+
+    def _on_vod_drag_press(self, event: tk.Event) -> None:
+
+        row = self.vod_tree.identify_row(event.y)
+
+        if not row or not row.isdigit():
+
+            self._vod_drag_indices = []
+
+            return
+
+        cur_sel = [int(i) for i in self.vod_tree.selection() if i.isdigit()]
+
+        r_idx = int(row)
+
+        # 若按在已多選的列上，保留全部選取一起拖曳；否則拖曳當前這筆
+
+        self._vod_drag_indices = cur_sel if (r_idx in cur_sel and len(cur_sel) > 1) else [r_idx]
+
+        self._vod_drag_start_xy = (event.x_root, event.y_root)
+
+        self._vod_dragging = False
+
+
+
+    def _on_vod_drag_motion(self, event: tk.Event) -> None:
+
+        if not self._vod_drag_indices:
+
+            return
+
+        dx = abs(event.x_root - self._vod_drag_start_xy[0])
+
+        dy = abs(event.y_root - self._vod_drag_start_xy[1])
+
+        if not self._vod_dragging and (dx + dy) < 8:
+
+            return
+
+        self._vod_dragging = True
+
+        self.configure(cursor="hand2")
+
+        cnt = len(self._vod_drag_indices)
+
+        lead = f"🎬 {cnt} 場直播" if cnt > 1 else f"🎬 {self._filtered_entries[self._vod_drag_indices[0]].title[:18]}"
+
+
+
+        # 換算游標是否在左側資料夾樹區域內
+
+        fx = event.x_root - self.folder_tree.winfo_rootx()
+
+        fy = event.y_root - self.folder_tree.winfo_rooty()
+
+        fw = self.folder_tree.winfo_width()
+
+        fh = self.folder_tree.winfo_height()
+
+        if 0 <= fx <= fw and 0 <= fy <= fh:
+
+            tgt_iid = self.folder_tree.identify_row(fy)
+
+            if tgt_iid and tgt_iid != "__all__":
+
+                self._set_folder_drop_hover(tgt_iid)
+
+                tgt_key = self._folder_iid_to_key.get(tgt_iid, "")
+
+                if tgt_key == "__unassigned__":
+
+                    self._show_vod_drag_ghost(f"{lead}  →  移出至「未分類」", event.x_root, event.y_root)
+
+                else:
+
+                    self._show_vod_drag_ghost(f"{lead}  ↳  放入「{tgt_key}」", event.x_root, event.y_root)
+
+                return
+
+        self._set_folder_drop_hover(None)
+
+        self._show_vod_drag_ghost(f"{lead}（拖曳至左側資料夾放開即可歸類）", event.x_root, event.y_root)
+
+
+
+    def _on_vod_drag_release(self, _event: tk.Event) -> None:
+
+        self.configure(cursor="")
+
+        self._hide_vod_drag_ghost()
+
+        was_dragging = self._vod_dragging
+
+        indices = list(self._vod_drag_indices)
+
+        tgt_iid = self._vod_drag_target_iid
+
+        self._set_folder_drop_hover(None)
+
+        self._vod_dragging = False
+
+        self._vod_drag_indices = []
+
+        if not was_dragging or not indices or not tgt_iid or tgt_iid == "__all__":
+
+            return
+
+        tgt_key = self._folder_iid_to_key.get(tgt_iid, "")
+
+        if not tgt_key:
+
+            return
+
+        target_group = "" if tgt_key == "__unassigned__" else tgt_key
+
+        moved_cnt = 0
+
+        for idx in indices:
+
+            if 0 <= idx < len(self._filtered_entries):
+
+                fname = self._filtered_entries[idx].folder_name
+
+                if target_group:
+
+                    self.app.vod_group_map[fname] = target_group
+
+                else:
+
+                    self.app.vod_group_map.pop(fname, None)
+
+                moved_cnt += 1
+
+        if moved_cnt > 0:
+
+            self.app._save_config()
+
+            cur_grp = self.app.vod_group_map.get(self.app._current_vod_folder, "") if self.app._current_vod_folder else ""
+
+            self.app._update_auto_group_badge(cur_grp)
+
+            self._refresh_folder_tree()
+
+            self._apply_filter()
+
+            dest_lbl = f"「{target_group}」" if target_group else "「未分類」"
+
+            self.app.log(tr_log(f"[本機直播庫] 已將 {moved_cnt} 場直播拖曳歸類至 {dest_lbl}。"))
+
+
+
+    def _edit_selected_vod_tags(self) -> None:
+
+        entries = self._get_selected_vod_entries()
+
+        if not entries:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請先在上方清單點選一場直播。"), parent=self)
+
+            return
+
+        e = entries[0]
+
+
+
+        def _after(_s: List[str], _t: List[str]) -> None:
+
+            self._refresh_group_controls()
+
+            self._apply_filter()
+
+
+
+        self.app.open_vod_tags_dialog(
+
+            folder_name=e.folder_name,
+
+            title=e.title,
+
+            uploader=e.uploader,
+
+            parent=self,
+
+            on_saved=_after,
+
+        )
+
+
+
+    def _open_group_manager(self) -> None:
+
+        VodGroupManagerDialog(self, self.app)
+
+
+
+    def _assign_group_to_selected(self, group_name: str) -> None:
+
+        sel = self.vod_tree.selection()
+
+        if not sel:
+
+            return
+
+        self._push_vod_list_undo()
+
+        for iid in sel:
+
+            idx = int(iid)
+
+            if 0 <= idx < len(self._filtered_entries):
+
+                fname = self._filtered_entries[idx].folder_name
+
+                if group_name:
+
+                    self.app.vod_group_map[fname] = group_name
+
+                else:
+
+                    self.app.vod_group_map.pop(fname, None)
+
+        self.app._save_config()
+
+        cur_grp = self.app.vod_group_map.get(self.app._current_vod_folder, "") if self.app._current_vod_folder else ""
+
+        self.app._update_auto_group_badge(cur_grp)
+
+        self._refresh_folder_tree()
+
+        self._apply_filter()
+
+
+
+    def _get_selected_vod_entries(self) -> List[LocalVodEntry]:
+
+        sel = self.vod_tree.selection()
+
+        out: List[LocalVodEntry] = []
+
+        for iid in sel:
+
+            if iid.isdigit():
+
+                idx = int(iid)
+
+                if 0 <= idx < len(self._filtered_entries):
+
+                    out.append(self._filtered_entries[idx])
+
+        return out
+
+
+
+    def _display_vod_title(self, entry: LocalVodEntry) -> str:
+
+        title = entry.title
+
+        if entry.is_external and (not entry.video_path or not entry.video_path.is_file()):
+
+            title += "（檔案遺失）"
+
+        if entry.note.strip():
+
+            title += f"｜備註：{entry.note.strip()}"
+
+        return title
+
+
+
+    def _delete_from_vod_tree_key(self) -> None:
+
+        entries = self._get_selected_vod_entries()
+
+        if entries and all(entry.is_external for entry in entries):
+
+            self._delete_external_vods_and_clips()
+
+        else:
+
+            self._delete_selected_vods("all")
+
+
+
+    def _push_vod_list_undo(self) -> None:
+
+        self._vod_undo_stack.append((
+
+            copy.deepcopy(self.app.external_vod_records),
+
+            dict(self.app.vod_group_map),
+
+            copy.deepcopy(self.app.vod_library_overrides),
+
+        ))
+
+        if len(self._vod_undo_stack) > 30:
+
+            self._vod_undo_stack = self._vod_undo_stack[-30:]
+
+
+
+    def _ask_fitted_confirmation(self, title: str, message: str) -> bool:
+
+        answer = [False]
+
+        dlg = tk.Toplevel(self)
+
+        dlg.title(title)
+
+        dlg.transient(self)
+
+        dlg.grab_set()
+
+        box = ttk.Frame(dlg, padding=12)
+
+        box.pack(fill="both", expand=True)
+
+        ttk.Label(box, text=message, justify="left", wraplength=760).pack(anchor="w", fill="x", pady=(0, 12))
+
+        buttons = ttk.Frame(box)
+
+        buttons.pack(fill="x")
+
+
+
+        def _finish(value: bool) -> None:
+
+            answer[0] = value
+
+            dlg.destroy()
+
+
+
+        ttk.Button(buttons, text="確認", command=lambda: _finish(True)).pack(side="right", padx=(6, 0))
+
+        ttk.Button(buttons, text="取消", command=lambda: _finish(False)).pack(side="right")
+
+        dlg.bind("<Escape>", lambda _event: _finish(False))
+
+        dlg.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
+
+        self.app._fit_dialog_to_content(dlg, min_w=500, max_w=820, min_h=170, max_h=600)
+
+        self.wait_window(dlg)
+
+        return answer[0]
+
+
+
+    def _undo_vod_list_action(self) -> None:
+
+        if not self._vod_undo_stack:
+
+            return
+
+        records, groups, overrides = self._vod_undo_stack.pop()
+
+        self.app.external_vod_records = records
+
+        self.app.vod_group_map = groups
+
+        self.app.vod_library_overrides = overrides
+
+        self.app._save_config()
+
+        self.refresh_library()
+
+
+
+    def _import_external_vods(self) -> None:
+
+        paths = filedialog.askopenfilenames(
+
+            parent=self,
+
+            title="匯入外部影片",
+
+            filetypes=[
+
+                ("影音檔案", "*.mp4 *.mkv *.mov *.flv *.ts *.webm *.m4v *.avi *.mpg *.mpeg *.m2ts"),
+
+                ("所有檔案", "*.*"),
+
+            ],
+
+        )
+
+        if not paths:
+
+            return
+
+        supported = {".mp4", ".mkv", ".mov", ".flv", ".ts", ".webm", ".m4v", ".avi", ".mpg", ".mpeg", ".m2ts"}
+
+
+
+        def _normalized(path: str) -> str:
+
+            try:
+
+                return os.path.normcase(str(Path(path).resolve())).casefold()
+
+            except OSError:
+
+                return os.path.normcase(os.path.abspath(path)).casefold()
+
+
+
+        known_paths = {
+
+            _normalized(str(record.get("video_path", "")))
+
+            for record in self.app.external_vod_records.values()
+
+            if isinstance(record, dict) and str(record.get("video_path", "")).strip()
+
+        }
+
+        known_paths.update(
+
+            _normalized(str(entry.video_path))
+
+            for entry in self._all_entries
+
+            if entry.video_path is not None and entry.video_path.is_file()
+
+        )
+
+        added = 0
+
+        duplicates = 0
+
+        invalid = 0
+
+        self._push_vod_list_undo()
+
+        for raw_path in paths:
+
+            video_path = Path(raw_path)
+
+            if video_path.suffix.lower() not in supported or not video_path.is_file():
+
+                invalid += 1
+
+                continue
+
+            normalized = _normalized(str(video_path))
+
+            if normalized in known_paths:
+
+                duplicates += 1
+
+                continue
+
+            safe_stem = re.sub(r"[^A-Za-z0-9_一-鿿-]+", "_", video_path.stem).strip("_.-")[:72] or "影片"
+
+            digest = hashlib.sha256(normalized.encode("utf-8", errors="ignore")).hexdigest()[:10]
+
+            key = f"ext_{digest}_{safe_stem}"
+
+            suffix = 2
+
+            while key in self.app.external_vod_records:
+
+                key = f"ext_{digest}_{safe_stem}_{suffix}"
+
+                suffix += 1
+
+            try:
+
+                stored_path = str(video_path.resolve())
+
+            except OSError:
+
+                stored_path = str(video_path.absolute())
+
+            self.app.external_vod_records[key] = {
+
+                "video_path": stored_path,
+
+                "custom_title": video_path.stem,
+
+                "custom_uploader": "",
+
+                "explicit_ai_import": True,
+
+                "note": "",
+
+                "added_at": time.time(),
+
+            }
+
+            known_paths.add(normalized)
+
+            added += 1
+
+        if added:
+
+            self.app._save_config()
+
+            self.refresh_library()
+
+        else:
+
+            self._vod_undo_stack.pop()
+
+        if duplicates or invalid:
+
+            messagebox.showinfo(
+
+                tr_log("外部影片匯入結果"),
+
+                tr_log(f"已新增 {added} 筆，略過 {duplicates} 筆重複路徑，略過 {invalid} 筆無效或不支援的檔案。"),
+
+                parent=self,
+
+            )
+
+
+
+    def _edit_selected_vod_record(self) -> None:
+
+        entries = self._get_selected_vod_entries()
+
+        if len(entries) != 1:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請選取一場直播後再編輯標題與紀錄。"), parent=self)
+
+            return
+
+        entry = entries[0]
+
+        external = self.app.external_vod_records.get(entry.folder_name)
+
+        current_override = self.app.vod_library_overrides.get(entry.folder_name, {})
+
+        dlg = tk.Toplevel(self)
+
+        dlg.title(tr_text("編輯標題與紀錄"))
+
+        dlg.transient(self)
+
+        dlg.grab_set()
+
+        box = ttk.Frame(dlg, padding=12)
+
+        box.pack(fill="both", expand=True)
+
+        title_var = tk.StringVar(value=str((external or current_override).get("custom_title") or entry.title))
+
+        uploader_var = tk.StringVar(value=str((external or current_override).get("custom_uploader") or entry.uploader))
+
+        ttk.Label(box, text="顯示標題：").pack(anchor="w")
+
+        ttk.Entry(box, textvariable=title_var, width=64).pack(fill="x", pady=(2, 8))
+
+        ttk.Label(box, text="主播／頻道名稱：").pack(anchor="w")
+
+        ttk.Entry(box, textvariable=uploader_var, width=64).pack(fill="x", pady=(2, 8))
+
+        ttk.Label(box, text="備註：").pack(anchor="w")
+
+        note_text = tk.Text(box, width=64, height=5, wrap="word")
+
+        note_text.pack(fill="both", expand=True, pady=(2, 8))
+
+        note_text.insert("1.0", str((external or current_override).get("note") or entry.note))
+
+        buttons = ttk.Frame(box)
+
+        buttons.pack(fill="x")
+
+
+
+        def _save() -> None:
+
+            custom_title = title_var.get().strip() or entry.title
+
+            custom_uploader = uploader_var.get().strip()
+
+            note = note_text.get("1.0", "end-1c").strip()
+
+            self._push_vod_list_undo()
+
+            if entry.is_external and isinstance(external, dict):
+
+                external.update({"custom_title": custom_title, "custom_uploader": custom_uploader, "note": note})
+
+            else:
+
+                self.app.vod_library_overrides[entry.folder_name] = {
+
+                    "custom_title": custom_title,
+
+                    "custom_uploader": custom_uploader,
+
+                    "note": note,
+
+                }
+
+            self.app._save_config()
+
+            dlg.destroy()
+
+            self.refresh_library()
+
+
+
+        ttk.Button(buttons, text="儲存", command=_save).pack(side="right", padx=(6, 0))
+
+        ttk.Button(buttons, text="取消", command=dlg.destroy).pack(side="right")
+
+        dlg.bind("<Escape>", lambda _event: dlg.destroy())
+
+        self.app._fit_dialog_to_content(dlg, min_w=520, max_w=700, min_h=300, max_h=500)
+
+
+
+    def _relink_selected_external_vod(self) -> None:
+
+        entries = self._get_selected_vod_entries()
+
+        if len(entries) != 1 or not entries[0].is_external:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請只選取一筆外部影片建檔後重新指定路徑。"), parent=self)
+
+            return
+
+        entry = entries[0]
+
+        path = filedialog.askopenfilename(
+
+            parent=self,
+
+            title="重新指定外部影片路徑",
+
+            filetypes=[("影音檔案", "*.mp4 *.mkv *.mov *.flv *.ts *.webm *.m4v *.avi *.mpg *.mpeg *.m2ts"), ("所有檔案", "*.*")],
+
+        )
+
+        if not path:
+
+            return
+
+        new_path = Path(path)
+
+        if not new_path.is_file():
+
+            messagebox.showerror(tr_log("路徑無效"), tr_log("選取的檔案目前無法讀取。"), parent=self)
+
+            return
+
+        if new_path.suffix.lower() not in {".mp4", ".mkv", ".mov", ".flv", ".ts", ".webm", ".m4v", ".avi", ".mpg", ".mpeg", ".m2ts"}:
+
+            messagebox.showerror(tr_log("格式不支援"), tr_log("請選擇支援的影片格式。"), parent=self)
+
+            return
+
+        self._push_vod_list_undo()
+
+        self.app.external_vod_records[entry.folder_name]["video_path"] = str(new_path.resolve())
+
+        self.app._save_config()
+
+        self.refresh_library()
+
+
+
+    def _remove_external_records_only(self) -> None:
+
+        entries = [entry for entry in self._get_selected_vod_entries() if entry.is_external]
+
+        if not entries:
+
+            return
+
+        names = "\n".join(f"• {entry.title}" for entry in entries[:8])
+
+        if not self._ask_fitted_confirmation(
+
+            "確認移除建檔",
+
+            f"只會從直播庫移除索引，外部原始影片與切片都會保留。\n\n{names}",
+
+        ):
+
+            return
+
+        self._push_vod_list_undo()
+
+        for entry in entries:
+
+            self.app.external_vod_records.pop(entry.folder_name, None)
+
+            self.app.vod_group_map.pop(entry.folder_name, None)
+
+        self.app._save_config()
+
+        self.refresh_library()
+
+
+
+    def _delete_external_vods_and_clips(self) -> None:
+
+        entries = [entry for entry in self._get_selected_vod_entries() if entry.is_external]
+
+        if not entries:
+
+            return
+
+        if not self._ask_fitted_confirmation(
+
+            "確認刪除外部直播",
+
+            f"即將永久刪除 {len(entries)} 筆外部直播原檔與對應切片。是否繼續？",
+
+        ):
+
+            return
+
+        detail_lines: List[str] = []
+
+        for entry in entries:
+
+            source = str(entry.video_path) if entry.video_path else "（未記錄路徑）"
+
+            detail_lines.append(f"直播：{entry.title}\n原始影片：{source}\n切片資料夾：{entry.clip_dir}")
+
+        if not self._ask_fitted_confirmation(
+
+            "第二次確認永久刪除",
+
+            "這些檔案將無法復原。請確認外部原始影片完整路徑與切片資料夾：\n\n" + "\n\n".join(detail_lines),
+
+        ):
+
+            return
+
+
+
+        removed_keys: List[str] = []
+
+        failed: List[str] = []
+
+        for entry in entries:
+
+            try:
+
+                if entry.video_path and entry.video_path.is_file():
+
+                    entry.video_path.unlink()
+
+                    self.app.log(tr_log(f"[外部直播刪除] 已刪除原始影片：{entry.video_path}"))
+
+                if entry.clip_dir.is_dir():
+
+                    shutil.rmtree(entry.clip_dir)
+
+                    self.app.log(tr_log(f"[外部直播刪除] 已刪除切片資料夾：{entry.clip_dir}"))
+
+                removed_keys.append(entry.folder_name)
+
+            except OSError as exc:
+
+                failed.append(f"{entry.title}：{exc}")
+
+        for key in removed_keys:
+
+            self.app.external_vod_records.pop(key, None)
+
+            self.app.vod_group_map.pop(key, None)
+
+        if removed_keys:
+
+            self.app._save_config()
+
+        self.refresh_library()
+
+        if failed:
+
+            messagebox.showwarning(
+
+                tr_log("部分刪除失敗"),
+
+                tr_log("無法刪除的項目已保留其建檔與分類紀錄：\n" + "\n".join(failed[:5])),
+
+                parent=self,
+
+            )
+
+
+
+    def _on_vod_right_click(self, event: tk.Event) -> None:
+
+        row = self.vod_tree.identify_row(event.y)
+
+        if not row:
+
+            return
+
+        cur_sel = self.vod_tree.selection()
+
+        if row not in cur_sel:
+
+            self.vod_tree.selection_set(row)
+
+            self._on_vod_select()
+
+            cur_sel = (row,)
+
+
+
+        entries = self._get_selected_vod_entries()
+
+        cnt = len(entries)
+
+        suffix = f"（已選 {cnt} 場）" if cnt > 1 else ""
+
+        downloads_dir = Path(__file__).resolve().parent / "downloads"
+
+        has_any_vid = any(e.video_path and e.video_path.is_file() for e in entries)
+
+        has_any_vid_or_chat = any(
+
+            (e.video_path and e.video_path.is_file()) or (e.chat_path and e.chat_path.is_file())
+
+            for e in entries
+
+        )
+
+        has_any_dl_folder = any((downloads_dir / e.folder_name).is_dir() for e in entries)
+
+        has_any_clips = any(bool(e.clip_files) or e.clip_dir.is_dir() for e in entries)
+
+
+
+        menu = tk.Menu(self, tearoff=0)
+
+        menu.add_command(label=tr_text("🏷️ 管理標籤（主播／遊戲類型）..."), command=self._edit_selected_vod_tags)
+
+        sub = tk.Menu(menu, tearoff=0)
+
+        by_key = {format_vod_group_key(g): g for g in self.app.vod_groups if g.get("name")}
+
+        children_map: dict[str, List[dict[str, Any]]] = {}
+
+        top_list: List[dict[str, Any]] = []
+
+        for g in self.app.vod_groups:
+
+            if not g.get("name"):
+
+                continue
+
+            gp = str(g.get("parent", "")).strip()
+
+            if not gp or gp not in by_key:
+
+                top_list.append(g)
+
+            else:
+
+                children_map.setdefault(gp, []).append(g)
+
+
+
+        def _populate_group_menu(target_menu: tk.Menu, items: Sequence[dict[str, Any]], depth: int = 0) -> None:
+
+            for item in items:
+
+                ikey = format_vod_group_key(item)
+
+                iname = str(item.get("name", "")).strip()
+
+                kids = children_map.get(ikey, [])
+
+                if kids and depth < 5:
+
+                    kid_menu = tk.Menu(target_menu, tearoff=0)
+
+                    kid_menu.add_command(
+
+                        label=tr_text(f"📁 {iname}（指派至此資料夾）"),
+
+                        command=lambda n=ikey: self._assign_group_to_selected(n),
+
+                    )
+
+                    kid_menu.add_separator()
+
+                    _populate_group_menu(kid_menu, kids, depth + 1)
+
+                    target_menu.add_cascade(label=f"📁 {iname}", menu=kid_menu)
+
+                else:
+
+                    target_menu.add_command(
+
+                        label=f"● {iname}",
+
+                        command=lambda n=ikey: self._assign_group_to_selected(n),
+
+                    )
+
+
+
+        _populate_group_menu(sub, top_list)
+
+        sub.add_separator()
+
+        sub.add_command(label=tr_text("取消分類（設為未分類）"), command=lambda: self._assign_group_to_selected(""))
+
+        menu.add_cascade(label=tr_text(f"📁 移至分類資料夾{suffix}"), menu=sub)
+
+        menu.add_command(label=tr_text("🎨 管理分類資料夾與顏色..."), command=self._open_group_manager)
+
+        menu.add_separator()
+
+        menu.add_command(label=tr_text("★ 載入至主畫面"), command=self._load_selected_to_main)
+
+        menu.add_command(label=tr_text("✏️ 編輯標題與紀錄…"), command=self._edit_selected_vod_record)
+
+        menu.add_separator()
+
+        external_entries = [entry for entry in entries if entry.is_external]
+
+        if len(entries) == 1 and len(external_entries) == 1 and (not external_entries[0].video_path or not external_entries[0].video_path.is_file()):
+
+            menu.add_command(label=tr_text("🔗 重新指定影片路徑…"), command=self._relink_selected_external_vod)
+
+        if external_entries:
+
+            menu.add_command(
+
+                label=tr_text("📤 僅從直播庫移除建檔（保留外部原檔與切片）"),
+
+                command=self._remove_external_records_only,
+
+            )
+
+            menu.add_command(
+
+                label=tr_text("⚠️ 刪除整場直播（連同外部原檔＋所有切片全刪）"),
+
+                command=self._delete_external_vods_and_clips,
+
+            )
+
+            menu.add_separator()
+
+        if len(external_entries) < len(entries):
+
+            menu.add_command(
+
+                label=tr_text(f"🗑 僅刪除原始影片（保留彈幕與切片）{suffix}"),
+
+                command=lambda: self._delete_selected_vods("video_only"),
+
+                state="normal" if has_any_vid else "disabled",
+
+            )
+
+            menu.add_command(
+
+                label=tr_text(f"🗑 刪除影片＋彈幕（保留切片與主播資訊）{suffix}"),
+
+                command=lambda: self._delete_selected_vods("video_and_chat"),
+
+                state="normal" if has_any_vid_or_chat else "disabled",
+
+            )
+
+            menu.add_command(
+
+                label=tr_text(f"🧹 將剩餘下載檔案全數刪除（僅保留切片）{suffix}"),
+
+                command=lambda: self._delete_selected_vods("downloads_all"),
+
+                state="normal" if has_any_dl_folder else "disabled",
+
+            )
+
+        menu.add_command(
+
+            label=tr_text(f"🗑 僅刪除所有切片（保留原片）{suffix}"),
+
+            command=lambda: self._delete_selected_vods("clips_only"),
+
+            state="normal" if has_any_clips else "disabled",
+
+        )
+
+        if len(external_entries) < len(entries):
+
+            menu.add_command(
+
+                label=tr_text(f"⚠️ 刪除整場直播（原片＋彈幕＋切片全刪）{suffix}"),
+
+                command=lambda: self._delete_selected_vods("all"),
+
+            )
+
+        try:
+
+            menu.tk_popup(event.x_root, event.y_root)
+
+        finally:
+
+            menu.grab_release()
+
+
+
+    def _delete_selected_vods(self, mode: str) -> None:
+
+        """
+
+        檔案管理刪除選中的直播：
+
+        - mode == 'video_only': 僅刪除 downloads/<folder>/*.mp4（保留彈幕／字幕與所有切片）
+
+        - mode == 'video_and_chat': 刪除原片（含純音訊）＋彈幕檔，保留 .info.json 與所有切片
+
+        - mode == 'downloads_all': 徹底刪除整個 downloads/<folder>（原片、彈幕、字幕、剩餘檔全清，僅保留 clips/ 切片）
+
+        - mode == 'clips_only': 僅刪除 clips/<folder> 整個切片資料夾（保留原片）
+
+        - mode == 'all': 徹底刪除 downloads/<folder> 與 clips/<folder>
+
+        """
+
+        if mode == "external_remove":
+
+            self._remove_external_records_only()
+
+            return
+
+        if mode == "external_all":
+
+            self._delete_external_vods_and_clips()
+
+            return
+
+        selected_entries = self._get_selected_vod_entries()
+
+        entries = selected_entries if mode == "clips_only" else [entry for entry in selected_entries if not entry.is_external]
+
+        if not entries:
+
+            return
+
+        downloads_dir = Path(__file__).resolve().parent / "downloads"
+
+        targets: List[Path] = []
+
+        for e in entries:
+
+            dl_folder = downloads_dir / e.folder_name
+
+            if mode == "video_only":
+
+                if e.video_path and e.video_path.is_file():
+
+                    targets.append(e.video_path)
+
+            elif mode == "video_and_chat":
+
+                if e.video_path and e.video_path.is_file():
+
+                    targets.append(e.video_path)
+
+                if e.chat_path and e.chat_path.is_file():
+
+                    targets.append(e.chat_path)
+
+                if dl_folder.is_dir():
+
+                    for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
+
+                        for fp in dl_folder.glob(pat):
+
+                            if fp.is_file() and fp not in targets:
+
+                                targets.append(fp)
+
+            elif mode == "downloads_all":
+
+                if dl_folder.is_dir():
+
+                    targets.append(dl_folder)
+
+            elif mode == "clips_only":
+
+                if e.clip_dir.is_dir():
+
+                    targets.append(e.clip_dir)
+
+            else:
+
+                if dl_folder.is_dir():
+
+                    targets.append(dl_folder)
+
+                if e.clip_dir.is_dir():
+
+                    targets.append(e.clip_dir)
+
+
+
+        if not targets:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("所選直播沒有可刪除的對應檔案。"), parent=self)
+
+            return
+
+
+
+        mode_title = {
+
+            "video_only": "僅刪除原始影片（保留彈幕與切片）",
+
+            "video_and_chat": "刪除影片＋彈幕（保留所有切片與主播資訊）",
+
+            "downloads_all": "將剩餘下載檔案全數刪除（清空 downloads/，僅保留切片）",
+
+            "clips_only": "僅刪除所有切片資料夾（保留原片）",
+
+            "all": "永久刪除整場直播（原片＋彈幕＋所有切片）",
+
+        }[mode]
+
+        preview = "\n".join(f"• {e.title}" for e in entries[:8])
+
+        if len(entries) > 8:
+
+            preview += f"\n... 以及其他 {len(entries) - 8} 場"
+
+        if not messagebox.askyesno(
+
+            tr_log(f"確認{mode_title}"),
+
+            tr_log(f"確定要執行「{mode_title}」嗎？（此動作無法復原）\n\n目標直播（共 {len(entries)} 場）：\n{preview}"),
+
+            parent=self,
+
+        ):
+
+            return
+
+
+
+        ok_cnt = 0
+
+        failed: List[str] = []
+
+        for t in targets:
+
+            try:
+
+                if t.is_dir():
+
+                    shutil.rmtree(t)
+
+                elif t.is_file():
+
+                    t.unlink()
+
+                ok_cnt += 1
+
+                self.app.log(tr_log(f"[直播庫刪除] 已刪除：{t}"))
+
+            except Exception as exc:
+
+                failed.append(f"{t.name}（{exc}）")
+
+
+
+        if mode == "all":
+
+            for e in entries:
+
+                self.app.vod_group_map.pop(e.folder_name, None)
+
+                self.app.vod_library_overrides.pop(e.folder_name, None)
+
+            self.app._save_config()
+
+
+
+        self.refresh_library()
+
+        if failed:
+
+            messagebox.showwarning(
+
+                tr_log("部分刪除失敗"),
+
+                tr_log(f"已完成 {ok_cnt} 項，另有 {len(failed)} 項無法刪除（可能正被播放器開啟中）：\n" + "\n".join(failed[:5])),
+
+                parent=self,
+
+            )
+
+
+
+    def _on_clip_right_click(self, event: tk.Event) -> None:
+
+        row = self.clip_tree.identify_row(event.y)
+
+        if not row:
+
+            return
+
+        cur_sel = self.clip_tree.selection()
+
+        if row not in cur_sel:
+
+            self.clip_tree.selection_set(row)
+
+            cur_sel = (row,)
+
+        cnt = len(cur_sel)
+
+        suffix = f"（已選 {cnt} 支）" if cnt > 1 else ""
+
+        menu = tk.Menu(self, tearoff=0)
+
+        menu.add_command(label=tr_text(f"▶ 播放選中切片{suffix}"), command=self._play_selected_clip)
+
+        menu.add_command(label=tr_text("📂 在檔案總管中顯示"), command=self._reveal_selected_clip)
+
+        menu.add_separator()
+
+        menu.add_command(label=tr_text(f"🗑 刪除選中切片檔案{suffix}"), command=self._delete_selected_clips)
+
+        try:
+
+            menu.tk_popup(event.x_root, event.y_root)
+
+        finally:
+
+            menu.grab_release()
+
+
+
+    def _reveal_selected_clip(self) -> None:
+
+        sel = self.clip_tree.selection()
+
+        if not sel or not sel[0].isdigit():
+
+            return
+
+        pos = int(sel[0])
+
+        if 0 <= pos < len(self._current_clips):
+
+            self.app._action_open_in_folder(self._current_clips[pos][0])
+
+
+
+    def _delete_selected_clips(self) -> None:
+
+        """批次永久刪除下方清單中選中的切片 .mp4 檔案，並同步刷新直播庫"""
+
+        sel = self.clip_tree.selection()
+
+        if not sel:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請先在下方切片清單點選（或 Ctrl/Shift 多選）要刪除的精華片段。"), parent=self)
+
+            return
+
+        targets: List[Path] = []
+
+        for iid in sel:
+
+            if iid.isdigit():
+
+                pos = int(iid)
+
+                if 0 <= pos < len(self._current_clips):
+
+                    cp = self._current_clips[pos][0]
+
+                    if cp.is_file():
+
+                        targets.append(cp)
+
+        if not targets:
+
+            return
+
+        preview = "\n".join(f"• {p.name}" for p in targets[:8])
+
+        if len(targets) > 8:
+
+            preview += f"\n... 以及其他 {len(targets) - 8} 支切片"
+
+        if not messagebox.askyesno(
+
+            tr_log("確認刪除切片"),
+
+            tr_log(f"確定要永久刪除以下 {len(targets)} 支精華切片嗎？\n\n{preview}"),
+
+            parent=self,
+
+        ):
+
+            return
+
+        failed: List[str] = []
+
+        for p in targets:
+
+            try:
+
+                p.unlink()
+
+                self._clip_meta_cache.pop(p, None)
+
+                self.app.log(tr_log(f"[直播庫刪除切片] 已刪除：{p}"))
+
+            except Exception as exc:
+
+                failed.append(f"{p.name}（{exc}）")
+
+        self.refresh_library()
+
+        if failed:
+
+            messagebox.showwarning(tr_log("部分刪除失敗"), tr_log("以下切片無法刪除（可能正被開啟中）：\n" + "\n".join(failed[:5])), parent=self)
+
+
+
+    def _auto_classify_unassigned(self) -> None:
+
+        """對尚未手動分類的舊直播自動依主播名與關鍵字歸類（若已關閉自動分類則略過）"""
+
+        if not self.app.auto_group_enabled_var.get():
+
+            return
+
+        changed = False
+
+        valid_names = {format_vod_group_key(g) for g in self.app.vod_groups if g.get("name")}
+
+        for e in self._all_entries:
+
+            cur = self.app.vod_group_map.get(e.folder_name, "")
+
+            if cur and cur in valid_names:
+
+                continue
+
+            matched = self.app._match_vod_group_with_autocreate(e.title, e.uploader)
+
+            if matched:
+
+                self.app.vod_group_map[e.folder_name] = matched
+
+                valid_names.add(matched)
+
+                changed = True
+
+        if changed:
+
+            self.app._save_config()
+
+
+
+    def refresh_library(self) -> None:
+
+        downloads_dir = Path(__file__).resolve().parent / "downloads"
+
+        clips_base = Path(self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
+
+        self._clip_meta_cache.clear()
+
+        self._all_entries = scan_local_vod_library(
+
+            downloads_dir,
+
+            clips_base,
+
+            external_records=self.app.external_vod_records,
+
+            entry_overrides=self.app.vod_library_overrides,
+
+        )
+
+        self._auto_classify_unassigned()
+
+        total_clips = sum(len(e.clip_files) for e in self._all_entries)
+
+        self.summary_var.set(tr_log(f"共找到 {len(self._all_entries)} 場舊直播、{total_clips} 支已切精華"))
+
+        self._refresh_folder_tree()
+
+        self._apply_filter()
+
+        if self.app._sheet_window and self.app._sheet_window.winfo_exists():
+
+            self.app._sheet_window.resync_library_status(manual=False)
+
+
+
+    def _apply_filter(self) -> None:
+
+        kw = self.search_var.get().strip().lower()
+
+        raw_g_filter = self.group_filter_var.get()
+
+        g_filter = re.sub(r"^\s*└\s*", "", raw_g_filter).strip()
+
+        t_filter = self.tag_filter_var.get()
+
+        g_colors = self._get_group_color_map()
+
+
+
+        filtered: List[LocalVodEntry] = []
+
+        meta_cache: dict[str, tuple[List[str], List[str]]] = {}
+
+        for e in self._all_entries:
+
+            streamers, game_tags = self.app.get_vod_meta_tags(e.folder_name, title=e.title, uploader=e.uploader)
+
+            meta_cache[e.folder_name] = (streamers, game_tags)
+
+            grp = self.app.vod_group_map.get(e.folder_name, "")
+
+            if grp and grp not in g_colors:
+
+                grp = ""
+
+            all_s = list(streamers)
+
+            if grp and grp not in all_s:
+
+                all_s.insert(0, grp)
+
+
+
+            from i18n import to_canonical_zh
+
+            g_filter_canon = to_canonical_zh(g_filter)
+
+            t_filter_canon = to_canonical_zh(t_filter)
+
+            if g_filter_canon == "未分類" and all_s:
+
+                continue
+
+            elif g_filter_canon not in ("全部主播", "全部群組", "未分類"):
+
+                if not any(vod_group_matches_filter(s, g_filter_canon) for s in all_s):
+
+                    continue
+
+            if t_filter_canon != "全部類型" and t_filter_canon not in game_tags:
+
+                continue
+
+            if kw:
+
+                hay = f"{e.title} {e.folder_name} {e.uploader} {e.note} {' '.join(all_s)} {' '.join(game_tags)}".lower()
+
+                if kw not in hay:
+
+                    continue
+
+            filtered.append(e)
+
+        self._filtered_entries = filtered
+
+
+
+        for item in self.vod_tree.get_children():
+
+            self.vod_tree.delete(item)
+
+
+
+        # 僅對有指定顏色（含繼承自母資料夾顏色）的群組註冊顏色 tag；全層皆未設色者維持透明
+
+        group_tag_by_name: dict[str, str] = {}
+
+        for idx_g, g in enumerate(self.app.vod_groups):
+
+            gkey = format_vod_group_key(g)
+
+            bg = resolve_vod_group_color(gkey, self.app.vod_groups) if gkey else ""
+
+            if bg and gkey:
+
+                self.vod_tree.tag_configure(f"grp_{idx_g}", background=bg, foreground=_pick_contrast_fg(bg))
+
+                group_tag_by_name[gkey] = f"grp_{idx_g}"
+
+
+
+        s_root = self.app.auto_group_streamer_root_var.get().strip()
+
+        for idx, entry in enumerate(self._filtered_entries):
+
+            streamers, game_tags = meta_cache.get(entry.folder_name, ([], []))
+
+            grp = self.app.vod_group_map.get(entry.folder_name, "")
+
+            if grp not in group_tag_by_name:
+
+                grp = next((s for s in streamers if s in group_tag_by_name), grp)
+
+            # 本機主播清單中的「主播」欄只顯示純主播名稱，不顯示多層資料夾路徑
+
+            if streamers:
+
+                grp_lbl = "、".join(streamers)
+
+            elif grp:
+
+                grp_lbl = extract_streamer_from_group_key(grp, s_root) or split_vod_group_key(grp)[1]
+
+            else:
+
+                grp_lbl = "未分類"
+
+            up_lbl = "、".join(game_tags) if game_tags else "—"
+
+            seg_cnt = len(entry.segments)
+
+            if seg_cnt > 1:
+
+                vid_lbl = f"{seg_cnt} 分段"
+
+            elif entry.video_path and entry.video_path.is_file():
+
+                gb = entry.size_bytes / (1024 ** 3)
+
+                size_lbl = f"{gb:.2f} GB" if gb >= 0.1 else f"{entry.size_bytes / (1024 ** 2):.0f} MB"
+
+                vid_lbl = f"音訊 {size_lbl}" if entry.video_path.suffix.lower() in (".mp3", ".m4a", ".wav", ".opus") else size_lbl
+
+            elif entry.is_external and entry.video_path:
+
+                vid_lbl = "（檔案遺失）"
+
+            else:
+
+                vid_lbl = "（無原片）"
+
+            chat_lbl = "有" if entry.chat_path else "無"
+
+            clip_lbl = f"{len(entry.clip_files)} 支" if entry.clip_files else "-"
+
+            dt_lbl = time.strftime("%Y-%m-%d %H:%M", time.localtime(entry.mtime)) if entry.mtime > 0 else "-"
+
+            tags = (group_tag_by_name[grp],) if grp in group_tag_by_name else ()
+
+            self.vod_tree.insert(
+
+                "",
+
+                "end",
+
+                iid=str(idx),
+
+                values=(grp_lbl, up_lbl, self._display_vod_title(entry), vid_lbl, chat_lbl, clip_lbl, dt_lbl),
+
+                tags=tags,
+
+            )
+
+
+
+        if self._filtered_entries:
+
+            self.vod_tree.selection_set("0")
+
+            self._on_vod_select()
+
+        else:
+
+            self._current_entry = None
+
+            self._current_clips = []
+
+            for item in self.clip_tree.get_children():
+
+                self.clip_tree.delete(item)
+
+            self._sync_library_buttons()
+
+
+
+    def _sync_library_buttons(self) -> None:
+
+        """依目前所選舊直播是否具備原片／下載資料夾／切片，自動鎖定無法使用的按鈕"""
+
+        entry = self._current_entry
+
+        has_vod = bool(entry and entry.video_path and entry.video_path.is_file())
+
+        has_vod_dir = bool(
+
+            entry
+
+            and (
+
+                has_vod
+
+                or (entry.chat_path and entry.chat_path.is_file())
+
+                or (entry.is_external and entry.video_path is not None and entry.video_path.parent.is_dir())
+
+                or (Path(__file__).resolve().parent / "downloads" / entry.folder_name).is_dir()
+
+            )
+
+        )
+
+        has_clips = bool(entry and entry.clip_files)
+
+        has_clip_dir = bool(entry and entry.clip_dir.is_dir())
+
+        self.btn_play_vod.configure(state="normal" if has_vod else "disabled")
+
+        self.btn_open_vod_dir.configure(state="normal" if has_vod_dir else "disabled")
+
+        self.btn_play_clip.configure(state="normal" if has_clips else "disabled")
+
+        self.btn_del_clip.configure(state="normal" if has_clips else "disabled")
+
+        self.btn_open_clip_dir.configure(state="normal" if has_clip_dir else "disabled")
+
+        self.btn_load_main.configure(state="normal" if entry is not None else "disabled")
+
+        segs = list(entry.segments) if entry is not None else []
+
+        mergeable = [
+
+            s for s in segs
+
+            if str(s.get("kind") or "") != "merged" and Path(str(s.get("path") or "")).is_file()
+
+        ]
+
+        if hasattr(self, "btn_load_segment"):
+
+            self.btn_load_segment.configure(state="normal" if segs else "disabled")
+
+        if hasattr(self, "btn_merge_segments"):
+
+            can_merge = (len(mergeable) >= 2) and (not getattr(self, "_merging_segments", False))
+
+            self.btn_merge_segments.configure(state="normal" if can_merge else "disabled")
+
+
+
+    def _render_segment_tree_for_entry(self, entry: Optional[LocalVodEntry]) -> None:
+
+        if not hasattr(self, "seg_tree"):
+
+            return
+
+        for item in self.seg_tree.get_children():
+
+            self.seg_tree.delete(item)
+
+        self._current_segments = []
+
+        segs = list(entry.segments) if entry is not None else []
+
+        if not segs and entry is not None and entry.video_path is not None:
+
+            segs = [{
+
+                "path": str(entry.video_path),
+
+                "kind": "live_record",
+
+                "recorded_at": entry.mtime,
+
+                "duration_sec": 0.0,
+
+                "start_sec": None,
+
+                "end_sec": None,
+
+                "label": "",
+
+            }]
+
+        self._current_segments = segs
+
+        for idx, seg in enumerate(segs, 1):
+
+            p = Path(str(seg.get("path") or ""))
+
+            desc = format_vod_segment_label(idx, seg)
+
+            st = "存在" if p.is_file() else "檔案遺失"
+
+            self.seg_tree.insert("", "end", iid=str(idx - 1), values=(f"{idx:02d}", desc, p.name, st))
+
+        if hasattr(self, "detail_nb"):
+
+            self.detail_nb.tab(1, text=tr_text(f"  📼 關聯錄影分段 / 區間 ({len(segs)})  "))
+
+        if segs:
+
+            self.seg_tree.selection_set("0")
+
+
+
+    def _load_selected_segment_to_main(self) -> None:
+
+        entry = self._current_entry
+
+        if entry is None:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請先選擇一場直播。"), parent=self)
+
+            return
+
+        sel = self.seg_tree.selection() if hasattr(self, "seg_tree") else ()
+
+        if not sel:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請先在關聯分段清單中選取一個段落。"), parent=self)
+
+            return
+
+        idx = int(sel[0])
+
+        if not (0 <= idx < len(self._current_segments)):
+
+            return
+
+        seg = self._current_segments[idx]
+
+        seg_path = Path(str(seg.get("path") or ""))
+
+        if not seg_path.is_file():
+
+            messagebox.showwarning(tr_log("檔案遺失"), tr_log(f"找不到此分段檔案：\n{seg_path}"), parent=self)
+
+            return
+
+        seg_entry = copy.copy(entry)
+
+        seg_entry.video_path = seg_path
+
+        self.app.load_vod_entry_from_library(seg_entry)
+
+        self._on_close()
+
+
+
+    def _merge_all_segments_lossless(self) -> None:
+
+        entry = self._current_entry
+
+        if entry is None or getattr(self, "_merging_segments", False):
+
+            return
+
+        segs = [
+
+            s for s in entry.segments
+
+            if str(s.get("kind") or "") != "merged" and Path(str(s.get("path") or "")).is_file()
+
+        ]
+
+        if len(segs) < 2:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("此直播至少需要 2 個存在的錄影分段才能執行無損合併。"), parent=self)
+
+            return
+
+        seg_paths = [Path(str(s["path"])) for s in segs]
+
+        ext = seg_paths[0].suffix.lower() or ".mkv"
+
+        if ext not in (".mkv", ".mp4", ".mov", ".ts"):
+
+            ext = ".mkv"
+
+        safe_base = sanitize_filename(entry.title) or "合併直播"
+
+        out_path = seg_paths[0].parent / f"{safe_base}_完整無損合併{ext}"
+
+
+
+        self._merging_segments = True
+
+        self._sync_library_buttons()
+
+        self.seg_info_var.set(tr_log(f"⏳ 正在以 FFmpeg (-c copy) 無損合併 {len(seg_paths)} 個分段..."))
+
+
+
+        def _worker() -> None:
+
+            try:
+
+                merged = merge_vod_segments_lossless(seg_paths, out_path, log=self.app.log)
+
+                now_ts = time.time()
+
+                total_dur = sum(float(s.get("duration_sec") or 0.0) for s in segs)
+
+
+
+                def _on_done() -> None:
+
+                    self._merging_segments = False
+
+                    register_stream_recording_to_library(
+
+                        self.app.external_vod_records,
+
+                        merged,
+
+                        entry.source_url or "",
+
+                        title=entry.title,
+
+                        uploader=entry.uploader,
+
+                        kind="merged",
+
+                        recorded_at=now_ts,
+
+                        duration_sec=total_dur if total_dur > 0 else None,
+
+                    )
+
+                    self.app._save_config()
+
+                    if self.winfo_exists():
+
+                        self.seg_info_var.set(tr_log(f"✅ 無損合併完成：{merged.name}"))
+
+                        self.refresh_library()
+
+                        messagebox.showinfo(
+
+                            tr_log("無損合併完成"),
+
+                            tr_log(f"已無損合併 {len(seg_paths)} 個分段為單檔並更新至直播庫：\n{merged}"),
+
+                            parent=self,
+
+                        )
+
+
+
+                self.app.after(0, _on_done)
+
+            except Exception as exc:
+
+                err_msg = str(exc)
+
+
+
+                def _on_err() -> None:
+
+                    self._merging_segments = False
+
+                    self._sync_library_buttons()
+
+                    if self.winfo_exists():
+
+                        self.seg_info_var.set(tr_log(f"❌ 合併失敗：{err_msg[:60]}"))
+
+                        messagebox.showerror(tr_log("無損合併失敗"), err_msg, parent=self)
+
+
+
+                self.app.after(0, _on_err)
+
+
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+
+    def _render_clip_tree_for_entry(self, entry: LocalVodEntry) -> None:
+
+        for item in self.clip_tree.get_children():
+
+            self.clip_tree.delete(item)
+
+        self._current_clips = []
+
+        for pos, cf in enumerate(entry.clip_files):
+
+            meta = self._clip_meta_cache.get(cf)
+
+            self._current_clips.append((cf, meta))
+
+            if meta is not None:
+
+                dur = max(0, int(meta.end_time - meta.start_time))
+
+                idx_lbl = f"{meta.original_index:02d}" if meta.original_index is not None else f"{pos + 1:02d}"
+
+                from models import format_clip_summary
+                summary = format_clip_summary(meta)
+
+                self.clip_tree.insert(
+
+                    "",
+
+                    "end",
+
+                    iid=str(pos),
+
+                    values=(
+
+                        idx_lbl,
+
+                        format_seconds(int(meta.start_time)),
+
+                        format_seconds(int(meta.end_time)),
+
+                        f"{dur}s",
+
+                        meta.title,
+
+                        summary,
+
+                    ),
+
+                )
+
+            else:
+
+                self.clip_tree.insert("", "end", iid=str(pos), values=(f"{pos + 1:02d}", "-", "-", "-", cf.name, tr_log("讀取中...")))
+
+
+
+    def _on_vod_select(self, _event: object = None) -> None:
+
+        sel = self.vod_tree.selection()
+
+        if not sel:
+
+            self._current_entry = None
+
+            self._sync_library_buttons()
+
+            return
+
+        idx = int(sel[0])
+
+        if not (0 <= idx < len(self._filtered_entries)):
+
+            self._current_entry = None
+
+            self._sync_library_buttons()
+
+            return
+
+        entry = self._filtered_entries[idx]
+
+        self._current_entry = entry
+
+        self._sync_library_buttons()
+
+
+
+        # 先即時畫出切片清單與關聯分段（0ms 不卡主執行緒），未快取的 metadata 改於背景執行緒載入
+
+        self._render_clip_tree_for_entry(entry)
+
+        self._render_segment_tree_for_entry(entry)
+
+        uncached = [cf for cf in entry.clip_files if cf not in self._clip_meta_cache]
+
+        if not uncached:
+
+            return
+
+
+
+        gen = getattr(self, "_vod_sel_gen", 0) + 1
+
+        self._vod_sel_gen = gen
+
+
+
+        def _bg_load() -> None:
+
+            loaded = load_clips_from_mp4_batch(uncached)
+
+
+
+            def _apply() -> None:
+
+                if not self.winfo_exists():
+
+                    return
+
+                for cf, meta in loaded:
+
+                    self._clip_meta_cache[cf] = meta
+
+                if getattr(self, "_vod_sel_gen", 0) == gen and self._current_entry is entry:
+
+                    self._render_clip_tree_for_entry(entry)
+
+
+
+            self.after(0, _apply)
+
+
+
+        threading.Thread(target=_bg_load, daemon=True).start()
+
+
+
+    def _open_with_os(self, target: Path) -> None:
+
+        try:
+
+            resolved = target.resolve()
+
+            if os.name == "nt":
+
+                if resolved.is_dir():
+
+                    subprocess.Popen(["explorer", str(resolved)])
+
+                else:
+
+                    os.startfile(str(resolved))  # type: ignore[attr-defined]
+
+            else:
+
+                subprocess.Popen(["xdg-open", str(resolved)])
+
+        except Exception as exc:
+
+            messagebox.showerror(tr_log("開啟失敗"), tr_log(f"無法開啟：{target}\n{exc}"), parent=self)
+
+
+
+    def _play_selected_clip(self) -> None:
+
+        sel = self.clip_tree.selection()
+
+        if not sel:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請先在下方清單點選至少一支已切好的精華片段。"), parent=self)
+
+            return
+
+        targets: List[Path] = []
+
+        for iid in sel:
+
+            pos = int(iid)
+
+            if 0 <= pos < len(self._current_clips):
+
+                clip_path = self._current_clips[pos][0]
+
+                if clip_path.is_file():
+
+                    targets.append(clip_path)
+
+        if not targets:
+
+            return
+
+        if len(targets) > 5:
+
+            if not messagebox.askyesno(tr_log("確認批次播放"), tr_log(f"已選取 {len(targets)} 支精華，確定要全部開啟播放嗎？"), parent=self):
+
+                return
+
+        for cp in targets:
+
+            self._open_with_os(cp)
+
+
+
+    def _play_selected_vod(self) -> None:
+
+        if not self._current_entry or not self._current_entry.video_path or not self._current_entry.video_path.is_file():
+
+            messagebox.showwarning(tr_log("提示"), tr_log("這場紀錄在 downloads/ 中找不到原始影片或備援音訊。"), parent=self)
+
+            return
+
+        self._open_with_os(self._current_entry.video_path)
+
+
+
+    def _open_clip_folder(self) -> None:
+
+        if not self._current_entry:
+
+            return
+
+        if self._current_entry.clip_dir.is_dir():
+
+            self._open_with_os(self._current_entry.clip_dir)
+
+        else:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("這場直播目前尚未產生精華切片資料夾。"), parent=self)
+
+
+
+    def _open_vod_folder(self) -> None:
+
+        if not self._current_entry or not self._current_entry.video_path:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("這場紀錄目前沒有對應的原片資料夾。"), parent=self)
+
+            return
+
+        self._open_with_os(self._current_entry.video_path.parent)
+
+
+
+    def _load_selected_to_main(self) -> None:
+
+        if not self._current_entry:
+
+            messagebox.showinfo(tr_log("提示"), tr_log("請先選擇一場舊直播。"), parent=self)
+
+            return
+
+        self.app.load_vod_entry_from_library(self._current_entry)
+
+        self._on_close()
+
+
+
+    def _on_close(self) -> None:
+
+        self.app._library_window = None
+
+        self.destroy()
+

@@ -1,0 +1,10 @@
+{
+  "extName": {
+    "message": "VTPulse ブラウザ連携",
+    "description": "Extension display name in Japanese."
+  },
+  "extDesc": {
+    "message": "配信URL、一括ダウンロード、視聴タイムスタンプ、動画のIN/OUT区間をVTPulseへ送信します。",
+    "description": "Extension description in Japanese."
+  }
+}

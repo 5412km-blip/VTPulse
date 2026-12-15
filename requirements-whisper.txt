@@ -1,0 +1,5 @@
+# VTPulse 本機語音轉錄選配（較大，約數百 MB）
+# 註：faster-whisper 已統一收錄於 requirements.txt；若只需單獨補裝本機語音轉錄，可執行：
+#   pip install -r requirements-whisper.txt
+
+faster-whisper>=1.0.0,<2.0.0

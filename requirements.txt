@@ -1,0 +1,36 @@
+# ============================================================
+# VTPulse 統一 Python 依賴清單（唯一依賴來源）
+# ============================================================
+# 建議環境：Python 3.11（相容 Python 3.9–3.12）
+# 注意事項：
+#   1. yt-dlp 自 2025.10.22 起最低要求 Python 3.10+；Windows 請優先使用獨立封裝版
+#      yt-dlp.exe（內嵌新版 Python，不受 .venv Python 版本限制），本檔不綁定 pip 版 yt-dlp。
+#   2. rust_core（彈幕熱點 Rust 加速模組）為選配；未安裝 Rust/maturin 編譯時，
+#      程式會自動優雅降級為純 Python 引擎，不影響核心功能。
+#   3. 重型 AI 隔離工具（Cohere Transcribe 2、audio-separator、自訂 ASR）各自安裝於
+#      bin/<tool>/.venv，不會污染主 .venv。
+
+# --- 核心 AI、訊號處理與彈幕依賴 ---
+# Gemini 雲端 AI 精華分析與字幕翻譯
+google-genai>=1.0.0,<2.0.0
+
+# 歌回歌曲區間聲學特徵向量化自動偵測（song_detector.py）
+numpy>=1.24.0,<3.0.0
+
+# 純 Python 中文繁簡轉換與關鍵字繁簡互通搜尋（確保預設輸出台灣繁體中文）
+zhconv>=1.4.3,<2.0.0
+
+# Twitch VOD 聊天室彈幕下載與網路相容依賴
+chat-downloader>=0.2.8,<1.0.0
+requests>=2.31.0,<3.0.0
+websocket-client>=1.6.0,<2.0.0
+
+# --- 本機語音轉錄（CUDA / CPU 高速 ASR）---
+faster-whisper>=1.0.0,<2.0.0
+
+# --- 選配依賴（未安裝時自動優雅降級）---
+# 60fps 硬體加速預覽與剪裁微調視窗（未安裝時自動退回內建 Tkinter 剪裁視窗）
+# PySide6>=6.6.0,<7.0.0
+
+# 僅首次從原始碼編譯 rust_core 加速模組時需要（未編譯自動退回純 Python）
+# maturin>=1.7.0,<2.0.0

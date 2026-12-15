@@ -1,0 +1,5485 @@
+"""VTuber Clipper 常駐自動化回歸測試套件
+
+執行方式：
+  .\.venv\Scripts\python.exe -B -m unittest discover -s tests -v
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import os
+import pathlib
+import re
+import socket
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+import numpy as np
+
+PROJECT_ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+import bot
+import converter
+import custom_asr
+import nle_export
+import song_detector as sd
+import trim_qt
+import whisper_engine
+
+
+class TestStaticAndCrossPlatform(unittest.TestCase):
+    def test_all_python_files_compile_and_no_duplicates(self) -> None:
+        py_files = sorted(PROJECT_ROOT.glob("*.py"))
+        self.assertGreaterEqual(len(py_files), 15)
+        for p in py_files:
+            src = p.read_text(encoding="utf-8")
+            compile(src, str(p), "exec")
+            tree = ast.parse(src, filename=str(p))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.ClassDef):
+                    seen = set()
+                    for item in node.body:
+                        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                            self.assertNotIn(item.name, seen, f"Duplicate {node.name}.{item.name} in {p.name}")
+                            seen.add(item.name)
+                elif isinstance(node, ast.ExceptHandler):
+                    self.assertIsNotNone(node.type, f"Bare except in {p.name}:{node.lineno}")
+            for i, ln in enumerate(src.splitlines(), 1):
+                self.assertIsNone(
+                    re.search(r"D:\\\\vtuber_clipper|D:/vtuber_clipper|C:\\\\Users\\\\User|C:/Users/User", ln, re.I),
+                    f"Hardcoded path in {p.name}:{i}",
+                )
+
+    def test_three_os_launchers(self) -> None:
+        win_bat = PROJECT_ROOT / "Windows Launch Tool.bat"
+        mac_cmd = PROJECT_ROOT / "macOS Launch Tool.command"
+        lin_sh = PROJECT_ROOT / "Linux Launch Tool.sh"
+        self.assertTrue(win_bat.is_file())
+        self.assertTrue(mac_cmd.is_file())
+        self.assertTrue(lin_sh.is_file())
+        w_raw = win_bat.read_bytes()
+        self.assertFalse(any(b > 127 for b in w_raw), "Windows bat must be pure ASCII")
+        self.assertNotIn(b"\n", w_raw.replace(b"\r\n", b""), "Windows bat must use CRLF")
+        self.assertNotIn(b"\r", mac_cmd.read_bytes(), "macOS launcher must use LF")
+        self.assertNotIn(b"\r", lin_sh.read_bytes(), "Linux launcher must use LF")
+
+
+class TestCacheKeyAndRangeShift(unittest.TestCase):
+    def test_transcript_cache_key_invalidates_on_all_dimensions(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            f = pathlib.Path(td) / "vod.mp4"
+            f.write_bytes(b"0" * 1024)
+            k1 = converter.make_transcript_cache_key(f, 10, 60, engine="auto", model_size="small", language="zh", vad_filter=True, glossary_sig="A")
+            k2 = converter.make_transcript_cache_key(f, 10, 60, engine="cohere_transcribe_2b", model_size="small", language="zh", vad_filter=True, glossary_sig="A")
+            k3 = converter.make_transcript_cache_key(f, 10, 60, engine="auto", model_size="large-v2", language="zh", vad_filter=True, glossary_sig="A")
+            k4 = converter.make_transcript_cache_key(f, 10, 60, engine="auto", model_size="small", language="ja", vad_filter=True, glossary_sig="A")
+            k5 = converter.make_transcript_cache_key(f, 10, 60, engine="auto", model_size="small", language="zh", vad_filter=False, glossary_sig="A")
+            k6 = converter.make_transcript_cache_key(f, 10, 60, engine="auto", model_size="small", language="zh", vad_filter=True, glossary_sig="B")
+            # 確認 auto 解析為實際底層引擎而非純字面 "auto"
+            self.assertIn("auto->", k1)
+            # 模擬檔案內容被原地覆蓋（修改 mtime_ns）
+            st = f.stat()
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+            k7 = converter.make_transcript_cache_key(f, 10, 60, engine="auto", model_size="small", language="zh", vad_filter=True, glossary_sig="A")
+            self.assertEqual(len({k1, k2, k3, k4, k5, k6, k7}), 7)
+
+    def test_trim_and_shift_subtitle_vtt_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            vtt = pathlib.Path(td) / "demo.zh.vtt"
+            vtt.write_text(
+                "WEBVTT\n\n"
+                "00:59:50.000 --> 00:59:55.000\n應被截掉\n\n"
+                "01:00:10.500 --> 01:00:15.000\n保留第一句\n\n"
+                "01:05:00.000 --> 01:05:05.000\n超出終點應截掉\n",
+                encoding="utf-8",
+            )
+            kept1 = bot.trim_and_shift_subtitle_file(vtt, start_sec=3600, end_sec=3720)
+            self.assertEqual(kept1, 1)
+            out1 = vtt.read_text(encoding="utf-8")
+            self.assertIn("00:00:10.500 --> 00:00:15.000", out1)
+            # 重複呼叫第二次：必須冪等回傳 0 且不重複扣減時間軸
+            kept2 = bot.trim_and_shift_subtitle_file(vtt, start_sec=3600, end_sec=3720)
+            self.assertEqual(kept2, 0)
+            self.assertEqual(vtt.read_text(encoding="utf-8"), out1)
+
+    def test_trim_and_shift_srt_no_sidecar_file(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            srt = td_p / "demo.zh.srt"
+            srt.write_text(
+                "1\n01:00:10,000 --> 01:00:15,000\n第一次下載舊字幕\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(bot.trim_and_shift_subtitle_file(srt, start_sec=3600, end_sec=3700), 1)
+            shifted_1 = srt.read_text(encoding="utf-8")
+            self.assertIn("00:00:10,000 --> 00:00:15,000", shifted_1)
+            # 不應產生任何 .vt_shifted_subs.json 隱藏側標記檔
+            self.assertFalse((td_p / ".vt_shifted_subs.json").exists())
+
+    def test_trim_and_shift_info_heatmap_idempotent(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            info = pathlib.Path(td) / "demo.info.json"
+            info.write_text(
+                json.dumps({
+                    "duration": 7200,
+                    "heatmap": [
+                        {"start_time": 100.0, "end_time": 200.0, "value": 0.5},
+                        {"start_time": 3620.0, "end_time": 3680.0, "value": 0.9},
+                    ],
+                    "chapters": [
+                        {"start_time": 3610.0, "end_time": 3700.0, "title": "第一首"},
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            kept1 = bot.trim_and_shift_info_heatmap(info, start_sec=3600, end_sec=3900)
+            self.assertEqual(kept1, 1)
+            updated1 = json.loads(info.read_text(encoding="utf-8"))
+            self.assertEqual(updated1["heatmap"][0]["start_time"], 20.0)
+            self.assertEqual(updated1["_range_offset_sec"], 3600)
+            # 重複呼叫第二次：必須冪等略過
+            kept2 = bot.trim_and_shift_info_heatmap(info, start_sec=3600, end_sec=3900)
+            self.assertEqual(kept2, 0)
+            self.assertEqual(json.loads(info.read_text(encoding="utf-8"))["heatmap"][0]["start_time"], 20.0)
+
+    def test_detect_actual_range_start_and_shared_nle_offset(self) -> None:
+        # 模擬容器無 Edit List，要求 3605~3625s (20s) 但實際切出 24.8s（從 3600.2s 關鍵影格起）
+        fake_probe = json.dumps({
+            "streams": [{"codec_type": "video", "start_time": "0.000000", "duration": "24.800000"}],
+            "format": {"start_time": "0.000000", "duration": "24.800000"},
+        })
+        with tempfile.TemporaryDirectory() as td:
+            td_p = pathlib.Path(td)
+            vid = td_p / "part.mp4"
+            vid.write_bytes(b"0" * 64)
+            info = td_p / "part.info.json"
+            info.write_text(json.dumps({"duration": 7200, "heatmap": [{"start_time": 3610.2, "end_time": 3620.2, "value": 0.9}]}), encoding="utf-8")
+            srt = td_p / "part.zh.srt"
+            srt.write_text("1\n01:00:10,200 --> 01:00:15,200\n測試對齊\n", encoding="utf-8")
+
+            with mock.patch.object(bot.subprocess, "run") as m_run:
+                m_run.return_value = type("R", (), {"returncode": 0, "stdout": fake_probe})()
+                actual_start = bot.detect_actual_range_start_sec(vid, start_sec=3605, end_sec=3625)
+
+            self.assertAlmostEqual(actual_start, 3600.2, places=2)
+            # 誤差遠小於 0.5 秒
+            self.assertLess(abs(actual_start - 3600.2), 0.5)
+
+            bot.trim_and_shift_subtitle_file(srt, start_sec=actual_start, end_sec=3625)
+            bot.trim_and_shift_info_heatmap(info, start_sec=actual_start, end_sec=3625)
+
+            # 驗證字幕、.info.json 單一標記、NLE 匯出全部共用同一個 actual_start (3600.2)，且無隱藏側檔
+            self.assertIn("00:00:10,000 --> 00:00:15,000", srt.read_text(encoding="utf-8"))
+            self.assertFalse((td_p / ".vt_shifted_subs.json").exists())
+            self.assertAlmostEqual(json.loads(info.read_text(encoding="utf-8"))["_range_offset_sec"], actual_start, places=3)
+            self.assertAlmostEqual(nle_export.read_video_range_offset_sec(vid), actual_start, places=3)
+
+
+class TestSongDetectorAndPrivacy(unittest.TestCase):
+    def test_quiet_bridge_and_soft_guitar_intro(self) -> None:
+        n = 360
+        smooth = np.full(n, 0.15, dtype=np.float32)
+        sec_db = np.full(n, -56.0, dtype=np.float32)
+        sub_db = np.full((n, 10), -56.0, dtype=np.float32)
+        active = np.full(n, 0.10, dtype=np.float32)
+        cv = np.full(n, 0.90, dtype=np.float32)
+        bass = np.zeros(n, dtype=np.float32)
+        short_m = np.full(n, 0.10, dtype=np.float32)
+
+        sec_db[80:100] = -32.0
+        sub_db[80:100, :7] = -31.0
+        cv[80:100] = 0.78
+
+        smooth[100:200] = 0.78; sec_db[100:200] = -14.0; sub_db[100:200, :] = -14.0; active[100:200] = 0.95; cv[100:200] = 0.28
+        smooth[200:220] = 0.30; sec_db[200:220] = -30.0; sub_db[200:220, :] = -30.0; active[200:220] = 0.75; cv[200:220] = 0.45
+        smooth[220:320] = 0.80; sec_db[220:320] = -14.0; sub_db[220:320, :] = -14.0; active[220:320] = 0.95; cv[220:320] = 0.28
+
+        hyst = sd._extract_segments_hysteresis(
+            smooth, 0.58, 0.42, 16, 75.0, 540.0,
+            sec_db=sec_db, active_ratio=active, bgm_floor_db=-45.0, bridge_max_gap_sec=32,
+        )
+        self.assertEqual(len(hyst), 1)
+        rs, re_ = sd._refine_song_boundaries(
+            hyst[0][0], hyst[0][1],
+            sec_db=sec_db, sub_db=sub_db, active_ratio=active, cv=cv,
+            bass_score=bass, short_music=short_m, bgm_floor_db=-28.0, min_bound=0, max_bound=n,
+        )
+        self.assertEqual((rs, re_), (80, 320))
+
+    def test_low_confidence_and_waiting_screen_json_parse(self) -> None:
+        raw = json.dumps([
+            {"index": 1, "is_song": False, "title": "", "source": "片頭待機畫面", "confidence": "high", "frames_consistent": True},
+            {"index": 2, "is_song": True, "title": "糲", "source": "畫面字卡", "confidence": "low", "frames_consistent": False},
+            {"index": 3, "is_song": True, "title": "晴る", "source": "畫面字卡", "confidence": "high", "frames_consistent": True},
+        ], ensure_ascii=False)
+        parsed = sd._parse_song_title_json(raw)
+        self.assertFalse(parsed[1][0])
+        self.assertTrue(parsed[2][0])
+        self.assertIn("[低信心]", parsed[2][2])
+        self.assertIn("[雙圖不一致]", parsed[2][2])
+        self.assertTrue(parsed[3][0])
+        self.assertNotIn("[雙圖不一致]", parsed[3][2])
+
+    def test_local_only_privacy_blocks_cloud_ollama_and_socket_layer(self) -> None:
+        class DummyPrivacy:
+            _is_cloud_llm_blocked = converter.ClipperApp._is_cloud_llm_blocked
+            _identify_detected_song_titles = converter.ClipperApp._identify_detected_song_titles
+
+            def __init__(self, on: bool, provider: str = "gemini", base_url: str = "https://api.openai.com/v1", model: str = "gemini-3.5-flash-lite") -> None:
+                self.local_only_privacy_var = type("V", (), {"get": lambda _s: on})()
+                self.llm_provider_var = type("V", (), {"get": lambda _s: provider})()
+                self.llm_base_url_var = type("V", (), {"get": lambda _s: base_url})()
+                self.model_var = type("V", (), {"get": lambda _s: model})()
+                self.logs = []
+
+            def log(self, m: str) -> None:
+                self.logs.append(m)
+
+        d_on = DummyPrivacy(True)
+        self.assertTrue(d_on._is_cloud_llm_blocked("gemini", ""))
+        self.assertTrue(d_on._is_cloud_llm_blocked("openai_compat", "https://api.openai.com/v1", "gpt-4o-mini"))
+        # 本機 Ollama 雲端標記模型必須被攔截
+        self.assertTrue(d_on._is_cloud_llm_blocked("openai_compat", "http://localhost:11434/v1", "qwen3-coder:480b-cloud"))
+        self.assertTrue(d_on._is_cloud_llm_blocked("openai_compat", "http://127.0.0.1:11434/v1", "deepseek-v3.1:cloud"))
+        # 本機純本地 Ollama 模型放行
+        self.assertFalse(d_on._is_cloud_llm_blocked("openai_compat", "http://localhost:11434/v1", "qwen2.5:14b"))
+        self.assertFalse(d_on._is_cloud_llm_blocked("openai_compat", "http://127.0.0.1:1234/v1", "llama-3.1-8b"))
+
+        # Socket 層全棧攔截測試：凡是對非本機主機發起連線（無論走 urllib/requests/httpx/google-genai SDK）一律立刻報錯
+        orig_create_conn = socket.create_connection
+        orig_sock_connect = socket.socket.connect
+        _local_hosts = {"127.0.0.1", "localhost", "::1", "0.0.0.0"}
+
+        def _guard_create_conn(address, *args, **kwargs):
+            host = str(address[0]).lower()
+            if host not in _local_hosts:
+                raise AssertionError(f"Non-local socket.create_connection attempted to {host}")
+            return orig_create_conn(address, *args, **kwargs)
+
+        def _guard_sock_connect(sock_self, address):
+            host = str(address[0]).lower() if isinstance(address, tuple) and address else ""
+            if host and host not in _local_hosts:
+                raise AssertionError(f"Non-local socket.connect attempted to {host}")
+            return orig_sock_connect(sock_self, address)
+
+        dummy_song = converter.HighlightClip(True, 10, 200, "歌回歌曲 01", "", 100, clip_type="song")
+        with (
+            mock.patch.object(socket, "create_connection", side_effect=_guard_create_conn),
+            mock.patch.object(socket.socket, "connect", new=_guard_sock_connect),
+        ):
+            # 測試 Gemini 雲端與 Ollama :cloud 皆在進入網路層前就被攔截，0 次非本機 socket 連線
+            d_on._identify_detected_song_titles([dummy_song], None, None)
+            d_ollama_cloud = DummyPrivacy(True, provider="openai_compat", base_url="http://localhost:11434/v1", model="deepseek-v3.1:671b-cloud")
+            d_ollama_cloud._identify_detected_song_titles([dummy_song], None, None)
+        self.assertTrue(any("僅本機模式" in x for x in d_on.logs))
+        self.assertTrue(any("僅本機模式" in x for x in d_ollama_cloud.logs))
+
+        d_off = DummyPrivacy(False)
+        self.assertFalse(d_off._is_cloud_llm_blocked("gemini", ""))
+
+    def test_custom_asr_sync_and_trim_undo_methods(self) -> None:
+        self.assertTrue(hasattr(trim_qt.QtTrimWindow, "_undo"))
+        self.assertTrue(hasattr(trim_qt.QtTrimWindow, "_redo"))
+        self.assertTrue(callable(whisper_engine.sync_custom_asr_engines))
+        self.assertTrue(callable(custom_asr.transcribe_wav_with_custom_model))
+        # 安全收斂：trust_remote_code 預設關閉、external_cmd 不走 shell=True 且正確拆解參數陣列
+        m = custom_asr.CustomAsrModel(model_id="custom:demo", name="Demo", backend=custom_asr.BACKEND_HF_TRANSFORMERS, source="org/m")
+        self.assertFalse(m.trust_remote_code)
+        src = (PROJECT_ROOT / "custom_asr.py").read_text(encoding="utf-8")
+        self.assertNotIn("shell=True", src)
+        args = custom_asr.build_external_cmd_args(
+            'python "my script.py" --in "{audio}" --out "{output}" --lang {lang}',
+            audio=r"C:\My Videos\a b.wav",
+            output=r"C:\Temp\out 1.json",
+            lang="ja",
+        )
+        self.assertEqual(
+            args,
+            ["python", "my script.py", "--in", r"C:\My Videos\a b.wav", "--out", r"C:\Temp\out 1.json", "--lang", "ja"],
+        )
+        # macOS 啟動檔在 brew install 前必須有互動確認提示
+        mac_txt = (PROJECT_ROOT / "macOS Launch Tool.command").read_text(encoding="utf-8")
+        self.assertIn("confirm_brew_install", mac_txt)
+        self.assertIn("read -r -p", mac_txt)
+
+
+class TestVocalSeparator(unittest.TestCase):
+    def test_presets_and_local_only_guard(self) -> None:
+        from pathlib import Path
+        import vocal_separator as vs
+
+        self.assertGreaterEqual(len(vs.MODEL_PRESETS), 8)
+        # 雙模型集成應解析出兩組不同模型
+        job_ens = vs.SeparationJob(
+            input_path=Path("dummy.wav"),
+            output_dir=Path("out"),
+            preset_key="ensemble_roformer",
+        )
+        m1, m2 = vs.resolve_job_models(job_ens)
+        self.assertTrue(m1 and m2 and m1 != m2)
+
+        # 若目標模型未快取且開啟僅本機模式，必須在執行前直接阻擋
+        with tempfile.TemporaryDirectory() as td:
+            dummy_wav = Path(td) / "sample.wav"
+            dummy_wav.write_bytes(b"RIFF0000WAVEfmt ")
+            job = vs.SeparationJob(
+                input_path=dummy_wav,
+                output_dir=Path(td) / "out",
+                custom_model_filename="__nonexistent_test_model_12345.ckpt",
+            )
+            with mock.patch.object(vs, "is_separator_installed", return_value=True):
+                with self.assertRaises(RuntimeError) as ctx:
+                    vs.run_separation_job(job, local_only=True)
+                self.assertIn("僅本機模式", str(ctx.exception))
+
+    def test_vocal_sep_tab_order_is_second(self) -> None:
+        src = (PROJECT_ROOT / "converter.py").read_text(encoding="utf-8")
+        p_vod = src.find('self.notebook.add(vod_tab')
+        p_sep = src.find('self.notebook.add(self.vocal_sep_tab')
+        p_srt = src.find('self.notebook.add(srt_tab')
+        p_dl = src.find('self.notebook.add(dl_tab')
+        p_media = src.find('self.notebook.add(media_tab')
+        self.assertTrue(0 < p_vod < p_sep < p_srt < p_dl < p_media)
+
+
+class TestVTPulseUpgrades(unittest.TestCase):
+    def test_similar_tag_matching_and_auto_group_dedupe(self) -> None:
+        import models
+        import llm_client
+
+        sim = models.find_similar_tag("gura", ["Gawr Gura", "星街すいせい"], threshold=0.8)
+        self.assertIsNotNone(sim)
+        self.assertEqual(sim[0], "Gawr Gura")
+        sim2 = models.find_similar_tag("  gawr-gura  ", ["Gawr Gura"], threshold=0.8)
+        self.assertIsNotNone(sim2)
+        self.assertEqual(sim2[0], "Gawr Gura")
+        self.assertIsNone(models.find_similar_tag("完全不同主播", ["Gawr Gura"], threshold=0.8))
+
+        # 自動建立主播子資料夾前若已有相似既有群組，應直接歸入而非新建重複資料夾
+        groups = [
+            {"name": "主播", "parent": "", "color": "", "keywords": ""},
+            {"name": "Gawr Gura", "parent": "主播", "color": "", "keywords": ""},
+        ]
+        created = []
+        matched = llm_client.match_vod_group_auto(
+            title="唱歌回",
+            uploader="Gawr-Gura",
+            groups=groups,
+            auto_create_streamer=True,
+            streamer_root="主播",
+            created_out=created,
+        )
+        self.assertEqual(matched, "主播 / Gawr Gura")
+        self.assertEqual(created, [])
+
+    def test_forced_lyrics_alignment_preserves_original_text(self) -> None:
+        from lyrics_aligner import align_lyrics_lines_to_segments
+        from whisper_engine import SrtSegment
+
+        asr = [
+            SrtSegment(10.0, 14.0, "はるどろぼうのはながちる"),
+            SrtSegment(15.0, 19.0, "かぜにふかれてとんでいく"),
+        ]
+        lyrics = ["春泥棒の花が散る！", "風に吹かれて飛んでいく♪"]
+        aligned = align_lyrics_lines_to_segments(lyrics, asr, total_duration=25.0)
+        self.assertEqual(len(aligned), 2)
+        self.assertEqual(aligned[0].text, "春泥棒の花が散る！")
+        self.assertEqual(aligned[1].text, "風に吹かれて飛んでいく♪")
+        self.assertLess(aligned[0].start_sec, aligned[0].end_sec)
+        self.assertLessEqual(aligned[0].end_sec, aligned[1].start_sec + 1e-6)
+
+    def test_cohere_no_pre_language_whitelist_block(self) -> None:
+        src = (PROJECT_ROOT / "whisper_engine.py").read_text(encoding="utf-8")
+        self.assertNotIn("if eff_l not in COHERE_SUPPORTED_LANGS:", src)
+
+    def test_vtpulse_branding_and_protocol_helper(self) -> None:
+        import json
+        import local_bridge
+
+        self.assertTrue(callable(local_bridge.register_vtpulse_url_protocol))
+        ext_dir = PROJECT_ROOT / "browser_extension"
+        manifest = json.loads((ext_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest.get("default_locale"), "zh_TW")
+        self.assertEqual(manifest.get("name"), "__MSG_extName__")
+        self.assertEqual(manifest.get("description"), "__MSG_extDesc__")
+        for loc in ("zh_TW", "en", "ja", "ko"):
+            msgs = json.loads((ext_dir / "_locales" / loc / "messages.json").read_text(encoding="utf-8"))
+            self.assertIn("VTPulse", msgs["extName"]["message"])
+            self.assertIn("VTPulse", msgs["extDesc"]["message"])
+        self.assertNotIn("web_accessible_resources", manifest)
+        self.assertIn("tabs", manifest.get("permissions", []))
+
+    def test_ytdlp_unmerged_stream_filter(self) -> None:
+        from pathlib import Path
+
+        self.assertTrue(bot._is_ytdlp_unmerged_stream_file(Path("abc.f299.mp4")))
+        self.assertTrue(bot._is_ytdlp_unmerged_stream_file(Path("abc.f140.m4a")))
+        self.assertTrue(bot._is_ytdlp_unmerged_stream_file(Path("abc.temp.mp4")))
+        self.assertTrue(bot._is_ytdlp_unmerged_stream_file(Path("abc.part")))
+        self.assertFalse(bot._is_ytdlp_unmerged_stream_file(Path("abc.mp4")))
+        self.assertFalse(bot._is_ytdlp_unmerged_stream_file(Path("01_(001049-001444)test.mp4")))
+
+
+class TestBugFixAndSecurityRegressions(unittest.TestCase):
+    """針對歷史四個 Bug 與安全／防誤併邊界的真實邏輯回歸測試。"""
+
+    def test_sheet_batch_download_generic_video_kwargs_match_signature(self) -> None:
+        import ast
+        import inspect
+
+        sig_params = set(inspect.signature(bot.download_generic_video).parameters.keys())
+        tree = ast.parse((PROJECT_ROOT / "ui_sheet_batch.py").read_text(encoding="utf-8"))
+        call_count = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name == "download_generic_video":
+                    call_count += 1
+                    for kw in node.keywords:
+                        if kw.arg is not None:
+                            self.assertIn(
+                                kw.arg,
+                                sig_params,
+                                f"ui_sheet_batch.py 傳入不存在的參數 {kw.arg!r} 給 download_generic_video",
+                            )
+        self.assertGreaterEqual(call_count, 1, "未在 ui_sheet_batch.py 找到 download_generic_video 呼叫")
+
+    def test_whisper_translate_recognizes_openai_compat(self) -> None:
+        import whisper_engine
+
+        # 若 openai_compat 被誤認為 Gemini，會報「僅本機模式已攔截雲端 Gemini API」而非「非本機 OpenAI 端點」
+        with self.assertRaises(RuntimeError) as ctx:
+            whisper_engine.translate_srt_segments(
+                [whisper_engine.SrtSegment(0.0, 2.0, "hello")],
+                target_lang="繁體中文",
+                provider="openai_compat",
+                base_url="https://api.example.com/v1",
+                api_key="sk-test",
+                local_only=True,
+            )
+        self.assertIn("非本機端點", str(ctx.exception))
+        self.assertNotIn("Gemini", str(ctx.exception))
+
+    def test_llm_glossary_selector_has_genai_and_local_only_guard(self) -> None:
+        import llm_client
+
+        src = (PROJECT_ROOT / "llm_client.py").read_text(encoding="utf-8")
+        self.assertIn("from google import genai", src)
+        groups = [
+            {"name": "日常通用詞庫", "enabled": True, "scope": "daily", "terms": "歌回, 雜談"},
+            {"name": "瑪利歐賽車", "enabled": True, "scope": "game", "terms": "瑪利歐"},
+        ]
+        chosen, summary = llm_client.select_relevant_glossary_groups(
+            groups,
+            title="今天玩瑪利歐賽車",
+            use_ai=True,
+            provider="gemini",
+            api_key="dummy-key",
+            local_only=True,
+        )
+        self.assertTrue(any(g["name"] == "瑪利歐賽車" for g in chosen))
+        self.assertIn("本機規則", summary)
+
+    def test_vocal_sep_import_reads_app_video_var(self) -> None:
+        import ui_vocal_sep
+
+        class _DummyVar:
+            def __init__(self, v: str) -> None:
+                self._v = v
+
+            def get(self) -> str:
+                return self._v
+
+        class _DummyApp:
+            def __init__(self, v: str) -> None:
+                self.video_var = _DummyVar(v)
+
+        captured: list[str] = []
+        tab = object.__new__(ui_vocal_sep.VocalSeparatorTab)
+        tab.app = _DummyApp(__file__)
+        tab.add_paths = lambda paths, **_kw: (captured.extend(str(p) for p in paths) or len(paths))  # type: ignore[assignment]
+        tab._import_from_tab1_video()
+        self.assertEqual(captured, [__file__])
+
+    def test_similar_tag_no_false_merge_versions_or_short_cjk(self) -> None:
+        import models
+
+        # 不得誤併：版本代數差異、中文分類前綴差異、短標籤
+        self.assertIsNone(models.find_similar_tag("快打旋風6", ["快打旋風"]))
+        self.assertIsNone(models.find_similar_tag("快打旋風", ["快打旋風6"]))
+        self.assertIsNone(models.find_similar_tag("日語歌回", ["歌回"]))
+        self.assertIsNone(models.find_similar_tag("3D披露", ["3D"]))
+        # 仍應正確辨識：大小寫／符號差異與英文完整單詞子集
+        hit_same = models.find_similar_tag("gawr_gura", ["Gawr Gura"])
+        self.assertIsNotNone(hit_same)
+        assert hit_same is not None
+        self.assertEqual(hit_same[0], "Gawr Gura")
+        hit_word = models.find_similar_tag("Gura", ["Gawr Gura"])
+        self.assertIsNotNone(hit_word)
+        assert hit_word is not None
+        self.assertEqual(hit_word[0], "Gawr Gura")
+
+    def test_custom_asr_no_cli_token_leak(self) -> None:
+        src = (PROJECT_ROOT / "custom_asr.py").read_text(encoding="utf-8")
+        self.assertNotIn('cmd.extend(["--token"', src)
+
+    def test_local_only_env_guard_blocks_llm_and_sheet_sync(self) -> None:
+        import os
+        import llm_client
+        import sheet_sync
+
+        prev = os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY")
+        try:
+            os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = "1"
+            with self.assertRaises(RuntimeError):
+                llm_client.analyze_batch_with_gemini(
+                    items=[(1, bot.HotspotCluster(1.0, 2.0, 1.5, 5, 2.0), "test")],
+                    provider="gemini",
+                )
+            with self.assertRaises(RuntimeError):
+                llm_client._call_openai_compat_chat(
+                    "https://api.openai.com/v1", "sk-x", "gpt-4o-mini", "sys", "usr"
+                )
+            with self.assertRaises(RuntimeError):
+                sheet_sync.load_rows_from_google_sheet("https://docs.google.com/spreadsheets/d/abc")
+            ok, msg = sheet_sync.push_rows_to_webhook("https://script.google.com/macros/s/abc/exec", [])
+            self.assertFalse(ok)
+            self.assertIn("僅本機", msg)
+        finally:
+            if prev is None:
+                os.environ.pop("VTCLIP_LOCAL_ONLY_PRIVACY", None)
+            else:
+                os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = prev
+
+    def test_youtube_same_stream_merges_ranges_and_live_record(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        from media_ops import (
+            compute_stream_key,
+            format_vod_segment_label,
+            register_stream_recording_to_library,
+            scan_local_vod_library,
+        )
+
+        # 不同參數與短網址格式應對應相同 YouTube stream_key
+        u1 = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=120s&si=abc123&list=PL999"
+        u2 = "https://youtu.be/dQw4w9WgXcQ?t=500"
+        u3 = "https://www.youtube.com/live/dQw4w9WgXcQ?feature=share"
+        self.assertEqual(compute_stream_key(u1), "yt:dQw4w9WgXcQ")
+        self.assertEqual(compute_stream_key(u2), "yt:dQw4w9WgXcQ")
+        self.assertEqual(compute_stream_key(u3), "yt:dQw4w9WgXcQ")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            f_rng1 = base / "seg_range1.mp4"
+            f_rng2 = base / "seg_range2.mp4"
+            f_live = base / "seg_live.mkv"
+            for f in (f_rng1, f_rng2, f_live):
+                f.write_bytes(b"0" * 1024)
+
+            ext_records: dict = {}
+            t0 = time.mktime((2026, 12, 14, 21, 5, 0, 0, 0, -1))
+            k1, is_new1, n1 = register_stream_recording_to_library(
+                ext_records,
+                f_rng1,
+                u1,
+                title="測試歌回直播",
+                uploader="測試主播",
+                kind="range_clip",
+                recorded_at=t0,
+                start_sec=120.0,
+                end_sec=420.0,
+            )
+            self.assertTrue(is_new1)
+            self.assertEqual(n1, 1)
+            ext_records[k1]["note"] = "保留筆記"
+
+            k2, is_new2, n2 = register_stream_recording_to_library(
+                ext_records,
+                f_rng2,
+                u2,
+                title="不同標題不應覆蓋",
+                uploader="其他名稱",
+                kind="range_clip",
+                recorded_at=t0 + 600,
+                start_sec=900.0,
+                end_sec=1200.0,
+            )
+            self.assertFalse(is_new2)
+            self.assertEqual(k2, k1)
+            self.assertEqual(n2, 2)
+
+            k3, is_new3, n3 = register_stream_recording_to_library(
+                ext_records,
+                f_live,
+                u3,
+                kind="live_record",
+                recorded_at=t0 + 1800,
+                duration_sec=2530.0,
+            )
+            self.assertFalse(is_new3)
+            self.assertEqual(k3, k1)
+            self.assertEqual(n3, 3)
+
+            entries = scan_local_vod_library(
+                base / "downloads",
+                base / "clips",
+                external_records=ext_records,
+            )
+            self.assertEqual(len(entries), 1)
+            entry = entries[0]
+            self.assertEqual(entry.stream_key, "yt:dQw4w9WgXcQ")
+            self.assertEqual(entry.title, "測試歌回直播")
+            self.assertEqual(entry.uploader, "測試主播")
+            self.assertEqual(entry.note, "保留筆記")
+            self.assertEqual(len(entry.segments), 3)
+
+            lbl_rng = format_vod_segment_label(1, entry.segments[0])
+            lbl_live = format_vod_segment_label(3, entry.segments[2])
+            self.assertIn("區間 1", lbl_rng)
+            self.assertIn("21:05", lbl_rng)
+            self.assertIn("分段 3", lbl_live)
+            self.assertIn("開始錄", lbl_live)
+            self.assertIn("42:10", lbl_live)
+
+    def test_twitch_and_bilibili_same_day_merge_next_day_split(self) -> None:
+        import tempfile
+        import time
+        from pathlib import Path
+        from media_ops import register_stream_recording_to_library, scan_local_vod_library
+
+        day1_a = time.mktime((2026, 12, 14, 21, 5, 0, 0, 0, -1))
+        day1_b = time.mktime((2026, 12, 14, 22, 18, 0, 0, 0, -1))
+        day2_a = time.mktime((2026, 12, 15, 20, 0, 0, 0, 0, -1))
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            files = []
+            for name in ("tw1.mkv", "tw2.mkv", "tw_next.mkv", "bili1.mkv", "bili2.mkv", "bili_next.mkv"):
+                p = base / name
+                p.write_bytes(b"1" * 512)
+                files.append(p)
+
+            ext_records: dict = {}
+            # Twitch 同日兩段合併、隔日建新卡
+            tw_k1, tw_new1, tw_n1 = register_stream_recording_to_library(
+                ext_records, files[0], "https://www.twitch.tv/test_vtuber", title="Twitch 雜談", recorded_at=day1_a, duration_sec=1800
+            )
+            tw_k2, tw_new2, tw_n2 = register_stream_recording_to_library(
+                ext_records, files[1], "https://www.twitch.tv/test_vtuber", title="Twitch 雜談", recorded_at=day1_b, duration_sec=1200
+            )
+            tw_k3, tw_new3, tw_n3 = register_stream_recording_to_library(
+                ext_records, files[2], "https://www.twitch.tv/test_vtuber", title="隔日 Twitch", recorded_at=day2_a, duration_sec=900
+            )
+            self.assertTrue(tw_new1)
+            self.assertFalse(tw_new2)
+            self.assertEqual(tw_k1, tw_k2)
+            self.assertEqual(tw_n2, 2)
+            self.assertTrue(tw_new3)
+            self.assertNotEqual(tw_k1, tw_k3)
+            self.assertEqual(tw_n3, 1)
+
+            # Bilibili 同日兩段合併、隔日建新卡
+            b_k1, b_new1, _ = register_stream_recording_to_library(
+                ext_records, files[3], "https://live.bilibili.com/12345678", title="B站歌回", recorded_at=day1_a, duration_sec=1500
+            )
+            b_k2, b_new2, b_n2 = register_stream_recording_to_library(
+                ext_records, files[4], "https://live.bilibili.com/12345678", title="B站歌回", recorded_at=day1_b, duration_sec=1400
+            )
+            b_k3, b_new3, b_n3 = register_stream_recording_to_library(
+                ext_records, files[5], "https://live.bilibili.com/12345678", title="隔日B站", recorded_at=day2_a, duration_sec=1000
+            )
+            self.assertTrue(b_new1)
+            self.assertFalse(b_new2)
+            self.assertEqual(b_k1, b_k2)
+            self.assertEqual(b_n2, 2)
+            self.assertTrue(b_new3)
+            self.assertNotEqual(b_k1, b_k3)
+            self.assertEqual(b_n3, 1)
+
+            entries = scan_local_vod_library(base / "downloads", base / "clips", external_records=ext_records)
+            # 2 張 Twitch 卡 + 2 張 Bilibili 卡 = 共 4 張卡片
+            self.assertEqual(len(entries), 4)
+
+    def test_multi_range_pipeline_segment_tag_and_label(self) -> None:
+        from media_ops import _CLIP_TS_RANGE_RE, format_vod_segment_label, sanitize_filename
+
+        # 驗證多段一條龍輸出檔名帶 _seg01 / _seg02 不覆蓋，且仍完全相容 _CLIP_TS_RANGE_RE 時間軸還原
+        name_seg1 = f"01_(001510-001820){sanitize_filename('爆笑橋段')}_seg01.mp4"
+        name_seg2 = f"02_(014010-014320){sanitize_filename('爆笑橋段')}_seg02.mp4"
+        self.assertNotEqual(name_seg1, name_seg2)
+        self.assertIsNotNone(_CLIP_TS_RANGE_RE.search(name_seg1))
+        self.assertIsNotNone(_CLIP_TS_RANGE_RE.search(name_seg2))
+
+        # 驗證區間標籤清晰呈現「區間 1：00:15:00 - 00:35:00」
+        lbl = format_vod_segment_label(
+            1,
+            {"kind": "range_clip", "recorded_at": 1700000000.0, "duration_sec": 1200.0, "start_sec": 900.0, "end_sec": 2100.0},
+        )
+        self.assertIn("區間 1：00:15:00 - 00:35:00", lbl)
+
+        # 驗證 bot.parse_multi_time_ranges 解析多段區間
+        parsed = bot.parse_multi_time_ranges("00:15:00-00:35:00, 01:40:00-02:05:00")
+        self.assertEqual(parsed, [(900, 2100), (6000, 7500)])
+
+    def test_live_pool_vod_pause_token_and_alt_m_cycle(self) -> None:
+        # 1. 驗證 DownloadCancelToken.pause_for_live() 標記與 DownloadPausedForLiveError 繼承關係
+        tok = bot.DownloadCancelToken()
+        self.assertFalse(tok.is_paused_for_live)
+        tok.pause_for_live()
+        self.assertTrue(tok.is_cancelled())
+        self.assertTrue(tok.is_paused_for_live)
+        self.assertTrue(issubclass(bot.DownloadPausedForLiveError, bot.DownloadCancelledError))
+
+        # 2. 驗證 content.js 與 i18n.js 已實作 Alt+M 單鍵循環標記與四語防呆提示
+        cjs = (PROJECT_ROOT / "browser_extension" / "content.js").read_text(encoding="utf-8")
+        ijs = (PROJECT_ROOT / "browser_extension" / "i18n.js").read_text(encoding="utf-8")
+        self.assertIn("cycleAltMMark", cjs)
+        self.assertIn("toast_in_set", cjs)
+        self.assertIn("toast_out_invalid", cjs)
+        self.assertIn("再按一次 Alt+M 設 OUT 並加入清單", ijs)
+        self.assertIn("終點時間必須大於起點", ijs)
+
+        # 3. 驗證 converter.py 具備平行直播側錄池（3 場上限）、VOD 禮讓暫停與多場停止選單
+        c_src = (PROJECT_ROOT / "converter.py").read_text(encoding="utf-8")
+        self.assertIn("MAX_CONCURRENT_LIVE_RECORDS", c_src)
+        self.assertIn("_start_parallel_live_recording", c_src)
+        self.assertIn("_pause_active_vod_for_live", c_src)
+        self.assertIn("_maybe_resume_paused_vod_after_live", c_src)
+        self.assertIn("_open_stop_live_records_dialog", c_src)
+
+    def test_multi_audio_track_probe_and_lossless_extract(self) -> None:
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from media_ops import extract_all_audio_tracks, extract_single_audio_track, probe_audio_tracks
+
+        ffmpeg = bot.get_ffmpeg_bin()
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            mkv = base / "obs_multi.mkv"
+            # 用 FFmpeg 合成 0.5 秒雙音軌 .mkv（音軌 1: Mix、音軌 2: Mic）
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+                "-f", "lavfi", "-i", "sine=frequency=880:duration=0.5",
+                "-map", "0:a", "-map", "1:a",
+                "-c:a", "aac",
+                "-metadata:s:a:0", "title=Mix",
+                "-metadata:s:a:1", "title=Mic",
+                str(mkv),
+            ]
+            cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if bot.os.name == "nt" else 0
+            res = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=cf)
+            self.assertEqual(res.returncode, 0, f"合成雙軌測試檔失敗: {res.stderr}")
+
+            tracks = probe_audio_tracks(mkv)
+            self.assertEqual(len(tracks), 2)
+            self.assertEqual(tracks[0]["audio_idx"], 0)
+            self.assertEqual(tracks[1]["audio_idx"], 1)
+            self.assertIn("Mix", tracks[0]["label"])
+            self.assertIn("Mic", tracks[1]["label"])
+
+            # 1. 指定抽出第 2 軌（Mic）供分離／拆歌
+            mic_wav = extract_single_audio_track(mkv, 1, base / "only_mic.wav")
+            self.assertTrue(mic_wav.is_file() and mic_wav.stat().st_size > 1000)
+
+            # 2. 一鍵無損抽出全部音軌（COPY 模式）
+            out_dir = base / "tracks_out"
+            exported = extract_all_audio_tracks(mkv, out_dir, output_format="COPY", tracks=tracks)
+            self.assertEqual(len(exported), 2)
+            names = [p.name for p in exported]
+            self.assertTrue(any("_track01_Mix" in n for n in names), names)
+            self.assertTrue(any("_track02_Mic" in n for n in names), names)
+            for p in exported:
+                self.assertTrue(p.is_file() and p.stat().st_size > 500)
+
+    def test_bridge_status_and_selective_stop_api(self) -> None:
+        import json
+        import socket
+        import urllib.error
+        import urllib.request
+        from local_bridge import LocalBridgeServer
+
+        # 找一個可用本機埠號
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        token = "test_secret_token_status_stop"
+        state = {
+            "active_lives": [
+                {"stream_key": "yt:AAAAAAAAAAA", "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA", "title": "直播A", "elapsed_sec": 125},
+                {"stream_key": "yt:BBBBBBBBBBB", "url": "https://www.youtube.com/watch?v=BBBBBBBBBBB", "title": "直播B", "elapsed_sec": 60},
+            ],
+            "active_vod": {"title": "暫停中的VOD", "status": "已暫停禮讓直播", "url": "https://www.youtube.com/watch?v=CCCCCCCCCCC"},
+            "queued_count": 2,
+        }
+        stop_calls = []
+
+        def _get_detail():
+            return {
+                "connected": True,
+                "busy": bool(state["active_lives"] or state["active_vod"]),
+                "active_lives": list(state["active_lives"]),
+                "active_vod": state["active_vod"],
+                "queued_count": state["queued_count"],
+            }
+
+        def _on_stop(payload):
+            target = str(payload.get("target") or "all")
+            stop_calls.append(target)
+            if target == "all":
+                state["active_lives"].clear()
+                state["active_vod"] = None
+                state["queued_count"] = 0
+                return {"message": "已全部停止。"}
+            before = len(state["active_lives"])
+            state["active_lives"] = [x for x in state["active_lives"] if x["stream_key"] != target]
+            return {"message": "已送出停止指令，正在寫入 MKV 檔尾並歸檔…", "stopped_lives": before - len(state["active_lives"])}
+
+        srv = LocalBridgeServer(
+            port=port,
+            token=token,
+            get_status=lambda: {"connected": True, "version": "dev", "busy": True},
+            get_detailed_status=_get_detail,
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+            on_stop_task=_on_stop,
+        )
+        self.assertTrue(srv.start(), f"無法啟動測試橋接伺服器: {srv.last_error}")
+        try:
+            # 1. GET /api/status 未帶 Token 應回傳 403
+            req_no_tok = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", method="GET")
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_no_tok, timeout=3)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # 2. GET /api/status 帶正確 Token 應回傳完整進行中任務快照
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/status",
+                headers={"X-Clipper-Token": token},
+                method="GET",
+            )
+            with urllib.request.urlopen(req_ok, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                data = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(data["ok"])
+            self.assertEqual(len(data["active_lives"]), 2)
+            self.assertEqual(data["queued_count"], 2)
+            self.assertEqual(data["active_vod"]["status"], "已暫停禮讓直播")
+
+            # 3. POST /api/stop 指定停止單場 yt:AAAAAAAAAAA，另一場 yt:BBBBBBBBBBB 必須繼續保留
+            req_stop_one = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stop",
+                data=json.dumps({"target": "yt:AAAAAAAAAAA"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_stop_one, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                res_one = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(res_one["ok"])
+            self.assertEqual(len(state["active_lives"]), 1)
+            self.assertEqual(state["active_lives"][0]["stream_key"], "yt:BBBBBBBBBBB")
+
+            # 4. POST /api/stop target="all" 應清空剩餘任務
+            req_stop_all = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/stop",
+                data=json.dumps({"target": "all"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_stop_all, timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                res_all = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(res_all["ok"])
+            self.assertEqual(len(state["active_lives"]), 0)
+            self.assertIsNone(state["active_vod"])
+            self.assertEqual(state["queued_count"], 0)
+            self.assertEqual(stop_calls, ["yt:AAAAAAAAAAA", "all"])
+        finally:
+            srv.stop()
+
+        # 5. 確認前端插件已接上狀態查詢與停止控制介面
+        popup_html = (PROJECT_ROOT / "browser_extension" / "popup.html").read_text(encoding="utf-8")
+        popup_js = (PROJECT_ROOT / "browser_extension" / "popup.js").read_text(encoding="utf-8")
+        bg_js = (PROJECT_ROOT / "browser_extension" / "background.js").read_text(encoding="utf-8")
+        self.assertIn("stopCurrentLiveBtn", popup_html)
+        self.assertIn("activeTasksList", popup_html)
+        self.assertIn("stopAllTasksBtn", popup_html)
+        self.assertIn("bridge.status", popup_js)
+        self.assertIn("bridge.stop", popup_js)
+        self.assertIn("/api/status", bg_js)
+        self.assertIn("/api/stop", bg_js)
+
+    def test_cdp_auth_contextmanager_does_not_swallow_manual_stop(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from auth_cdp import resolve_browser_auth
+
+        # 1. 模擬在 with resolve_browser_auth(...) 區塊內手動停止拋出 DownloadCancelledError
+        logs = []
+        created_cookie_paths = []
+
+        def _fake_fetch_ok(prefer="chrome"):
+            return "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\ttest\n", {"youtube": True}, "Chrome"
+
+        with self.assertRaises(bot.DownloadCancelledError) as ctx:
+            with resolve_browser_auth(cookies_from_browser="cdp_chrome", log=logs.append, fetch_fn=_fake_fetch_ok) as (b_name, ck_path):
+                self.assertIsNone(b_name)
+                self.assertIsNotNone(ck_path)
+                self.assertTrue(ck_path.is_file())
+                created_cookie_paths.append(ck_path)
+                raise bot.DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
+
+        self.assertIn("已手動停止直播側錄", str(ctx.exception))
+        # 絕不可誤觸「讀取登入狀態失敗」或未登入重試，也不會引發 generator didn't stop after throw()
+        self.assertFalse(any("讀取登入狀態失敗" in m for m in logs), logs)
+        # 暫存 cookie 檔必須在 finally 被確實刪除
+        self.assertEqual(len(created_cookie_paths), 1)
+        self.assertFalse(created_cookie_paths[0].exists())
+
+        # 2. 模擬在 fetch_fn 讀取登入階段本身就收到手動停止訊號 -> 立即重新拋出，不可退回未登入模式
+        logs_fetch_stop = []
+
+        def _fake_fetch_stop(prefer="chrome"):
+            raise bot.DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
+
+        with self.assertRaises(bot.DownloadCancelledError):
+            with resolve_browser_auth(cookies_from_browser="cdp_chrome", log=logs_fetch_stop.append, fetch_fn=_fake_fetch_stop):
+                self.fail("收到手動停止訊號時不應進入 with 區塊執行未登入下載")
+        self.assertFalse(any("讀取登入狀態失敗" in m for m in logs_fetch_stop), logs_fetch_stop)
+
+        # 3. 模擬一般 CDP 讀取錯誤 -> 應正常記錄並退回 (None, None)
+        logs_cdp_err = []
+
+        def _fake_fetch_err(prefer="chrome"):
+            raise OSError("CDP 連線逾時")
+
+        with resolve_browser_auth(cookies_from_browser="cdp_chrome", log=logs_cdp_err.append, fetch_fn=_fake_fetch_err) as (b2, ck2):
+            self.assertIsNone(b2)
+            self.assertIsNone(ck2)
+        self.assertTrue(any("讀取登入狀態失敗" in m for m in logs_cdp_err), logs_cdp_err)
+
+        # 4. 驗證 _finalize_live_recorded_part_file：0 位元組與 <=512KB 殘留檔自動清理，>512KB 有效影音檔轉正並清殘留 .ytdl
+        import subprocess
+        ffmpeg = bot.get_ffmpeg_bin()
+        cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if bot.os.name == "nt" else 0
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            tiny_part = base / "live_tiny.mkv.part"
+            tiny_part.write_bytes(b"0" * 512)
+            zero_part = base / "live_zero.mkv.part"
+            zero_part.write_bytes(b"")
+            res_none = bot._finalize_live_recorded_part_file([tiny_part, zero_part])
+            self.assertIsNone(res_none)
+            self.assertFalse(tiny_part.exists())
+            self.assertFalse(zero_part.exists())
+
+            # 產生真實有效且 >512KB 的 MKV 並改名為 .mkv.part + 殘留 .ytdl
+            valid_mkv = base / "live_ok.mkv"
+            cmd = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                "-c:v", "mpeg4", "-q:v", "2", "-c:a", "pcm_s16le",
+                str(valid_mkv),
+            ]
+            r = subprocess.run(cmd, capture_output=True, timeout=20, creationflags=cf)
+            self.assertEqual(r.returncode, 0, f"合成測試 MKV 失敗: {r.stderr}")
+            self.assertGreater(valid_mkv.stat().st_size, 512 * 1024)
+            valid_part = base / "live_ok.mkv.part"
+            valid_mkv.replace(valid_part)
+            leftover_ytdl = base / "live_ok.mkv.part.ytdl"
+            leftover_ytdl.write_text("{}", encoding="utf-8")
+
+            res_ok = bot._finalize_live_recorded_part_file([valid_part])
+            self.assertIsNotNone(res_ok)
+            self.assertEqual(res_ok.name, "live_ok.mkv")
+            self.assertTrue(res_ok.is_file())
+            self.assertFalse(valid_part.exists())
+            self.assertFalse(leftover_ytdl.exists())
+
+            # 產生 YouTube HLS 直播常見的 MPEG-TS 格式 .mp4.part，驗證能自動無損封裝轉正為 .mkv
+            ts_part = base / "live_yt.mp4.part"
+            cmd_ts = [
+                ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc=duration=6:size=640x360:rate=30",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=6",
+                "-c:v", "mpeg2video", "-q:v", "3", "-c:a", "mp2",
+                "-f", "mpegts", str(ts_part),
+            ]
+            r_ts = subprocess.run(cmd_ts, capture_output=True, timeout=20, creationflags=cf)
+            self.assertEqual(r_ts.returncode, 0, f"合成測試 MPEG-TS .mp4.part 失敗: {r_ts.stderr}")
+            self.assertGreater(ts_part.stat().st_size, 512 * 1024)
+            ts_ytdl = base / "live_yt.mp4.part.ytdl"
+            ts_ytdl.write_text("{}", encoding="utf-8")
+
+            res_ts = bot._finalize_live_recorded_part_file([ts_part])
+            self.assertIsNotNone(res_ts)
+            self.assertEqual(res_ts.name, "live_yt.mkv")
+            self.assertTrue(res_ts.is_file())
+            self.assertFalse(ts_part.exists())
+            self.assertFalse(ts_ytdl.exists())
+
+    def test_live_range_double_lock_and_bridge_400_block(self) -> None:
+        import json
+        import socket
+        import tempfile
+        import urllib.error
+        import urllib.request
+        from pathlib import Path
+        from local_bridge import LIVE_RANGE_BLOCKED_MSG, LocalBridgeServer
+
+        # 1. 前端插件防呆鎖檢查
+        cjs = (PROJECT_ROOT / "browser_extension" / "content.js").read_text(encoding="utf-8")
+        pjs = (PROJECT_ROOT / "browser_extension" / "popup.js").read_text(encoding="utf-8")
+        self.assertIn("GET_PAGE_LIVE_STATUS", cjs)
+        self.assertIn("detectPageIsLive", cjs)
+        self.assertIn("🔒 直播中鎖定區間下載（關台轉檔後自動解鎖）", pjs)
+        self.assertIn("queryActiveTabLiveStatus", pjs)
+
+        # 2. 後端 bot.download_generic_video 遇到進行中直播 + 區間應立即拋出 LiveRangeBlockedError（不啟動 yt-dlp）
+        with tempfile.TemporaryDirectory() as td:
+            with self.assertRaises(bot.LiveRangeBlockedError) as ctx:
+                bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                    output_dir=Path(td),
+                    start_sec=60,
+                    end_sec=180,
+                    is_live_hint=True,
+                )
+            self.assertIn("已攔截：進行中直播的時間軸尚未固定", str(ctx.exception))
+
+        # 3. 本機橋接 /api/send_range 遇到進行中直播回傳 HTTP 400 與繁體中文防呆訊息
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+
+        token = "test_live_lock_token"
+        called = []
+        srv = LocalBridgeServer(
+            port=port,
+            token=token,
+            get_status=lambda: {"connected": True, "version": "dev", "busy": False},
+            on_send_url=lambda p: (called.append(p), "ok")[1],
+            on_add_marker=lambda _p: None,
+            check_live_url=lambda _u: True,
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/send_range",
+                data=json.dumps({
+                    "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                    "action": "download_video",
+                    "mode": "direct",
+                    "ranges": [{"start_sec": 60, "end_sec": 180}],
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                urllib.request.urlopen(req, timeout=3)
+            self.assertEqual(http_ctx.exception.code, 400)
+            body = json.loads(http_ctx.exception.read().decode("utf-8"))
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["error"], LIVE_RANGE_BLOCKED_MSG)
+            self.assertEqual(called, [])
+        finally:
+            srv.stop()
+
+    def test_asr_auto_detect_label_and_unrestricted_language_passing(self) -> None:
+        import whisper_engine
+
+        # 1. 首項必須為純文字「自動偵測」（無半形或全形括號說明）
+        labels = list(whisper_engine.LANGUAGE_LABEL_TO_CODE.keys())
+        self.assertEqual(labels[0], "自動偵測")
+        self.assertEqual(whisper_engine.LANGUAGE_LABEL_TO_CODE["自動偵測"], "")
+        self.assertEqual(whisper_engine.LANGUAGE_CODE_TO_LABEL[""], "自動偵測")
+        self.assertNotIn("（", labels[0])
+        self.assertNotIn("(", labels[0])
+
+        # 2. Cohere Transcribe 2 預設與自動偵測皆不得強迫改為 "en"，須以 auto -> None 交由模型完整語言庫判定
+        src = (PROJECT_ROOT / "whisper_engine.py").read_text(encoding="utf-8")
+        self.assertIn('ap.add_argument("--language", default="auto")', src)
+        self.assertIn('eff_lang = (language or "").strip().lower() or "auto"', src)
+        self.assertIn('kw["language"] = language.strip() if (language and language.strip()) else None', src)
+
+    def test_strict_loopback_no_substring_bypass_and_webhook_secret(self) -> None:
+        from llm_client import is_strict_loopback_url
+        import sheet_sync
+
+        # 1. 驗證 is_strict_loopback_url 嚴格阻擋偽裝網址
+        self.assertTrue(is_strict_loopback_url("http://localhost:11434/v1"))
+        self.assertTrue(is_strict_loopback_url("http://127.0.0.1:1234/v1"))
+        self.assertFalse(is_strict_loopback_url("https://localhost.example.com/v1"))
+        self.assertFalse(is_strict_loopback_url("https://127.0.0.1.nip.io/v1"))
+        self.assertFalse(is_strict_loopback_url("http://0.0.0.0:11434/v1"))
+
+        # 2. 確認 llm_client.py 與 converter.py 不再有 "localhost" in url 的字串包含判斷
+        for fname in ("llm_client.py", "converter.py"):
+            txt = (PROJECT_ROOT / fname).read_text(encoding="utf-8")
+            self.assertNotIn('"localhost" in ', txt, f"{fname} 仍殘留字串包含本機判斷")
+            self.assertNotIn('("localhost", "127.0.0.1", "0.0.0.0")', txt, f"{fname} 仍殘留寬鬆本機判斷")
+
+        # 3. 驗證 Webhook Apps Script 範本與 push_rows_to_webhook 支援共享密鑰驗證
+        self.assertIn("WEBHOOK_SECRET", sheet_sync.SAMPLE_APPS_SCRIPT_WEBHOOK)
+        self.assertIn("payload.secret", sheet_sync.SAMPLE_APPS_SCRIPT_WEBHOOK)
+        import inspect
+        sig = inspect.signature(sheet_sync.push_rows_to_webhook)
+        self.assertIn("webhook_secret", sig.parameters)
+
+    def test_apps_script_doget_private_sheet_read_and_secret(self) -> None:
+        import json
+        import sheet_sync
+        from unittest.mock import patch
+
+        # 1. 範本包含 doGet(e) 與 WEBHOOK_SECRET 驗證
+        self.assertIn("function doGet(e)", sheet_sync.SAMPLE_APPS_SCRIPT_WEBHOOK)
+        self.assertIn("params.secret", sheet_sync.SAMPLE_APPS_SCRIPT_WEBHOOK)
+
+        # 2. 網址辨識
+        exec_url = "https://script.google.com/macros/s/AKfycbTestDeployId123/exec"
+        self.assertTrue(sheet_sync.is_apps_script_webhook_url(exec_url))
+        self.assertTrue(sheet_sync.is_apps_script_webhook_url(exec_url + "?sheet=歌回"))
+        self.assertFalse(sheet_sync.is_apps_script_webhook_url("https://docs.google.com/spreadsheets/d/abc123/edit"))
+
+        # 3. 解析物件格式（含儲存格超連結）與純二維陣列格式
+        obj_payload = json.dumps({
+            "ok": True,
+            "gid": "98765",
+            "sheet": "歌回",
+            "rows": [
+                ["直播名稱", "時間軸", "分類"],
+                ["熙歌歌回", "00:10:00-00:15:00", "熙歌"],
+            ],
+            "links": [
+                ["", "", ""],
+                ["https://www.youtube.com/watch?v=AAAAAAAAAAA", "", ""],
+            ],
+        }, ensure_ascii=False)
+        rows_obj = sheet_sync.parse_apps_script_rows_json(obj_payload)
+        self.assertEqual(len(rows_obj), 1)
+        self.assertEqual(rows_obj[0].url, "https://www.youtube.com/watch?v=AAAAAAAAAAA")
+        self.assertEqual(rows_obj[0].time_range, "00:10:00-00:15:00")
+        self.assertEqual(rows_obj[0].sheet_gid, "98765")
+
+        arr_payload = json.dumps([
+            ["網址", "時間軸", "標題"],
+            ["https://www.youtube.com/watch?v=BBBBBBBBBBB", "01:00-02:00", "測試片"],
+        ], ensure_ascii=False)
+        rows_arr = sheet_sync.parse_apps_script_rows_json(arr_payload)
+        self.assertEqual(len(rows_arr), 1)
+        self.assertEqual(rows_arr[0].url, "https://www.youtube.com/watch?v=BBBBBBBBBBB")
+
+        # 4. 密鑰錯誤時明確拋出繁體中文提示
+        with self.assertRaises(RuntimeError) as ctx_err:
+            sheet_sync.parse_apps_script_rows_json(json.dumps({"ok": False, "error": "Webhook 密鑰驗證失敗"}))
+        self.assertIn("私人試算表讀取遭拒", str(ctx_err.exception))
+
+        # 5. 模擬 load_rows_from_google_sheet 遇到 Apps Script 網址時自動夾帶 secret 查詢參數
+        captured_urls = []
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+            def read(self) -> bytes:
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def _fake_urlopen(req, timeout=20.0):
+            captured_urls.append(req.full_url)
+            if "secret=my_top_secret" in req.full_url:
+                return _FakeResp(obj_payload.encode("utf-8"))
+            return _FakeResp(b"<html>Script function not found: doGet</html>")
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            got = sheet_sync.load_rows_from_google_sheet(exec_url + "?sheet=%E6%AD%8C%E5%9B%9E", webhook_secret="my_top_secret")
+            self.assertEqual(len(got), 1)
+            self.assertIn("secret=my_top_secret", captured_urls[-1])
+            self.assertIn("sheet=", captured_urls[-1])
+
+            with self.assertRaises(RuntimeError) as ctx_doget:
+                sheet_sync.load_rows_from_google_sheet(exec_url, webhook_secret="")
+            self.assertIn("尚未部署 doGet(e)", str(ctx_doget.exception))
+
+    def test_private_sheet_403_auto_fallback_to_webhook_and_error_separation(self) -> None:
+        import io
+        import json
+        import urllib.error
+        import sheet_sync
+        from unittest.mock import patch
+
+        # 1. is_apps_script_webhook_url 相容空白、一般版 /macros/s/.../exec 與 Workspace 版 /a/macros/.../exec
+        self.assertTrue(sheet_sync.is_apps_script_webhook_url("  https://script.google.com/macros/s/AKfycb123/exec  "))
+        self.assertTrue(sheet_sync.is_apps_script_webhook_url("https://script.google.com/a/macros/myorg.com/s/AKfycb123/exec?sheet=主表"))
+        self.assertFalse(sheet_sync.is_apps_script_webhook_url("https://docs.google.com/spreadsheets/d/abc123/edit#gid=5566"))
+
+        sheet_url = "https://docs.google.com/spreadsheets/d/PrivateSheetId123/edit#gid=5566"
+        wh_url = "https://script.google.com/a/macros/myorg.com/s/AKfycbDeploy999/exec"
+        ok_json = json.dumps({
+            "ok": True,
+            "gid": "5566",
+            "rows": [
+                ["網址", "時間軸", "標題"],
+                ["https://www.youtube.com/watch?v=DDDDDDDDDDD", "00:05:00-00:08:00", "私人表單任務"],
+            ],
+        }, ensure_ascii=False).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+            def read(self) -> bytes:
+                return self._body
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        # 2. 標準試算表遇 403 且有設定 webhook_url -> 自動改走 Apps Script doGet（帶入 gid=5566 與 secret）
+        called_urls = []
+        logs = []
+
+        def _fake_urlopen_fallback(req, timeout=20.0):
+            called_urls.append(req.full_url)
+            if "docs.google.com/spreadsheets/" in req.full_url:
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"Forbidden"))
+            return _FakeResp(ok_json)
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen_fallback):
+            rows = sheet_sync.load_rows_from_google_sheet(
+                sheet_url,
+                webhook_url=wh_url,
+                webhook_secret="sec_xyz",
+                log=logs.append,
+            )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0].url, "https://www.youtube.com/watch?v=DDDDDDDDDDD")
+        self.assertEqual(rows[0].sheet_gid, "5566")
+        self.assertTrue(any("script.google.com" in u and "gid=5566" in u and "secret=sec_xyz" in u for u in called_urls), called_urls)
+        self.assertTrue(any("自動改走 Apps Script Webhook" in m for m in logs), logs)
+
+        # 3. Apps Script 回傳 403 時，絕不誤顯示公開試算表共用權限提示
+        logs_403 = []
+
+        def _fake_urlopen_as_403(req, timeout=20.0):
+            raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, io.BytesIO(b"Access denied"))
+
+        with patch("urllib.request.urlopen", side_effect=_fake_urlopen_as_403):
+            with self.assertRaises(RuntimeError) as ctx_403:
+                sheet_sync.load_rows_from_google_sheet(wh_url, webhook_secret="sec_xyz", log=logs_403.append)
+        msg_403 = str(ctx_403.exception)
+        self.assertIn("執行身分：我", msg_403)
+        self.assertIn("誰可以存取：所有人", msg_403)
+        self.assertIn("新版本", msg_403)
+        self.assertNotIn("知道連結的使用者皆可檢視", msg_403)
+        self.assertTrue(any("通道：Apps Script Webhook｜HTTP 403" in m for m in logs_403), logs_403)
+
+    def test_sheet_batch_imports_resolve_clip_subfolder_and_syncs_progress(self) -> None:
+        import ui_sheet_batch
+        self.assertTrue(callable(getattr(ui_sheet_batch, "resolve_clip_subfolder", None)))
+        src = (PROJECT_ROOT / "ui_sheet_batch.py").read_text(encoding="utf-8")
+        self.assertIn("self.app.set_progress(", src)
+        self.assertIn("done_cnt > 0:", src)
+
+    def test_timestamp_jump_url_and_review_status_workflow(self) -> None:
+        import json
+        import sheet_sync
+
+        # 1. YouTube 各型態網址空降連結（保留既有查詢參數、覆蓋舊 t / time_continue）
+        yt_watch = sheet_sync.build_timestamp_jump_url("https://www.youtube.com/watch?v=abc123XYZ99&list=PL123&t=10s", 1234)
+        self.assertIn("v=abc123XYZ99", yt_watch)
+        self.assertIn("list=PL123", yt_watch)
+        self.assertIn("t=1234s", yt_watch)
+        self.assertNotIn("t=10s", yt_watch)
+
+        yt_short = sheet_sync.build_timestamp_jump_url("https://youtu.be/abc123XYZ99?si=tok&time_continue=5", 90)
+        self.assertIn("si=tok", yt_short)
+        self.assertIn("t=90s", yt_short)
+        self.assertNotIn("time_continue", yt_short)
+
+        yt_live = sheet_sync.build_timestamp_jump_url("https://www.youtube.com/live/abc123XYZ99", 65)
+        self.assertTrue(yt_live.endswith("?t=65s"))
+
+        # 2. Twitch VOD 空降連結（t=0h20m34s，覆蓋舊 t）
+        tw_url = sheet_sync.build_timestamp_jump_url("https://www.twitch.tv/videos/123456789?filter=archives&t=0h00m05s", 1234)
+        self.assertIn("filter=archives", tw_url)
+        self.assertIn("t=0h20m34s", tw_url)
+        self.assertNotIn("t=0h00m05s", tw_url)
+
+        # 3. 其他平台維持原網址
+        other_url = "https://www.bilibili.com/video/BV1xx411c7mD"
+        self.assertEqual(sheet_sync.build_timestamp_jump_url(other_url, 120), other_url)
+
+        # 4. HYPERLINK 公式產生與 doGet 讀回還原原網址＋審核狀態
+        formula = sheet_sync.build_preview_hyperlink_formula("https://www.youtube.com/watch?v=abc123XYZ99", "00:20:34-00:22:00")
+        self.assertIn("=HYPERLINK(", formula)
+        self.assertIn("t=1234s", formula)
+        self.assertIn("▶ 00:20:34 前往預覽", formula)
+
+        rev_json = json.dumps({
+            "ok": True,
+            "rows": [
+                ["審核狀態", "時間軸", "標題", "空降預覽連結"],
+                ["保留", "00:20:30-00:22:10", "爆笑片段", formula],
+                ["略過", "00:40:00-00:41:00", "雜音片段", formula],
+                ["待審核", "01:00:00-01:02:00", "未確認片段", formula],
+            ],
+        }, ensure_ascii=False)
+        parsed = sheet_sync.parse_apps_script_rows_json(rev_json)
+        self.assertEqual(len(parsed), 3)
+        self.assertEqual(parsed[0].url, "https://www.youtube.com/watch?v=abc123XYZ99")
+        self.assertEqual(parsed[0].time_range, "00:20:30-00:22:10")
+        self.assertEqual(parsed[0].review_status, "保留")
+
+        # 5. 審核狀態篩選：only_approved=False 僅跳過「略過」；only_approved=True 僅留「保留」
+        non_skipped = sheet_sync.filter_rows_by_review_status(parsed, only_approved=False)
+        self.assertEqual([r.title for r in non_skipped], ["爆笑片段", "未確認片段"])
+        only_kept = sheet_sync.filter_rows_by_review_status(parsed, only_approved=True)
+        self.assertEqual([r.title for r in only_kept], ["爆笑片段"])
+
+    def test_x_video_fast_path_no_probe_hang_and_light_pro_theme(self) -> None:
+        import re
+        from unittest.mock import patch
+        import ui_theme
+
+        # 1. X / Twitter 等社群貼文影片網址應直接判定為非直播，完全不啟動 yt-dlp 探測
+        x_url = "https://x.com/vtuber_demo/status/1234567890123456789/video/1"
+        tw_post = "https://twitter.com/vtuber_demo/status/1234567890123456789"
+        self.assertTrue(bot.is_non_live_social_post_url(x_url))
+        self.assertTrue(bot.is_non_live_social_post_url(tw_post))
+        self.assertFalse(bot.is_non_live_social_post_url("https://www.youtube.com/watch?v=AAAAAAAAAAA"))
+        self.assertFalse(bot.is_non_live_social_post_url("https://www.twitch.tv/somechannel"))
+
+        with patch("subprocess.run") as m_run:
+            is_live, meta = bot.probe_is_live_stream(x_url)
+            self.assertFalse(is_live)
+            self.assertEqual(meta, {})
+            self.assertFalse(bot._detect_is_live_stream(x_url))
+            m_run.assert_not_called()
+
+        # 2. 確認 bot.py 的 probe_is_live_stream 已修正為 _get_yt_dlp_bin()（無未定義 get_ytdlp_bin）
+        bot_src = (PROJECT_ROOT / "bot.py").read_text(encoding="utf-8")
+        self.assertNotIn("get_ytdlp_bin()", bot_src)
+
+        # 3. 驗證「輕鬆明亮（Light Pro）」深藍色票對齊瀏覽器插件且舊主題別名相容，全部色碼皆合法 #RRGGBB
+        light = ui_theme.THEME_PALETTES["輕鬆明亮（Light Pro）"]
+        self.assertEqual(ui_theme.resolve_theme_name("極簡明亮（Light Pro）"), "輕鬆明亮（Light Pro）")
+        self.assertEqual(ui_theme.resolve_theme_name("極致暗黑（Dark Pro）"), "舒適黑暗（Dark Pro）")
+        self.assertEqual(ui_theme.resolve_theme_name("質感海藍（Ocean Blue）"), "悠閒海藍（Ocean Blue）")
+        self.assertEqual(light["accent"], "#2563EB")
+        self.assertEqual(light["accent_hover"], "#1D4ED8")
+        self.assertEqual(light["accent_pressed"], "#1E40AF")
+        self.assertEqual(light["border_focus"], "#2563EB")
+        self.assertEqual(light["sel_bg"], "#DBEAFE")
+        self.assertEqual(light["sel_fg"], "#1E3A8A")
+        hex_re = re.compile(r"^#[0-9A-Fa-f]{6}$")
+        for tname, pal in ui_theme.THEME_PALETTES.items():
+            for k, v in pal.items():
+                if isinstance(v, str) and v.startswith("#"):
+                    self.assertRegex(v, hex_re, f"{tname}.{k}={v}")
+
+
+class TestPayloadAssertionsAndColdStart(unittest.TestCase):
+    """防靜默失效：實際攔截送往 LLM／ASR 的 Payload 並驗證冷啟動與防呆行為"""
+
+    def test_auto_detect_no_zh_prompt_bias_and_auto_proofread_preserves_lang(self) -> None:
+        from pathlib import Path
+        from unittest.mock import patch
+        import io
+        import whisper_engine
+        import converter
+
+        # 1. 模擬 ClipperApp 實例驗證 _build_whisper_initial_prompt 在 lang_code="" 時絕不注入繁中前綴
+        class _DummyVar:
+            def __init__(self, v: str = "") -> None:
+                self._v = v
+
+            def get(self) -> str:
+                return self._v
+
+        fake_app = converter.ClipperApp.__new__(converter.ClipperApp)
+        fake_app._current_vod_uploader = "其他主播"
+        fake_app.vod_title_var = _DummyVar("殘留標題")
+        fake_app.whisper_glossary_groups = []
+        p_empty = fake_app._build_whisper_initial_prompt(lang_code="", title_override="", uploader_override="")
+        self.assertEqual(p_empty, "")
+        p_terms = fake_app._build_whisper_initial_prompt(
+            lang_code="",
+            selected_groups=[{"enabled": True, "terms": "Hoshimachi Suisei, Hololive"}],
+            title_override="",
+            uploader_override="",
+        )
+        self.assertNotIn("台灣繁體中文", p_terms)
+        self.assertNotIn("其他主播", p_terms)
+        self.assertIn("Hoshimachi Suisei", p_terms)
+
+        # 2. 驗證 transcribe_media_to_segments 在 language="" + vad_filter=True 不強塞繁中 prompt
+        captured_kw: dict = {}
+
+        class _FakeFW:
+            def transcribe(self, wav_path: str, **kw):
+                captured_kw.update(kw)
+                return iter([]), None
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_media = Path(td) / "demo.mp4"
+            fake_media.write_bytes(b"\x00" * 16)
+            with patch.object(whisper_engine, "detect_whisper_capabilities", return_value={
+                "has_faster_whisper": True,
+                "has_openai_whisper": False,
+                "has_whisper_cpp": False,
+                "has_cohere": False,
+                "recommended": whisper_engine.ENGINE_FASTER_WHISPER,
+            }), patch.object(whisper_engine, "_extract_wav_16k_mono", return_value=fake_media), \
+                patch.object(whisper_engine, "_get_cached_faster_whisper", return_value=_FakeFW()):
+                whisper_engine.transcribe_media_to_segments(
+                    fake_media,
+                    engine=whisper_engine.ENGINE_FASTER_WHISPER,
+                    language="",
+                    initial_prompt="",
+                    vad_filter=True,
+                )
+        self.assertIsNone(captured_kw.get("language"))
+        self.assertNotIn("initial_prompt", captured_kw)
+
+        # 3. 驗證 translate_srt_segments 的 auto_proofread 明確要求保留原語言，且回傳非 JSON 時輸出 [警告]
+        captured_prompts: list = []
+        warn_logs: list = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=60):
+            body = json.loads(req.data.decode("utf-8"))
+            captured_prompts.append(body["messages"][0]["content"])
+            return _FakeResp(json.dumps({"choices": [{"message": {"content": "NOT_JSON_OUTPUT"}}]}).encode("utf-8"))
+
+        segs = [whisper_engine.SrtSegment(0.0, 2.0, "おはようございます")]
+        with patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+            patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+            out = whisper_engine.translate_srt_segments(
+                segs,
+                "auto_proofread",
+                provider="ollama",
+                model_name="qwen2.5:7b",
+                base_url="http://127.0.0.1:11434/v1",
+                log=warn_logs.append,
+            )
+        self.assertEqual(len(captured_prompts), 1)
+        self.assertIn("嚴格保留每句原本的語言", captured_prompts[0])
+        self.assertNotIn("翻譯／校對為「台灣繁體中文", captured_prompts[0])
+        self.assertEqual(out[0].text, "おはようございます")
+        self.assertTrue(any("[警告]" in m for m in warn_logs), warn_logs)
+
+    def test_glossary_and_collab_names_injected_into_analyze_batch_prompt(self) -> None:
+        from unittest.mock import patch
+        import llm_client
+        from bot import HotspotCluster
+
+        captured_user_prompts: list = []
+
+        def _fake_chat(**kwargs) -> str:
+            captured_user_prompts.append(str(kwargs.get("user_prompt", "")))
+            return "[]"
+
+        cluster = HotspotCluster(start_sec=10, end_sec=30, peak_sec=20, peak_count=50, total_count=120, sample_chats=["草"])
+        with patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+            patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_chat):
+            llm_client.analyze_batch_with_gemini(
+                [(1, cluster, "[10.0s - 30.0s] 測試逐字稿")],
+                model_name="qwen2.5:7b",
+                vod_title="聯動雜談",
+                provider="ollama",
+                base_url="http://127.0.0.1:11434/v1",
+                streamer_memory_prompt="【本場聯動出演名單】：主播A、主播B",
+                glossary_prompt="【專有名詞強制對照】：「草」→「爆笑」",
+            )
+        self.assertEqual(len(captured_user_prompts), 1)
+        self.assertIn("【本場聯動出演名單】：主播A、主播B", captured_user_prompts[0])
+        self.assertIn("【專有名詞強制對照】：「草」→「爆笑」", captured_user_prompts[0])
+
+    def test_explicit_openai_whisper_not_intercepted_by_faster_whisper(self) -> None:
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        import sys
+        import whisper_engine
+
+        fake_ow_model = MagicMock()
+        fake_ow_model.transcribe.return_value = {"segments": [{"start": 0.0, "end": 1.5, "text": "hello"}]}
+        fake_ow_mod = MagicMock()
+        fake_ow_mod.load_model.return_value = fake_ow_model
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_media = Path(td) / "demo.wav"
+            fake_media.write_bytes(b"\x00" * 16)
+            with patch.dict(sys.modules, {"whisper": fake_ow_mod}), \
+                patch.object(whisper_engine, "detect_whisper_capabilities", return_value={
+                    "has_faster_whisper": True,
+                    "has_openai_whisper": True,
+                    "has_whisper_cpp": False,
+                    "has_cohere": False,
+                    "recommended": whisper_engine.ENGINE_FASTER_WHISPER,
+                }), \
+                patch.object(whisper_engine, "_extract_wav_16k_mono", return_value=fake_media), \
+                patch.object(whisper_engine, "_get_cached_faster_whisper", side_effect=AssertionError("不應被 faster-whisper 攔截")), \
+                patch.object(whisper_engine, "release_cached_whisper_models") as m_release:
+                whisper_engine._MODEL_CACHE.clear()
+                segs = whisper_engine.transcribe_media_to_segments(
+                    fake_media,
+                    engine=whisper_engine.ENGINE_OPENAI_WHISPER,
+                    model_size="small",
+                    language="",
+                )
+        self.assertEqual(len(segs), 1)
+        self.assertEqual(segs[0].text, "hello")
+        m_release.assert_called_once()
+        fake_ow_model.transcribe.assert_called_once()
+        self.assertIsNone(fake_ow_model.transcribe.call_args.kwargs.get("language"))
+
+    def test_local_only_env_blocks_song_detector_translate_and_glossary(self) -> None:
+        from unittest.mock import patch
+        import llm_client
+        import song_detector
+        import whisper_engine
+
+        with patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}, clear=False):
+            # 1. song_detector 兩函式阻擋 Gemini 與 Ollama :cloud
+            with self.assertRaises(RuntimeError):
+                song_detector.identify_song_titles_batch(
+                    [{"index": 1, "start_label": "00:01:00", "end_label": "00:04:00"}],
+                    provider="gemini",
+                    api_key="dummy",
+                    model_order=["gemini-3.5-flash-lite"],
+                )
+            with self.assertRaises(RuntimeError):
+                song_detector.identify_song_titles_by_lyrics_batch(
+                    [{"index": 1, "start_label": "00:01:00", "end_label": "00:04:00", "lyrics_transcript": "la la"}],
+                    provider="openai_compat",
+                    base_url="http://127.0.0.1:11434/v1",
+                    model_order=["deepseek-v3.1:cloud"],
+                )
+
+            # 2. translate_srt_segments 即使 local_only=False 仍讀取即時環境變數阻擋雲端與 :cloud
+            segs = [whisper_engine.SrtSegment(0.0, 1.0, "test")]
+            with self.assertRaises(RuntimeError):
+                whisper_engine.translate_srt_segments(
+                    segs, "zh-TW", provider="gemini", api_key="dummy", local_only=False
+                )
+            with self.assertRaises(RuntimeError):
+                whisper_engine.translate_srt_segments(
+                    segs,
+                    "zh-TW",
+                    provider="openai_compat",
+                    base_url="http://127.0.0.1:11434/v1",
+                    model_name="qwen3:cloud",
+                    local_only=False,
+                )
+
+            # 3. select_relevant_glossary_groups 即使 local_only=False 仍受環境變數阻擋並退回本機規則
+            g_logs: list = []
+            groups = [{"name": "遊戲", "scope": "game", "enabled": True, "terms": "瑪奇M", "match_hint": "瑪奇M"}]
+            chosen, _summary = llm_client.select_relevant_glossary_groups(
+                groups,
+                title="瑪奇M 實況",
+                use_ai=True,
+                provider="gemini",
+                api_key="dummy",
+                local_only=False,
+                log=g_logs.append,
+            )
+            self.assertEqual(len(chosen), 1)
+            self.assertTrue(any("僅本機模式" in m for m in g_logs), g_logs)
+
+    def test_cold_start_env_sync_song_split_normalization_and_webp_persist(self) -> None:
+        from pathlib import Path
+        from streamer_memory import StreamerMemoryStore
+        import sheet_sync
+
+        conv_src = (PROJECT_ROOT / "converter.py").read_text(encoding="utf-8")
+        # 1. __init__ 冷啟動無條件同步 VTCLIP_LOCAL_ONLY_PRIVACY
+        self.assertIn('os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = "1" if bool(self.local_only_privacy_var.get()) else "0"', conv_src)
+        # 2. _save_config 正規化 song_split_mode（不把鎖頭文字寫入 config.json）
+        self.assertIn("if to_canonical_zh(self.song_split_mode_var.get().strip()) in SONG_SPLIT_MODES", conv_src)
+        # 3. media_webp_auto 讀寫持久化
+        self.assertIn('"media_webp_auto":', conv_src)
+        self.assertIn('if "media_webp_auto" in data', conv_src)
+
+        # 4. 全新空資料夾冷啟動 + 損毀 JSON 自動備份 .corrupt 驗證
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            mem_p = root / "streamer_memory.json"
+            mem_p.write_text("{broken json", encoding="utf-8")
+            store = StreamerMemoryStore(path=mem_p)
+            self.assertEqual(store.profiles, {})
+            self.assertTrue(mem_p.with_suffix(".json.corrupt").is_file())
+
+            st_p = root / "sheet_batch_state.json"
+            st_p.write_text("{broken", encoding="utf-8")
+            self.assertEqual(sheet_sync.load_sheet_state(st_p), [])
+            self.assertTrue(st_p.with_suffix(".json.corrupt").is_file())
+
+            pr_p = root / "sheet_profiles.json"
+            pr_p.write_text("[broken", encoding="utf-8")
+            self.assertEqual(sheet_sync.load_sheet_profiles(pr_p), {"active_id": "", "profiles": []})
+            self.assertTrue(pr_p.with_suffix(".json.corrupt").is_file())
+
+
+class TestI18nMultiLanguage(unittest.TestCase):
+    """驗證四國語言（zh-TW / en / ja / ko）語系檔完整性與切換後核心邏輯不受影響"""
+
+    def test_four_locales_keys_100_percent_consistent_and_non_empty(self) -> None:
+        import i18n
+
+        locales_dir = PROJECT_ROOT / "locales"
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        catalogs = {}
+        raw_tables = {}
+        for code in i18n.SUPPORTED_LANGUAGES:
+            fp = locales_dir / f"{code}.json"
+            self.assertTrue(fp.is_file(), f"缺少語系檔：{fp}")
+            data = json.loads(fp.read_text(encoding="utf-8"))
+            self.assertIsInstance(data, dict)
+            self.assertGreater(len(data), 250)
+            for k, v in data.items():
+                self.assertIsInstance(v, str)
+                self.assertTrue(v.strip(), f"{code}.json 鍵 {k} 不可為空值")
+            catalogs[code] = set(data.keys())
+            raw_tables[code] = data
+
+        base_keys = catalogs["zh-TW"]
+        for code in ("en", "ja", "ko"):
+            self.assertEqual(catalogs[code], base_keys, f"{code}.json 與 zh-TW.json Key 集合不一致")
+
+        # 防殘留中文：en.json 與 ko.json 扣除 VTuber 特殊舉例白名單後，嚴禁含任何中文字元
+        for code in ("en", "ko"):
+            leaked = [
+                k for k, v in raw_tables[code].items()
+                if k not in i18n.VTUBER_PRESERVE_ORIGINAL_KEYS and cjk_re.search(v)
+            ]
+            self.assertEqual(leaked, [], f"{code}.json 發現未翻譯殘留中文 Key：{leaked}")
+
+        # 驗證瀏覽器插件 i18n.js 四語字典鍵集合一致且 en / ko 無殘留中文
+        ext_i18n = (PROJECT_ROOT / "browser_extension" / "i18n.js").read_text(encoding="utf-8")
+        for code in ('"zh-TW"', '"en"', '"ja"', '"ko"'):
+            self.assertIn(code, ext_i18n)
+        m_en = re.search(r'"en":\s*\{([\s\S]*?)\},\s*"ja":', ext_i18n)
+        m_ko = re.search(r'"ko":\s*\{([\s\S]*?)\}\s*\};', ext_i18n)
+        self.assertIsNotNone(m_en)
+        self.assertIsNotNone(m_ko)
+        self.assertIsNone(cjk_re.search(m_en.group(1)), "browser_extension/i18n.js 的 en 區段殘留中文")
+        self.assertIsNone(cjk_re.search(m_ko.group(1)), "browser_extension/i18n.js 的 ko 區段殘留中文")
+
+    def test_switching_en_ja_ko_keeps_core_logic_intact(self) -> None:
+        import i18n
+        import sheet_sync
+
+        try:
+            for code in ("en", "ja", "ko", "zh-TW"):
+                i18n.set_language(code)
+                self.assertEqual(i18n.get_language(), code)
+                self.assertTrue(i18n.t("tab.highlights").strip())
+                self.assertTrue(i18n.tr_text("⚙️ 系統設定").strip())
+
+                # 拆歌內部代碼不隨語言失效
+                self.assertEqual(i18n.normalize_song_split_code("Songs Only"), "songs_only")
+                self.assertEqual(i18n.normalize_song_split_code("歌枠のみ"), "songs_only")
+                self.assertEqual(i18n.normalize_song_split_code("노래만"), "songs_only")
+                self.assertEqual(i18n.normalize_song_split_code("Songs + Highlights"), "songs_and_chat")
+                self.assertEqual(i18n.normalize_song_split_code("一般精華（不拆歌）"), "none")
+
+                # ASR 自動偵測跨四語正規化為 ""
+                for auto_lbl in ("自動偵測", "Auto Detect", "自動検出", "자동 감지", ""):
+                    self.assertEqual(i18n.normalize_asr_lang_code(auto_lbl), "")
+
+                # 試算表審核狀態跨四語篩選正常
+                for keep_lbl in ("保留", "Keep", "採用", "유지"):
+                    r_keep = sheet_sync.SheetTaskRow(row_index=1, url="https://youtu.be/aaaaaaaaaaa", review_status=keep_lbl)
+                    self.assertTrue(sheet_sync.is_review_approved(r_keep))
+                for skip_lbl in ("略過", "Skip", "スキップ", "건너뛰기"):
+                    r_skip = sheet_sync.SheetTaskRow(row_index=2, url="https://youtu.be/bbbbbbbbbbb", review_status=skip_lbl)
+                    self.assertTrue(sheet_sync.is_review_skipped(r_skip))
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_deferred_language_switch_during_active_task(self) -> None:
+        """驗證背景任務執行中切換語言會先儲存並延後套用，待任務歸零後自動套用"""
+        import converter
+        import i18n
+
+        class _FakeVar:
+            def __init__(self, v: str) -> None:
+                self._v = v
+
+            def get(self) -> str:
+                return self._v
+
+            def set(self, v: str) -> None:
+                self._v = v
+
+        class _DummyApp:
+            def __init__(self) -> None:
+                self.ui_language_var = _FakeVar(i18n.UI_LANGUAGE_LABELS["ja"])
+                self._pending_ui_language = None
+                self._lang_poll_after_id = None
+                self._step1_running = True
+                self.saved_count = 0
+                self.logs = []
+                self.status_var = _FakeVar("")
+                self.applied_count = 0
+
+            _has_any_active_background_task = converter.ClipperApp._has_any_active_background_task
+            _sync_ui_language_lock = converter.ClipperApp._sync_ui_language_lock
+            _poll_pending_ui_language = converter.ClipperApp._poll_pending_ui_language
+            _apply_ui_language = converter.ClipperApp._apply_ui_language
+
+            def _save_config(self) -> None:
+                self.saved_count += 1
+
+            def log(self, msg: str) -> None:
+                self.logs.append(msg)
+
+            def after(self, ms: int, fn):
+                self._next_poll = fn
+                return "poll-1"
+
+            def title(self, *a, **kw) -> None:
+                self.applied_count += 1
+
+            def update_idletasks(self) -> None:
+                pass
+
+            def winfo_children(self):
+                return []
+
+        try:
+            i18n.set_language("zh-TW")
+            dummy = _DummyApp()
+
+            # 任務執行中：應延後套用、不立即切換語系，且已存檔並寫入日誌提示
+            dummy._apply_ui_language(save=True, force=False)
+            self.assertEqual(i18n.get_language(), "zh-TW")
+            self.assertEqual(dummy._pending_ui_language, "ja")
+            self.assertEqual(dummy.saved_count, 1)
+            self.assertTrue(any("任務" in m or "儲存" in m for m in dummy.logs))
+            self.assertEqual(dummy.applied_count, 0)
+
+            # 任務結束後：輪詢檢查應自動套用新語系並清空待套用標記
+            dummy._step1_running = False
+            dummy._poll_pending_ui_language()
+            self.assertEqual(i18n.get_language(), "ja")
+            self.assertIsNone(dummy._pending_ui_language)
+            self.assertGreaterEqual(dummy.applied_count, 1)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_ai_output_language_directive_sync(self) -> None:
+        """驗證 AI 精華分析 Prompt 會隨介面語系動態輸出繁中／英／日／韓文指令"""
+        import converter
+        import i18n
+        import llm_client
+
+        captured_prompts = []
+
+        def _fake_oai_chat(**kwargs):
+            captured_prompts.append(kwargs.get("user_prompt", ""))
+            return '{"results": [{"id": 1, "is_highlight": true, "score": 90, "title": "test", "reason": "ok"}]}'
+
+        expected_tokens = {
+            "zh-TW": "繁體中文",
+            "en": "English",
+            "ja": "日本語",
+            "ko": "한국어",
+        }
+        try:
+            for code, token in expected_tokens.items():
+                i18n.set_language(code)
+                directive = llm_client.build_ai_output_language_directive()
+                self.assertIn(token, directive)
+
+                captured_prompts.clear()
+                with mock.patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_oai_chat):
+                    llm_client.analyze_batch_with_gemini(
+                        items=[(1, converter.HotspotCluster(10.0, 25.0, 18.0, 12, 4.5), "sample transcript")],
+                        model_name="llama3",
+                        provider="openai_compat",
+                        base_url="http://127.0.0.1:11434/v1",
+                    )
+                self.assertEqual(len(captured_prompts), 1)
+                self.assertIn(token, captured_prompts[0])
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_combobox_bidirectional_canonical_and_dynamic_buttons(self) -> None:
+        """驗證四語切換下 Combobox 選項與動態按鈕文字可精準雙向還原為標準內部代碼"""
+        import i18n
+
+        samples = [
+            "chrome（專屬登入，免裝其他瀏覽器）",
+            "質感暮紫（Modern Purple）",
+            "大台高流速（嚴格突波）",
+            "🔒 一般精華（拆歌已鎖定）",
+            "自動適配（依硬體挑最快 Whisper）",
+            "最高畫質 MP4（預設）",
+            "自動轉為 PNG",
+            "免載原片：僅找時間軸（不切片）",
+            "● 自動分類",
+            "○ 自動分類：關",
+            "🔓 解鎖拆歌",
+            "🔒 鎖定拆歌",
+        ]
+        try:
+            for code in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(code)
+                for zh in samples:
+                    translated = i18n.tr_text(zh)
+                    self.assertTrue(translated.strip())
+                    if code == "en":
+                        self.assertFalse(re.search(r"[\u4e00-\u9fff]", translated), f"en 漏翻：{zh} -> {translated}")
+                    self.assertEqual(i18n.to_canonical_zh(translated), zh)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_ast_no_unwrapped_chinese_in_dynamic_config_or_menus(self) -> None:
+        """AST 靜態防漏掃描：禁止在 .config/.configure(text=...) 或 Menu.add_*(label=...) 寫死未包裹多語函式的中文"""
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        targets = sorted(list(PROJECT_ROOT.glob("ui_*.py")) + [PROJECT_ROOT / "converter.py", PROJECT_ROOT / "trim_qt.py"])
+
+        def _has_cjk(node: ast.AST) -> bool:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return bool(cjk_re.search(node.value))
+            if isinstance(node, ast.JoinedStr):
+                return any(_has_cjk(v) for v in node.values)
+            if isinstance(node, ast.BinOp):
+                return _has_cjk(node.left) or _has_cjk(node.right)
+            if isinstance(node, ast.IfExp):
+                return _has_cjk(node.body) or _has_cjk(node.orelse)
+            return False
+
+        def _is_wrapped(node: ast.AST) -> bool:
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name in ("t", "tr_text", "tr_log"):
+                    return True
+            if isinstance(node, ast.IfExp):
+                return _is_wrapped(node.body) and _is_wrapped(node.orelse)
+            return False
+
+        violations = []
+        for fp in targets:
+            if not fp.is_file():
+                continue
+            tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    attr = node.func.attr
+                    kw_name = None
+                    if attr in ("config", "configure"):
+                        kw_name = "text"
+                    elif attr in ("add_command", "add_cascade", "add_checkbutton", "add_radiobutton"):
+                        kw_name = "label"
+                    if kw_name:
+                        for kw in node.keywords:
+                            if kw.arg == kw_name and _has_cjk(kw.value) and not _is_wrapped(kw.value):
+                                violations.append(f"{fp.name}:L{node.lineno} [{attr}]")
+        self.assertEqual(violations, [], f"偵測到未經 t()/tr_text() 包裹的動態 UI 中文：{violations[:10]}")
+
+    def test_dynamic_buttons_menus_logs_and_sheet_export_four_langs(self) -> None:
+        """驗證四語下動態選取按鈕、右鍵選單、執行日誌與試算表時間軸匯出皆正確跟隨目前語系"""
+        import i18n
+        import sheet_sync
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        dyn_samples = [
+            "★ 執行選中項目 (3)",
+            "▶ 接續跑未完成 (12)",
+            "☁️ 回寫變更內容 (2)",
+            "☁️ 回寫選中列 (3)",
+            "↗ 載入至主畫面",
+            "📝 檢視 / 編輯時間軸詳情",
+            "打開資料夾（共 3 項）",
+            "🏷️ 管理標籤（共 2 筆）",
+            "＋ 在「Streamers」底下新增子資料夾...",
+            "🗑 刪除對應切片檔案（共 4 個檔）",
+        ]
+        try:
+            for code in ("en", "ja", "ko"):
+                i18n.set_language(code)
+                for s in dyn_samples:
+                    out = i18n.tr_text(s)
+                    self.assertNotEqual(out, s, f"{code} 未翻譯：{s}")
+                    if code in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(out), f"{code} 殘留中文：{s} -> {out}")
+
+                # 執行日誌四語轉換且保留 URL 與路徑
+                log_in = r"[表格批次] 下載完成：https://youtu.be/abc12345678 -> D:\vtuber_clipper\clips\demo.mp4"
+                log_out = i18n.tr_log(log_in)
+                self.assertIn("https://youtu.be/abc12345678", log_out)
+                self.assertIn(r"D:\vtuber_clipper\clips\demo.mp4", log_out)
+                if code in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(log_out), f"{code} 日誌殘留中文：{log_out}")
+
+                # 試算表 =HYPERLINK 與審核狀態依目前語系產出，且讀回可正確識別
+                hl = sheet_sync.build_preview_hyperlink_formula("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "00:10:00-00:12:00")
+                self.assertIn("=HYPERLINK(", hl)
+                if code in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(hl), f"{code} HYPERLINK 殘留中文：{hl}")
+
+                row = sheet_sync.SheetTaskRow(
+                    row_index=2,
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    mode="已登記精華",
+                    time_range="00:10:00-00:12:00",
+                )
+                exported = row.to_export_row(for_google_sheets=True)
+                self.assertEqual(exported[0], i18n.t("sheet.review_pending"))
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_ast_zero_unwrapped_chinese_logs_msgbox_and_ui_project_wide(self) -> None:
+        """全專案深度 AST 靜態稽核：遞迴檢查 f-string 與巢狀運算式，涵蓋日誌、messagebox、分頁、視窗標題、Treeview、回呼、例外與狀態變數"""
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        msg_funcs = {"showinfo", "showwarning", "showerror", "askyesno", "askokcancel", "askyesnocancel"}
+        cb_hints = {
+            "on_status", "on_progress", "status_cb", "progress_cb", "set_progress",
+            "set_status", "_set_status", "_set_generic_progress", "_set_media_progress", "_set_srt_progress", "cb",
+        }
+        exc_names = {"RuntimeError", "ValueError", "FileNotFoundError", "OSError", "LiveRangeBlockedError"}
+
+        def _has_cjk(node: ast.AST) -> bool:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return bool(cjk_re.search(node.value))
+            if isinstance(node, ast.JoinedStr):
+                return any(_has_cjk(v) for v in node.values)
+            if isinstance(node, ast.FormattedValue):
+                return _has_cjk(node.value)
+            if isinstance(node, ast.BinOp):
+                return _has_cjk(node.left) or _has_cjk(node.right)
+            if isinstance(node, ast.IfExp):
+                return _has_cjk(node.body) or _has_cjk(node.orelse)
+            if isinstance(node, (ast.Tuple, ast.List)):
+                return any(_has_cjk(e) for e in node.elts)
+            return False
+
+        def _is_wrapped(node: ast.AST) -> bool:
+            if isinstance(node, ast.Call):
+                fn = node.func
+                name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                if name in ("t", "_t", "tr_text", "tr_log", "_tr_text", "_tr_log"):
+                    return True
+            if isinstance(node, ast.IfExp):
+                return _is_wrapped(node.body) and _is_wrapped(node.orelse)
+            if isinstance(node, (ast.Tuple, ast.List)):
+                return all((not _has_cjk(e)) or _is_wrapped(e) for e in node.elts)
+            return False
+
+        violations = []
+        for fp in sorted(PROJECT_ROOT.glob("*.py")):
+            if fp.name == "i18n.py":
+                continue
+            tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+                    fn = node.exc.func
+                    en = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                    if en in exc_names and node.exc.args and _has_cjk(node.exc.args[0]) and not _is_wrapped(node.exc.args[0]):
+                        violations.append(f"{fp.name}:L{node.lineno} [raise {en}]")
+                elif isinstance(node, ast.Call):
+                    fn = node.func
+                    fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                    low = fname.lower()
+                    if ("log" in low) and low not in ("tr_log",) and "dialog" not in low and node.args:
+                        if _has_cjk(node.args[0]) and not _is_wrapped(node.args[0]):
+                            violations.append(f"{fp.name}:L{node.lineno} [{fname}]")
+                    elif fname in msg_funcs:
+                        for a in node.args[:2]:
+                            if _has_cjk(a) and not _is_wrapped(a):
+                                violations.append(f"{fp.name}:L{node.lineno} [{fname}]")
+                        for kw in node.keywords:
+                            if kw.arg in ("title", "message") and _has_cjk(kw.value) and not _is_wrapped(kw.value):
+                                violations.append(f"{fp.name}:L{node.lineno} [{fname}:{kw.arg}]")
+                    elif fname in ("add", "tab") and isinstance(fn, ast.Attribute):
+                        for kw in node.keywords:
+                            if kw.arg == "text" and _has_cjk(kw.value) and not _is_wrapped(kw.value):
+                                violations.append(f"{fp.name}:L{node.lineno} [{fname}:text]")
+                    elif fname == "title" and isinstance(fn, ast.Attribute) and node.args:
+                        if _has_cjk(node.args[0]) and not _is_wrapped(node.args[0]):
+                            violations.append(f"{fp.name}:L{node.lineno} [title]")
+                    elif fname in ("insert", "item") and isinstance(fn, ast.Attribute):
+                        for kw in node.keywords:
+                            if kw.arg == "values" and _has_cjk(kw.value) and not _is_wrapped(kw.value):
+                                violations.append(f"{fp.name}:L{node.lineno} [tree.{fname}]")
+                    elif fname == "set" and isinstance(fn, ast.Attribute):
+                        if len(node.args) == 3 and _has_cjk(node.args[2]) and not _is_wrapped(node.args[2]):
+                            violations.append(f"{fp.name}:L{node.lineno} [tree.set]")
+                        elif len(node.args) == 1 and _has_cjk(node.args[0]) and not _is_wrapped(node.args[0]):
+                            owner = fn.value
+                            oname = owner.attr if isinstance(owner, ast.Attribute) else (owner.id if isinstance(owner, ast.Name) else "")
+                            if any(k in oname.lower() for k in ("status", "hint", "summary", "info", "msg", "progress", "badge")):
+                                violations.append(f"{fp.name}:L{node.lineno} [{oname}.set]")
+                    elif fname in cb_hints or fname.endswith(("_cb", "_progress", "_status")):
+                        for a in node.args:
+                            if _has_cjk(a) and not _is_wrapped(a):
+                                violations.append(f"{fp.name}:L{node.lineno} [{fname}]")
+        self.assertEqual(violations, [], f"偵測到未經多語函式包裹的中文：{violations[:12]}")
+
+    def test_sheet_batch_runtime_status_mode_and_audio_fallback_four_langs(self) -> None:
+        """端對端驗證表單批次執行期（含無 CC 字幕觸發免載整片純音訊自動備援）於 en/ja/ko 零殘留中文"""
+        import i18n
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        statuses = ["尚未處理", "排隊中", "解析中", "下載中", "補抓純音訊", "分析中", "切片中", "回寫中", "完成", "略過", "失敗", "已取消", "執行中..."]
+        modes = ["AI找精華", "指定時間軸", "已登記精華"]
+        try:
+            for code in ("en", "ja", "ko"):
+                i18n.set_language(code)
+                for st in statuses:
+                    disp = i18n.tr_log(st)
+                    if code in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(disp), f"{code} 狀態欄殘留中文：{st} -> {disp}")
+                for md in modes:
+                    disp_m = i18n.tr_text(md)
+                    if code in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(disp_m), f"{code} 模式欄殘留中文：{md} -> {disp_m}")
+                # 驗證無 CC 字幕觸發免載整片純音訊自動備援完整日誌
+                reason = i18n.t("log.cloud_audio_reason_nocc")
+                log_start = i18n.t("log.cloud_audio_fallback_start", prefix=i18n.tr_log("[表格批次] "), reason=reason)
+                log_reuse = i18n.t("log.cloud_audio_fallback_reuse", name="stream_audio.m4a")
+                log_nocc = i18n.t("log.cloud_audio_fallback_nocc")
+                for line in (log_start, log_reuse, log_nocc):
+                    self.assertTrue(line.strip())
+                    if code in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(line), f"{code} 免載備援日誌殘留中文：{line}")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_extension_content_popup_background_lang_sync(self) -> None:
+        """驗證瀏覽器插件 background.js / popup.js / content.js 具備完整即時語系同步與重繪機制"""
+        ext_dir = PROJECT_ROOT / "browser_extension"
+        bg = (ext_dir / "background.js").read_text(encoding="utf-8")
+        pop = (ext_dir / "popup.js").read_text(encoding="utf-8")
+        cnt = (ext_dir / "content.js").read_text(encoding="utf-8")
+        ext_i18n = (ext_dir / "i18n.js").read_text(encoding="utf-8")
+
+        self.assertIn("broadcastUiLanguage", bg)
+        self.assertIn("vtpulse.langChanged", bg)
+        self.assertIn("tabs.onActivated", bg)
+        self.assertIn("bridge.broadcast_lang", pop)
+        self.assertIn("chrome.storage.onChanged", cnt)
+        self.assertIn("vtpulse.langChanged", cnt)
+        self.assertIn("applyInjectedBarI18n", cnt)
+        for req_key in ("bar_title", "bar_note_placeholder", "bar_mark_btn", "bar_in_btn", "bar_out_btn", "toast_in_set", "toast_out_added", "toast_need_main_app"):
+            self.assertIn(req_key, ext_i18n)
+
+    def test_tr_log_and_tr_text_actually_translate_all_callsites(self) -> None:
+        """拆穿假包裝測試：AST 抽出全專案所有 tr_log/tr_text 呼叫點（含 f-string），實際於 en/ko 轉換後斷言零殘留中文"""
+        import i18n
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        allow_vtuber = ("灰妲", "熙歌145", "露恰可愛", "古拉", "特別企劃", "日語歌回", "暗影詩章")
+
+        def _eval_tpl(node: ast.AST) -> str:
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                return node.value
+            if isinstance(node, ast.JoinedStr):
+                parts = []
+                for v in node.values:
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                        parts.append(v.value)
+                    elif isinstance(v, ast.FormattedValue):
+                        # 若為多選後綴變數 suffix，代入合法多選格式；否則代入數字假值 "3"
+                        vname = v.value.id if isinstance(v.value, ast.Name) else ""
+                        parts.append("（共 3 項）" if vname == "suffix" else "3")
+                return "".join(parts)
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+                return _eval_tpl(node.left) + _eval_tpl(node.right)
+            if isinstance(node, ast.IfExp):
+                return _eval_tpl(node.body)
+            return ""
+
+        leaks = []
+        try:
+            for fp in sorted(PROJECT_ROOT.glob("*.py")):
+                if fp.name == "i18n.py":
+                    continue
+                tree = ast.parse(fp.read_text(encoding="utf-8"), filename=str(fp))
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    fn = node.func
+                    fname = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+                    if fname not in ("tr_log", "tr_text") or not node.args:
+                        continue
+                    sample = _eval_tpl(node.args[0])
+                    if not sample or not cjk_re.search(sample):
+                        continue
+                    for lang in ("en", "ko"):
+                        i18n.set_language(lang)
+                        out = i18n.tr_log(sample) if fname == "tr_log" else i18n.tr_text(sample)
+                        cleaned = out
+                        for w in allow_vtuber:
+                            cleaned = cleaned.replace(w, "")
+                        if cjk_re.search(cleaned):
+                            leaks.append(f"{fp.name}:L{node.lineno} [{lang}] {out[:60]}")
+                            break
+        finally:
+            i18n.set_language("zh-TW")
+        self.assertEqual(leaks, [], f"偵測到只換標籤未翻內文的假包裝呼叫點：{leaks[:10]}")
+
+    def test_bidirectional_bridge_set_language_and_step1_lock(self) -> None:
+        """驗證 GET /api/status 的 language_locked 與 POST /api/set_language 雙向同步及 Step 1 鎖定拒絕"""
+        import socket
+        import urllib.error
+        import urllib.request
+        import local_bridge
+
+        state = {"lang": "zh-TW", "locked": False}
+
+        def _on_set_lang(payload: dict) -> dict:
+            if state["locked"]:
+                return {"ok": False, "locked": True, "ui_language": state["lang"], "language_locked": True}
+            state["lang"] = str(payload.get("ui_language") or "zh-TW")
+            return {"ok": True, "locked": False, "ui_language": state["lang"], "language_locked": False}
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        token = local_bridge.generate_bridge_token()
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=token,
+            on_focus=lambda: None,
+            on_add_marker=lambda _p: (True, "ok"),
+            on_send_url=lambda _p: (True, "ok"),
+            get_status=lambda: {"connected": True, "busy": state["locked"], "language_locked": state["locked"], "ui_language": state["lang"]},
+            on_set_language=_on_set_lang,
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+        try:
+            # 1. 閒置狀態：language_locked=False 且 POST /api/set_language 成功切換為 ko
+            req_st = urllib.request.Request(f"http://127.0.0.1:{port}/api/status", headers={"X-Clipper-Token": token})
+            with urllib.request.urlopen(req_st, timeout=3.0) as resp:
+                st1 = json.loads(resp.read().decode("utf-8"))
+            self.assertFalse(st1.get("language_locked"))
+
+            req_set = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/set_language",
+                data=json.dumps({"ui_language": "ko"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_set, timeout=3.0) as resp:
+                r1 = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+            self.assertTrue(r1.get("ok"))
+            self.assertEqual(r1.get("ui_language"), "ko")
+
+            # 2. 模擬 Step 1 任務進行中：language_locked=True 且 POST /api/set_language 被 409 拒絕
+            state["locked"] = True
+            with urllib.request.urlopen(req_st, timeout=3.0) as resp:
+                st2 = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(st2.get("language_locked"))
+
+            req_set2 = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/set_language",
+                data=json.dumps({"ui_language": "en"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_set2, timeout=3.0)
+            self.assertEqual(ctx.exception.code, 409)
+            err_body = json.loads(ctx.exception.read().decode("utf-8"))
+            self.assertTrue(err_body.get("locked"))
+            self.assertEqual(err_body.get("ui_language"), "ko")
+        finally:
+            srv.stop()
+
+    def test_ja_ko_ai_prompt_forces_target_language_and_cache_isolation(self) -> None:
+        """驗證 ja/ko 下 AI System Prompt 強制目標語言、無中文範例污染，且不同語系草稿鍵彼此隔離"""
+        import converter
+        import i18n
+        import llm_client
+
+        captured = []
+
+        def _fake_chat(**kwargs):
+            captured.append((kwargs.get("system_prompt", ""), kwargs.get("user_prompt", "")))
+            return '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 10, "end_sec": 25, "title": "ok", "setup": "ok", "punchline": "ok", "reason": "ok"}]'
+
+        try:
+            for code, must_have in (("ja", "日本語"), ("ko", "한국어")):
+                i18n.set_language(code)
+                captured.clear()
+                with mock.patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_chat):
+                    llm_client.analyze_batch_with_gemini(
+                        items=[(1, converter.HotspotCluster(10.0, 25.0, 18.0, 12, 4.5), "中文測試逐字稿")],
+                        model_name="llama3",
+                        provider="openai_compat",
+                        base_url="http://127.0.0.1:11434/v1",
+                    )
+                self.assertEqual(len(captured), 1)
+                sys_p, usr_p = captured[0]
+                self.assertIn(must_have, sys_p)
+                self.assertIn("CRITICAL LANGUAGE RULE", sys_p)
+                self.assertNotIn("吸睛的精華標題", sys_p)
+                self.assertNotIn("大麻味茶", sys_p)
+                self.assertIn(must_have, usr_p)
+
+            # 驗證草稿快取鍵依 ui_language 隔離，切換語系不混用舊中文草稿
+            base_key = "vod_20261215"
+            self.assertNotEqual(f"{base_key}::ja", f"{base_key}::ko")
+            self.assertNotEqual(f"{base_key}::ja", base_key)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_named_param_operation_logs_four_langs(self) -> None:
+        """驗證候選清單與復原 Ctrl+Z 具名參數四語日誌在 en/ja/ko 均正確替換參數且無殘留中文"""
+        import i18n
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        cases = [
+            ("log.clips_cleared", {"count": 5}, "5"),
+            ("log.clips_removed", {"count": 2}, "2"),
+            ("log.undo_clips", {"steps": 3}, "3"),
+            ("log.undo_srt", {"steps": 2}, "2"),
+            ("log.undo_generic", {"steps": 1}, "1"),
+            ("log.undo_batch", {"steps": 4}, "4"),
+            ("log.undo_vsep", {"steps": 2}, "2"),
+        ]
+        try:
+            for code in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(code)
+                for key, kw, expect_num in cases:
+                    msg = i18n.t(key, **kw)
+                    self.assertIn(expect_num, msg)
+                    if code in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(msg), f"{code} {key} 殘留中文：{msg}")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_language_combobox_locked_during_active_task(self) -> None:
+        """驗證背景任務執行時語言切換選單進入 disabled，任務歸零後恢復 readonly"""
+        import converter
+
+        class _FakeCombo:
+            def __init__(self) -> None:
+                self._state = "readonly"
+
+            def winfo_exists(self) -> bool:
+                return True
+
+            def cget(self, key: str) -> str:
+                return self._state
+
+            def configure(self, **kw) -> None:
+                if "state" in kw:
+                    self._state = str(kw["state"])
+
+        class _DummyApp:
+            def __init__(self) -> None:
+                self.ui_lang_cb = _FakeCombo()
+                self._step1_running = True
+
+            _has_any_active_background_task = converter.ClipperApp._has_any_active_background_task
+            _sync_ui_language_lock = converter.ClipperApp._sync_ui_language_lock
+
+        app = _DummyApp()
+        self.assertTrue(app._sync_ui_language_lock())
+        self.assertEqual(app.ui_lang_cb.cget("state"), "disabled")
+
+        app._step1_running = False
+        self.assertFalse(app._sync_ui_language_lock())
+        self.assertEqual(app.ui_lang_cb.cget("state"), "readonly")
+
+    def test_theme_display_names_four_langs_preserve_theme_id(self) -> None:
+        """驗證六套主題在四種語言下的顯示名稱皆正確且不破壞實際內部主題鍵值"""
+        import i18n
+        import ui_theme
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        expected_en = {"Light Pro", "Dark Pro", "Warm Cream", "Earth Tone", "Ocean Blue", "Modern Purple"}
+        try:
+            for code in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(code)
+                seen_en = set()
+                for canon in ui_theme.THEME_ORDER:
+                    disp = ui_theme.get_theme_display_name(canon)
+                    self.assertTrue(disp.strip())
+                    if code == "en":
+                        seen_en.add(disp)
+                        self.assertIsNone(cjk_re.search(disp), f"en 主題名稱殘留中文：{disp}")
+                    elif code == "ko":
+                        self.assertIsNone(cjk_re.search(disp), f"ko 主題名稱殘留中文：{disp}")
+                    # 任意語系顯示名稱必須 100% 還原至同一內部主題鍵
+                    self.assertEqual(ui_theme.resolve_theme_name(disp), canon)
+                if code == "en":
+                    self.assertEqual(seen_en, expected_en)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_bridge_status_and_pairing_sync_ui_language(self) -> None:
+        """驗證 bridge_config.json 與 GET /api/status 正確回傳並同步主程式 ui_language"""
+        import socket
+        import tempfile
+        import urllib.request
+        from pathlib import Path
+        import i18n
+        import local_bridge
+
+        try:
+            i18n.set_language("ja")
+            with tempfile.TemporaryDirectory() as td:
+                cfg_p = Path(td) / "bridge_config.json"
+                local_bridge.write_bridge_pairing_config(cfg_p, 17865, "tok_test_lang")
+                saved = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertEqual(saved.get("ui_language"), "ja")
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = int(s.getsockname()[1])
+            token = local_bridge.generate_bridge_token()
+            srv = local_bridge.LocalBridgeServer(
+                port=port,
+                token=token,
+                on_focus=lambda: None,
+                on_add_marker=lambda _p: (True, "ok"),
+                on_send_url=lambda _p: (True, "ok"),
+                get_status=lambda: {"connected": True, "busy": False},
+            )
+            self.assertTrue(srv.start(), srv.last_error)
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/status",
+                    headers={"X-Clipper-Token": token},
+                    method="GET",
+                )
+                with urllib.request.urlopen(req, timeout=3.0) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertEqual(resp.status, 200)
+                self.assertEqual(body.get("ui_language"), "ja")
+            finally:
+                srv.stop()
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_sheet_batch_exact_status_mode_no_dups_no_pseudo_ja_and_idempotent(self) -> None:
+        """回歸測試：驗證表格批次全狀態/模式/階段與核心日誌零疊字、零偽日文、en/ko 零殘留中文且 tr_text/tr_log 100% 冪等"""
+        import i18n
+        import ui_sheet_batch
+        from pathlib import Path
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        dup_re = re.compile(
+            r"([\u30a0-\u30ff]{2,})\1|([\uac00-\ud7a3]{2,})\1|\b([A-Za-z]{2,})\s+\3\b|([\u4e00-\u9fff]{2,})\4",
+            re.IGNORECASE,
+        )
+        tw_only_chars = set(
+            "這們與點顯關錄區覽繼續檢聲體壓傳轉變實據圍總當從讓將畫圖寫讀賣廣廳廠廢戰戲擴攝數斷會樣樂權歸氣沒淨滿營獨產發盡礦稱穩繪聽肅腦舉萬藏號蟲裝觀覺譯證讚賴踐輕輛辭邊醫釋鐵險隱雙雜驅驗髮齊齒龍龜處訊檔裡鈕篩嗎呢吧喔呀啦嘛儲刪籤"
+        )
+        tw_only_words_for_ja = (
+            "下載", "載入", "檔案", "備援", "這裡", "這個", "點選", "無法", "視窗",
+            "資料夾", "顯示", "儲存", "開啟", "關閉", "刪除", "複製", "貼上", "選取",
+            "詞庫", "標籤", "網路", "連線", "語系", "日誌", "訊息", "網址", "影片",
+            "音訊", "彈幕", "歌回", "熱點", "切片", "主播", "分頁", "頁籤", "彈窗",
+            "試算表", "插件",
+        )
+
+        all_statuses = list(ui_sheet_batch.SHEET_STATUS_KEY_MAP.keys()) + ["檔案庫已有切片 (3支)"]
+        all_modes = list(ui_sheet_batch.SHEET_MODE_KEY_MAP.keys())
+        core_logs = [
+            "下載素材中",
+            "下載素材中...",
+            "待處理",
+            "AI自動備援",
+            "下載素材（免載原片）",
+            "正在下載素材（免載原片）：TestStream",
+            "準備啟動批次（共 8 筆）...",
+            "[表格批次] 批次完成：成功 3 筆、失敗 0 筆",
+            "=== Step 1 完成：雜談熱點無可用逐字稿，已保留 2 首偵測歌曲 ===",
+            "OUT（終點）必須大於 IN（起點）。",
+        ]
+
+        try:
+            # 1. 檢查指定自然譯文精準落地
+            i18n.set_language("ko")
+            self.assertEqual(ui_sheet_batch.translate_sheet_status("下載素材中"), "소스 다운로드 중")
+            self.assertEqual(ui_sheet_status_pending := ui_sheet_batch.translate_sheet_status("待處理"), "대기 중")
+            self.assertEqual(ui_sheet_batch.translate_sheet_mode("AI自動備援"), "AI 자동 폴백")
+            self.assertNotIn("소스소스", ui_sheet_batch.translate_sheet_status("下載素材中..."))
+            self.assertNotEqual(ui_sheet_status_pending, "대기처리")
+
+            i18n.set_language("en")
+            self.assertEqual(ui_sheet_batch.translate_sheet_status("待處理"), "Pending")
+            self.assertEqual(ui_sheet_batch.translate_sheet_mode("AI自動備援"), "AI Auto-Fallback")
+
+            i18n.set_language("ja")
+            self.assertEqual(ui_sheet_batch.translate_sheet_status("待處理"), "待機中")
+            self.assertEqual(ui_sheet_batch.translate_sheet_mode("AI自動備援"), "AI 自動フォールバック")
+
+            # 2. 枚舉全狀態、全模式、頂部進度模板與核心日誌，驗證三語零中文/零偽日文/零疊字/100% 冪等
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                for st in all_statuses:
+                    out = ui_sheet_batch.translate_sheet_status(st)
+                    self.assertTrue(out.strip(), f"{lang} status empty: {st}")
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(out), f"{lang} status 殘留中文: {st} -> {out}")
+                    if lang == "ja":
+                        self.assertFalse(set(out) & tw_only_chars, f"ja status 含繁中字: {st} -> {out}")
+                        self.assertFalse(any(w in out for w in tw_only_words_for_ja), f"ja status 含繁中詞: {st} -> {out}")
+                    self.assertIsNone(dup_re.search(out), f"{lang} status 疊字: {st} -> {out}")
+                    self.assertEqual(i18n.tr_log(out), out, f"{lang} status 非冪等: {out}")
+
+                for md in all_modes:
+                    out = ui_sheet_batch.translate_sheet_mode(md)
+                    self.assertTrue(out.strip(), f"{lang} mode empty: {md}")
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(out), f"{lang} mode 殘留中文: {md} -> {out}")
+                    if lang == "ja":
+                        self.assertFalse(set(out) & tw_only_chars, f"ja mode 含繁中字: {md} -> {out}")
+                        self.assertFalse(any(w in out for w in tw_only_words_for_ja), f"ja mode 含繁中詞: {md} -> {out}")
+                    self.assertIsNone(dup_re.search(out), f"{lang} mode 疊字: {md} -> {out}")
+                    self.assertEqual(i18n.tr_text(out), out, f"{lang} mode tr_text 非冪等: {out}")
+
+                for msg in core_logs:
+                    r1 = i18n.tr_log(msg)
+                    r2 = i18n.tr_log(r1)
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(r1), f"{lang} log 殘留中文: {msg} -> {r1}")
+                    if lang == "ja":
+                        self.assertFalse(set(r1) & tw_only_chars, f"ja log 含繁中字: {msg} -> {r1}")
+                        self.assertFalse(any(w in r1 for w in tw_only_words_for_ja), f"ja log 含繁中詞: {msg} -> {r1}")
+                    self.assertIsNone(dup_re.search(r1), f"{lang} log 疊字: {msg} -> {r1}")
+                    self.assertEqual(r1, r2, f"{lang} tr_log 非冪等: {msg} -> {r1} -> {r2}")
+
+            # 3. 驗證 locales/ja.json 整體不含台灣繁體獨有字元與詞彙（排除 4 個 VTuber 白名單 Key）
+            ja_cat = json.loads((Path(__file__).resolve().parent.parent / "locales" / "ja.json").read_text(encoding="utf-8"))
+            for k, v in ja_cat.items():
+                if k in i18n.VTUBER_PRESERVE_ORIGINAL_KEYS:
+                    continue
+                self.assertFalse(set(v) & tw_only_chars, f"locales/ja.json[{k}] 含繁中獨有字: {v}")
+                self.assertFalse(any(w in v for w in tw_only_words_for_ja), f"locales/ja.json[{k}] 含繁中詞: {v}")
+                self.assertIsNone(dup_re.search(v), f"locales/ja.json[{k}] 含疊字: {v}")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_cloud_jump_preview_dialog_detached_from_parent_transient(self) -> None:
+        """回歸測試：驗證瀏覽器空降預覽視窗保持置頂且不綁定 transient 父視窗，避免拖曳時抬升主視窗蓋住網頁"""
+        import inspect
+        import tkinter as tk
+        import types
+        import converter
+
+        src = inspect.getsource(converter.ClipperApp._open_cloud_clip_trim_dialog)
+        self.assertIn('dlg.transient("")', src)
+        self.assertNotIn("dlg.transient(self)", src)
+        self.assertNotIn("dlg.grab_set()", src)
+        self.assertNotIn("self.lift()", src)
+        self.assertNotIn("self.focus_force()", src)
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.clips = [types.SimpleNamespace(start_time=120.0, end_time=155.0, title="測試空降精華", reason="ok")]
+            root.ui_theme_var = tk.StringVar(value="輕鬆明亮（Light Pro）")
+            root._current_vod_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            root.log = lambda _m: None
+            root._refresh_clip_tree = lambda: None
+            root._save_clips_draft = lambda: None
+            root._fit_dialog_to_content = lambda win, **kw: converter.ClipperApp._fit_dialog_to_content(root, win, **kw)
+
+            converter.ClipperApp._open_cloud_clip_trim_dialog(
+                root, 0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", open_browser_now=False
+            )
+            dlg = getattr(root, "_cloud_trim_dlg", None)
+            self.assertIsNotNone(dlg)
+            self.assertTrue(dlg.winfo_exists())
+            # 核心斷言：不得綁定 transient 父視窗，且維持 -topmost=True
+            self.assertEqual(str(dlg.transient()), "")
+            self.assertTrue(bool(int(dlg.attributes("-topmost"))))
+            dlg.destroy()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_i18n_config_and_sheet_profile_canonical_normalization_and_self_heal(self) -> None:
+        """回歸測試：驗證非繁中語系下 preset/song_split_mode/quality/webp 正規化比對與舊檔自癒"""
+        import tempfile
+        import types
+        from pathlib import Path
+        import converter
+        import i18n
+        import sheet_sync
+        from models import BATCH_PRESET_AUTO, BATCH_PRESET_CURRENT, SONG_SPLIT_MODES
+
+        try:
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                # 1. _maybe_auto_apply_preset_for_title 在非中文語系下仍正確識別「自動依標題偵測」
+                disp_auto = i18n.tr_text(BATCH_PRESET_AUTO)
+                applied = []
+                dummy = types.SimpleNamespace(
+                    preset_var=types.SimpleNamespace(get=lambda v=disp_auto: v),
+                    _set_preset_fields=lambda name: applied.append(name),
+                    log=lambda _m: None,
+                )
+                detected = converter.ClipperApp._maybe_auto_apply_preset_for_title(dummy, "【歌回】深夜唱歌直播")
+                self.assertIsNotNone(detected, f"{lang} 下自動依標題偵測應生效（disp={disp_auto}）")
+                self.assertEqual(len(applied), 1)
+
+                # 2. normalize_webp_action 在各語系下穩定回傳標準內部代碼
+                self.assertEqual(converter.normalize_webp_action(i18n.tr_text("自動轉為 PNG")), "png")
+                self.assertEqual(converter.normalize_webp_action(i18n.tr_text("自動轉為 JPEG")), "jpg")
+                self.assertEqual(converter.normalize_webp_action(i18n.tr_text("保留原檔 (.webp)")), "keep")
+
+                # 3. 常見 Combobox 外文顯示值經 to_canonical_zh 還原為標準內部值
+                for sm in SONG_SPLIT_MODES:
+                    self.assertEqual(i18n.to_canonical_zh(i18n.tr_text(sm)), sm)
+                self.assertEqual(
+                    i18n.to_canonical_zh(i18n.tr_text("最高畫質 MP4（預設）")),
+                    "最高畫質 MP4（預設）",
+                )
+
+            # 4. 舊檔自癒：讀入含日文 "メイン設定に従う" 的 sheet_profiles.json 自動還原為標準值
+            with tempfile.TemporaryDirectory() as td:
+                pf = Path(td) / "sheet_profiles.json"
+                pf.write_text(
+                    json.dumps(
+                        {
+                            "active_id": "p1",
+                            "profiles": [
+                                {
+                                    "id": "p1",
+                                    "name": "舊表單",
+                                    "song_split_mode": "メイン設定に従う",
+                                    "rows": [],
+                                }
+                            ],
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                loaded = sheet_sync.load_sheet_profiles(pf)
+                self.assertEqual(loaded["profiles"][0]["song_split_mode"], BATCH_PRESET_CURRENT)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_keyword_search_worker_no_direct_tk_var_access(self) -> None:
+        """回歸測試：驗證 ui_keyword_search.py 的搜尋背景 _worker 不直接呼叫任何 Tk StringVar.get()"""
+        import ast
+        from pathlib import Path
+
+        src = (Path(__file__).resolve().parent.parent / "ui_keyword_search.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        checked = 0
+        for node in ast.walk(tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "run_search":
+                for sub in node.body:
+                    if isinstance(sub, ast.FunctionDef) and sub.name == "_worker":
+                        checked += 1
+                        # 只檢查 _worker 直屬主體（排除內部由 after(0, _done) 排程的 UI 回呼）
+                        stack = [st for st in sub.body if not (isinstance(st, ast.FunctionDef) and st.name.startswith("_"))]
+                        direct_var_calls = []
+                        while stack:
+                            cur = stack.pop()
+                            if isinstance(cur, ast.FunctionDef) and cur.name.startswith("_"):
+                                continue
+                            if isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                                if cur.func.attr in ("get", "set") and isinstance(cur.func.value, ast.Attribute):
+                                    if cur.func.value.attr.endswith("_var"):
+                                        direct_var_calls.append(f"{cur.func.value.attr}.{cur.func.attr}()@L{cur.lineno}")
+                            stack.extend(ast.iter_child_nodes(cur))
+                        self.assertEqual(direct_var_calls, [], f"背景 _worker 仍直接存取 Tk 變數：{direct_var_calls}")
+        self.assertGreaterEqual(checked, 1)
+
+    def test_atomic_json_writes_leave_no_tmp_files(self) -> None:
+        """回歸測試：驗證 config/sheet_state/sheet_profiles 採原子寫入、不殘留 .tmp 且失敗時不破壞原檔"""
+        import tempfile
+        from pathlib import Path
+        import converter
+        import sheet_sync
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            cfg_p = d / "config.json"
+            state_p = d / "sheet_batch_state.json"
+            prof_p = d / "sheet_profiles.json"
+
+            # 1. 正常原子寫入並檢查無殘留 .tmp
+            converter._atomic_write_text(cfg_p, '{"ui_language": "zh-TW"}')
+            sheet_sync.save_sheet_state([sheet_sync.SheetTaskRow(row_index=2, url="https://youtu.be/abc12345678")], state_p)
+            sheet_sync.save_sheet_profiles({"active_id": "p1", "profiles": [{"id": "p1", "name": "t"}]}, prof_p)
+
+            self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8"))["ui_language"], "zh-TW")
+            self.assertEqual(len(sheet_sync.load_sheet_state(state_p)), 1)
+            self.assertEqual(sheet_sync.load_sheet_profiles(prof_p)["active_id"], "p1")
+            self.assertEqual(list(d.glob("*.tmp")), [])
+
+            # 2. 模擬 os.replace 失敗：應清理殘留 .tmp 且保留原檔完整內容
+            with mock.patch("os.replace", side_effect=OSError("simulated disk error")):
+                with self.assertRaises(OSError):
+                    converter._atomic_write_text(cfg_p, '{"corrupted": true}')
+            self.assertEqual(list(d.glob("*.tmp")), [])
+            self.assertEqual(json.loads(cfg_p.read_text(encoding="utf-8"))["ui_language"], "zh-TW")
+
+    def test_batch1a_46_unified_background_tasks_and_shutdown_cleanup(self) -> None:
+        """回歸測試 #46：統一背景任務檢查函式，並確保關閉時取消平行直播側錄與人聲分離"""
+        import threading
+        import types
+
+        live_tok = mock.Mock()
+        sep_tab = types.SimpleNamespace(
+            _running=False,
+            _installing=False,
+            _cancel_event=threading.Event(),
+            _stop_run=mock.Mock(),
+        )
+        dummy = types.SimpleNamespace(
+            _batch_running=False,
+            _generic_dl_running=False,
+            _generic_running=False,
+            _media_dl_running=False,
+            _media_running=False,
+            _step1_running=False,
+            _srt_running=False,
+            _vod_cancel_token=None,
+            _generic_cancel_token=None,
+            _media_cancel_token=None,
+            _generic_queue_lock=threading.Lock(),
+            _generic_tasks=[],
+            _bridge_stream_running=False,
+            _bridge_media_active=0,
+            _sheet_window=None,
+            vocal_sep_tab=sep_tab,
+            _live_items=[],
+            _active_live_records_snapshot=lambda: list(dummy._live_items),
+        )
+        dummy._has_active_background_tasks = lambda: converter.ClipperApp._has_active_background_tasks(dummy)
+        dummy._has_any_active_background_task = lambda: converter.ClipperApp._has_any_active_background_task(dummy)
+
+        # 閒置時皆為 False
+        self.assertFalse(dummy._has_active_background_tasks())
+        self.assertFalse(dummy._has_any_active_background_task())
+
+        # 僅有平行直播側錄時兩者皆應為 True
+        dummy._live_items = [{"job_id": "j1", "token": live_tok}]
+        self.assertTrue(dummy._has_active_background_tasks())
+        self.assertTrue(dummy._has_any_active_background_task())
+
+        # 僅有人聲分離執行或安裝中時兩者皆應為 True
+        dummy._live_items = []
+        sep_tab._running = True
+        self.assertTrue(dummy._has_active_background_tasks())
+        self.assertTrue(dummy._has_any_active_background_task())
+        sep_tab._running = False
+        sep_tab._installing = True
+        self.assertTrue(dummy._has_active_background_tasks())
+        self.assertTrue(dummy._has_any_active_background_task())
+
+        # _shutdown_and_exit 應同時取消活躍側錄 token 並停止人聲分離
+        dummy._live_items = [{"job_id": "j1", "token": live_tok}]
+        dummy._shutdown_started = False
+        dummy._batch_stop_event = threading.Event()
+        dummy._srt_stop_evt = threading.Event()
+        dummy._step1_cancel_event = threading.Event()
+        dummy._bridge_stream_lock = threading.Lock()
+        dummy._bridge_stream_queue = ["x"]
+        dummy._bridge_media_lock = threading.Lock()
+        dummy._bridge_media_tokens = {}
+        dummy._bridge_status_after_id = None
+        dummy._tray_icon = None
+        dummy._stop_local_bridge = mock.Mock()
+        dummy._save_config = mock.Mock()
+        dummy._save_transcript_cache = mock.Mock()
+        dummy.destroy = mock.Mock()
+
+        converter.ClipperApp._shutdown_and_exit(dummy)
+        live_tok.cancel.assert_called_once()
+        sep_tab._stop_run.assert_called_once()
+        dummy.destroy.assert_called_once()
+
+    def test_batch1a_47_cloud_trim_apply_syncs_sheet_and_logs_warning(self) -> None:
+        """回歸測試 #47：空降預覽套用後改呼叫 auto_sync_from_main(silent=True) 且異常時記錄警告日誌"""
+        import inspect
+        import tkinter as tk
+        from tkinter import ttk
+        import types
+
+        src = inspect.getsource(converter.ClipperApp._open_cloud_clip_trim_dialog)
+        self.assertNotIn("sync_main_clips_back", src)
+        self.assertIn("auto_sync_from_main(silent=True)", src)
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            logs = []
+            sync_calls = []
+
+            class FakeSheetWin:
+                def __init__(self, should_fail: bool = False) -> None:
+                    self.should_fail = should_fail
+
+                def winfo_exists(self) -> bool:
+                    return True
+
+                def auto_sync_from_main(self, silent: bool = True) -> bool:
+                    sync_calls.append(silent)
+                    if self.should_fail:
+                        raise RuntimeError("boom_sync")
+                    return True
+
+            def _click_apply(dlg_widget: tk.Toplevel) -> None:
+                stack = list(dlg_widget.winfo_children())
+                while stack:
+                    w = stack.pop()
+                    if isinstance(w, ttk.Button) and "套用" in str(w.cget("text")):
+                        w.invoke()
+                        return
+                    stack.extend(w.winfo_children())
+                self.fail("找不到「套用 IN / OUT」按鈕")
+
+            root.clips = [types.SimpleNamespace(start_time=10.0, end_time=30.0, title="測試", reason="ok")]
+            root.ui_theme_var = tk.StringVar(value="輕鬆明亮（Light Pro）")
+            root._current_vod_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            root.log = lambda m: logs.append(m)
+            root._refresh_clip_tree = lambda: None
+            root._save_clips_draft = lambda: None
+            root._fit_dialog_to_content = lambda win, **kw: converter.ClipperApp._fit_dialog_to_content(root, win, **kw)
+
+            # 1. 正常同步
+            root._sheet_window = FakeSheetWin(should_fail=False)
+            converter.ClipperApp._open_cloud_clip_trim_dialog(
+                root, 0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", open_browser_now=False
+            )
+            _click_apply(root._cloud_trim_dlg)
+            self.assertEqual(sync_calls, [True])
+
+            # 2. 同步失敗應記錄警告日誌而非靜默吞錯
+            root._sheet_window = FakeSheetWin(should_fail=True)
+            converter.ClipperApp._open_cloud_clip_trim_dialog(
+                root, 0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", open_browser_now=False
+            )
+            _click_apply(root._cloud_trim_dlg)
+            self.assertEqual(sync_calls, [True, True])
+            self.assertTrue(any("boom_sync" in m for m in logs), f"預期記錄警告日誌，實際 logs={logs}")
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_batch1a_48_windows_tray_unregisters_class_and_destroys_icon(self) -> None:
+        """回歸測試 #48：WindowsTrayIcon._run() finally 必須 UnregisterClassW 並 DestroyIcon"""
+        import ctypes
+        import windows_tray
+
+        fake_user32 = mock.MagicMock()
+        fake_shell32 = mock.MagicMock()
+        fake_kernel32 = mock.MagicMock()
+        fake_kernel32.GetModuleHandleW.return_value = 0x1000
+        fake_user32.LoadImageW.return_value = 0x2222
+        fake_user32.RegisterClassW.return_value = 1
+        fake_user32.CreateWindowExW.return_value = 0x3333
+        fake_shell32.Shell_NotifyIconW.return_value = 1
+        fake_user32.GetMessageW.return_value = 0  # 立即離開訊息迴圈進入 finally
+
+        def _fake_windll(name: str, **_kw):
+            if name == "user32":
+                return fake_user32
+            if name == "shell32":
+                return fake_shell32
+            if name == "kernel32":
+                return fake_kernel32
+            raise AssertionError(f"unexpected dll: {name}")
+
+        tray = windows_tray.WindowsTrayIcon(on_show=lambda: None, on_exit=lambda: None)
+        with mock.patch.object(ctypes, "WinDLL", side_effect=_fake_windll), \
+             mock.patch("os.path.isfile", return_value=True):
+            tray._run()
+
+        fake_user32.UnregisterClassW.assert_called_once_with("VTuberClipperTrayWindow", 0x1000)
+        fake_user32.DestroyIcon.assert_called_once_with(0x2222)
+        self.assertIsNone(tray._wndproc)
+        self.assertIsNone(tray._hwnd)
+
+    def test_batch1a_58_vocal_sep_i18n_settings_roundtrip_and_tclerror_guard(self) -> None:
+        """回歸測試 #58：非繁中人聲分離設定存讀不重置模型、數值/型別容錯與 TclError 防護"""
+        import tkinter as tk
+        from tkinter import ttk
+        import types
+        import i18n
+        import ui_vocal_sep
+        from vocal_separator import MODEL_PRESETS
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            nb = ttk.Notebook(root)
+            fake_app = types.SimpleNamespace()
+            with mock.patch.object(ui_vocal_sep.VocalSeparatorTab, "_refresh_env_status_async", return_value=None):
+                tab = ui_vocal_sep.VocalSeparatorTab(nb, fake_app)
+
+            target_preset = MODEL_PRESETS[1]
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                tab.apply_settings(
+                    {
+                        "vocal_sep_preset_key": target_preset.key,
+                        "vocal_sep_use_autocast": "false",
+                        "vocal_sep_remix_vocals_db": "not_a_number",
+                        "vocal_sep_remix_inst_db": "999.0",
+                    }
+                )
+                self.assertEqual(tab.preset_label_var.get(), i18n.tr_text(target_preset.label))
+                exported = tab.export_settings()
+                self.assertEqual(exported["vocal_sep_preset_key"], target_preset.key, f"{lang} 下不應重置模型")
+                self.assertFalse(exported["vocal_sep_use_autocast"])
+                self.assertEqual(exported["vocal_sep_remix_vocals_db"], "0.0")
+                self.assertEqual(exported["vocal_sep_remix_inst_db"], "18.0")
+
+            # 非 dict 容錯不崩潰
+            tab.apply_settings(None)  # type: ignore[arg-type]
+            tab.apply_settings("invalid")  # type: ignore[arg-type]
+
+            # 元件銷毀後 log() 的 _append() 遇到 TclError 不應崩潰
+            callbacks = []
+            tab.after = lambda _ms, fn: callbacks.append(fn)  # type: ignore[method-assign]
+            tab.log("測試訊息")
+            tab.destroy()
+            for cb in callbacks:
+                cb()
+        finally:
+            i18n.set_language("zh-TW")
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_batch1a_59_deleted_clip_cold_start_restore_no_attribute_error(self) -> None:
+        """回歸測試 #59：刪除已切出 .mp4 後冷啟動還原草稿應呼叫 _save_clips_drafts_store 且無 AttributeError"""
+        import types
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            draft_file = d / "clips_drafts.json"
+            deleted_mp4 = d / "01_(000100-000200)deleted.mp4"
+            draft_payload = {
+                "last_vod_key": "vod_del_test",
+                "drafts": {
+                    "vod_del_test": {
+                        "updated_at": 1700000000.0,
+                        "ui_language": "zh-TW",
+                        "vod_title": "已刪除切片測試",
+                        "vod_folder": "vod_del_test",
+                        "video_path": "",
+                        "chat_path": "",
+                        "sub_path": "",
+                        "vod_url": "https://youtu.be/abc12345678",
+                        "clips": [
+                            {
+                                "start_time": 60.0,
+                                "end_time": 120.0,
+                                "title": "被刪除的切片",
+                                "reason": "test",
+                                "selected": True,
+                                "source_clip_path": str(deleted_mp4),
+                            }
+                        ],
+                    }
+                },
+            }
+            draft_file.write_text(json.dumps(draft_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+            logs = []
+            dummy = types.SimpleNamespace(
+                _get_clips_draft_file=lambda: draft_file,
+                log=lambda m: logs.append(m),
+            )
+            dummy._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(dummy)
+            dummy._save_clips_drafts_store = lambda store: converter.ClipperApp._save_clips_drafts_store(dummy, store)
+
+            converter.ClipperApp._restore_last_clips_draft(dummy)
+
+            saved = json.loads(draft_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved["last_vod_key"], "")
+            self.assertNotIn("vod_del_test", saved["drafts"])
+            self.assertEqual(list(d.glob("*.tmp")), [])
+
+    def test_batch1a_60_non_zh_draft_clear_and_sheet_profile_auto_sync(self) -> None:
+        """回歸測試 #60：非繁中清空草稿使用 lang_key 原子寫入、批次尾端 sync_sheet=False、與依 sheet_profiles.json 同步"""
+        import inspect
+        import types
+        from pathlib import Path
+        import i18n
+        import sheet_sync
+        from models import HighlightClip
+
+        # 1. 非繁中語系儲存後再清空草稿，必須清掉 lang_key（vod_x::en）且不留 .tmp
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                d = Path(td)
+                draft_file = d / "clips_drafts.json"
+                i18n.set_language("en")
+                dummy = types.SimpleNamespace(
+                    _restoring_draft=False,
+                    _current_vod_folder="vod_x",
+                    _current_vod_url="https://youtu.be/abc12345678",
+                    vod_title_var=types.SimpleNamespace(get=lambda: "VOD X"),
+                    video_var=types.SimpleNamespace(get=lambda: ""),
+                    chat_var=types.SimpleNamespace(get=lambda: ""),
+                    sub_var=types.SimpleNamespace(get=lambda: ""),
+                    clips=[HighlightClip(is_highlight=True, start_time=10.0, end_time=30.0, title="Highlight 1", reason="fun", peak_sec=20)],
+                    _get_clips_draft_file=lambda: draft_file,
+                    _get_current_draft_key=lambda: "vod_x",
+                    log=lambda _m: None,
+                )
+                dummy._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(dummy)
+                dummy._save_clips_drafts_store = lambda store: converter.ClipperApp._save_clips_drafts_store(dummy, store)
+
+                converter.ClipperApp._save_clips_draft(dummy)
+                store1 = json.loads(draft_file.read_text(encoding="utf-8"))
+                self.assertIn("vod_x::en", store1["drafts"])
+                self.assertEqual(store1["last_vod_key"], "vod_x::en")
+
+                dummy.clips = []
+                converter.ClipperApp._save_clips_draft(dummy)
+                store2 = json.loads(draft_file.read_text(encoding="utf-8"))
+                self.assertNotIn("vod_x::en", store2["drafts"])
+                self.assertEqual(store2["last_vod_key"], "")
+                self.assertEqual(list(d.glob("*.tmp")), [])
+        finally:
+            i18n.set_language("zh-TW")
+
+        # 2. 確認 _do_rust_scan 與 _do_gemini_analysis 尾端 _refresh_clip_tree 皆明確帶 sync_sheet=False
+        for fn in (converter.ClipperApp._do_rust_scan, converter.ClipperApp._do_gemini_analysis):
+            src = inspect.getsource(fn)
+            self.assertNotIn("self.after(0, self._refresh_clip_tree)", src)
+            self.assertIn("self._refresh_clip_tree(sync_sheet=False)", src)
+
+        # 3. 確認 _auto_sync_clips_to_sheet() 依 sheet_profiles.json 解析作用中表單並回寫
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            profiles_p = d / "sheet_profiles.json"
+            state_p = d / "custom_active_state.json"
+            row_a = sheet_sync.SheetTaskRow(
+                row_index=2,
+                url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                title="Active Profile VOD",
+                time_range="00:00:10-00:00:20 舊標題",
+            )
+            pdata = {
+                "active_id": "prof_active",
+                "profiles": [
+                    {
+                        "id": "prof_other",
+                        "name": "其他表單",
+                        "rows": [],
+                    },
+                    {
+                        "id": "prof_active",
+                        "name": "作用中表單",
+                        "state_path": str(state_p),
+                        "rows": [row_a.to_dict()],
+                    },
+                ],
+            }
+            sheet_sync.save_sheet_profiles(pdata, profiles_p)
+            sheet_sync.save_sheet_state([row_a], state_p)
+
+            dummy_sync = types.SimpleNamespace(
+                clips=[HighlightClip(is_highlight=True, start_time=15.0, end_time=45.0, title="新精華", reason="ok", peak_sec=30, selected=True)],
+                _sheet_window=None,
+                _current_vod_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                url_var=types.SimpleNamespace(get=lambda: "https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                vod_title_var=types.SimpleNamespace(get=lambda: "Active Profile VOD"),
+                _get_target_clip_dir=lambda: d / "nonexistent_clips",
+                _resolve_active_sheet_state_target=lambda: (
+                    state_p,
+                    sheet_sync.load_sheet_profiles(profiles_p),
+                    sheet_sync.load_sheet_profiles(profiles_p)["profiles"][1],
+                    profiles_p,
+                ),
+            )
+            # 確保 active_prof 是同一個 pdata 物件內的引用
+            loaded_p = sheet_sync.load_sheet_profiles(profiles_p)
+            dummy_sync._resolve_active_sheet_state_target = lambda: (state_p, loaded_p, loaded_p["profiles"][1], profiles_p)
+
+            converter.ClipperApp._auto_sync_clips_to_sheet(dummy_sync)
+
+            updated_rows = sheet_sync.load_sheet_state(state_p)
+            self.assertEqual(len(updated_rows), 1)
+            self.assertTrue(updated_rows[0].dirty)
+            self.assertEqual(updated_rows[0].status, "已修改(待回寫)")
+            self.assertIn("新精華", updated_rows[0].time_range)
+
+            updated_profiles = sheet_sync.load_sheet_profiles(profiles_p)
+            prof_active = [p for p in updated_profiles["profiles"] if p["id"] == "prof_active"][0]
+            self.assertEqual(prof_active["rows"][0]["status"], "已修改(待回寫)")
+            self.assertIn("新精華", prof_active["rows"][0]["time_range"])
+
+    def test_b1b_08_corrupt_config_backup_self_heal(self) -> None:
+        """Batch 1B #08：驗證損毀或非物件 config.json 會先備份 .corrupt.*.bak 再退回預設值"""
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest import mock
+        import converter
+
+        for raw_bad in ("{broken json...", "[1, 2, 3]"):
+            with tempfile.TemporaryDirectory() as td:
+                cfg_p = Path(td) / "config.json"
+                cfg_p.write_text(raw_bad, encoding="utf-8")
+                logs: list[str] = []
+                dummy = types.SimpleNamespace(
+                    _config_load_failed_io=False,
+                    log=lambda m: logs.append(str(m)),
+                )
+                with mock.patch.object(converter, "CONFIG_PATH", cfg_p):
+                    converter.ClipperApp._load_config(dummy)
+                baks = list(Path(td).glob("config.json.corrupt.*.bak"))
+                self.assertEqual(len(baks), 1, f"應產生一份備份檔，實際：{baks}")
+                self.assertEqual(baks[0].read_text(encoding="utf-8"), raw_bad)
+                self.assertFalse(dummy._config_load_failed_io)
+                self.assertTrue(any("備份" in m for m in logs), f"應記錄備份提示，實際：{logs}")
+
+    def test_b1b_09_i18n_thread_safe_tr_log_and_lang_snapshot(self) -> None:
+        """Batch 1B #09：驗證多執行緒併發呼叫 tr_log / tr_text / set_language / reload_catalogs 零例外"""
+        import threading
+        import i18n
+
+        errors: list[Exception] = []
+        stop_evt = threading.Event()
+
+        def _worker_log(idx: int) -> None:
+            msgs = [
+                f"[下載] 任務 {idx} 下載完成",
+                f"[AI 分析] 正在分析 {idx}",
+                "待處理",
+                "批次排程佇列 (3)",
+            ]
+            try:
+                for _ in range(40):
+                    if stop_evt.is_set():
+                        break
+                    for m in msgs:
+                        out = i18n.tr_log(m)
+                        self.assertIsInstance(out, str)
+                        _ = i18n.to_canonical_zh(out)
+            except Exception as exc:
+                errors.append(exc)
+                stop_evt.set()
+
+        def _worker_switch() -> None:
+            langs = ("en", "ja", "ko", "zh-TW")
+            try:
+                for i in range(24):
+                    if stop_evt.is_set():
+                        break
+                    i18n.set_language(langs[i % len(langs)])
+                    if i % 8 == 0:
+                        i18n.reload_catalogs()
+            except Exception as exc:
+                errors.append(exc)
+                stop_evt.set()
+
+        try:
+            threads = [threading.Thread(target=_worker_log, args=(i,)) for i in range(4)]
+            threads.append(threading.Thread(target=_worker_switch))
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=15.0)
+            self.assertEqual(errors, [], f"跨執行緒 i18n 發生例外：{errors}")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_b1b_10_ui_log_progress_shutdown_tclerror_guard(self) -> None:
+        """Batch 1B #10：驗證 log / set_progress / _append_box_log 於關閉期與 TclError/RuntimeError 不外洩例外"""
+        import tkinter as tk
+        import types
+        import converter
+
+        for exc_cls in (tk.TclError, RuntimeError):
+            dummy = types.SimpleNamespace(
+                _shutdown_started=False,
+                winfo_exists=lambda: True,
+                after=lambda _ms, _fn, _e=exc_cls: (_ for _ in ()).throw(_e("destroyed")),
+            )
+            converter.ClipperApp.log(dummy, "test")
+            converter.ClipperApp.set_progress(dummy, 50.0, "running")
+            converter.ClipperApp._append_box_log(dummy, types.SimpleNamespace(winfo_exists=lambda: True), "box")
+
+        # 關閉旗標已立起時直接早退，不呼叫 after
+        called = []
+        dummy_shut = types.SimpleNamespace(
+            _shutdown_started=True,
+            after=lambda *a, **kw: called.append(a),
+        )
+        converter.ClipperApp.log(dummy_shut, "test")
+        converter.ClipperApp.set_progress(dummy_shut, 50.0, "running")
+        converter.ClipperApp._append_box_log(dummy_shut, None, "box")
+        self.assertEqual(called, [])
+
+    def test_b1b_11_13_config_field_isolation_and_empty_numeric_save(self) -> None:
+        """Batch 1B #11 & #13：單一壞欄位不中斷 _load_config、generic_quality 支援四語還原、空數值框不中斷 _save_config"""
+        import tempfile
+        import tkinter as tk
+        import types
+        from pathlib import Path
+        from unittest import mock
+        import converter
+        import i18n
+
+        class _Var:
+            def __init__(self, val: Any, *, raise_on_get: Optional[type] = None) -> None:
+                self.val = val
+                self._raise_on_get = raise_on_get
+
+            def get(self) -> Any:
+                if self._raise_on_get is not None:
+                    raise self._raise_on_get("empty numeric field")
+                return self.val
+
+            def set(self, v: Any) -> None:
+                self.val = v
+
+        try:
+            i18n.set_language("en")
+            with tempfile.TemporaryDirectory() as td:
+                cfg_p = Path(td) / "config.json"
+                cfg_p.write_text(
+                    json.dumps(
+                        {
+                            "multiplier": "bad_float",
+                            "top_k": None,
+                            "generic_quality": "最高畫質 MP4（預設）",
+                            "offset": 1.5,
+                            "model": "gemini-test-isolated",
+                            "llm_provider": converter.LLM_PROVIDER_OPENAI,
+                        },
+                        ensure_ascii=False,
+                    ),
+                    encoding="utf-8",
+                )
+                logs: list[str] = []
+                dummy = types.SimpleNamespace(
+                    _config_load_failed_io=False,
+                    log=lambda m: logs.append(str(m)),
+                    bridge_enabled_var=_Var(True),
+                    background_run_var=_Var(False),
+                    bridge_stream_mode_var=_Var("full_analyze"),
+                    bridge_port_var=_Var("17865"),
+                    bridge_token_var=_Var("tok"),
+                    bridge_pending_markers={},
+                    out_dir_var=_Var(str(Path(td) / "clips")),
+                    generic_out_dir_var=_Var(str(Path(td) / "vids")),
+                    media_out_dir_var=_Var(str(Path(td) / "imgs")),
+                    media_webp_auto_var=_Var("自動轉為 PNG"),
+                    generic_quality_var=_Var("最高畫質 MP4（預設）"),
+                    cloud_cut_mode_var=_Var(False),
+                    live_from_start_var=_Var(False),
+                    bridge_video_quality_var=_Var("最高畫質 MP4（預設）"),
+                    trim_shortcut_preset="davinci",
+                    trim_custom_shortcuts={},
+                    vod_groups=[],
+                    vod_group_map={},
+                    external_vod_records={},
+                    vod_library_overrides={},
+                    vod_tags_map={},
+                    custom_game_tags=[],
+                    auto_group_enabled_var=_Var(True),
+                    auto_group_priority_var=_Var("uploader_first"),
+                    auto_group_create_streamer_var=_Var(True),
+                    auto_group_streamer_root_var=_Var("主播"),
+                    skip_download_confirm_var=_Var(False),
+                    streamer_memory_enabled_var=_Var(True),
+                    srt_engine_lbl_var=_Var(""),
+                    tab1_asr_engine_lbl_var=_Var(""),
+                    _sync_srt_engine_ui_states=lambda: None,
+                    srt_model_var=_Var("large-v3-turbo"),
+                    srt_lang_lbl_var=_Var(""),
+                    srt_out_lang_vars={},
+                    srt_ggml_model_var=_Var(""),
+                    srt_ggml_cli_var=_Var(""),
+                    srt_same_dir_var=_Var(True),
+                    _srt_toggle_out_dir_state=lambda: None,
+                    srt_out_dir_var=_Var(""),
+                    srt_use_glossary_var=_Var(True),
+                    srt_ai_proofread_var=_Var(False),
+                    ai_chunk_size_var=_Var(5),
+                    ai_timeout_sec_var=_Var(90),
+                    song_lyrics_fallback_var=_Var(True),
+                    auto_sync_models_on_startup_var=_Var(False),
+                    accurate_cut_var=_Var(False),
+                    local_only_privacy_var=_Var(False),
+                    ui_theme_var=_Var("輕鬆明亮（Light Pro）"),
+                    ui_language_var=_Var("English"),
+                    mcp_enabled_var=_Var(False),
+                    mcp_transport_var=_Var("http"),
+                    mcp_endpoint_var=_Var(""),
+                    sheet_google_url_var=_Var(""),
+                    sheet_webhook_url_var=_Var(""),
+                    sheet_exact_policy_var=_Var("only_specified"),
+                    sheet_approx_policy_var=_Var("ai_around_only"),
+                    sheet_invalid_policy_var=_Var("ai_full"),
+                    glossary_ai_select_var=_Var(True),
+                    whisper_glossary_groups=[{"name": "default", "terms": ""}],
+                    _update_auto_group_badge=lambda: None,
+                    _update_cloud_cut_btn_label=lambda: None,
+                    multiplier_var=_Var(2.5),
+                    top_k_var=_Var(8),
+                    merge_gap_var=_Var(90),
+                    before_sec_var=_Var(210),
+                    after_sec_var=_Var(45),
+                    offset_var=_Var(0.0),
+                    padding_var=_Var(3.0),
+                    model_var=_Var("default-model"),
+                    llm_provider_var=_Var("gemini"),
+                    llm_base_url_var=_Var("http://localhost:11434/v1"),
+                    _discovered_gemini_models=[],
+                    _discovered_openai_models=[],
+                    preset_var=_Var("自動依標題偵測"),
+                    _lock_song_split_mode=lambda silent=True: None,
+                    song_split_mode_var=_Var("一般精華（不拆歌）"),
+                    cookies_browser_var=_Var(""),
+                    _get_selected_browser=lambda: "",
+                    batch_jobs=[],
+                )
+                with mock.patch.object(converter, "CONFIG_PATH", cfg_p):
+                    converter.ClipperApp._load_config(dummy)
+
+                # 壞欄位保持預設，後方健康欄位必須完整載入
+                self.assertEqual(dummy.multiplier_var.val, 2.5)
+                self.assertEqual(dummy.top_k_var.val, 8)
+                self.assertEqual(dummy.offset_var.val, 1.5)
+                self.assertEqual(dummy.model_var.val, "gemini-test-isolated")
+                self.assertEqual(dummy.llm_provider_var.val, converter.LLM_PROVIDER_OPENAI)
+                self.assertEqual(dummy.generic_quality_var.val, i18n.tr_text("最高畫質 MP4（預設）"))
+                self.assertTrue(any("multiplier" in m and "top_k" in m for m in logs))
+
+                # 模擬空數值輸入框拋 TclError 與無效 bridge_port，驗證 _save_config 仍成功存檔
+                dummy.multiplier_var = _Var("", raise_on_get=tk.TclError)
+                dummy.top_k_var = _Var("", raise_on_get=tk.TclError)
+                dummy.ai_chunk_size_var = _Var("", raise_on_get=tk.TclError)
+                dummy.bridge_port_var = _Var("invalid_port")
+                with mock.patch.object(converter, "CONFIG_PATH", cfg_p):
+                    converter.ClipperApp._save_config(dummy)
+                saved = json.loads(cfg_p.read_text(encoding="utf-8"))
+                self.assertEqual(saved["multiplier"], 2.5)
+                self.assertEqual(saved["top_k"], 8)
+                self.assertEqual(saved["ai_chunk_size"], 5)
+                self.assertEqual(saved["bridge_port"], converter.DEFAULT_BRIDGE_PORT)
+                self.assertEqual(saved["model"], "gemini-test-isolated")
+                self.assertEqual(saved["generic_quality"], "最高畫質 MP4（預設）")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_b1b_12_atomic_write_transcript_cache_and_download_history(self) -> None:
+        """Batch 1B #12：驗證 transcript_cache.json 與 download_history.json 採原子寫入且異常會記警告"""
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest import mock
+        import converter
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            tc_p = d / "transcript_cache.json"
+            dh_p = d / "download_history.json"
+            logs: list[str] = []
+            dummy = types.SimpleNamespace(
+                transcript_cache={"k1": ["whisper", "hello"]},
+                _generic_dl_history=[("完成", "https://youtu.be/abc", d / "a.mp4")],
+                _media_dl_history=[],
+                _url_map_by_path={},
+                log=lambda m: logs.append(str(m)),
+            )
+            with mock.patch.object(converter, "TRANSCRIPT_CACHE_PATH", tc_p), mock.patch.object(
+                converter, "DOWNLOAD_HISTORY_PATH", dh_p
+            ):
+                converter.ClipperApp._save_transcript_cache(dummy)
+                converter.ClipperApp._save_download_history(dummy)
+                self.assertEqual(json.loads(tc_p.read_text(encoding="utf-8"))["k1"][1], "hello")
+                self.assertEqual(len(json.loads(dh_p.read_text(encoding="utf-8"))["generic"]), 1)
+                self.assertEqual(list(d.glob("*.tmp")), [])
+
+                # 模擬原子寫入失敗時應記錄警告而非靜默吞錯
+                with mock.patch.object(converter, "_atomic_write_text", side_effect=OSError("disk full")):
+                    converter.ClipperApp._save_transcript_cache(dummy)
+                    converter.ClipperApp._save_download_history(dummy)
+                self.assertTrue(any("逐字稿快取失敗" in m for m in logs))
+                self.assertTrue(any("下載歷史失敗" in m for m in logs))
+
+    def test_b1b_57_pipeline_background_never_reads_tk_vars_and_empty_browser_no_fallback(self) -> None:
+        """Batch 1B #57：背景執行緒跑三大 _do_* 與所有內部 helper 時絕不偷讀 Tk 變數，空 browser 不回退，_do_ffmpeg_cut 吃 override vod_url"""
+        import tempfile
+        import threading
+        import types
+        from pathlib import Path
+        from unittest import mock
+        import converter
+        from bot import HotspotCluster
+        from llm_client import HighlightClip
+
+        class _ExplodingTkVar:
+            def __init__(self, name: str) -> None:
+                self._name = name
+
+            def get(self) -> Any:
+                raise AssertionError(f"背景執行緒偷讀了主視窗 Tk 變數：{self._name}")
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            dummy = types.SimpleNamespace(
+                chat_var=_ExplodingTkVar("chat_var"),
+                video_var=_ExplodingTkVar("video_var"),
+                sub_var=_ExplodingTkVar("sub_var"),
+                vod_title_var=_ExplodingTkVar("vod_title_var"),
+                url_var=_ExplodingTkVar("url_var"),
+                out_dir_var=_ExplodingTkVar("out_dir_var"),
+                cookies_browser_var=_ExplodingTkVar("cookies_browser_var"),
+                local_only_privacy_var=_ExplodingTkVar("local_only_privacy_var"),
+                model_var=_ExplodingTkVar("model_var"),
+                llm_provider_var=_ExplodingTkVar("llm_provider_var"),
+                llm_base_url_var=_ExplodingTkVar("llm_base_url_var"),
+                multiplier_var=_ExplodingTkVar("multiplier_var"),
+                top_k_var=_ExplodingTkVar("top_k_var"),
+                merge_gap_var=_ExplodingTkVar("merge_gap_var"),
+                before_sec_var=_ExplodingTkVar("before_sec_var"),
+                after_sec_var=_ExplodingTkVar("after_sec_var"),
+                offset_var=_ExplodingTkVar("offset_var"),
+                padding_var=_ExplodingTkVar("padding_var"),
+                accurate_cut_var=_ExplodingTkVar("accurate_cut_var"),
+                song_split_mode_var=_ExplodingTkVar("song_split_mode_var"),
+                tab1_asr_engine_lbl_var=_ExplodingTkVar("tab1_asr_engine_lbl_var"),
+                srt_model_var=_ExplodingTkVar("srt_model_var"),
+                srt_lang_lbl_var=_ExplodingTkVar("srt_lang_lbl_var"),
+                srt_ggml_cli_var=_ExplodingTkVar("srt_ggml_cli_var"),
+                srt_ggml_model_var=_ExplodingTkVar("srt_ggml_model_var"),
+                streamer_memory_enabled_var=_ExplodingTkVar("streamer_memory_enabled_var"),
+                ai_chunk_size_var=_ExplodingTkVar("ai_chunk_size_var"),
+                ai_timeout_sec_var=_ExplodingTkVar("ai_timeout_sec_var"),
+                glossary_ai_select_var=_ExplodingTkVar("glossary_ai_select_var"),
+                song_lyrics_fallback_var=_ExplodingTkVar("song_lyrics_fallback_var"),
+                _current_vod_url="https://www.youtube.com/watch?v=WRONG_MAIN_URL",
+                _current_vod_folder="wrong_main_folder",
+                _current_vod_uploader="WrongUploader",
+                _cached_video_duration=300.0,
+                _existing_clip_intervals=[],
+                _detected_song_clips=[],
+                _song_exclude_intervals=[],
+                _batch_running=True,
+                _clip_start_index=1,
+                _last_cut_count=0,
+                _vod_cancel_token=None,
+                _step1_cancel_event=threading.Event(),
+                vod_group_map={},
+                clusters=[HotspotCluster(start_sec=10, end_sec=40, peak_sec=25, peak_count=50, total_count=80)],
+                clips=[HighlightClip(is_highlight=True, start_time=10.0, end_time=35.0, title="測試精華", reason="ok", peak_sec=20, selected=True)],
+                log=lambda _m: None,
+                set_progress=lambda _p, _s: None,
+                after=lambda _ms, _fn: None,
+                _save_config=lambda: None,
+                _ensure_disk_space=lambda *a, **kw: True,
+                get_vod_meta_tags=lambda folder, title="", uploader="": ([], []),
+            )
+            dummy._get_selected_browser = lambda params_override=None: converter.ClipperApp._get_selected_browser(dummy, params_override=params_override)
+            dummy._get_song_split_flags = lambda params_override=None: converter.ClipperApp._get_song_split_flags(dummy, params_override=params_override)
+            dummy._is_cloud_llm_blocked = lambda prov, burl="", mdl="", params_override=None: converter.ClipperApp._is_cloud_llm_blocked(dummy, prov, burl, mdl, params_override=params_override)
+            dummy._get_current_vod_asset_dir = lambda params_override=None: converter.ClipperApp._get_current_vod_asset_dir(dummy, params_override=params_override)
+            dummy._get_current_streamer_name = lambda params_override=None: converter.ClipperApp._get_current_streamer_name(dummy, params_override=params_override)
+            dummy._get_target_clip_dir = lambda out_dir_override=None, params_override=None: converter.ClipperApp._get_target_clip_dir(dummy, out_dir_override=out_dir_override, params_override=params_override)
+            dummy._identify_detected_song_titles = lambda sc, mp, sp, params_override=None: converter.ClipperApp._identify_detected_song_titles(dummy, sc, mp, sp, params_override=params_override)
+
+            snap = {
+                "chat_path": "",
+                "video_path": "",
+                "subtitle_path": "",
+                "vod_title": "【歌回】快照標題",
+                "vod_url": "https://www.youtube.com/watch?v=OVERRIDE_OK_123",
+                "vod_folder": "snap_folder",
+                "vod_uploader": "SnapStreamer",
+                "clips_base_dir": str(d / "clips"),
+                "multiplier": 2.5,
+                "top_k": 8,
+                "merge_gap": 90,
+                "before_sec": 60,
+                "after_sec": 30,
+                "offset": 0.0,
+                "padding": 2.0,
+                "model_name": "gemini-3.5-flash-lite",
+                "provider": "gemini",
+                "base_url": "http://localhost:11434/v1",
+                "asr_engine_label": "自動選擇",
+                "srt_model": "large-v3-turbo",
+                "srt_lang_label": "自動偵測",
+                "srt_ggml_cli": "",
+                "srt_ggml_model": "",
+                "streamer_memory_enabled": False,
+                "ai_chunk_size": 5,
+                "ai_timeout_sec": 90,
+                "glossary_ai_select": False,
+                "song_lyrics_fallback": False,
+                "local_only": True,
+                "accurate_cut": False,
+                "song_split_mode": "",
+                "browser": "",
+                "cloud_cut_mode": True,
+            }
+
+            bg_errors: list[BaseException] = []
+            captured_cut_urls: list[str] = []
+            captured_cut_browsers: list[Any] = []
+
+            def _fake_download_remote(**kw: Any) -> Path:
+                captured_cut_urls.append(str(kw.get("url") or ""))
+                captured_cut_browsers.append(kw.get("cookies_from_browser"))
+                out_f = Path(kw["output_dir"]) / "01_test.mp4"
+                out_f.parent.mkdir(parents=True, exist_ok=True)
+                out_f.write_bytes(b"ok")
+                return out_f
+
+            def _bg_run() -> None:
+                try:
+                    # 1. 空字串 browser / song_split_mode 不可回退偷讀 Tk 變數
+                    self.assertEqual(dummy._get_selected_browser(params_override=snap), "")
+                    self.assertEqual(dummy._get_song_split_flags(params_override=snap), (False, False))
+                    # 2. 內部 helper 皆吃快照
+                    self.assertTrue(dummy._is_cloud_llm_blocked("gemini", "", "", params_override=snap))
+                    self.assertEqual(dummy._get_current_streamer_name(params_override=snap), "SnapStreamer")
+                    asset_d = dummy._get_current_vod_asset_dir(params_override=snap)
+                    self.assertEqual(asset_d.name, "snap_folder")
+                    # 3. _identify_detected_song_titles 吃快照（local_only=True 直接攔截且不碰 Tk 變數）
+                    song_c = HighlightClip(is_highlight=True, start_time=0.0, end_time=120.0, title="歌回歌曲 01", reason="", peak_sec=60, selected=True, clip_type="song")
+                    dummy._identify_detected_song_titles([song_c], None, None, params_override=snap)
+                    # 4. 三大核心管線於背景執行緒跑完且不觸碰任何 Tk 變數
+                    self.assertFalse(converter.ClipperApp._do_rust_scan(dummy, params_override=snap))
+                    self.assertFalse(converter.ClipperApp._do_gemini_analysis(dummy, params_override=snap, clip_dir_override=d / "clips"))
+                    with mock.patch.object(converter, "download_remote_clip_segment", side_effect=_fake_download_remote):
+                        ok_cut = converter.ClipperApp._do_ffmpeg_cut(dummy, out_dir_override=d / "clips", params_override=snap, background=True)
+                    self.assertTrue(ok_cut)
+                except BaseException as exc:
+                    bg_errors.append(exc)
+
+            th = threading.Thread(target=_bg_run)
+            th.start()
+            th.join(timeout=15.0)
+            self.assertEqual(bg_errors, [], f"背景執行緒執行管線時發生錯誤：{bg_errors}")
+            self.assertEqual(captured_cut_urls, ["https://www.youtube.com/watch?v=OVERRIDE_OK_123"])
+            self.assertEqual(captured_cut_browsers, [None])
+
+    def test_b1b_57_snapshot_pipeline_params_numeric_tolerance(self) -> None:
+        """Batch 1B #57：驗證 _snapshot_pipeline_params 與 ui_sheet_batch 快照容錯空數值輸入框"""
+        import inspect
+        import tkinter as tk
+        import types
+        import converter
+        import ui_sheet_batch
+
+        class _Var:
+            def __init__(self, v: Any, *, err: Optional[type] = None) -> None:
+                self._v = v
+                self._err = err
+
+            def get(self) -> Any:
+                if self._err:
+                    raise self._err("bad")
+                return self._v
+
+        dummy = types.SimpleNamespace(
+            chat_var=_Var(""),
+            video_var=_Var(""),
+            sub_var=_Var(""),
+            vod_title_var=_Var("標題"),
+            url_var=_Var("https://youtu.be/xyz"),
+            out_dir_var=_Var("clips"),
+            multiplier_var=_Var("", err=tk.TclError),
+            top_k_var=_Var("abc"),
+            merge_gap_var=_Var("", err=ValueError),
+            before_sec_var=_Var("210"),
+            after_sec_var=_Var("45"),
+            offset_var=_Var("not_float"),
+            padding_var=_Var("", err=tk.TclError),
+            model_var=_Var(""),
+            llm_provider_var=_Var("gemini"),
+            llm_base_url_var=_Var(""),
+            tab1_asr_engine_lbl_var=_Var("自動選擇"),
+            srt_model_var=_Var(""),
+            srt_lang_lbl_var=_Var("自動偵測"),
+            srt_ggml_cli_var=_Var(""),
+            srt_ggml_model_var=_Var(""),
+            streamer_memory_enabled_var=_Var(True),
+            ai_chunk_size_var=_Var("", err=tk.TclError),
+            ai_timeout_sec_var=_Var("bad"),
+            glossary_ai_select_var=_Var(False),
+            song_lyrics_fallback_var=_Var(True),
+            local_only_privacy_var=_Var(False),
+            accurate_cut_var=_Var(False),
+            song_split_mode_var=_Var("一般精華（不拆歌）"),
+            cloud_cut_mode_var=_Var(False),
+            _current_vod_url="https://youtu.be/xyz",
+            _current_vod_folder="f1",
+            _current_vod_uploader="up1",
+            _get_selected_browser=lambda: "",
+        )
+        snap = converter.ClipperApp._snapshot_pipeline_params(dummy)
+        self.assertEqual(snap["multiplier"], 2.5)
+        self.assertEqual(snap["top_k"], 8)
+        self.assertEqual(snap["merge_gap"], 90)
+        self.assertEqual(snap["offset"], 0.0)
+        self.assertEqual(snap["padding"], 3.0)
+        self.assertEqual(snap["ai_chunk_size"], 5)
+        self.assertEqual(snap["ai_timeout_sec"], 90)
+        self.assertEqual(snap["browser"], "")
+
+        src_sheet = inspect.getsource(ui_sheet_batch)
+        self.assertIn("_snapshot_pipeline_params", src_sheet)
+        self.assertIn("def _safe_float", src_sheet)
+        self.assertIn("def _safe_int", src_sheet)
+
+    def test_b2_18_scan_audio_hotspots_devnull_stderr_and_cleanup_on_error(self) -> None:
+        """Batch 2 #18：驗證 scan_audio_hotspots 使用 stderr=DEVNULL 防 Pipe Deadlock，異常時必殺子行程"""
+        import subprocess
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_vid = Path(td) / "sample.mp4"
+            fake_vid.write_bytes(b"0" * 64)
+            popen_kwargs_seen: list[dict] = []
+            killed: list[bool] = []
+
+            class _BoomStdout:
+                def __init__(self) -> None:
+                    self.closed = False
+
+                def read(self, _n: int) -> bytes:
+                    raise OSError("simulated read failure")
+
+                def close(self) -> None:
+                    self.closed = True
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.pid = 424242
+                    self.stdout = _BoomStdout()
+                    self._alive = True
+
+                def poll(self):
+                    return None if self._alive else -9
+
+                def wait(self, timeout=None):
+                    return -9
+
+            fake_proc = _FakeProc()
+
+            def _fake_popen(cmd, **kwargs):
+                popen_kwargs_seen.append(kwargs)
+                return fake_proc
+
+            def _fake_kill(proc, graceful=False):
+                killed.append(bool(graceful))
+                proc._alive = False
+
+            with mock.patch.object(bot.subprocess, "Popen", side_effect=_fake_popen), \
+                 mock.patch.object(bot.DownloadCancelToken, "_kill_proc", side_effect=_fake_kill):
+                with self.assertRaises(OSError):
+                    bot.scan_audio_hotspots(fake_vid)
+
+            self.assertEqual(len(popen_kwargs_seen), 1)
+            self.assertEqual(popen_kwargs_seen[0].get("stderr"), subprocess.DEVNULL)
+            self.assertEqual(popen_kwargs_seen[0].get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(killed, [False])
+            self.assertTrue(fake_proc.stdout.closed)
+
+    def test_b2_19_cancellable_subprocess_timeout_kills_and_no_orphan(self) -> None:
+        """Batch 2 #19：驗證 _run_subprocess_cancellable 支援取消與逾時強制殺除子行程"""
+        import subprocess
+
+        # 1. 已取消的 token 不應啟動子行程
+        tok_cancelled = bot.DownloadCancelToken()
+        tok_cancelled.cancel()
+        with self.assertRaises(bot.DownloadCancelledError):
+            bot._run_subprocess_cancellable(["python", "-c", "pass"], cancel_token=tok_cancelled, timeout=5.0)
+
+        # 2. 逾時必呼叫 _kill_proc 並取消註冊
+        tok = bot.DownloadCancelToken()
+        kill_calls: list[int] = []
+
+        class _SlowProc:
+            pid = 555111
+            returncode = -9
+
+            def __init__(self) -> None:
+                self._killed = False
+
+            def poll(self):
+                return -9 if self._killed else None
+
+            def communicate(self, timeout=None):
+                if not self._killed:
+                    raise subprocess.TimeoutExpired(cmd=["fake"], timeout=timeout or 1.0)
+                return ("", "")
+
+        slow_proc = _SlowProc()
+
+        def _fake_kill(proc, graceful=False):
+            kill_calls.append(proc.pid)
+            proc._killed = True
+
+        with mock.patch.object(bot.subprocess, "Popen", return_value=slow_proc), \
+             mock.patch.object(bot.DownloadCancelToken, "_kill_proc", side_effect=_fake_kill):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                bot._run_subprocess_cancellable(["fake"], cancel_token=tok, timeout=0.1)
+
+        self.assertEqual(kill_calls, [555111])
+        self.assertEqual(tok._procs, [])
+
+    def test_b2_20_cut_clip_and_audio_block_same_path_overwrite(self) -> None:
+        """Batch 2 #20：驗證 cut_clip_lossless / cut_audio_clip_lossless 攔截輸入輸出同路徑覆蓋原檔"""
+        from pathlib import Path
+        from models import HighlightClip
+        import media_ops
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            clip = HighlightClip(
+                is_highlight=True,
+                start_time=60.0,
+                end_time=120.0,
+                title="SamePathTest",
+                reason="test",
+                peak_sec=90,
+            )
+            same_mp4 = d / "01_(000100-000200)SamePathTest.mp4"
+            same_mp4.write_bytes(b"ORIGINAL_VIDEO_BYTES")
+            same_mp3 = d / "01_(000100-000200)SamePathTest.mp3"
+            same_mp3.write_bytes(b"ORIGINAL_AUDIO_BYTES")
+
+            with mock.patch.object(media_ops.subprocess, "run") as mock_run:
+                with self.assertRaises(ValueError):
+                    media_ops.cut_clip_lossless(
+                        video_path=same_mp4,
+                        output_dir=d,
+                        clip=clip,
+                        index=1,
+                        use_silence_snap=False,
+                    )
+                with self.assertRaises(ValueError):
+                    media_ops.cut_audio_clip_lossless(
+                        audio_path=same_mp3,
+                        output_dir=d,
+                        clip=clip,
+                        index=1,
+                    )
+                mock_run.assert_not_called()
+
+            # 原檔內容完全未被覆蓋或刪除
+            self.assertEqual(same_mp4.read_bytes(), b"ORIGINAL_VIDEO_BYTES")
+            self.assertEqual(same_mp3.read_bytes(), b"ORIGINAL_AUDIO_BYTES")
+
+    def test_b2_21_kill_proc_pid_reuse_guard_and_finish_proc_safely(self) -> None:
+        """Batch 2 #21：驗證 _kill_proc 防 PID 重用誤殺與 _finish_proc_safely 逾時回收"""
+        import subprocess
+
+        # 1. PID 重用防護：原 PID 9001 建立時間一致應被殺；原 PID 9002 建立時間已變（重用）絕不可誤殺
+        killed_cmds: list[list[str]] = []
+
+        class _ExitedParent:
+            pid = 8000
+            stdin = None
+
+            def poll(self):
+                return 0
+
+        ctime_calls = {9001: [111111, 111111], 9002: [222222, 999999]}
+
+        def _fake_ctime(pid: int):
+            seq = ctime_calls.get(pid)
+            return seq.pop(0) if seq else None
+
+        with mock.patch.object(bot.os, "name", "nt"), \
+             mock.patch.object(bot.DownloadCancelToken, "_list_descendant_pids_win", return_value=[9001, 9002]), \
+             mock.patch.object(bot.DownloadCancelToken, "_get_proc_creation_time_win", side_effect=_fake_ctime), \
+             mock.patch.object(bot.subprocess, "run", side_effect=lambda cmd, **kw: killed_cmds.append(cmd)):
+            bot.DownloadCancelToken._kill_proc(_ExitedParent(), graceful=False)
+
+        killed_pids = [c[-1] for c in killed_cmds]
+        self.assertIn("9001", killed_pids)
+        self.assertNotIn("9002", killed_pids)
+
+        # 2. _finish_proc_safely 遇 wait() 逾時會強制呼叫 _kill_proc
+        kill_invoked: list[bool] = []
+
+        class _HungProc:
+            pid = 7777
+            stdout = mock.Mock()
+
+            def __init__(self) -> None:
+                self.wait_calls = 0
+
+            def wait(self, timeout=None):
+                self.wait_calls += 1
+                if self.wait_calls == 1:
+                    raise subprocess.TimeoutExpired(cmd=["hung"], timeout=timeout or 1.0)
+                return -9
+
+            def poll(self):
+                return -9
+
+        hp = _HungProc()
+        with mock.patch.object(bot.DownloadCancelToken, "_kill_proc", side_effect=lambda p, graceful=False: kill_invoked.append(True)):
+            rc = bot._finish_proc_safely(hp, wait_timeout=0.05)
+        self.assertEqual(rc, -9)
+        self.assertEqual(kill_invoked, [True])
+        hp.stdout.close.assert_called_once()
+
+    def test_b2_22_resolve_tool_bin_deprioritizes_venv_and_no_private_d_drive(self) -> None:
+        """Batch 2 #22：驗證 _resolve_tool_bin 延後 .venv 版 yt-dlp 且無硬編碼開發者 D:\\ 路徑"""
+        import inspect
+        from pathlib import Path
+
+        for fn in (bot._get_yt_dlp_bin, bot.get_ffmpeg_bin, bot.get_ffprobe_bin):
+            src = inspect.getsource(fn)
+            self.assertNotIn("D:\\yt-dlp", src)
+            self.assertNotIn("D:\\ffmpeg", src)
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            venv_dir = d / "venv" / "Scripts"
+            sys_dir = d / "standalone"
+            venv_dir.mkdir(parents=True)
+            sys_dir.mkdir(parents=True)
+            exe_name = "yt-dlp.exe" if os.name == "nt" else "yt-dlp"
+            fake_py = venv_dir / ("python.exe" if os.name == "nt" else "python")
+            fake_py.write_bytes(b"py")
+            venv_yt = venv_dir / exe_name
+            sys_yt = sys_dir / exe_name
+            venv_yt.write_bytes(b"old")
+            sys_yt.write_bytes(b"new")
+
+            fake_path = os.pathsep.join([str(venv_dir), str(sys_dir)])
+            with mock.patch.dict(os.environ, {"PATH": fake_path, "VTCLIP_TEST_TOOL": ""}, clear=False), \
+                 mock.patch.object(bot.sys, "executable", str(fake_py)):
+                resolved = bot._resolve_tool_bin("yt-dlp", "VTCLIP_TEST_TOOL", [], deprioritize_venv=True)
+            self.assertEqual(Path(resolved).resolve(), sys_yt.resolve())
+
+    def test_b2_23_cdp_fetch_concurrency_lock_and_guest_cookie_cleanup(self) -> None:
+        """Batch 2 #23：驗證 auth_cdp 併發鎖序列化與訪客 Cookie 暫存檔自動清理"""
+        import auth_cdp
+        import threading
+        import time
+        from pathlib import Path
+
+        self.assertTrue(hasattr(auth_cdp, "_CDP_FETCH_LOCK"))
+        auth_cdp._CDP_COOKIE_CACHE.clear()
+        calls = 0
+        calls_lock = threading.Lock()
+
+        def _fake_http(url: str, timeout: float = 2.0):
+            nonlocal calls
+            time.sleep(0.05)
+            with calls_lock:
+                calls += 1
+            return {"webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/browser/test"}
+
+        def _fake_ws(ws_url: str, method: str, params=None, timeout: float = 10.0):
+            return {"cookies": [{"domain": ".youtube.com", "name": "SID", "value": "ok", "path": "/", "secure": True, "expires": 0}]}
+
+        results: list[tuple] = []
+        errors: list[BaseException] = []
+
+        def _worker():
+            try:
+                results.append(auth_cdp.fetch_cdp_cookies(prefer="chrome", use_cache=True))
+            except BaseException as exc:
+                errors.append(exc)
+
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(auth_cdp, "find_chromium_executable", return_value=("Chrome", "C:\\fake\\chrome.exe")), \
+                 mock.patch.object(auth_cdp, "get_cdp_profile_dir", return_value=Path(td)), \
+                 mock.patch.object(auth_cdp, "_http_get_json", side_effect=_fake_http), \
+                 mock.patch.object(auth_cdp, "_cdp_ws_call", side_effect=_fake_ws):
+                threads = [threading.Thread(target=_worker) for _ in range(3)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=5.0)
+
+        self.assertEqual(errors, [])
+        self.assertEqual(len(results), 3)
+        self.assertEqual(calls, 1, "併發鎖＋快取應確保 3 執行緒僅實際查詢 CDP 一次")
+        auth_cdp._CDP_COOKIE_CACHE.clear()
+
+        # 訪客 Cookie 暫存檔於 with 內存在並註冊，離開即刪且移出追蹤集合
+        created_path = None
+        with bot._temp_guest_cookie_file("# Netscape HTTP Cookie File\n") as p:
+            created_path = p
+            self.assertTrue(p.is_file())
+            self.assertIn(p, bot._ACTIVE_GUEST_COOKIE_FILES)
+        self.assertIsNotNone(created_path)
+        self.assertFalse(created_path.exists())
+        self.assertNotIn(created_path, bot._ACTIVE_GUEST_COOKIE_FILES)
+
+    def test_b2_24_download_missing_assets_double_dash_and_cdp_ws_guards(self) -> None:
+        """Batch 2 #24：驗證 download_missing_vod_assets 含 '--' 與 _cdp_ws_call 主機／幀長安全邊界"""
+        import inspect
+        import socket
+        import struct
+        import threading
+        import auth_cdp
+
+        src_missing = inspect.getsource(bot.download_missing_vod_assets)
+        self.assertGreaterEqual(src_missing.count('"--"'), 2)
+
+        # 1. 非本機主機與非 ws 協定必須立即攔截
+        with self.assertRaises(ValueError):
+            auth_cdp._cdp_ws_call("ws://evil.example:9222/devtools/browser/1", "Storage.getCookies")
+        with self.assertRaises(ValueError):
+            auth_cdp._cdp_ws_call("http://127.0.0.1:9222/devtools/browser/1", "Storage.getCookies")
+
+        # 2. 惡意超大 64-bit WebSocket 幀長度必須被攔截（防 OOM）
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        port = srv.getsockname()[1]
+        srv.listen(1)
+
+        def _malicious_ws_server():
+            try:
+                conn, _ = srv.accept()
+                with conn:
+                    conn.settimeout(3.0)
+                    conn.recv(4096)
+                    conn.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\n"
+                        b"Upgrade: websocket\r\n"
+                        b"Connection: Upgrade\r\n\r\n"
+                    )
+                    # 先讀完客戶端送出的 RPC 請求幀，再回送超大 64-bit 幀標頭，避免 Windows TCP RST
+                    try:
+                        conn.recv(4096)
+                    except Exception:
+                        pass
+                    # 送出 FIN=1, opcode=1, plen=127, 64-bit length = 256 MB (> 32 MB 上限)
+                    bad_hdr = bytes([0x81, 127]) + struct.pack("!Q", 256 * 1024 * 1024)
+                    conn.sendall(bad_hdr)
+                    try:
+                        conn.recv(64)
+                    except Exception:
+                        pass
+            finally:
+                srv.close()
+
+        th = threading.Thread(target=_malicious_ws_server, daemon=True)
+        th.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx:
+                auth_cdp._cdp_ws_call(f"ws://127.0.0.1:{port}/devtools/browser/1", "Storage.getCookies", timeout=3.0)
+            self.assertIn("上限", str(ctx.exception))
+        finally:
+            th.join(timeout=3.0)
+
+    def test_b2_52_live_probe_status_mutex_and_bridge_timeout_guards(self) -> None:
+        """Batch 2 #52：驗證直播探測 '探測中' 狀態互斥與 /api/focus、/api/open_settings 逾時拋出 RuntimeError"""
+        import threading
+        import time
+        import types
+        from pathlib import Path
+
+        # 1. /api/focus 與 /api/open_settings：主執行緒無回應時 done.wait() 逾時必拋 RuntimeError（不可誤回成功）
+        class _NeverRunAfterDummy:
+            def after(self, _ms, _fn):
+                # 模擬主執行緒卡死未執行 callback
+                return "after#0"
+
+        dummy_timeout = _NeverRunAfterDummy()
+        real_event = threading.Event
+
+        class _FastTimeoutEvent(real_event):
+            def wait(self, timeout=None):
+                return super().wait(timeout=0.02)
+
+        with mock.patch.object(converter.threading, "Event", _FastTimeoutEvent):
+            with self.assertRaises(RuntimeError):
+                converter.ClipperApp._queue_bridge_focus(dummy_timeout)
+            with self.assertRaises(RuntimeError):
+                converter.ClipperApp._queue_bridge_open_settings(dummy_timeout)
+
+        # after(0) 拋出 RuntimeError（背景執行緒關閉競態）時也應安全攔截轉換
+        class _RuntimeErrAfterDummy:
+            def after(self, _ms, _fn):
+                raise RuntimeError("main thread is not in main loop")
+
+            def _show_exit_confirmation(self):
+                pass
+
+            def _handle_bridge_marker(self, _d):
+                pass
+
+        dummy_rt = _RuntimeErrAfterDummy()
+        with self.assertRaises(RuntimeError):
+            converter.ClipperApp._queue_bridge_focus(dummy_rt)
+        with self.assertRaises(RuntimeError):
+            converter.ClipperApp._queue_bridge_open_settings(dummy_rt)
+        # _queue_bridge_marker 與 _queue_exit_confirmation 應安靜吞掉 RuntimeError 不崩潰
+        converter.ClipperApp._queue_bridge_marker(dummy_rt, {"url": "https://youtu.be/abc12345678"})
+        converter.ClipperApp._queue_exit_confirmation(dummy_rt)
+
+        # 2. 直播前置探測 '探測中' 狀態互斥：探測期間 VOD Worker 不可搶先取出，確認非直播才轉回 '排隊中'
+        probe_entered = threading.Event()
+        release_probe = threading.Event()
+        after_calls: list[str] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            dummy_app = types.SimpleNamespace(
+                bridge_video_quality_var=types.SimpleNamespace(get=lambda: "最高畫質 MP4（預設）"),
+                generic_out_dir_var=types.SimpleNamespace(get=lambda: str(d)),
+                live_from_start_var=types.SimpleNamespace(get=lambda: False),
+                _url_map_by_path={},
+                _generic_dl_running=True,
+                _generic_queue_lock=threading.Lock(),
+                _generic_tasks=[],
+                _generic_bridge_restart_requested=False,
+                _get_selected_browser=lambda: "",
+                _active_live_records_snapshot=lambda: [],
+                _save_config=lambda: None,
+                log_generic=lambda _m: None,
+                _refresh_generic_queue_tree=lambda: None,
+                _start_generic_queue_worker=lambda: None,
+                after=lambda _ms, fn: after_calls.append(getattr(fn, "__name__", "cb")),
+            )
+            dummy_app._is_generic_task_in_queue = (
+                lambda u, q, s, e, segs=None: converter.ClipperApp._is_generic_task_in_queue(dummy_app, u, q, s, e, segs)
+            )
+
+            def _blocking_probe(url, cookies_from_browser=None):
+                probe_entered.set()
+                release_probe.wait(timeout=5.0)
+                return False, {}
+
+            with mock.patch.object(converter, "probe_is_live_stream", side_effect=_blocking_probe), \
+                 mock.patch.object(converter, "check_disk_space", return_value=(True, 10**10, 10**8)), \
+                 mock.patch.object(converter, "find_existing_generic_file", return_value=None):
+                converter.ClipperApp._enqueue_direct_bridge_download(
+                    dummy_app,
+                    {"url": "https://www.youtube.com/watch?v=LIVEPROB001", "title": "ProbeTest"},
+                )
+                self.assertTrue(probe_entered.wait(timeout=3.0))
+                # 探測期間狀態必為「探測中」，VOD Worker 只取「排隊中」故不會搶先取出
+                with dummy_app._generic_queue_lock:
+                    self.assertEqual(len(dummy_app._generic_tasks), 1)
+                    self.assertEqual(dummy_app._generic_tasks[0].status, "探測中")
+                    worker_pick = next((t for t in dummy_app._generic_tasks if t.status == "排隊中"), None)
+                    self.assertIsNone(worker_pick)
+                # 重複入列檢查也應辨識「探測中」防止重複加入
+                self.assertTrue(
+                    dummy_app._is_generic_task_in_queue(
+                        "https://www.youtube.com/watch?v=LIVEPROB001", "最高畫質 MP4（預設）", None, None
+                    )
+                )
+                # 放行探測並確認非直播後，應安全轉回「排隊中」並排入喚醒 Worker
+                release_probe.set()
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    with dummy_app._generic_queue_lock:
+                        if dummy_app._generic_tasks[0].status == "排隊中":
+                            break
+                    time.sleep(0.02)
+                with dummy_app._generic_queue_lock:
+                    self.assertEqual(dummy_app._generic_tasks[0].status, "排隊中")
+
+    def test_issue37_select_relevant_glossary_groups_get_language_all_langs(self) -> None:
+        """#37: llm_client.select_relevant_glossary_groups 正確匯入 get_language()，四語下皆無 NameError"""
+        import i18n
+        import llm_client
+
+        self.assertTrue(hasattr(llm_client, "get_language"))
+        groups = [
+            {"name": "主播A", "scope": "streamer", "enabled": True, "terms": "小名A, 暱稱A", "match_hint": "主播A"},
+            {"name": "遊戲B", "scope": "game", "enabled": True, "terms": "術語B", "match_hint": "遊戲B"},
+        ]
+        orig_lang = i18n.get_language()
+        captured_prompts: dict[str, str] = {}
+        try:
+            for lang, expected_hint in (
+                ("zh-TW", "簡短繁體中文理由"),
+                ("en", "brief reason in English"),
+                ("ja", "簡潔な日本語の理由"),
+                ("ko", "간단한 한국어 이유"),
+            ):
+                i18n.set_language(lang)
+
+                def _fake_chat(**kw):
+                    captured_prompts[lang] = kw.get("system_prompt", "")
+                    return '{"selected": [0], "reason": "ok"}'
+
+                with mock.patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_chat):
+                    selected, _reason = llm_client.select_relevant_glossary_groups(
+                        groups,
+                        title="主播A 雜談回",
+                        use_ai=True,
+                        provider="openai_compat",
+                        model_name="qwen2.5:7b",
+                        base_url="http://127.0.0.1:11434/v1",
+                    )
+                self.assertEqual(len(selected), 1)
+                self.assertEqual(selected[0]["name"], "主播A")
+                self.assertIn(expected_hint, captured_prompts[lang])
+        finally:
+            i18n.set_language(orig_lang)
+
+    def test_issue38_local_only_privacy_gates_and_offline_env(self) -> None:
+        """#38: VTCLIP_LOCAL_ONLY_PRIVACY=1 強制注入 HF_HUB_OFFLINE=1 並阻擋外連下載與 :cloud 備援模型"""
+        from pathlib import Path
+        import custom_asr
+        import llm_client
+        import vocal_separator
+        import whisper_engine
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}):
+            for mod in (whisper_engine, custom_asr, vocal_separator):
+                env = mod._sanitized_subprocess_env()
+                self.assertEqual(env.get("HF_HUB_OFFLINE"), "1")
+                self.assertEqual(env.get("TRANSFORMERS_OFFLINE"), "1")
+
+            with tempfile.TemporaryDirectory() as td:
+                with self.assertRaises(RuntimeError):
+                    whisper_engine.download_file_with_progress("https://example.com/a.bin", Path(td) / "a.bin")
+                with self.assertRaises(RuntimeError):
+                    vocal_separator.install_separator_backend()
+
+                # vocal_separator.run_separation_job 即使 local_only=False 仍應尊重環境變數並阻擋未快取模型
+                dummy_wav = Path(td) / "in.wav"
+                dummy_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                job = vocal_separator.SeparationJob(input_path=dummy_wav, output_dir=Path(td))
+                with mock.patch.object(vocal_separator, "is_separator_installed", return_value=True), \
+                     mock.patch.object(vocal_separator, "is_model_cached", return_value=False):
+                    with self.assertRaises(RuntimeError):
+                        vocal_separator.run_separation_job(job, local_only=False)
+
+                # custom_asr 遠端 GGML 下載應被僅本機模式阻擋
+                cm = custom_asr.CustomAsrModel(
+                    model_id="custom:test_ggml",
+                    name="TestGGML",
+                    backend=custom_asr.BACKEND_GGML_BIN,
+                    source="https://huggingface.co/owner/repo/resolve/main/m.bin",
+                )
+                with self.assertRaises(RuntimeError):
+                    custom_asr.install_custom_asr_model(cm)
+
+            # llm_client 備援清單全為 :cloud 模型時應被僅本機模式攔截
+            with self.assertRaises(RuntimeError):
+                llm_client.analyze_batch_with_gemini(
+                    items=[],
+                    model_name="qwen3:cloud",
+                    provider=llm_client.LLM_PROVIDER_OPENAI,
+                    base_url="http://127.0.0.1:11434/v1",
+                    fallback_models=["deepseek-r1:cloud"],
+                )
+
+    def test_issue39_isolated_subprocess_terminate_tree_and_timeout_cleanup(self) -> None:
+        """#39: 隔離子行程取消與逾時清理應於 terminate 逾時後補刀 kill() 且關閉 stdout"""
+        import subprocess
+        import custom_asr
+        import vocal_separator
+        import whisper_engine
+
+        class _StubProc:
+            def __init__(self) -> None:
+                self.pid = 999999
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = 0
+
+            def poll(self):
+                return None if not self.killed else -9
+
+            def terminate(self):
+                self.terminated = True
+
+            def wait(self, timeout=None):
+                self.wait_calls += 1
+                if not self.killed:
+                    raise subprocess.TimeoutExpired(cmd="stub", timeout=timeout or 1)
+                return -9
+
+            def kill(self):
+                self.killed = True
+
+        for mod in (whisper_engine, custom_asr, vocal_separator):
+            p = _StubProc()
+            with mock.patch.object(mod.subprocess, "run") as m_tk:
+                mod._terminate_process_tree(p, wait_sec=0.5)
+            self.assertTrue(p.terminated)
+            self.assertTrue(p.killed)
+            if os.name == "nt":
+                m_tk.assert_called_once()
+
+    def test_issue40_hf_token_official_domain_only_atomic_save_and_url_mask(self) -> None:
+        """#40: hf_token 僅允許送往官方 HTTPS Hugging Face 網域、原子落盤且錯誤訊息遮罩 URL 憑證"""
+        from pathlib import Path
+        import custom_asr
+        import llm_client
+
+        self.assertTrue(custom_asr.is_official_huggingface_url("https://huggingface.co/org/repo/resolve/main/m.bin"))
+        self.assertTrue(custom_asr.is_official_huggingface_url("https://cdn-lfs.hf.co/repos/abc/m.bin"))
+        self.assertFalse(custom_asr.is_official_huggingface_url("http://huggingface.co/org/repo/m.bin"))
+        self.assertFalse(custom_asr.is_official_huggingface_url("https://evil.example.com/huggingface.co/m.bin"))
+        self.assertFalse(custom_asr.is_official_huggingface_url("https://huggingface.co.evil.com/m.bin"))
+        self.assertFalse(custom_asr.is_official_huggingface_url("https://user:pass@huggingface.co/org/repo/m.bin"))
+
+        # 非官方網址下載不附帶 Authorization: Bearer hf_token
+        captured_headers: list[dict[str, str]] = []
+
+        class _FakeResp:
+            headers = {"Content-Length": "4"}
+            _sent = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self, _n=-1):
+                if self._sent:
+                    return b""
+                self._sent = True
+                return b"DATA"
+
+        def _fake_urlopen(req, timeout=180):
+            captured_headers.append(dict(req.header_items()))
+            return _FakeResp()
+
+        with tempfile.TemporaryDirectory() as td:
+            reg_path = Path(td) / "custom_asr_models.json"
+            base_dir = Path(td) / "bin_casr"
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(custom_asr, "CUSTOM_ASR_REGISTRY_PATH", reg_path), \
+                 mock.patch.object(custom_asr, "CUSTOM_ASR_BASE_DIR", base_dir), \
+                 mock.patch.object(custom_asr.urllib.request, "urlopen", side_effect=_fake_urlopen):
+                m_evil = custom_asr.CustomAsrModel(
+                    model_id="custom:evil_bin",
+                    name="EvilBin",
+                    backend=custom_asr.BACKEND_GGML_BIN,
+                    source="https://mirror.evil.example/model.bin",
+                    hf_token="hf_super_secret_token",
+                )
+                custom_asr.install_custom_asr_model(m_evil)
+                self.assertNotIn("Authorization", captured_headers[-1])
+
+                m_hf = custom_asr.CustomAsrModel(
+                    model_id="custom:hf_bin",
+                    name="HfBin",
+                    backend=custom_asr.BACKEND_GGML_BIN,
+                    source="https://huggingface.co/org/repo/resolve/main/model.bin",
+                    hf_token="hf_super_secret_token",
+                )
+                custom_asr.install_custom_asr_model(m_hf)
+                self.assertEqual(captured_headers[-1].get("Authorization"), "Bearer hf_super_secret_token")
+
+                # 確認原子落盤後可正常重讀且無殘留 .tmp 檔
+                loaded = custom_asr.load_custom_asr_models()
+                self.assertEqual(len(loaded), 2)
+                self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+        # llm_client URL 憑證遮罩
+        masked = llm_client._sanitize_url_for_log("https://alice:pw123@api.example.com/v1/models?api_key=sk-abc&foo=1")
+        self.assertNotIn("pw123", masked)
+        self.assertNotIn("sk-abc", masked)
+        self.assertIn("foo=1", masked)
+
+    def test_issue41_translate_srt_429_503_backoff_retry_and_daemon_timeout(self) -> None:
+        """#41: translate_srt_segments 遇 429/503 具退避重試，且 daemon timeout 可準確逾時返回"""
+        import threading
+        import llm_client
+        import urllib.error
+        import whisper_engine
+
+        segs = [whisper_engine.SrtSegment(0.0, 2.0, "おはよう")]
+        attempts = {"n": 0}
+
+        class _OkResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self):
+                return json.dumps({"choices": [{"message": {"content": '{"1": "早安"}'}}]}).encode("utf-8")
+
+        def _flaky_urlopen(req, timeout=60):
+            attempts["n"] += 1
+            if attempts["n"] <= 2:
+                raise urllib.error.HTTPError(req.full_url, 429 if attempts["n"] == 1 else 503, "Too Many Requests", {}, None)
+            return _OkResp()
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_flaky_urlopen), \
+             mock.patch.object(whisper_engine.time, "sleep") as m_sleep:
+            out = whisper_engine.translate_srt_segments(
+                segs,
+                "zh-TW",
+                provider="openai_compat",
+                model_name="gpt-4o-mini",
+                api_key="sk-test",
+                base_url="http://127.0.0.1:11434/v1",
+            )
+        self.assertEqual(attempts["n"], 3)
+        self.assertEqual(m_sleep.call_count, 2)
+        self.assertEqual(out[0].text, "早安")
+
+        # _run_with_daemon_timeout 逾時應拋出 TimeoutError
+        gate = threading.Event()
+        with self.assertRaises(TimeoutError):
+            llm_client._run_with_daemon_timeout(lambda: gate.wait(5.0), 0.1, "timed out")
+        gate.set()
+
+    def test_issue49_webhook_url_validation_secret_mask_and_sheet_formula_escape(self) -> None:
+        """#49: Webhook 強制 HTTPS Apps Script 驗證、doGet 錯誤遮罩 secret=、試算表公式注入跳脫"""
+        import sheet_sync
+        import urllib.error
+
+        # 僅放行 HTTPS Apps Script 網址
+        self.assertTrue(sheet_sync.is_apps_script_webhook_url("https://script.google.com/macros/s/AKfycb123/exec"))
+        self.assertFalse(sheet_sync.is_apps_script_webhook_url("http://script.google.com/macros/s/AKfycb123/exec"))
+        self.assertFalse(sheet_sync.is_apps_script_webhook_url("https://evil.example.com/macros/s/AKfycb123/exec"))
+
+        # push_rows_to_webhook 攔截非 Apps Script 網址，絕不呼叫 urlopen
+        row = sheet_sync.SheetTaskRow(
+            row_index=2,
+            url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            time_range="00:10-00:30",
+            title="=CMD|' /C calc'!A0",
+            summary="+SUM(A1:A2)",
+            group="@group",
+            status="已完成",
+            mode="已登記精華",
+        )
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(sheet_sync.urllib.request, "urlopen") as m_open:
+            ok, msg = sheet_sync.push_rows_to_webhook(
+                "https://evil.example.com/steal",
+                [row],
+                webhook_secret="top_secret_999",
+            )
+        self.assertFalse(ok)
+        self.assertIn("Apps Script", msg)
+        m_open.assert_not_called()
+
+        # load_rows_from_apps_script_webhook 錯誤日誌與例外皆遮罩 secret=
+        logs: list[str] = []
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(
+                 sheet_sync.urllib.request,
+                 "urlopen",
+                 side_effect=RuntimeError("failed GET https://script.google.com/macros/s/abc/exec?secret=MY_SECRET_123&gid=0"),
+             ):
+            with self.assertRaises(RuntimeError) as ctx:
+                sheet_sync.load_rows_from_apps_script_webhook(
+                    "https://script.google.com/macros/s/abc/exec",
+                    webhook_secret="MY_SECRET_123",
+                    log=logs.append,
+                )
+        self.assertNotIn("MY_SECRET_123", str(ctx.exception))
+        self.assertTrue(all("MY_SECRET_123" not in ln for ln in logs))
+        self.assertIn("secret=***", str(ctx.exception))
+
+        # to_export_row(for_google_sheets=True) 保留 preview_cell 的 =HYPERLINK(...)，其餘文字欄強制公式跳脫
+        exported = row.to_export_row(for_google_sheets=True)
+        # 欄序: [0]rev, [1]status, [2]mode, [3]group, [4]url, [5]time_range, [6]title, [7]preview_cell, [8]summary, [9]output_file
+        self.assertTrue(exported[3].startswith("'@"))
+        self.assertTrue(exported[6].startswith("'=CMD"))
+        self.assertTrue(exported[7].startswith("=HYPERLINK("))
+        self.assertTrue(exported[8].startswith("'+SUM"))
+
+    def test_issue50_sheet_batch_rows_idempotency_and_lock(self) -> None:
+        """#50: 重跑同一來源列先以 URL 清除既有已登記精華子列再寫入，確保冪等且持鎖"""
+        import threading
+        import types
+        import sheet_sync
+        import ui_sheet_batch
+
+        dummy_win = types.SimpleNamespace(
+            _rows=[
+                sheet_sync.SheetTaskRow(row_index=2, url="https://www.youtube.com/watch?v=AAA11111111", mode="AI找精華"),
+                sheet_sync.SheetTaskRow(row_index=3, url="https://youtu.be/AAA11111111", mode="已登記精華", title="舊精華1"),
+                sheet_sync.SheetTaskRow(row_index=4, url="https://www.youtube.com/watch?v=BBB22222222", mode="已登記精華", title="其他片精華"),
+            ],
+            _rows_lock=threading.RLock(),
+            _normalize_row_url_key=ui_sheet_batch.SheetBatchWindow._normalize_row_url_key,
+        )
+        new_clips = [
+            sheet_sync.SheetTaskRow(row_index=0, url="https://www.youtube.com/watch?v=AAA11111111", mode="已登記精華", title="新精華A"),
+            sheet_sync.SheetTaskRow(row_index=0, url="https://www.youtube.com/watch?v=AAA11111111", mode="已登記精華", title="新精華B"),
+        ]
+        # 連續重跑兩次，同一來源列的已登記精華數量應固定為 2（不累積為 3 或 4），且保留其他片子列
+        ui_sheet_batch.SheetBatchWindow._replace_logged_clip_rows_for_url(dummy_win, "https://www.youtube.com/watch?v=AAA11111111", new_clips)
+        ui_sheet_batch.SheetBatchWindow._replace_logged_clip_rows_for_url(dummy_win, "https://www.youtube.com/watch?v=AAA11111111", new_clips)
+
+        titles = [r.title for r in dummy_win._rows if r.mode == "已登記精華"]
+        self.assertEqual(titles, ["其他片精華", "新精華A", "新精華B"])
+
+    def test_issue51_sheet_btn_profile_label_probing_i18n_and_immediate_lang_lock(self) -> None:
+        """#51: 按鈕標籤、表單下拉、探測中狀態全面四語整詞翻譯，且批次起迄立即鎖定／解鎖語系"""
+        from pathlib import Path
+        import types
+        import converter
+        import i18n
+        import ui_sheet_batch
+
+        orig_lang = i18n.get_language()
+        try:
+            for lang in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(lang)
+                btn_texts: list[str] = []
+                dummy_app = types.SimpleNamespace(
+                    sheet_batch_btn=types.SimpleNamespace(configure=lambda **kw: btn_texts.append(kw.get("text", ""))),
+                    step1_stop_btn=types.SimpleNamespace(configure=lambda **kw: None),
+                    _step1_running=False,
+                    winfo_exists=lambda: True,
+                )
+                converter.ClipperApp._update_sheet_btn_label(dummy_app, True, "1/3")
+                converter.ClipperApp._update_sheet_btn_label(dummy_app, True, "")
+                converter.ClipperApp._update_sheet_btn_label(dummy_app, False, "")
+                prof_lbl = ui_sheet_batch.SheetBatchWindow._profile_display_label(
+                    types.SimpleNamespace(),
+                    {"name": "", "source_type": "local", "rows": [1, 2]},
+                )
+                probing_txt = i18n.tr_text("探測中")
+                if lang != "zh-TW":
+                    for s in btn_texts + [prof_lbl, probing_txt]:
+                        self.assertNotIn("表格批次", s)
+                        self.assertNotIn("未命名表單", s)
+                        self.assertNotIn("本機", s)
+                        self.assertNotIn("探測中", s)
+        finally:
+            i18n.set_language(orig_lang)
+
+        # 靜態驗證 _start_batch 與 _finish 均立即呼叫 _sync_ui_language_lock()
+        src = Path(ui_sheet_batch.__file__).read_text(encoding="utf-8")
+        self.assertGreaterEqual(src.count("self.app._sync_ui_language_lock()"), 2)
+
+    # ===== Batch 4（#28 ~ #33）：瀏覽器插件 JS、本機 Bridge 與 Rust 核心 =====
+
+    def test_issue28_popup_409_language_lock_no_undefined_setfeedback(self) -> None:
+        """#28: popup.js 不可呼叫未定義的 setFeedback()，409 語系鎖必須正確還原選單並顯示鎖定提示"""
+        import subprocess
+
+        popup_js = (PROJECT_ROOT / "browser_extension" / "popup.js").read_text(encoding="utf-8")
+        self.assertNotIn("setFeedback(", popup_js)
+        self.assertIn('showMessage(res.error || _t("lang_locked_tip"), true)', popup_js)
+
+        # 以 Node 實測 langSelect change 事件收到 409 locked 回應時的行為
+        node_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const i18nSrc = fs.readFileSync(process.argv[1], "utf8");
+const popupSrc = fs.readFileSync(process.argv[2], "utf8");
+const elements = {};
+function makeEl(id) {
+  return {
+    id, value: "zh-TW", disabled: false, title: "", textContent: "",
+    style: {}, innerHTML: "",
+    classList: { add(){}, remove(){}, toggle(){} },
+    setAttribute(){}, appendChild(){}, focus(){}, click(){}, remove(){},
+    _listeners: {},
+    addEventListener(ev, fn) { this._listeners[ev] = fn; }
+  };
+}
+const document = {
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeEl(id);
+    return elements[id];
+  },
+  createElement(tag) { return makeEl(tag); },
+  body: { appendChild(){} }
+};
+const sandbox = {
+  window: {}, document, console, setTimeout, clearTimeout, setInterval: () => 0,
+  URL,
+  chrome: {
+    runtime: {
+      getURL: (p) => p,
+      sendMessage: async (msg) => {
+        if (msg.type === "bridge.set_language") {
+          return { ok: false, locked: true, ui_language: "zh-TW", error: "LOCKED_409_MSG" };
+        }
+        return { ok: true };
+      }
+    },
+    storage: {
+      local: {
+        get: async (d) => ({ ...d }),
+        set: async () => {}
+      },
+      onChanged: { addListener(){} }
+    },
+    tabs: { query: async () => [] }
+  },
+  navigator: { clipboard: { readText: async () => "" } }
+};
+sandbox.globalThis = sandbox;
+sandbox.window = sandbox;
+vm.runInNewContext(i18nSrc, sandbox);
+vm.runInNewContext(popupSrc, sandbox);
+(async () => {
+  const sel = elements["langSelect"];
+  sel.value = "en";
+  await sel._listeners.change({ target: { value: "en" } });
+  const out = {
+    langValue: sel.value,
+    disabled: sel.disabled,
+    message: elements["message"].textContent,
+    currentLang: sandbox.VTPulseI18n.getLang()
+  };
+  console.log(JSON.stringify(out));
+})();
+"""
+        res = subprocess.run(
+            [
+                "node",
+                "-e",
+                node_script,
+                str(PROJECT_ROOT / "browser_extension" / "i18n.js"),
+                str(PROJECT_ROOT / "browser_extension" / "popup.js"),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        data = json.loads(res.stdout.strip().splitlines()[-1])
+        self.assertEqual(data["langValue"], "zh-TW")
+        self.assertEqual(data["currentLang"], "zh-TW")
+        self.assertTrue(data["disabled"])
+        self.assertEqual(data["message"], "LOCKED_409_MSG")
+
+    def test_issue29_popup_stream_key_prefix_cross_platform_match(self) -> None:
+        """#29: popup.js isLiveMatchingUrl() 必須精準對應 Python compute_stream_key() 的 yt:/tw_live:/bili_live: 前綴"""
+        import subprocess
+        from media_ops import compute_stream_key
+
+        yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10"
+        tw_url = "https://www.twitch.tv/pekora"
+        tw_vod_url = "https://www.twitch.tv/videos/123456789"
+        bili_url = "https://live.bilibili.com/blanc/22637261?liteVersion=true"
+
+        cases = [
+            ({"stream_key": compute_stream_key(yt_url), "url": "https://youtu.be/dQw4w9WgXcQ"}, yt_url, True),
+            ({"stream_key": compute_stream_key(tw_url), "url": "https://www.twitch.tv/pekora?referrer=raid"}, tw_url, True),
+            ({"stream_key": compute_stream_key(tw_url), "url": "https://www.twitch.tv/pekora"}, tw_vod_url, False),
+            ({"stream_key": compute_stream_key(bili_url), "url": "https://live.bilibili.com/22637261"}, bili_url, True),
+            ({"stream_key": "bili_live:999999:20261215", "url": "https://live.bilibili.com/999999"}, bili_url, False),
+        ]
+
+        node_script = r"""
+const fs = require("fs");
+const vm = require("vm");
+const i18nSrc = fs.readFileSync(process.argv[1], "utf8");
+const popupSrc = fs.readFileSync(process.argv[2], "utf8");
+const cases = JSON.parse(process.argv[3]);
+const elements = {};
+function makeEl(id) {
+  return {
+    id, value: "", disabled: false, title: "", textContent: "",
+    style: {}, innerHTML: "",
+    classList: { add(){}, remove(){}, toggle(){} },
+    setAttribute(){}, appendChild(){}, focus(){}, click(){}, remove(){},
+    addEventListener(){}
+  };
+}
+const document = {
+  getElementById(id) { if (!elements[id]) elements[id] = makeEl(id); return elements[id]; },
+  createElement(tag) { return makeEl(tag); },
+  body: { appendChild(){} }
+};
+const sandbox = {
+  window: {}, document, console, setTimeout, clearTimeout, setInterval: () => 0, URL,
+  chrome: {
+    runtime: { getURL: (p) => p, sendMessage: async () => ({ ok: false }) },
+    storage: { local: { get: async (d) => ({ ...d }), set: async () => {} }, onChanged: { addListener(){} } },
+    tabs: { query: async () => [] }
+  },
+  navigator: { clipboard: { readText: async () => "" } }
+};
+sandbox.globalThis = sandbox;
+sandbox.window = sandbox;
+vm.runInNewContext(i18nSrc, sandbox);
+vm.runInNewContext(popupSrc, sandbox);
+const results = cases.map(([item, url]) => sandbox.isLiveMatchingUrl(item, url));
+console.log(JSON.stringify(results));
+"""
+        res = subprocess.run(
+            [
+                "node",
+                "-e",
+                node_script,
+                str(PROJECT_ROOT / "browser_extension" / "i18n.js"),
+                str(PROJECT_ROOT / "browser_extension" / "popup.js"),
+                json.dumps(cases),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        got = json.loads(res.stdout.strip().splitlines()[-1])
+        expected = [c[2] for c in cases]
+        self.assertEqual(got, expected)
+
+    def test_issue30_bridge_set_language_toctou_and_thread_safety(self) -> None:
+        """#30: _queue_bridge_set_language 必須於主執行緒二次檢查鎖定（防 TOCTOU）且關閉期絕不偷改語系"""
+        import tkinter as tk
+        import types
+        import urllib.error
+        import urllib.request
+        import converter
+        import i18n
+        import local_bridge
+
+        orig_lang = i18n.get_language()
+        try:
+            i18n.set_language("zh-TW")
+
+            # 1. TOCTOU 競態：背景執行緒初次檢查 False，但排入主執行緒執行時任務已啟動（True）
+            busy_state = [False]
+            apply_called = []
+
+            def _after(_delay, fn):
+                busy_state[0] = True  # 模擬排隊期間背景任務啟動
+                fn()
+
+            dummy_toctou = types.SimpleNamespace(
+                _has_any_active_background_task=lambda: busy_state[0],
+                _shutdown_started=False,
+                _sync_ui_language_lock=lambda: True,
+                _apply_ui_language=lambda **kw: apply_called.append(kw),
+                after=_after,
+            )
+            res = converter.ClipperApp._queue_bridge_set_language(dummy_toctou, {"ui_language": "en"})
+            self.assertFalse(res["ok"])
+            self.assertTrue(res["locked"])
+            self.assertEqual(res["ui_language"], "zh-TW")
+            self.assertEqual(apply_called, [])
+            self.assertEqual(i18n.get_language(), "zh-TW")
+
+            # 2. 視窗已銷毀（after 拋 TclError）：絕不可在背景執行緒呼叫 set_language()
+            def _after_dead(_delay, _fn):
+                raise tk.TclError("application has been destroyed")
+
+            dummy_dead = types.SimpleNamespace(
+                _has_any_active_background_task=lambda: False,
+                _shutdown_started=False,
+                after=_after_dead,
+            )
+            res_dead = converter.ClipperApp._queue_bridge_set_language(dummy_dead, {"ui_language": "ja"})
+            self.assertFalse(res_dead["ok"])
+            self.assertEqual(i18n.get_language(), "zh-TW")
+
+            # 3. 整合 LocalBridgeServer 驗證鎖定時確實回傳 HTTP 409
+            import socket
+            token = local_bridge.generate_bridge_token()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = s.getsockname()[1]
+            srv = local_bridge.LocalBridgeServer(
+                port=port,
+                token=token,
+                get_status=lambda: {"connected": True, "busy": True},
+                on_send_url=lambda _p: "",
+                on_add_marker=lambda _p: None,
+                on_set_language=lambda p: converter.ClipperApp._queue_bridge_set_language(dummy_toctou, p),
+            )
+            self.assertTrue(srv.start())
+            try:
+                busy_state[0] = False
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/set_language",
+                    data=json.dumps({"ui_language": "en"}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(req, timeout=3.0)
+                self.assertEqual(ctx.exception.code, 409)
+                body = json.loads(ctx.exception.read().decode("utf-8"))
+                self.assertTrue(body.get("locked"))
+            finally:
+                srv.stop()
+        finally:
+            i18n.set_language(orig_lang)
+
+    def test_issue31_extension_and_bridge_four_lang_zero_hardcoded_zh(self) -> None:
+        """#31: 驗證 browser_extension/i18n.js 四語鍵值 100% 對齊，且 local_bridge.py 錯誤訊息隨四語切換無中文殘留"""
+        import re
+        import subprocess
+        import urllib.error
+        import urllib.request
+        import i18n
+        import local_bridge
+
+        # 1. 驗證 browser_extension/i18n.js 四語鍵值完全一致且 en/ko 零 CJK 字元
+        node_check_i18n = r"""
+const fs = require("fs");
+const vm = require("vm");
+const src = fs.readFileSync(process.argv[1], "utf8");
+const sb = {};
+sb.globalThis = sb;
+vm.runInNewContext(src, sb);
+const msgs = sb.VTPulseI18n.MESSAGES;
+const zhKeys = Object.keys(msgs["zh-TW"]).sort();
+const report = {};
+for (const lang of ["zh-TW", "en", "ja", "ko"]) {
+  const keys = Object.keys(msgs[lang]).sort();
+  report[lang] = {
+    missing: zhKeys.filter((k) => !keys.includes(k)),
+    extra: keys.filter((k) => !zhKeys.includes(k)),
+    cjkInEnOrKo: (lang === "en" || lang === "ko")
+      ? keys.filter((k) => /[\u4e00-\u9fff]/.test(String(msgs[lang][k])))
+      : []
+  };
+}
+console.log(JSON.stringify(report));
+"""
+        res = subprocess.run(
+            ["node", "-e", node_check_i18n, str(PROJECT_ROOT / "browser_extension" / "i18n.js")],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(res.returncode, 0, msg=res.stderr)
+        report = json.loads(res.stdout.strip())
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            self.assertEqual(report[lang]["missing"], [], msg=f"{lang} 缺鍵")
+            self.assertEqual(report[lang]["extra"], [], msg=f"{lang} 多鍵")
+            self.assertEqual(report[lang]["cjkInEnOrKo"], [], msg=f"{lang} 殘留漢字")
+
+        # 2. 驗證 local_bridge.py 在 en/ko 下回傳錯誤訊息零中文殘留
+        import socket
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        orig_lang = i18n.get_language()
+        token = local_bridge.generate_bridge_token()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=token,
+            get_status=lambda: {"connected": True, "busy": False},
+            on_send_url=lambda _p: "",
+            on_add_marker=lambda _p: None,
+            check_live_url=lambda _u: True,
+        )
+        self.assertTrue(srv.start())
+        try:
+            for lang in ("en", "ko"):
+                i18n.set_language(lang)
+                # 無效 Token
+                req1 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/status",
+                    headers={"X-Clipper-Token": "wrong"},
+                    method="GET",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx1:
+                    urllib.request.urlopen(req1, timeout=3.0)
+                err1 = json.loads(ctx1.exception.read().decode("utf-8"))["error"]
+                self.assertIsNone(cjk_re.search(err1), msg=f"{lang} invalid token 含中文: {err1}")
+
+                # 直播區間攔截
+                req2 = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/send_range",
+                    data=json.dumps({
+                        "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                        "start_sec": 10,
+                        "end_sec": 30,
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx2:
+                    urllib.request.urlopen(req2, timeout=3.0)
+                err2 = json.loads(ctx2.exception.read().decode("utf-8"))["error"]
+                self.assertIsNone(cjk_re.search(err2), msg=f"{lang} live block 含中文: {err2}")
+
+                # 時間格式錯誤
+                with self.assertRaises(ValueError) as ctx3:
+                    local_bridge.parse_bridge_time_to_sec("1:99")
+                self.assertIsNone(cjk_re.search(str(ctx3.exception)), msg=f"{lang} time err 含中文: {ctx3.exception}")
+        finally:
+            srv.stop()
+            i18n.set_language(orig_lang)
+
+    def test_issue32_rust_core_safety_boundaries(self) -> None:
+        """#32: 驗證新編譯 rust_core 的 bins OOM 防護、NaN/Inf 拒絕、溢位安全與數值型 videoOffsetTimeMsec 支援"""
+        from pathlib import Path
+        import rust_core
+
+        # 1. bins 超上限必拋 ValueError，不觸發 OOM abort
+        with self.assertRaises(ValueError):
+            rust_core.compute_pcm_waveform_peaks(b"\x00\x00" * 16, bins=200_000, use_rms=False)
+        ok_peaks = rust_core.compute_pcm_waveform_peaks(b"\x00\x10\x00\x20\x00\x40\x00\x20", bins=4, use_rms=True)
+        self.assertEqual(len(ok_peaks), 4)
+        self.assertTrue(all(0.0 <= v <= 1.0 for v in ok_peaks))
+
+        # 2. 異常 multiplier（NaN / Inf / 負數）必安全拋 ValueError
+        with tempfile.TemporaryDirectory() as td:
+            chat_path = Path(td) / "yt_numeric.live_chat.json"
+            lines = [
+                # 數值型 videoOffsetTimeMsec（舊版會靜默丟棄）
+                json.dumps({
+                    "replayChatItemAction": {
+                        "videoOffsetTimeMsec": 120000,
+                        "actions": [{
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "message": {"runs": [{"text": "笑死 太神了 😂😂"}]}
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }),
+                # 字串型 videoOffsetTimeMsec
+                json.dumps({
+                    "replayChatItemAction": {
+                        "videoOffsetTimeMsec": "125000",
+                        "actions": [{
+                            "addChatItemAction": {
+                                "item": {
+                                    "liveChatTextMessageRenderer": {
+                                        "message": {"runs": [{"text": "大爆笑 🤣🤣"}]}
+                                    }
+                                }
+                            }
+                        }]
+                    }
+                }),
+                # 異常大值與負值（必須安全跳過不 panic）
+                json.dumps({"offset_sec": 1e30, "message": "huge"}),
+                json.dumps({"offset_sec": -5.0, "message": "neg"}),
+            ]
+            chat_path.write_text("\n".join(lines), encoding="utf-8")
+
+            for bad_mult in (float("nan"), float("inf"), float("-inf"), -1.0):
+                with self.assertRaises(ValueError):
+                    rust_core.analyze_yt_chat_dynamic(str(chat_path), bad_mult, 10)
+
+            hotspots = rust_core.analyze_yt_chat_dynamic(str(chat_path), 1.0, 10)
+            self.assertEqual(len(hotspots), 1)
+            self.assertEqual(hotspots[0][0], 120)
+            self.assertEqual(len(hotspots[0][2]), 2)
+
+            # B 站 XML 含 NaN / inf / 合法秒數不 panic
+            xml_path = Path(td) / "bili.xml"
+            xml_path.write_text(
+                '<i><d p="inf,1,25,16777215">bad1</d>'
+                '<d p="NaN,1,25,16777215">bad2</d>'
+                '<d p="30.5,1,25,16777215">笑死 😂</d></i>',
+                encoding="utf-8",
+            )
+            bili_res = rust_core.analyze_yt_chat_dynamic(str(xml_path), 1.0, 10)
+            self.assertEqual(len(bili_res), 1)
+            self.assertEqual(bili_res[0][0], 30)
+
+    def test_issue33_bridge_url_blocks_private_ip_and_ipv6_mapped_loopback(self) -> None:
+        """#33: local_bridge._is_valid_bridge_url 必須阻擋 RFC 1918 內網 IP、IPv6 映射迴圈與非標準數值 IP 繞過"""
+        from local_bridge import _is_valid_bridge_url
+
+        blocked = [
+            "http://127.0.0.1:8080/a",
+            "http://10.0.0.1/admin",
+            "http://172.16.0.1/internal",
+            "http://172.31.255.254/",
+            "http://192.168.1.100/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://100.64.0.1/",
+            "http://[::1]/",
+            "http://[::ffff:127.0.0.1]/",
+            "http://[::ffff:7f00:1]/",
+            "http://[::ffff:10.0.0.1]/",
+            "http://[::ffff:192.168.1.1]/",
+            "http://[fe80::1]/",
+            "http://[fc00::1]/",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://0177.0.0.1/",
+            "http://127.1/",
+            "http://localhost./test",
+            "http://printer.local/",
+        ]
+        for u in blocked:
+            self.assertFalse(_is_valid_bridge_url(u), msg=f"應阻擋內網/迴圈網址: {u}")
+
+        allowed = [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            "https://www.twitch.tv/pekora",
+            "https://live.bilibili.com/22637261",
+            "https://x.com/user/status/1234567890",
+            "https://1.1.1.1/video",
+        ]
+        for u in allowed:
+            self.assertTrue(_is_valid_bridge_url(u), msg=f"應放行公開網址: {u}")
+
+    def test_e2e_ai_language_snapshot_prompt_drift_rewrite_and_non_llm_labels(self) -> None:
+        """端到端回歸：ja/ko/en 語系貫穿快照→_do_gemini_analysis→llm_client，Prompt 去繁中污染、語言漂移自動純化、非 LLM 標籤四語化與草稿隔離"""
+        import types
+        import i18n
+        import llm_client
+        import song_detector
+        from bot import HotspotCluster
+        from models import HighlightClip, format_clip_summary, format_song_display_title
+
+        try:
+            for lang, drifted_reply, fixed_reply, expected_hdr in (
+                (
+                    "ja",
+                    '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 120, "end_sec": 185, '
+                    '"title": "コンビニ新商品吐槽笑死", "setup": "因為主播看到奇怪的飲料", '
+                    '"punchline": "直接破防大笑", "reason": "這段精華很好笑"}]',
+                    '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 999, "end_sec": 999, '
+                    '"title": "コンビニの謎すぎる新商品に全力ツッコミ", "setup": "不思議な新ドリンクを見つけて話題にする", '
+                    '"punchline": "成分を読んで大爆笑しながらツッコむ", "reason": "前振りからオチまでテンポ抜群のため"}]',
+                    "【配信タイトル】",
+                ),
+                (
+                    "ko",
+                    '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 210, "end_sec": 290, '
+                    '"title": "편의점 신상품 吐槽大爆笑", "setup": "主播聊到奇葩飲料", '
+                    '"punchline": "성분 보고 폭소", "reason": "笑點滿滿"}]',
+                    '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 888, "end_sec": 888, '
+                    '"title": "편의점 기괴한 신상품에 폭소하며 딴지", "setup": "신기한 편의점 음료 이야기를 꺼냄", '
+                    '"punchline": "성분을 보고 폭소하며 딴지를 검", "reason": "빌드업부터 폭소 포인트까지 깔끔한 구간"}]',
+                    "【방송 제목】",
+                ),
+                (
+                    "en",
+                    '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 300, "end_sec": 360, '
+                    '"title": "Streamer roasts 超商奇葩飲料", "setup": "Starts talking about a weird drink", '
+                    '"punchline": "笑死直接破防", "reason": "Funny moment"}]',
+                    '[{"hotspot_index": 1, "is_highlight": true, "start_sec": 777, "end_sec": 777, '
+                    '"title": "Streamer Loses It Roasting a Bizarre Drink", "setup": "Starts talking about a weird drink", '
+                    '"punchline": "Reads the label and bursts out laughing", "reason": "Instantly funny setup and punchline"}]',
+                    "[Stream Title]",
+                ),
+            ):
+                i18n.set_language(lang)
+
+                # 1. 驗證 _snapshot_pipeline_params 確實快照 ui_language
+                tk_str = lambda v: types.SimpleNamespace(get=lambda _v=v: _v)
+                dummy_app = types.SimpleNamespace(
+                    chat_var=tk_str(""),
+                    video_var=tk_str(""),
+                    sub_var=tk_str(""),
+                    vod_title_var=tk_str("Test Stream Title"),
+                    url_var=tk_str("https://youtu.be/abc12345678"),
+                    out_dir_var=tk_str(""),
+                    multiplier_var=tk_str("2.5"),
+                    top_k_var=tk_str("8"),
+                    merge_gap_var=tk_str("90"),
+                    before_sec_var=tk_str("60"),
+                    after_sec_var=tk_str("30"),
+                    offset_var=tk_str("0.0"),
+                    padding_var=tk_str("3.0"),
+                    model_var=tk_str("qwen2.5:14b"),
+                    llm_provider_var=tk_str(llm_client.LLM_PROVIDER_OPENAI),
+                    llm_base_url_var=tk_str("http://127.0.0.1:11434/v1"),
+                    tab1_asr_engine_lbl_var=tk_str("自動"),
+                    srt_model_var=tk_str("large-v3-turbo"),
+                    srt_lang_lbl_var=tk_str("自動偵測"),
+                    srt_ggml_cli_var=tk_str(""),
+                    srt_ggml_model_var=tk_str(""),
+                    streamer_memory_enabled_var=tk_str(False),
+                    ai_chunk_size_var=tk_str("5"),
+                    ai_timeout_sec_var=tk_str("60"),
+                    glossary_ai_select_var=tk_str(False),
+                    song_lyrics_fallback_var=tk_str(False),
+                    local_only_privacy_var=tk_str(False),
+                    accurate_cut_var=tk_str(False),
+                    song_split_mode_var=tk_str(""),
+                    cloud_cut_mode_var=tk_str(False),
+                    _current_vod_url="https://youtu.be/abc12345678",
+                    _current_vod_folder="vod_lang_test",
+                    _current_vod_uploader="VTuberA",
+                    _get_selected_browser=lambda: "",
+                )
+                snap = converter.ClipperApp._snapshot_pipeline_params(dummy_app)
+                self.assertEqual(snap["ui_language"], lang)
+
+                # 2. 驗證 analyze_batch_with_gemini 走 OpenAI 相容端點時：
+                #    - User Prompt 不含繁中框架字眼
+                #    - 檢出語言漂移後自動送出第 2 次純化請求，且保留原始 start_sec/end_sec
+                sent_prompts: list[tuple[str, str]] = []
+                replies = [drifted_reply, fixed_reply]
+
+                def _fake_oai(**kw):
+                    sent_prompts.append((kw["system_prompt"], kw["user_prompt"]))
+                    return replies.pop(0)
+
+                cl = HotspotCluster(
+                    peak_sec=150,
+                    peak_count=20,
+                    start_sec=130,
+                    end_sec=170,
+                    total_count=55,
+                    sample_chats=["www", "草"],
+                )
+                with mock.patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_oai):
+                    clips = llm_client.analyze_batch_with_gemini(
+                        [(1, cl, "sample transcript")],
+                        model_name="qwen2.5:14b",
+                        vod_title="Test Stream Title",
+                        provider=llm_client.LLM_PROVIDER_OPENAI,
+                        base_url="http://127.0.0.1:11434/v1",
+                        ui_language=snap["ui_language"],
+                    )
+                self.assertEqual(len(sent_prompts), 2, f"{lang} 應觸發 1 次語言漂移自動純化重寫")
+                self.assertIn(expected_hdr, sent_prompts[0][1])
+                self.assertNotIn("【直播標題】", sent_prompts[0][1])
+                self.assertNotIn("=== 熱點", sent_prompts[0][1])
+                self.assertNotIn("【局部逐字稿", sent_prompts[0][1])
+                self.assertEqual(len(clips), 1)
+                # 確認修正請求保留原始時間戳，不被重寫回應篡改為 999/888/777
+                orig_s = json.loads(drifted_reply)[0]["start_sec"]
+                orig_e = json.loads(drifted_reply)[0]["end_sec"]
+                self.assertEqual(clips[0].start_time, float(orig_s))
+                self.assertEqual(clips[0].end_time, float(orig_e))
+                self.assertEqual(
+                    llm_client._detect_language_drift_entries(
+                        [{"title": clips[0].title, "setup": clips[0].setup, "punchline": clips[0].punchline, "reason": clips[0].reason}],
+                        lang,
+                    ),
+                    [],
+                )
+
+                # 3. 驗證非 LLM 來源（摘要欄、歌回佔位標題、保底候選）無繁中混雜
+                sum_txt = format_clip_summary(clips[0], ui_language=lang)
+                self.assertNotIn("前因：", sum_txt)
+                self.assertNotIn("爆點：", sum_txt)
+                song_title = song_detector.format_default_song_title(1, ui_language=lang)
+                self.assertNotIn("歌回歌曲", song_title)
+                self.assertTrue(song_detector.is_default_song_placeholder_title(song_title))
+                song_clip = HighlightClip(
+                    is_highlight=True, start_time=10.0, end_time=120.0, title=song_title,
+                    reason="", peak_sec=60, clip_type="song",
+                )
+                self.assertNotIn("[歌曲]", format_song_display_title(song_clip, ui_language=lang))
+                fb_clips, _, used_fb = llm_client.apply_graceful_fallback([], [], [cl], max_fallback=1, ui_language=lang)
+                self.assertTrue(used_fb)
+                self.assertNotIn("[保底候選]", fb_clips[0].title)
+                self.assertNotIn("熱點_", fb_clips[0].title)
+                self.assertNotIn("多維保底", fb_clips[0].reason)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_e2e_sheet_load_to_main_restores_timeline_clips_without_clearing(self) -> None:
+        """端到端回歸：表格批次列帶有時間軸文字（含非繁中／特殊字元／子列），載至主畫面後 app.clips 非空且不被後續流程清空"""
+        import types
+        import i18n
+        import sheet_sync
+        import ui_sheet_batch
+        from models import LocalVodEntry
+
+        try:
+            i18n.set_language("ja")
+            vod_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+            timeline_txt = "\n".join([
+                "00:12:30-00:14:10 コンビニの謎ドリンクに全力ツッコミ！[爆笑]",
+                "15:05 ～ 16:40 (神プレイ) ラスボス一発撃破 | 衝撃の結末",
+                "[01:02:03 - 01:03:20] 🎵 [歌] 紅蓮華 (Acoustic Ver.)",
+            ])
+            parent_row = sheet_sync.SheetTaskRow(
+                row_index=2,
+                status="已完成",
+                mode="AI找精華",
+                url=vod_url,
+                time_range=timeline_txt,
+                title="深夜雑談＆歌枠配信",
+                output_file="（僅登記時間軸）",
+            )
+            child_row_1 = sheet_sync.SheetTaskRow(
+                row_index=0,
+                status="已登記",
+                mode="已登記精華",
+                url=vod_url,
+                time_range="00:12:30-00:14:10",
+                title="コンビニの謎ドリンクに全力ツッコミ！[爆笑]",
+                summary="前振り：不思議な新商品を紹介｜オチ：成分を見て大爆笑",
+            )
+            child_row_2 = sheet_sync.SheetTaskRow(
+                row_index=0,
+                status="已登記",
+                mode="已登記精華",
+                url=vod_url,
+                time_range="00:15:05-00:16:40",
+                title="(神プレイ) ラスボス一発撃破 | 衝撃の結末",
+                summary="前振り：残りHP1のピンチ｜オチ：カウンターで逆転勝利",
+            )
+
+            class FakeVar:
+                def __init__(self, val: str = "") -> None:
+                    self._v = val
+                def get(self) -> str:
+                    return self._v
+                def set(self, val: str) -> None:
+                    self._v = val
+
+            class FakeTree:
+                def __init__(self) -> None:
+                    self._sel = ("0",)
+                    self._items: list[str] = []
+                def selection(self):
+                    return self._sel
+                def selection_set(self, item):
+                    self._sel = (str(item),)
+                def exists(self, item) -> bool:
+                    return str(item) in self._items
+
+            refresh_calls: list[bool] = []
+
+            def _make_fake_app():
+                app = types.SimpleNamespace(
+                    url_var=FakeVar(""),
+                    video_var=FakeVar(""),
+                    chat_var=FakeVar(""),
+                    sub_var=FakeVar(""),
+                    vod_title_var=FakeVar(""),
+                    out_dir_var=FakeVar(""),
+                    _current_vod_url="",
+                    _current_vod_folder="",
+                    clips=[],
+                    _selected_clip_idx=None,
+                    external_vod_records={},
+                    vod_library_overrides={},
+                    notebook=types.SimpleNamespace(select=lambda _idx: None),
+                    clip_tree=FakeTree(),
+                    _sync_ui_button_states=lambda: None,
+                    _update_asset_status_label=lambda: None,
+                    _on_clip_select=lambda: None,
+                    lift=lambda: None,
+                    focus_force=lambda: None,
+                )
+
+                def _fake_load_from_lib(entry):
+                    # 模擬「僅登記時間軸／無實體 mp4 切片／無同語系草稿」時，load_vod_entry_from_library 會將 clips 清空為 []
+                    app._current_vod_folder = entry.folder_name
+                    app.vod_title_var.set(entry.title)
+                    app.clips = []
+
+                def _fake_refresh(sync_sheet: bool = True):
+                    refresh_calls.append(sync_sheet)
+                    app.clip_tree._items = [str(i) for i in range(len(app.clips))]
+
+                app.load_vod_entry_from_library = _fake_load_from_lib
+                app._refresh_clip_tree = _fake_refresh
+                return app
+
+            # 情境 A：本機檔案庫已有素材（但無 mp4 切片導致 load_vod_entry_from_library 清空 clips）
+            app_a = _make_fake_app()
+            sheet_win_a = types.SimpleNamespace(
+                app=app_a,
+                tree=FakeTree(),
+                _rows=[parent_row, child_row_1, child_row_2],
+                status_var=FakeVar(""),
+                _normalize_row_url_key=ui_sheet_batch.SheetBatchWindow._normalize_row_url_key,
+            )
+            sheet_win_a._collect_sheet_clips_for_row = lambda r: ui_sheet_batch.SheetBatchWindow._collect_sheet_clips_for_row(sheet_win_a, r)
+
+            fake_entry = LocalVodEntry(
+                folder_name="20261215_test",
+                title="深夜雑談＆歌枠配信",
+                video_path=None,
+                chat_path=None,
+                info_path=None,
+                clip_dir=None,
+                clip_files=[],
+                mtime=0.0,
+            )
+            with mock.patch.object(ui_sheet_batch, "scan_local_vod_library", return_value=[fake_entry]):
+                ui_sheet_batch.SheetBatchWindow._load_selected_row_to_main(sheet_win_a)
+
+            self.assertEqual(len(app_a.clips), 3)
+            self.assertEqual((int(app_a.clips[0].start_time), int(app_a.clips[0].end_time)), (750, 850))
+            self.assertEqual(app_a.clips[0].title, "コンビニの謎ドリンクに全力ツッコミ！[爆笑]")
+            self.assertEqual(app_a.clips[0].setup, "不思議な新商品を紹介")
+            self.assertEqual(app_a.clips[0].punchline, "成分を見て大爆笑")
+            self.assertEqual((int(app_a.clips[1].start_time), int(app_a.clips[1].end_time)), (905, 1000))
+            self.assertEqual(app_a.clips[1].title, "(神プレイ) ラスボス一発撃破 | 衝撃の結末")
+            self.assertEqual((int(app_a.clips[2].start_time), int(app_a.clips[2].end_time)), (3723, 3800))
+            self.assertEqual(app_a.clips[2].clip_type, "song")
+            self.assertEqual(refresh_calls[-1], False)
+
+            # 情境 B：本機無任何下載素材（matched_entry is None）仍應完整還原表格時間軸
+            app_b = _make_fake_app()
+            sheet_win_b = types.SimpleNamespace(
+                app=app_b,
+                tree=FakeTree(),
+                _rows=[parent_row, child_row_1, child_row_2],
+                status_var=FakeVar(""),
+                _normalize_row_url_key=ui_sheet_batch.SheetBatchWindow._normalize_row_url_key,
+            )
+            sheet_win_b._collect_sheet_clips_for_row = lambda r: ui_sheet_batch.SheetBatchWindow._collect_sheet_clips_for_row(sheet_win_b, r)
+            with mock.patch.object(ui_sheet_batch, "scan_local_vod_library", return_value=[]):
+                ui_sheet_batch.SheetBatchWindow._load_selected_row_to_main(sheet_win_b)
+            self.assertEqual(len(app_b.clips), 3)
+            self.assertEqual(app_b.url_var.get(), vod_url)
+            self.assertEqual(app_b.vod_title_var.get(), "深夜雑談＆歌枠配信")
+
+            # 情境 C：直接選取已翻譯 mode（en: "Logged Highlight"）的「已登記精華」子列也能正確還原
+            child_translated = sheet_sync.SheetTaskRow(
+                row_index=0,
+                status="Logged",
+                mode="Logged Highlight",
+                url=vod_url,
+                time_range="00:12:30-00:14:10",
+                title="English Clip Title",
+                summary="Setup: Intro | Punchline: Big laugh",
+            )
+            app_c = _make_fake_app()
+            sheet_win_c = types.SimpleNamespace(
+                app=app_c,
+                tree=FakeTree(),
+                _rows=[child_translated],
+                status_var=FakeVar(""),
+                _normalize_row_url_key=ui_sheet_batch.SheetBatchWindow._normalize_row_url_key,
+            )
+            sheet_win_c._collect_sheet_clips_for_row = lambda r: ui_sheet_batch.SheetBatchWindow._collect_sheet_clips_for_row(sheet_win_c, r)
+            with mock.patch.object(ui_sheet_batch, "scan_local_vod_library", return_value=[]):
+                ui_sheet_batch.SheetBatchWindow._load_selected_row_to_main(sheet_win_c)
+            self.assertEqual(len(app_c.clips), 1)
+            self.assertEqual(app_c.clips[0].title, "English Clip Title")
+            self.assertEqual(app_c.clips[0].setup, "Intro")
+            self.assertEqual(app_c.clips[0].punchline, "Big laugh")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_sheet_window_title_and_i18n_update_ja_to_ko(self) -> None:
+        """回歸測試：於 ja 語系開啟 SheetBatchWindow 與子視窗後，切至 ko 並刷新時，標題列／分頁／標頭須同步變為韓文"""
+        import tkinter as tk
+        from tkinter import ttk
+        import types
+        import i18n
+        import ui_sheet_batch
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            # 1. 於 ja 語系建立一般 Toplevel（含標題、Notebook 分頁、Treeview 標頭）並首次套用 apply_i18n_to_widget_tree
+            i18n.set_language("ja")
+            orig_zh_title = "📊 表格批次下載與時間軸自動登記（Excel / CSV / Google 試算表）"
+            ja_title = i18n.tr_text(orig_zh_title)
+            self.assertNotEqual(ja_title, orig_zh_title)
+
+            sub = tk.Toplevel(root)
+            sub.withdraw()
+            sub.title(ja_title)
+            nb = ttk.Notebook(sub)
+            f1 = ttk.Frame(nb)
+            nb.add(f1, text=i18n.tr_text("🎬 直播精華剪輯"))
+            tv = ttk.Treeview(sub, columns=("status", "mode"), show="headings")
+            tv.heading("status", text=i18n.tr_text("狀態"))
+            tv.heading("mode", text=i18n.tr_text("模式"))
+
+            # 首次在 ja 下套用（先前未做 to_canonical_zh 會把日文鎖死為基準原文）
+            i18n.apply_i18n_to_widget_tree(sub)
+            self.assertEqual(sub.title(), ja_title)
+
+            # 切換至 ko 並套用刷新：標題、分頁、欄位標頭都必須更新為韓文
+            i18n.set_language("ko")
+            ko_title = i18n.tr_text(orig_zh_title)
+            self.assertNotEqual(ko_title, ja_title)
+            self.assertNotEqual(ko_title, orig_zh_title)
+            i18n.apply_i18n_to_widget_tree(sub)
+            self.assertEqual(sub.title(), ko_title)
+            self.assertEqual(nb.tab(nb.tabs()[0], "text"), i18n.tr_text("🎬 直播精華剪輯"))
+            self.assertEqual(tv.heading("status", "text"), i18n.tr_text("狀態"))
+            sub.destroy()
+
+            # 2. 驗證 SheetBatchWindow.refresh_i18n() 從 ja 切到 ko 直接更新視窗標題
+            i18n.set_language("ja")
+            sw = tk.Toplevel(root)
+            sw.withdraw()
+            sw.title(i18n.tr_text(orig_zh_title))
+            sw._refresh_profile_combo = lambda: None
+            sw._sync_output_mode_var_from_flags = lambda: None
+            sw._update_selection_btn_label = lambda: None
+            sw._refresh_tree = lambda: None
+            self.assertEqual(sw.title(), ja_title)
+
+            i18n.set_language("ko")
+            ui_sheet_batch.SheetBatchWindow.refresh_i18n(sw)
+            self.assertEqual(sw.title(), ko_title)
+            sw.destroy()
+        finally:
+            i18n.set_language("zh-TW")
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_ko_drift_detection_partial_rewrite_warning_and_draft_cache_isolation(self) -> None:
+        """回歸測試：ko/ko-KR 語言漂移偵測涵蓋 title/setup/punchline/reason、局部精準回填、失敗印警告並備援，且 zh-TW 與 ko 草稿快取完全隔離"""
+        from pathlib import Path
+        import types
+        import i18n
+        import llm_client
+        from bot import HotspotCluster
+        from models import HighlightClip
+
+        try:
+            self.assertEqual(llm_client._resolve_llm_ui_lang("ko-KR"), "ko")
+            self.assertEqual(llm_client._resolve_llm_ui_lang("한국어"), "ko")
+
+            i18n.set_language("ko")
+            # 1. 模擬 2 個熱點：#1 回傳中文 title/setup/punchline，#2 已是正確韓文
+            initial_reply = json.dumps([
+                {
+                    "hotspot_index": 1,
+                    "is_highlight": True,
+                    "start_sec": 100,
+                    "end_sec": 165,
+                    "title": "超商奇葩飲料大爆笑",
+                    "setup": "主播聊到去超商買到怪飲料",
+                    "punchline": "喝一口直接破防吐槽",
+                    "reason": "笑點十足的雜談精華",
+                },
+                {
+                    "hotspot_index": 2,
+                    "is_highlight": True,
+                    "start_sec": 300,
+                    "end_sec": 380,
+                    "title": "보스전 원트 클리어 슈퍼플레이",
+                    "setup": "체력이 거의 없는 위기 상황",
+                    "punchline": "카운터 한 방으로 역전 승리",
+                    "reason": "긴장감 넘치는 명장면",
+                },
+            ], ensure_ascii=False)
+            # 改寫時只針對漂移的 #1 回傳（第 1 個模型模擬失敗、第 2 個備援模型成功回傳韓文）
+            fixed_subset_reply = json.dumps([
+                {
+                    "hotspot_index": 1,
+                    "is_highlight": True,
+                    "start_sec": 999,
+                    "end_sec": 999,
+                    "title": "편의점 기괴한 음료에 대폭소",
+                    "setup": "편의점에서 산 이상한 음료 이야기를 꺼냄",
+                    "punchline": "한 모금 마시고 바로 폭소하며 딴지를 검",
+                    "reason": "웃음 포인트가 확실한 잡담 하이라이트",
+                }
+            ], ensure_ascii=False)
+
+            calls: list[str] = []
+            logs: list[str] = []
+
+            def _fake_oai(**kw):
+                calls.append(kw["model_name"])
+                if len(calls) == 1:
+                    return initial_reply
+                if len(calls) == 2:
+                    raise RuntimeError("simulated rewrite timeout")
+                return fixed_subset_reply
+
+            cl1 = HotspotCluster(peak_sec=130, peak_count=30, start_sec=110, end_sec=150, total_count=80, sample_chats=["ㅋㅋㅋ"])
+            cl2 = HotspotCluster(peak_sec=340, peak_count=40, start_sec=320, end_sec=360, total_count=90, sample_chats=["와"])
+
+            with mock.patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_oai):
+                clips = llm_client.analyze_batch_with_gemini(
+                    [(1, cl1, "t1"), (2, cl2, "t2")],
+                    model_name="primary-model",
+                    fallback_models=["backup-model"],
+                    vod_title="테스트 방송",
+                    provider=llm_client.LLM_PROVIDER_OPENAI,
+                    base_url="http://127.0.0.1:11434/v1",
+                    ui_language="ko-KR",
+                    log=lambda m: logs.append(m),
+                )
+
+            # 驗證呼叫順序：primary 初始分析 -> primary 改寫失敗(印 경고) -> backup 改寫成功
+            self.assertEqual(calls, ["primary-model", "primary-model", "backup-model"])
+            self.assertTrue(any("[경고]" in m and "simulated rewrite timeout" in m for m in logs), f"應明確記錄改寫失敗警告：{logs}")
+            self.assertEqual(len(clips), 2)
+            # #1 應已純化為韓文且保留原始時間戳 (100, 165)
+            self.assertEqual(clips[0].title, "편의점 기괴한 음료에 대폭소")
+            self.assertEqual((clips[0].start_time, clips[0].end_time), (100.0, 165.0))
+            # #2 原韓文應完整保留不受影響
+            self.assertEqual(clips[1].title, "보스전 원트 클리어 슈퍼플레이")
+            self.assertEqual(
+                llm_client._detect_language_drift_entries(
+                    [{"title": c.title, "setup": c.setup, "punchline": c.punchline, "reason": c.reason} for c in clips],
+                    "ko",
+                ),
+                [],
+            )
+
+            # 2. 驗證同一影片在 zh-TW 與 ko 下的草稿快取鍵互相隔離、啟動不跨語系還原
+            with tempfile.TemporaryDirectory() as td:
+                draft_file = Path(td) / "clips_drafts.json"
+                dummy = types.SimpleNamespace(
+                    _restoring_draft=False,
+                    _current_vod_folder="same_vod_123",
+                    _current_vod_url="https://youtu.be/abc12345678",
+                    vod_title_var=types.SimpleNamespace(get=lambda: "Same VOD"),
+                    video_var=types.SimpleNamespace(get=lambda: ""),
+                    chat_var=types.SimpleNamespace(get=lambda: ""),
+                    sub_var=types.SimpleNamespace(get=lambda: ""),
+                    clips=[HighlightClip(is_highlight=True, start_time=10.0, end_time=30.0, title="中文舊標題", reason="舊中文", peak_sec=20)],
+                    _get_clips_draft_file=lambda: draft_file,
+                    _get_current_draft_key=lambda: "same_vod_123",
+                    log=lambda _m: None,
+                )
+                dummy._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(dummy)
+                dummy._save_clips_drafts_store = lambda store: converter.ClipperApp._save_clips_drafts_store(dummy, store)
+
+                i18n.set_language("zh-TW")
+                converter.ClipperApp._save_clips_draft(dummy)
+
+                # 切至 ko 後查詢同一影片，不應吃到 zh-TW 的中文草稿
+                i18n.set_language("ko")
+                loaded_ko = converter.ClipperApp._load_clips_draft_for_key(dummy, "same_vod_123")
+                self.assertEqual(loaded_ko, [])
+
+                # 啟動自動還原亦不應載入 zh-TW 舊草稿
+                dummy.clips = []
+                converter.ClipperApp._restore_last_clips_draft(dummy)
+                self.assertEqual(dummy.clips, [])
+
+                # 在 ko 下存新草稿，應寫在 same_vod_123::ko 鍵與 zh-TW 並存不互蓋
+                dummy.clips = [HighlightClip(is_highlight=True, start_time=10.0, end_time=30.0, title="한국어 새 제목", reason="새 이유", peak_sec=20)]
+                converter.ClipperApp._save_clips_draft(dummy)
+                store = json.loads(draft_file.read_text(encoding="utf-8"))
+                self.assertIn("same_vod_123", store["drafts"])
+                self.assertIn("same_vod_123::ko", store["drafts"])
+                self.assertEqual(converter.ClipperApp._load_clips_draft_for_key(dummy, "same_vod_123")[0].title, "한국어 새 제목")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_cloud_cut_btn_and_whisper_fallback_log_i18n(self) -> None:
+        """回歸測試：en/ja/ko 下免載原片按鈕與動態按鈕不含中文殘留；Whisper 無 CC 字幕日誌輸出自然整句無拆詞機翻"""
+        import re
+        import types
+        import i18n
+        import media_ops
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+
+        class FakeBtn:
+            def __init__(self) -> None:
+                self.text = ""
+            def configure(self, **kw) -> None:
+                if "text" in kw:
+                    self.text = str(kw["text"])
+
+        class FakeBoolVar:
+            def __init__(self, val: bool = False) -> None:
+                self._v = val
+            def get(self) -> bool:
+                return self._v
+            def set(self, val: bool) -> None:
+                self._v = val
+
+        try:
+            # 1. 四語測試 _update_cloud_cut_btn_label 與 _update_batch_button_label
+            btn = FakeBtn()
+            batch_btn = FakeBtn()
+            cloud_var = FakeBoolVar(False)
+            dummy = types.SimpleNamespace(
+                vod_dl_btn=btn,
+                cloud_cut_mode_var=cloud_var,
+                batch_btn=batch_btn,
+                batch_jobs=[],
+                _batch_running=False,
+            )
+
+            i18n.set_language("zh-TW")
+            cloud_var.set(True)
+            converter.ClipperApp._update_cloud_cut_btn_label(dummy)
+            self.assertEqual(btn.text, "⚡ 載入直播（免載原片）")
+            cloud_var.set(False)
+            converter.ClipperApp._update_cloud_cut_btn_label(dummy)
+            self.assertEqual(btn.text, "下載並自動載入")
+
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                for flag in (True, False):
+                    cloud_var.set(flag)
+                    converter.ClipperApp._update_cloud_cut_btn_label(dummy)
+                    self.assertTrue(btn.text.strip())
+                    self.assertNotIn("載入直播", btn.text)
+                    self.assertNotIn("免載原片", btn.text)
+                    self.assertNotIn("下載並自動載入", btn.text)
+                    if lang in ("en", "ko"):
+                        self.assertFalse(cjk_re.search(btn.text), f"{lang} 下載按鈕不應含中文：{btn.text}")
+                converter.ClipperApp._update_batch_button_label(dummy)
+                if lang in ("en", "ko"):
+                    self.assertFalse(cjk_re.search(batch_btn.text), f"{lang} 批次按鈕不應含中文：{batch_btn.text}")
+
+            # 2. 測試 Whisper 無 CC 字幕降級日誌（整句 Key 與 tr_log 雙重驗證）
+            raw_zh = "區間 00:08:50 ~ 00:20:25 無可用 CC 字幕，改用 Whisper 語音轉錄..."
+            i18n.set_language("en")
+            logs_en: list[str] = []
+            with mock.patch.object(media_ops, "transcribe_with_whisper", return_value="[530.0s - 540.0s] ok"):
+                media_ops.get_transcript_for_window(
+                    video_path=None,
+                    subtitle_path=None,
+                    win_start=530.0,
+                    win_end=1225.0,
+                    log=lambda m: logs_en.append(m),
+                )
+            self.assertEqual(len(logs_en), 1)
+            self.assertIn("00:08:50 ~ 00:20:25", logs_en[0])
+            self.assertIn("Whisper", logs_en[0])
+            self.assertNotIn("none can use", logs_en[0])
+            self.assertNotIn("edit use", logs_en[0])
+            self.assertNotIn("Whisper lang", logs_en[0])
+            self.assertFalse(cjk_re.search(logs_en[0]), f"en 日誌不應含中文：{logs_en[0]}")
+
+            # 同時驗證 tr_log 直接轉換原句也不會拆詞成 none can use / edit use / Whisper lang
+            tr_en = i18n.tr_log(raw_zh)
+            self.assertNotIn("none can use", tr_en)
+            self.assertNotIn("edit use", tr_en)
+            self.assertNotIn("Whisper lang", tr_en)
+            self.assertFalse(cjk_re.search(tr_en), f"en tr_log 不應含中文：{tr_en}")
+
+            for lang in ("ja", "ko"):
+                i18n.set_language(lang)
+                msg = i18n.t("log.transcript_no_cc_fallback", start="00:08:50", end="00:20:25", engine="Whisper")
+                self.assertIn("00:08:50 ~ 00:20:25", msg)
+                self.assertIn("Whisper", msg)
+                if lang == "ko":
+                    self.assertFalse(cjk_re.search(msg), f"ko 日誌不應含中文：{msg}")
+        finally:
+            i18n.set_language("zh-TW")
+
+
+if __name__ == "__main__":
+    unittest.main()

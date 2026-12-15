@@ -1,0 +1,1234 @@
+"""VTPulse 本機瀏覽器橋接伺服器（僅使用 Python 標準函式庫）。"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+from i18n import get_language, to_canonical_zh, tr_log
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import ctypes
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional
+from urllib.parse import urlsplit
+
+DEFAULT_BRIDGE_PORT = 17865
+MAX_REQUEST_BYTES = 64 * 1024
+MAX_BATCH_URLS = 50
+SINGLE_INSTANCE_MUTEX_NAME = "Local\\VTuberClipper_MainWindow_2026"
+LIVE_RANGE_BLOCKED_MSG = (
+    "🔒 已攔截：進行中直播的時間軸尚未固定，不支援分段區間下載；"
+    "請先用「Alt+M」暫存時間點（關台後再批次下載），或改按「直接下載影片」進行整場側錄。"
+)
+
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+
+_BRIDGE_I18N: dict[str, dict[str, str]] = {
+    "zh-TW": {
+        "live_range_blocked": LIVE_RANGE_BLOCKED_MSG,
+        "port_range": "埠號必須介於 1024 至 65535。",
+        "invalid_length": "請求長度格式錯誤。",
+        "empty_or_too_large": "請求內容為空或超過大小限制。",
+        "invalid_json": "請求內容不是有效的 JSON。",
+        "json_must_be_obj": "請求內容必須是 JSON 物件。",
+        "invalid_token": "本機 Token 不正確。",
+        "status_read_failed": "無法讀取主程式任務狀態。",
+        "not_found": "找不到 API 路徑。",
+        "lang_not_enabled": "此版本尚未啟用遠端語系切換功能。",
+        "stop_not_enabled": "主程式尚未啟用遠端停止功能。",
+        "stop_failed": "主程式無法執行停止指令。",
+        "stop_sent": "已送出停止指令。",
+        "focus_failed": "主程式無法還原視窗。",
+        "unsupported_batch_action": "不支援的批次操作類型。",
+        "batch_urls_required": "請提供至少一筆有效網址。",
+        "batch_too_many": "單次批次最多僅允許排入 {max_urls} 筆網址，請分批送出。",
+        "batch_no_valid_urls": "清單中沒有有效的 http／https 網址。",
+        "batch_queued_part": "已排入 {count} 筆背景任務",
+        "batch_skipped_part": "略過重複 {count} 筆",
+        "batch_failed_part": "失敗 {count} 筆",
+        "invalid_public_url": "請提供有效的公開網頁網址（不可包含控制字元或指向本機／內網位址）。",
+        "unsupported_action": "不支援的操作類型。",
+        "unsupported_mode": "不支援的下載模式。",
+        "range_format_err": "下載範圍格式錯誤：{detail}",
+        "start_lt_zero": "下載開始時間不可小於零秒。",
+        "end_le_zero": "下載結束時間必須大於零秒。",
+        "end_le_start": "下載結束時間必須大於開始時間。",
+        "range_required": "請至少提供有效的開始／結束時間或多段區間清單。",
+        "ranges_must_be_list": "多段下載範圍必須為陣列格式。",
+        "ranges_too_many": "單次多段區間不可超過 50 段。",
+        "range_item_invalid": "多段範圍項目格式錯誤。",
+        "range_item_time_err": "多段範圍時間格式錯誤：{detail}",
+        "range_item_bounds_err": "多段範圍每段皆須具備有效起訖時間且結束大於開始。",
+        "cannot_process_url": "主程式無法處理此網址。",
+        "timestamp_invalid": "時間戳記必須是零以上的秒數。",
+        "marker_offset_invalid": "標記前後秒數格式錯誤。",
+        "marker_offset_neg": "標記前後秒數不可為負數。",
+        "marker_failed": "主程式無法接收此時間標記。",
+        "time_invalid": "時間格式無效。",
+        "time_not_finite": "時間必須是有效數字。",
+        "time_fmt_hint": "時間格式必須為 HH:MM:SS、MM:SS 或純秒數。",
+        "time_bad_chars": "時間格式包含無效字元。",
+        "time_neg_or_invalid": "時間不可為負數或無效數值。",
+        "sec_lt_60": "秒數必須小於 60。",
+        "min_sec_lt_60": "分鐘與秒數必須小於 60。",
+    },
+    "en": {
+        "live_range_blocked": (
+            "🔒 Blocked: Live stream timelines are not fixed yet, so range download is unavailable. "
+            "Use Alt+M to save timestamps for later, or click Direct Download for full MKV live recording."
+        ),
+        "port_range": "Port must be between 1024 and 65535.",
+        "invalid_length": "Invalid Content-Length header.",
+        "empty_or_too_large": "Request body is empty or exceeds the size limit.",
+        "invalid_json": "Request body is not valid JSON.",
+        "json_must_be_obj": "Request body must be a JSON object.",
+        "invalid_token": "Invalid local bridge token.",
+        "status_read_failed": "Unable to read main app task status.",
+        "not_found": "API endpoint not found.",
+        "lang_not_enabled": "Remote language switching is not enabled in this build.",
+        "stop_not_enabled": "Remote stop is not enabled in the main app.",
+        "stop_failed": "Main app failed to execute stop command.",
+        "stop_sent": "Stop signal sent.",
+        "focus_failed": "Main app could not restore its window.",
+        "unsupported_batch_action": "Unsupported batch action type.",
+        "batch_urls_required": "Please provide at least one valid URL.",
+        "batch_too_many": "At most {max_urls} URLs are allowed per batch.",
+        "batch_no_valid_urls": "No valid public http/https URLs found in the list.",
+        "batch_queued_part": "Queued {count} background task(s)",
+        "batch_skipped_part": "skipped {count} duplicate(s)",
+        "batch_failed_part": "failed {count}",
+        "invalid_public_url": "Please provide a valid public http/https URL (no control characters or local/private network addresses).",
+        "unsupported_action": "Unsupported action type.",
+        "unsupported_mode": "Unsupported download mode.",
+        "range_format_err": "Invalid range format: {detail}",
+        "start_lt_zero": "Start time cannot be negative.",
+        "end_le_zero": "End time must be greater than zero.",
+        "end_le_start": "End time must be greater than start time.",
+        "range_required": "Please provide a valid start/end time or range list.",
+        "ranges_must_be_list": "Multi-range payload must be an array.",
+        "ranges_too_many": "At most 50 ranges are allowed per request.",
+        "range_item_invalid": "Invalid range entry format.",
+        "range_item_time_err": "Invalid range entry time format: {detail}",
+        "range_item_bounds_err": "Each range must have valid start/end times with end > start.",
+        "cannot_process_url": "Main app could not process this URL.",
+        "timestamp_invalid": "Timestamp must be a non-negative number of seconds.",
+        "marker_offset_invalid": "Invalid marker pre/post seconds format.",
+        "marker_offset_neg": "Marker pre/post seconds cannot be negative.",
+        "marker_failed": "Main app could not accept this timestamp marker.",
+        "time_invalid": "Invalid time format.",
+        "time_not_finite": "Time must be a finite number.",
+        "time_fmt_hint": "Time format must be HH:MM:SS, MM:SS, or seconds.",
+        "time_bad_chars": "Time contains invalid characters.",
+        "time_neg_or_invalid": "Time cannot be negative or invalid.",
+        "sec_lt_60": "Seconds must be less than 60.",
+        "min_sec_lt_60": "Minutes and seconds must be less than 60.",
+    },
+    "ja": {
+        "live_range_blocked": (
+            "🔒 ブロック済み：配信中はタイムラインが確定していないため区間保存できません。"
+            "Alt+M でタイムスタンプを記録するか、「動画をそのまま保存」で丸ごと録画してください。"
+        ),
+        "port_range": "ポート番号は 1024〜65535 の範囲で指定してください。",
+        "invalid_length": "Content-Length の形式が無効です。",
+        "empty_or_too_large": "リクエストが空、またはサイズ上限を超えています。",
+        "invalid_json": "リクエスト内容が有効な JSON ではありません。",
+        "json_must_be_obj": "リクエスト内容は JSON オブジェクトである必要があります。",
+        "invalid_token": "ローカル Token が正しくありません。",
+        "status_read_failed": "メインアプリのタスク状態を取得できませんでした。",
+        "not_found": "API パスが見つかりません。",
+        "lang_not_enabled": "このバージョンではリモート言語切替が有効になっていません。",
+        "stop_not_enabled": "メインアプリでリモート停止機能が有効になっていません。",
+        "stop_failed": "メインアプリで停止コマンドを実行できませんでした。",
+        "stop_sent": "停止コマンドを送信しました。",
+        "focus_failed": "メインアプリのウィンドウを復元できませんでした。",
+        "unsupported_batch_action": "未対応のバッチ操作タイプです。",
+        "batch_urls_required": "有効な URL を 1 件以上指定してください。",
+        "batch_too_many": "1 回のバッチで登録できる URL は最大 {max_urls} 件までです。",
+        "batch_no_valid_urls": "リストに有効な公開 http/https URL がありません。",
+        "batch_queued_part": "{count} 件のバックグラウンドタスクを登録しました",
+        "batch_skipped_part": "重複 {count} 件をスキップ",
+        "batch_failed_part": "失敗 {count} 件",
+        "invalid_public_url": "有効な公開 http/https URL を指定してください（制御文字・ローカル／プライベート IP は不可）。",
+        "unsupported_action": "未対応の操作タイプです。",
+        "unsupported_mode": "未対応のダウンロードモードです。",
+        "range_format_err": "区間形式エラー：{detail}",
+        "start_lt_zero": "開始時刻は 0 秒以上にしてください。",
+        "end_le_zero": "終了時刻は 0 秒より大きくしてください。",
+        "end_le_start": "終了時刻は開始時刻より後にしてください。",
+        "range_required": "有効な開始／終了時刻または区間リストを指定してください。",
+        "ranges_must_be_list": "複数区間は配列形式で指定してください。",
+        "ranges_too_many": "1 回に指定できる区間は最大 50 件までです。",
+        "range_item_invalid": "区間項目の形式が無効です。",
+        "range_item_time_err": "区間項目の時刻形式エラー：{detail}",
+        "range_item_bounds_err": "各区間は有効な開始・終了時刻（終了 > 開始）が必要です。",
+        "cannot_process_url": "メインアプリでこの URL を処理できませんでした。",
+        "timestamp_invalid": "タイムスタンプは 0 以上の秒数にしてください。",
+        "marker_offset_invalid": "マーカー前後秒数の形式が無効です。",
+        "marker_offset_neg": "マーカー前後秒数は負にできません。",
+        "marker_failed": "メインアプリでこのタイムスタンプを受信できませんでした。",
+        "time_invalid": "時刻形式が無効です。",
+        "time_not_finite": "時刻は有効な数値にしてください。",
+        "time_fmt_hint": "時刻は HH:MM:SS、MM:SS、または秒数で指定してください。",
+        "time_bad_chars": "時刻に無効な文字が含まれています。",
+        "time_neg_or_invalid": "時刻に負の数または無効な値は指定できません。",
+        "sec_lt_60": "秒は 60 未満にしてください。",
+        "min_sec_lt_60": "分と秒は 60 未満にしてください。",
+    },
+    "ko": {
+        "live_range_blocked": (
+            "🔒 차단됨: 진행 중인 라이브는 타임라인이 고정되지 않아 구간 다운로드가 불가합니다. "
+            "Alt+M으로 타임스탬프를 저장하거나 '영상 바로 다운로드'로 전체 녹화를 진행하세요."
+        ),
+        "port_range": "포트 번호는 1024에서 65535 사이여야 합니다.",
+        "invalid_length": "요청 길이 형식이 올바르지 않습니다.",
+        "empty_or_too_large": "요청 본문이 비어 있거나 크기 제한을 초과했습니다.",
+        "invalid_json": "요청 본문이 유효한 JSON이 아닙니다.",
+        "json_must_be_obj": "요청 본문은 JSON 객체여야 합니다.",
+        "invalid_token": "로컬 Token이 올바르지 않습니다.",
+        "status_read_failed": "메인 앱 작업 상태를 읽을 수 없습니다.",
+        "not_found": "API 경로를 찾을 수 없습니다.",
+        "lang_not_enabled": "이 버전에서는 원격 언어 전환이 활성화되어 있지 않습니다.",
+        "stop_not_enabled": "메인 앱에서 원격 중지 기능이 활성화되어 있지 않습니다.",
+        "stop_failed": "메인 앱에서 중지 명령을 실행할 수 없습니다.",
+        "stop_sent": "중지 명령을 보냈습니다.",
+        "focus_failed": "메인 앱 창을 복원할 수 없습니다.",
+        "unsupported_batch_action": "지원하지 않는 일괄 작업 유형입니다.",
+        "batch_urls_required": "유효한 URL을 1개 이상 입력하세요.",
+        "batch_too_many": "한 번의 일괄 요청에는 최대 {max_urls}개의 URL만 허용됩니다.",
+        "batch_no_valid_urls": "목록에 유효한 공개 http/https URL이 없습니다.",
+        "batch_queued_part": "백그라운드 작업 {count}건 등록",
+        "batch_skipped_part": "중복 {count}건 건너뜀",
+        "batch_failed_part": "실패 {count}건",
+        "invalid_public_url": "유효한 공개 http/https URL을 입력하세요 (제어 문자 및 로컬/사설 IP 불가).",
+        "unsupported_action": "지원하지 않는 작업 유형입니다.",
+        "unsupported_mode": "지원하지 않는 다운로드 모드입니다.",
+        "range_format_err": "다운로드 구간 형식 오류: {detail}",
+        "start_lt_zero": "시작 시간은 0초 이상이어야 합니다.",
+        "end_le_zero": "종료 시간은 0초보다 커야 합니다.",
+        "end_le_start": "종료 시간은 시작 시간보다 커야 합니다.",
+        "range_required": "유효한 시작/종료 시간 또는 구간 목록을 입력하세요.",
+        "ranges_must_be_list": "다중 구간은 배열 형식이어야 합니다.",
+        "ranges_too_many": "한 번에 최대 50개 구간까지만 허용됩니다.",
+        "range_item_invalid": "구간 항목 형식이 올바르지 않습니다.",
+        "range_item_time_err": "구간 항목 시간 형식 오류: {detail}",
+        "range_item_bounds_err": "각 구간은 유효한 시작/종료 시간(종료 > 시작)이 필요합니다.",
+        "cannot_process_url": "메인 앱에서 이 URL을 처리할 수 없습니다.",
+        "timestamp_invalid": "타임스탬프는 0 이상의 초 단위여야 합니다.",
+        "marker_offset_invalid": "마커 전후 초 형식이 올바르지 않습니다.",
+        "marker_offset_neg": "마커 전후 초는 음수가 될 수 없습니다.",
+        "marker_failed": "메인 앱에서 이 타임스탬프를 수신할 수 없습니다.",
+        "time_invalid": "시간 형식이 올바르지 않습니다.",
+        "time_not_finite": "시간은 유효한 숫자여야 합니다.",
+        "time_fmt_hint": "시간 형식은 HH:MM:SS, MM:SS 또는 초 단위여야 합니다.",
+        "time_bad_chars": "시간에 올바르지 않은 문자가 포함되어 있습니다.",
+        "time_neg_or_invalid": "시간은 음수이거나 올바르지 않은 값일 수 없습니다.",
+        "sec_lt_60": "초는 60 미만이어야 합니다.",
+        "min_sec_lt_60": "분과 초는 60 미만이어야 합니다.",
+    },
+}
+
+
+def _bt(key: str, **kwargs: Any) -> str:
+    """依目前主程式語系回傳本機橋接四語訊息。"""
+    try:
+        lang = get_language()
+    except Exception:
+        lang = "zh-TW"
+    table = _BRIDGE_I18N.get(lang) or _BRIDGE_I18N["zh-TW"]
+    tmpl = table.get(key) or _BRIDGE_I18N["zh-TW"].get(key) or key
+    if kwargs:
+        try:
+            return tmpl.format(**kwargs)
+        except Exception:
+            return tmpl
+    return tmpl
+
+
+def acquire_single_instance_mutex(name: str = SINGLE_INSTANCE_MUTEX_NAME) -> tuple[Optional[int], bool]:
+    """Windows 專用單一實例鎖；回傳 (Mutex handle, 是否已存在)。"""
+    if os.name != "nt":
+        return None, False
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    handle = kernel32.CreateMutexW(None, False, name)
+    if not handle:
+        return None, False
+    already_exists = ctypes.get_last_error() == 183
+    return int(handle), already_exists
+
+
+def release_single_instance_mutex(handle: Optional[int]) -> None:
+    if os.name != "nt" or not handle:
+        return
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+    except Exception:
+        pass
+
+
+def wake_existing_instance(config_path: Path, window_title: str) -> bool:
+    """優先透過已驗證的 localhost API 喚醒，失敗時使用 Win32 視窗備援。"""
+    try:
+        pairing = json.loads(Path(config_path).read_text(encoding="utf-8"))
+        port = int(pairing.get("port", DEFAULT_BRIDGE_PORT))
+        token = str(pairing.get("token") or "")
+        request = urllib.request.Request(
+            "http://127.0.0.1:{}/api/focus".format(port),
+            data=b"{}",
+            headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=1.5) as response:
+            if 200 <= response.status < 300:
+                return True
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            user32 = ctypes.WinDLL("user32", use_last_error=True)
+            user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            user32.FindWindowW.restype = ctypes.c_void_p
+            user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+            hwnd = user32.FindWindowW(None, window_title)
+            if hwnd:
+                user32.ShowWindow(ctypes.c_void_p(hwnd), 9)
+                user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
+                return True
+        except Exception:
+            pass
+    return False
+
+
+_VTPULSE_LAUNCHER_CS = r'''using System;
+using System.Diagnostics;
+using System.IO;
+using System.Reflection;
+using System.Text;
+
+[assembly: AssemblyTitle("VTPulse")]
+[assembly: AssemblyProduct("VTPulse")]
+[assembly: AssemblyDescription("VTPulse")]
+[assembly: AssemblyCompany("VTPulse")]
+[assembly: AssemblyVersion("1.0.0.0")]
+[assembly: AssemblyFileVersion("1.0.0.0")]
+
+internal static class Program
+{
+    private static string QuoteArg(string arg)
+    {
+        if (string.IsNullOrEmpty(arg))
+        {
+            return "\"\"";
+        }
+        bool needQuotes = false;
+        for (int i = 0; i < arg.Length; i++)
+        {
+            char c = arg[i];
+            if (char.IsWhiteSpace(c) || c == '"')
+            {
+                needQuotes = true;
+                break;
+            }
+        }
+        if (!needQuotes)
+        {
+            return arg;
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.Append('"');
+        int backslashes = 0;
+        for (int i = 0; i < arg.Length; i++)
+        {
+            char c = arg[i];
+            if (c == '\\')
+            {
+                backslashes++;
+            }
+            else if (c == '"')
+            {
+                sb.Append('\\', backslashes * 2 + 1);
+                sb.Append('"');
+                backslashes = 0;
+            }
+            else
+            {
+                if (backslashes > 0)
+                {
+                    sb.Append('\\', backslashes);
+                    backslashes = 0;
+                }
+                sb.Append(c);
+            }
+        }
+        if (backslashes > 0)
+        {
+            sb.Append('\\', backslashes * 2);
+        }
+        sb.Append('"');
+        return sb.ToString();
+    }
+
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        try
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+            string converterPy = Path.Combine(baseDir, "converter.py");
+            string venvPythonw = Path.Combine(baseDir, ".venv", "Scripts", "pythonw.exe");
+            string venvPython = Path.Combine(baseDir, ".venv", "Scripts", "python.exe");
+            string targetExe = File.Exists(venvPythonw) ? venvPythonw : (File.Exists(venvPython) ? venvPython : null);
+
+            if (!string.IsNullOrEmpty(targetExe) && File.Exists(converterPy))
+            {
+                StringBuilder argBuilder = new StringBuilder();
+                argBuilder.Append(QuoteArg(converterPy));
+                if (args != null)
+                {
+                    for (int i = 0; i < args.Length; i++)
+                    {
+                        argBuilder.Append(' ');
+                        argBuilder.Append(QuoteArg(args[i]));
+                    }
+                }
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = targetExe;
+                psi.Arguments = argBuilder.ToString();
+                psi.WorkingDirectory = baseDir;
+                psi.UseShellExecute = false;
+                psi.CreateNoWindow = true;
+                psi.WindowStyle = ProcessWindowStyle.Hidden;
+                Process.Start(psi);
+                return 0;
+            }
+
+            string batPath = Path.Combine(baseDir, "Windows Launch Tool.bat");
+            if (File.Exists(batPath))
+            {
+                ProcessStartInfo psi = new ProcessStartInfo();
+                psi.FileName = batPath;
+                psi.WorkingDirectory = baseDir;
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+                return 0;
+            }
+        }
+        catch
+        {
+            return 1;
+        }
+        return 1;
+    }
+}
+'''
+
+
+def _find_windows_csc_exe() -> Optional[Path]:
+    """尋找 Windows 內建的 .NET Framework csc.exe。"""
+    if sys.platform != "win32":
+        return None
+    win_dir = Path(os.environ.get("WINDIR") or r"C:\Windows")
+    candidates = [
+        win_dir / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
+        win_dir / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def build_vtpulse_launcher_exe(project_root: Path, force: bool = False) -> Optional[Path]:
+    """利用 Windows 內建 csc.exe 編譯無主控台原生啟動器 VTPulse.exe。"""
+    if sys.platform != "win32":
+        return None
+    root = Path(project_root).resolve()
+    exe_path = root / "VTPulse.exe"
+    if not force and exe_path.is_file() and exe_path.stat().st_size > 2048:
+        return exe_path
+    csc_exe = _find_windows_csc_exe()
+    if csc_exe is None:
+        return exe_path if exe_path.is_file() else None
+    tmp_cs: Optional[Path] = None
+    tmp_exe: Optional[Path] = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", suffix=".cs", prefix="vtpulse_launcher_", encoding="utf-8", delete=False
+        ) as f:
+            f.write(_VTPULSE_LAUNCHER_CS)
+            tmp_cs = Path(f.name)
+        tmp_exe = root / "VTPulse.exe.tmp"
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        csc_args = [
+            str(csc_exe),
+            "/nologo",
+            "/target:winexe",
+            "/optimize+",
+        ]
+        ico_path = root / "assets" / "vtpulse.ico"
+        if ico_path.is_file():
+            csc_args.append(f"/win32icon:{ico_path}")
+        csc_args.extend([f"/out:{tmp_exe}", str(tmp_cs)])
+        res = subprocess.run(
+            csc_args,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            creationflags=creationflags,
+        )
+        if res.returncode == 0 and tmp_exe.is_file() and tmp_exe.stat().st_size > 2048:
+            os.replace(str(tmp_exe), str(exe_path))
+            return exe_path
+    except Exception:
+        pass
+    finally:
+        for p in (tmp_cs, tmp_exe):
+            if p is not None and p.exists():
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+    return exe_path if exe_path.is_file() else None
+
+
+def register_vtpulse_url_protocol(
+    project_root: Path,
+    log: Optional[Callable[[str], None]] = None,
+) -> bool:
+    """於目前 Windows 使用者登錄檔註冊 vtpulse:// 通訊協定（免系統管理員權限）。"""
+    if sys.platform != "win32":
+        return False
+    try:
+        import winreg  # type: ignore
+    except Exception as exc:
+        if log:
+            log(tr_log(f"[警告] 無法匯入 winreg，略過 vtpulse:// 通訊協定註冊：{exc}"))
+        return False
+    try:
+        root = Path(project_root).resolve()
+        converter_py = root / "converter.py"
+        venv_pythonw = root / ".venv" / "Scripts" / "pythonw.exe"
+        venv_python = root / ".venv" / "Scripts" / "python.exe"
+        bat_launcher = root / "Windows Launch Tool.bat"
+
+        launcher_exe = build_vtpulse_launcher_exe(root)
+        if launcher_exe is not None and launcher_exe.is_file():
+            cmd_str = f'"{launcher_exe}" "%1"'
+        elif venv_pythonw.is_file() and converter_py.is_file():
+            cmd_str = f'"{venv_pythonw}" "{converter_py}" "%1"'
+        elif venv_python.is_file() and converter_py.is_file():
+            cmd_str = f'"{venv_python}" "{converter_py}" "%1"'
+        elif converter_py.is_file():
+            py_exe = Path(sys.executable)
+            pyw = py_exe.with_name("pythonw.exe")
+            use_py = pyw if pyw.is_file() else py_exe
+            cmd_str = f'"{use_py}" "{converter_py}" "%1"'
+        elif bat_launcher.is_file():
+            cmd_str = f'"{bat_launcher}" "%1"'
+        else:
+            return False
+
+        base_key = r"Software\Classes\vtpulse"
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key) as k:
+            winreg.SetValueEx(k, "", 0, winreg.REG_SZ, "URL:VTPulse Protocol")
+            winreg.SetValueEx(k, "URL Protocol", 0, winreg.REG_SZ, "")
+            winreg.SetValueEx(k, "FriendlyTypeName", 0, winreg.REG_SZ, "VTPulse")
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key + r"\Application") as k_app:
+            winreg.SetValueEx(k_app, "ApplicationName", 0, winreg.REG_SZ, "VTPulse")
+            winreg.SetValueEx(k_app, "ApplicationDescription", 0, winreg.REG_SZ, "VTPulse")
+        if launcher_exe is not None and launcher_exe.is_file():
+            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key + r"\DefaultIcon") as k_ico:
+                winreg.SetValueEx(k_ico, "", 0, winreg.REG_SZ, f'"{launcher_exe}",0')
+        with winreg.CreateKey(winreg.HKEY_CURRENT_USER, base_key + r"\shell\open\command") as k_cmd:
+            winreg.SetValueEx(k_cmd, "", 0, winreg.REG_SZ, cmd_str)
+        return True
+    except Exception as exc:
+        if log:
+            log(tr_log(f"[警告] 註冊 vtpulse:// 通訊協定失敗（可能受防毒軟體或系統原則阻擋）：{exc}"))
+        return False
+
+
+def generate_bridge_token() -> str:
+    """產生適合本機擴充功能使用的高熵隨機 Token。"""
+    import secrets
+
+    return secrets.token_urlsafe(32)
+
+
+_PAIRING_CONFIG_LOCK = threading.Lock()
+
+
+def write_bridge_pairing_config(
+    config_path: Path,
+    port: int,
+    token: str,
+    ui_language: Optional[str] = None,
+) -> None:
+    """以 UTF-8 執行緒安全原子更新擴充功能使用的本機配對檔（含主程式目前語系）。"""
+    import time as _time
+    try:
+        from i18n import get_language as _get_lang
+        cur_lang = ui_language or _get_lang()
+    except Exception:
+        cur_lang = ui_language or "zh-TW"
+
+    path = Path(config_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"port": int(port), "token": str(token), "ui_language": str(cur_lang)},
+        ensure_ascii=False,
+        indent=2,
+    )
+    with _PAIRING_CONFIG_LOCK:
+        temp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            temp_path.write_text(payload, encoding="utf-8")
+            last_exc: Optional[OSError] = None
+            for _ in range(5):
+                try:
+                    os.replace(str(temp_path), str(path))
+                    last_exc = None
+                    break
+                except PermissionError as exc:
+                    last_exc = exc
+                    _time.sleep(0.02)
+            if last_exc is not None:
+                raise last_exc
+        except OSError:
+            try:
+                if temp_path.exists():
+                    temp_path.unlink()
+            except OSError:
+                pass
+            raise
+
+
+def _is_disallowed_ip(ip_obj: Any) -> bool:
+    """檢查 IP 是否屬於迴圈、RFC 1918 內網、Link-Local、CGNAT、保留或未指定位址。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+    return False
+
+
+def _try_parse_nonstandard_ipv4(host: str) -> Optional[ipaddress.IPv4Address]:
+    """解析可能用於繞過 SSRF 檢查的十進位／十六進位／八進位／簡寫 IPv4 位址。"""
+    parts = host.split(".")
+    if not parts or len(parts) > 4:
+        return None
+    nums: list[int] = []
+    for seg in parts:
+        if not seg:
+            return None
+        try:
+            if seg.startswith(("0x", "0X")):
+                val = int(seg, 16)
+            elif len(seg) > 1 and seg.startswith("0") and all(ch in "01234567" for ch in seg):
+                val = int(seg, 8)
+            elif seg.isdigit():
+                val = int(seg, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        if val < 0:
+            return None
+        nums.append(val)
+    try:
+        if len(nums) == 1:
+            addr_int = nums[0]
+        elif len(nums) == 2:
+            if nums[0] > 0xFF or nums[1] > 0xFFFFFF:
+                return None
+            addr_int = (nums[0] << 24) | nums[1]
+        elif len(nums) == 3:
+            if nums[0] > 0xFF or nums[1] > 0xFF or nums[2] > 0xFFFF:
+                return None
+            addr_int = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+        else:
+            if any(v > 0xFF for v in nums):
+                return None
+            addr_int = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+        if 0 <= addr_int <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(addr_int)
+    except ValueError:
+        return None
+    return None
+
+
+def _is_valid_bridge_url(raw_url: str) -> bool:
+    """檢查橋接傳入之目標網址是否為合法公開 http/https 網址（阻擋控制字元注入、內網 IP 與 IPv6 映射迴圈 SSRF）。"""
+    u = str(raw_url or "").strip()
+    if not u or any(ord(ch) < 32 or ord(ch) == 127 for ch in u):
+        return False
+    try:
+        parsed = urlsplit(u)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host:
+        return False
+    if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
+        return False
+    ip_candidate = host.split("%", 1)[0]
+    try:
+        ip_obj = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        ip_obj = _try_parse_nonstandard_ipv4(ip_candidate)
+    if ip_obj is not None:
+        return not _is_disallowed_ip(ip_obj)
+    return True
+
+
+def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
+    try:
+        return math.isfinite(float(value))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def parse_bridge_time_to_sec(value: Any) -> Optional[float]:
+    """解析橋接請求中的時間值（支援純秒數數字／字串、MM:SS、HH:MM:SS，相容全形冒號）。"""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError(_bt("time_invalid"))
+    if isinstance(value, (int, float)):
+        if not math.isfinite(float(value)):
+            raise ValueError(_bt("time_not_finite"))
+        return float(value)
+    raw = str(value).strip().replace("：", ":")
+    if not raw:
+        return None
+    if ":" in raw:
+        parts = raw.split(":")
+        if len(parts) not in (2, 3):
+            raise ValueError(_bt("time_fmt_hint"))
+        try:
+            nums = [float(p.strip()) for p in parts]
+        except ValueError as exc:
+            raise ValueError(_bt("time_bad_chars")) from exc
+        if any((not math.isfinite(n)) or n < 0 for n in nums):
+            raise ValueError(_bt("time_neg_or_invalid"))
+        if len(nums) == 2:
+            if nums[1] >= 60:
+                raise ValueError(_bt("sec_lt_60"))
+            return nums[0] * 60.0 + nums[1]
+        if nums[1] >= 60 or nums[2] >= 60:
+            raise ValueError(_bt("min_sec_lt_60"))
+        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+    try:
+        sec = float(raw)
+    except ValueError as exc:
+        raise ValueError(_bt("time_fmt_hint")) from exc
+    if not math.isfinite(sec):
+        raise ValueError(_bt("time_not_finite"))
+    return sec
+
+
+class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    block_on_close = False
+
+
+class LocalBridgeServer:
+    """以背景執行緒提供只綁定 127.0.0.1 的小型 JSON API。"""
+
+    def __init__(
+        self,
+        port: int,
+        token: str,
+        get_status: Callable[[], Mapping[str, Any]],
+        on_send_url: Callable[[dict[str, Any]], Any],
+        on_add_marker: Callable[[dict[str, Any]], None],
+        on_focus: Optional[Callable[[], None]] = None,
+        on_open_settings: Optional[Callable[[], None]] = None,
+        get_detailed_status: Optional[Callable[[], Mapping[str, Any]]] = None,
+        on_stop_task: Optional[Callable[[dict[str, Any]], Any]] = None,
+        on_set_language: Optional[Callable[[dict[str, Any]], Any]] = None,
+        check_live_url: Optional[Callable[[str], bool]] = None,
+    ) -> None:
+        self.port = int(port)
+        self.token = str(token)
+        self.get_status = get_status
+        self.get_detailed_status = get_detailed_status or get_status
+        self.on_send_url = on_send_url
+        self.on_add_marker = on_add_marker
+        self.on_focus = on_focus or (lambda: None)
+        self.on_open_settings = on_open_settings or self.on_focus
+        self.on_stop_task = on_stop_task
+        self.on_set_language = on_set_language
+        self.check_live_url = check_live_url
+        self._server: Optional[_LoopbackThreadingHTTPServer] = None
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self.last_error = ""
+
+    @property
+    def running(self) -> bool:
+        return self._server is not None and self._thread is not None and self._thread.is_alive()
+
+    def start(self) -> bool:
+        with self._lock:
+            if self.running:
+                return True
+            if not 1024 <= self.port <= 65535:
+                self.last_error = _bt("port_range")
+                return False
+            server: Optional[_LoopbackThreadingHTTPServer] = None
+            try:
+                server = _LoopbackThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
+                server.timeout = 0.5
+                thread = threading.Thread(
+                    target=server.serve_forever,
+                    kwargs={"poll_interval": 0.25},
+                    name="VTuberClipperLocalBridge",
+                    daemon=True,
+                )
+                thread.start()
+            except OSError as exc:
+                self.last_error = str(exc)
+                try:
+                    if server is not None:
+                        server.server_close()
+                except Exception:
+                    pass
+                return False
+            self._server = server
+            self._thread = thread
+            self.last_error = ""
+            return True
+
+    def stop(self) -> None:
+        with self._lock:
+            server = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+        if server is not None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+
+    def _make_handler(self) -> type[BaseHTTPRequestHandler]:
+        bridge = self
+
+        class Handler(BaseHTTPRequestHandler):
+            server_version = "VTuberClipperBridge/1"
+            sys_version = ""
+
+            def log_message(self, _format: str, *args: Any) -> None:
+                return
+
+            def parse_request(self) -> bool:
+                # Host 驗證必須早於 GET／POST／OPTIONS 分流，阻止 DNS rebinding
+                # 透過攻擊者網域把瀏覽器請求導向本機橋接服務。
+                if not super().parse_request():
+                    return False
+                raw_host = str(self.headers.get("Host") or "").strip()
+                try:
+                    parsed_host = urlsplit("//" + raw_host)
+                    host_name = (parsed_host.hostname or "").lower()
+                    host_port = parsed_host.port
+                except ValueError:
+                    host_name = ""
+                    host_port = -1
+                allowed_host = host_name in ("127.0.0.1", "localhost")
+                allowed_port = host_port in (None, int(bridge.port))
+                if not raw_host or not allowed_host or not allowed_port:
+                    self.send_error(403, "Forbidden: invalid Host header")
+                    return False
+                return True
+
+            def _cors_headers(self) -> None:
+                origin = self.headers.get("Origin", "")
+                if origin.startswith("chrome-extension://") or origin.startswith("moz-extension://"):
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Clipper-Token")
+                    if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
+                        self.send_header("Access-Control-Allow-Private-Network", "true")
+
+            def _send_json(self, status: int, body: Mapping[str, Any]) -> None:
+                payload = json.dumps(dict(body), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                self.send_response(status)
+                self._cors_headers()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def _read_json(self) -> Optional[dict[str, Any]]:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except (TypeError, ValueError):
+                    self._send_json(400, {"ok": False, "error": _bt("invalid_length")})
+                    return None
+                if length <= 0 or length > MAX_REQUEST_BYTES:
+                    self._send_json(413, {"ok": False, "error": _bt("empty_or_too_large")})
+                    return None
+                try:
+                    raw = self.rfile.read(length)
+                    value = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json(400, {"ok": False, "error": _bt("invalid_json")})
+                    return None
+                if not isinstance(value, dict):
+                    self._send_json(400, {"ok": False, "error": _bt("json_must_be_obj")})
+                    return None
+                return value
+
+            def _authorized(self) -> bool:
+                supplied = self.headers.get("X-Clipper-Token", "")
+                if supplied and hmac.compare_digest(supplied.encode("utf-8"), bridge.token.encode("utf-8")):
+                    return True
+                self._send_json(403, {"ok": False, "error": _bt("invalid_token")})
+                return False
+
+            def do_OPTIONS(self) -> None:
+                origin = self.headers.get("Origin", "")
+                if not (origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")):
+                    self.send_error(403)
+                    return
+                self.send_response(204)
+                self._cors_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                path = urlsplit(self.path).path
+                if path == "/api/ping":
+                    try:
+                        raw_status = dict(bridge.get_status())
+                    except Exception:
+                        raw_status = {"connected": True, "version": "dev", "busy": False}
+                    # Ping 不回傳目前直播標題、網址或其他工作內容。
+                    status = {
+                        "ok": True,
+                        "connected": bool(raw_status.get("connected", True)),
+                        "version": str(raw_status.get("version") or "dev"),
+                        "busy": bool(raw_status.get("busy", False)),
+                    }
+                    self._send_json(200, status)
+                    return
+
+                if path == "/api/status":
+                    if not self._authorized():
+                        return
+                    try:
+                        detail = dict(bridge.get_detailed_status())
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("status_read_failed")})
+                        return
+                    active_lives = detail.get("active_lives")
+                    if not isinstance(active_lives, list):
+                        active_lives = []
+                    active_vod = detail.get("active_vod")
+                    if active_vod is not None and not isinstance(active_vod, dict):
+                        active_vod = None
+                    try:
+                        queued_count = max(0, int(detail.get("queued_count") or 0))
+                    except (TypeError, ValueError):
+                        queued_count = 0
+                    try:
+                        cur_ui_lang = str(detail.get("ui_language") or get_language())
+                    except Exception:
+                        cur_ui_lang = str(detail.get("ui_language") or "zh-TW")
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "connected": bool(detail.get("connected", True)),
+                            "busy": bool(detail.get("busy", False) or active_lives or active_vod),
+                            "language_locked": bool(detail.get("language_locked", False)),
+                            "active_lives": active_lives,
+                            "active_vod": active_vod,
+                            "queued_count": queued_count,
+                            "ui_language": cur_ui_lang,
+                        },
+                    )
+                    return
+
+                self._send_json(404, {"ok": False, "error": _bt("not_found")})
+
+            def do_POST(self) -> None:
+                path = urlsplit(self.path).path
+                if path not in (
+                    "/api/send_url",
+                    "/api/send_range",
+                    "/api/send_urls_batch",
+                    "/api/add_marker",
+                    "/api/focus",
+                    "/api/open_settings",
+                    "/api/stop",
+                    "/api/set_language",
+                ):
+                    self._send_json(404, {"ok": False, "error": _bt("not_found")})
+                    return
+                if not self._authorized():
+                    return
+                body = self._read_json()
+                if body is None:
+                    return
+                if path == "/api/set_language":
+                    if bridge.on_set_language is None:
+                        self._send_json(501, {"ok": False, "error": _bt("lang_not_enabled")})
+                        return
+                    try:
+                        res = bridge.on_set_language(body)
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        return
+                    if isinstance(res, dict):
+                        status_code = 409 if res.get("locked") else (200 if res.get("ok", True) else 400)
+                        self._send_json(status_code, res)
+                    else:
+                        self._send_json(200, {"ok": True, "language_locked": False})
+                    return
+                if path == "/api/stop":
+                    if bridge.on_stop_task is None:
+                        self._send_json(501, {"ok": False, "error": _bt("stop_not_enabled")})
+                        return
+                    target = str(body.get("target") or "all").strip() or "all"
+                    try:
+                        stop_res = bridge.on_stop_task({"target": target})
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("stop_failed")})
+                        return
+                    resp_body: dict[str, Any] = {"ok": True}
+                    if isinstance(stop_res, Mapping):
+                        resp_body.update(dict(stop_res))
+                        resp_body["ok"] = True
+                    elif isinstance(stop_res, str) and stop_res.strip():
+                        resp_body["message"] = stop_res.strip()
+                    else:
+                        resp_body["message"] = _bt("stop_sent")
+                    self._send_json(200, resp_body)
+                    return
+                if path in ("/api/focus", "/api/open_settings"):
+                    try:
+                        (bridge.on_open_settings if path == "/api/open_settings" else bridge.on_focus)()
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("focus_failed")})
+                        return
+                    self._send_json(202, {"ok": True, "queued": True})
+                    return
+
+                # 支援多網址批次下載（/api/send_urls_batch 或 /api/send_url 帶入 urls 陣列）
+                if path == "/api/send_urls_batch" or (path == "/api/send_url" and isinstance(body.get("urls"), list)):
+                    action = str(body.get("action") or "download_video").strip()
+                    if action not in ("download_video", "download_media", "load_stream"):
+                        self._send_json(400, {"ok": False, "error": _bt("unsupported_batch_action")})
+                        return
+                    raw_urls = body.get("urls")
+                    if not isinstance(raw_urls, list) or not raw_urls:
+                        self._send_json(400, {"ok": False, "error": _bt("batch_urls_required")})
+                        return
+                    if len(raw_urls) > MAX_BATCH_URLS:
+                        self._send_json(400, {"ok": False, "error": _bt("batch_too_many", max_urls=MAX_BATCH_URLS)})
+                        return
+                    valid_urls: list[str] = []
+                    seen_urls: set[str] = set()
+                    for item in raw_urls:
+                        u = str(item or "").strip()
+                        if _is_valid_bridge_url(u) and u not in seen_urls:
+                            seen_urls.add(u)
+                            valid_urls.append(u)
+                    if not valid_urls:
+                        self._send_json(400, {"ok": False, "error": _bt("batch_no_valid_urls")})
+                        return
+                    queued_cnt = 0
+                    skipped_cnt = 0
+                    failed_cnt = 0
+                    for u in valid_urls:
+                        sub_payload = {"url": u, "action": action, "mode": "direct", "title": ""}
+                        try:
+                            res_msg = bridge.on_send_url(sub_payload)
+                            canon_msg = to_canonical_zh(res_msg) if isinstance(res_msg, str) else ""
+                            low_msg = res_msg.lower() if isinstance(res_msg, str) else ""
+                            if isinstance(res_msg, str) and (
+                                "已存在" in canon_msg
+                                or "已在" in canon_msg
+                                or "略過" in canon_msg
+                                or "already" in low_msg
+                                or "skipped" in low_msg
+                                or "スキップ" in res_msg
+                                or "건너" in res_msg
+                            ):
+                                skipped_cnt += 1
+                            else:
+                                queued_cnt += 1
+                        except Exception:
+                            failed_cnt += 1
+                    parts = [_bt("batch_queued_part", count=queued_cnt)]
+                    if skipped_cnt:
+                        parts.append(_bt("batch_skipped_part", count=skipped_cnt))
+                    if failed_cnt:
+                        parts.append(_bt("batch_failed_part", count=failed_cnt))
+                    cur_lang = get_language()
+                    sep = "，" if cur_lang == "zh-TW" else ("、" if cur_lang == "ja" else ", ")
+                    end_mark = "。" if cur_lang in ("zh-TW", "ja") else "."
+                    self._send_json(
+                        202,
+                        {
+                            "ok": True,
+                            "queued": True,
+                            "queued_count": queued_cnt,
+                            "skipped_count": skipped_cnt,
+                            "failed_count": failed_cnt,
+                            "message": sep.join(parts) + end_mark,
+                        },
+                    )
+                    return
+
+                url = str(body.get("url") or "").strip()
+                if not _is_valid_bridge_url(url):
+                    self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                    return
+
+                if path in ("/api/send_url", "/api/send_range"):
+                    action = str(body.get("action") or ("download_video" if path == "/api/send_range" else "")).strip()
+                    if action not in ("load_stream", "download_video", "download_media"):
+                        self._send_json(400, {"ok": False, "error": _bt("unsupported_action")})
+                        return
+                    body["action"] = action
+                    mode = str(body.get("mode") or ("direct" if path == "/api/send_range" else "configure")).strip().lower()
+                    if mode not in ("direct", "configure"):
+                        self._send_json(400, {"ok": False, "error": _bt("unsupported_mode")})
+                        return
+                    body["mode"] = mode
+
+                    # 相容 start_time / end_time（HH:MM:SS、MM:SS 或秒數）與既有 start_sec / end_sec
+                    raw_start = body.get("start_sec") if body.get("start_sec") is not None else body.get("start_time")
+                    raw_end = body.get("end_sec") if body.get("end_sec") is not None else body.get("end_time")
+                    try:
+                        parsed_start = parse_bridge_time_to_sec(raw_start)
+                        parsed_end = parse_bridge_time_to_sec(raw_end)
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": _bt("range_format_err", detail=exc)})
+                        return
+                    if parsed_start is not None and parsed_start < 0:
+                        self._send_json(400, {"ok": False, "error": _bt("start_lt_zero")})
+                        return
+                    if parsed_end is not None and parsed_end <= 0:
+                        self._send_json(400, {"ok": False, "error": _bt("end_le_zero")})
+                        return
+                    if parsed_start is not None and parsed_end is not None and parsed_end <= parsed_start:
+                        self._send_json(400, {"ok": False, "error": _bt("end_le_start")})
+                        return
+                    raw_ranges = body.get("ranges")
+                    if path == "/api/send_range" and parsed_start is None and parsed_end is None and not raw_ranges:
+                        self._send_json(400, {"ok": False, "error": _bt("range_required")})
+                        return
+                    if parsed_start is not None:
+                        body["start_sec"] = parsed_start
+                    if parsed_end is not None:
+                        body["end_sec"] = parsed_end
+                    if raw_ranges is not None:
+                        if not isinstance(raw_ranges, list):
+                            self._send_json(400, {"ok": False, "error": _bt("ranges_must_be_list")})
+                            return
+                        if len(raw_ranges) > 50:
+                            self._send_json(400, {"ok": False, "error": _bt("ranges_too_many")})
+                            return
+                        norm_ranges: list[dict[str, float]] = []
+                        for item in raw_ranges:
+                            if isinstance(item, dict):
+                                rs_raw = item.get("start_sec") if item.get("start_sec") is not None else item.get("start_time")
+                                re_raw = item.get("end_sec") if item.get("end_sec") is not None else item.get("end_time")
+                            elif isinstance(item, (list, tuple)) and len(item) == 2:
+                                rs_raw, re_raw = item[0], item[1]
+                            else:
+                                self._send_json(400, {"ok": False, "error": _bt("range_item_invalid")})
+                                return
+                            try:
+                                rs_v = parse_bridge_time_to_sec(rs_raw)
+                                re_v = parse_bridge_time_to_sec(re_raw)
+                            except ValueError as exc:
+                                self._send_json(400, {"ok": False, "error": _bt("range_item_time_err", detail=exc)})
+                                return
+                            if rs_v is None or re_v is None or rs_v < 0 or re_v <= rs_v:
+                                self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
+                                return
+                            norm_ranges.append({"start_sec": rs_v, "end_sec": re_v})
+                        body["ranges"] = norm_ranges
+                    has_range_req = bool(
+                        parsed_start is not None
+                        or parsed_end is not None
+                        or (isinstance(body.get("ranges"), list) and len(body["ranges"]) > 0)
+                    )
+                    if has_range_req and bridge.check_live_url is not None:
+                        try:
+                            if bridge.check_live_url(url):
+                                self._send_json(400, {"ok": False, "error": _bt("live_range_blocked")})
+                                return
+                        except Exception:
+                            pass
+                    try:
+                        result = bridge.on_send_url(body)
+                    except Exception as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc) or _bt("cannot_process_url")})
+                        return
+                    result_body = {"ok": True, "queued": True}
+                    if isinstance(result, str) and result.strip():
+                        result_body["message"] = result.strip()
+                    self._send_json(202, result_body)
+                    return
+
+                timestamp = body.get("timestamp_sec")
+                if not _is_finite_number(timestamp) or float(timestamp) < 0:
+                    self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
+                    return
+                for key in ("pre_sec", "post_sec"):
+                    if key in body:
+                        if not _is_finite_number(body[key]):
+                            self._send_json(400, {"ok": False, "error": _bt("marker_offset_invalid")})
+                            return
+                        if float(body[key]) < 0:
+                            self._send_json(400, {"ok": False, "error": _bt("marker_offset_neg")})
+                            return
+                try:
+                    bridge.on_add_marker(body)
+                except Exception:
+                    self._send_json(500, {"ok": False, "error": _bt("marker_failed")})
+                    return
+                self._send_json(202, {"ok": True, "queued": True})
+
+        return Handler

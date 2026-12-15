@@ -1,0 +1,135 @@
+# VTPulse — VTuber 直播精華自動擷取與媒體工具
+
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+**VTPulse**（向後相容既有目錄結構 `vtuber_clipper`）結合 **Rust（彈幕極速預篩，可優雅降級為純 Python）＋ Whisper（本機語音轉錄）＋ Gemini／OpenAI 相容／本機 Ollama（語意精華判斷）＋ FFmpeg（氣口對齊無損切片）**，支援四國語言介面（繁體中文／English／日本語／한국어），可從 YouTube、Twitch、Bilibili 等平台直播網址自動產出帶時間碼與吸睛標題的精華毛片。
+
+---
+
+## 五大主分頁總覽
+
+1. **分頁 1：🎬 直播精華剪輯** — 網址載入／免載原片／多段 IN-OUT 區間管理、歌回拆歌模式、Step 1 熱點預篩 → Step 2 AI 精華分析 → 無損或精準重編碼切片、試聽微調與 NLE 時間軸匯出（FCPXML／EDL／XML）。
+2. **分頁 2：🎙️ 人聲 / 背景分離** — 整合隔離環境 `bin/audio_separator/`（BS-RoFormer／Mel-Band RoFormer／HTDemucs），並支援 OBS 多音軌自動偵測、單軌分離與一鍵無損全抽（排於字幕分頁之前，方便先去 BGM 再轉字幕）。
+3. **分頁 3：📝 影片轉 SRT 字幕** — 支援多引擎本機 ASR（`faster-whisper`、`Const-me DirectCompute`、`whisper.cpp`、`openai-whisper`、隔離環境 `Cohere Transcribe 2` 與自訂 ASR）、歌詞／純文字強制時間軸對齊、雙語／多語 AI 字幕翻譯與專名詞庫校對。
+4. **分頁 4：📥 全平台純下載影片** — 多平台 VOD／清單／頻道背景佇列下載、中斷續傳與防重複檢查。
+5. **分頁 5：🖼️ 圖片 / GIF 下載** — 多網址批次圖片與 GIF 抓取。
+
+---
+
+## 快速安裝（首次使用）
+
+### 1. 必備環境與版本說明
+- **Python**：**建議安裝 Python 3.11**（相容 Python 3.9–3.12，建議建立獨立虛擬環境 `.venv`）。
+- **yt-dlp（獨立執行檔優先機制）**：
+  - `yt-dlp` 自 `2025.10.22` 起最低要求 Python 3.10+。
+  - **Windows 一律優先使用獨立封裝版 `yt-dlp.exe`**（內嵌新版 Python，不受 `.venv` Python 版本限制；支援置於專案根目錄、`bin/yt-dlp.exe`、WinGet 或系統 `PATH`），**請勿依賴 `.venv` 內的 pip 版 `yt-dlp`**。
+  - macOS／Linux 亦建議優先透過 Homebrew 或官方獨立執行檔安裝 `yt-dlp`。
+- **FFmpeg**：支援系統 `PATH`、WinGet 或直接將 `ffmpeg.exe`／`ffprobe.exe` 放於程式資料夾或 `bin/`，啟動時自動偵測 NVIDIA NVENC／AMD AMF／Intel QSV／CPU libx264 硬體編碼器。
+- **Node.js 或 Deno**：用於下載 YouTube 1080p 與會限影片的 JS 驗證。
+- **Rust 工具鏈（含 `cargo`，選配）**：
+  - 僅在您要自行從原始碼編譯 `rust_core` 彈幕熱點加速模組時需要。
+  - **純 Python 優雅降級**：若本機沒有預編譯 `rust_core`（亦未安裝 Rust），VTPulse 啟動與執行 Step 1 熱點預篩時會自動無縫退回純 Python 實作，所有功能皆可正常運作。
+
+### 2. 安裝相依套件（統一使用 `requirements.txt`）
+```powershell
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install --upgrade pip
+pip install -r requirements.txt
+
+# 選配：60fps 硬體加速剪裁預覽視窗（未安裝自動退回內建 Tkinter 剪裁視窗）
+pip install "PySide6>=6.6.0,<7.0.0"
+
+# 選配：從原始碼編譯 rust_core 加速模組（需要 Rust 工具鏈；略過此步仍可純 Python 正常運作）
+pip install "maturin>=1.7.0,<2.0.0"
+cd rust_core
+maturin develop --release
+cd ..
+```
+
+### 3. 啟動程式與設定 AI API Key
+1. 依作業系統執行對應的一鍵啟動腳本（Python 套件皆統一自 `requirements.txt` 隔離安裝於 `.venv`；系統級依賴如 macOS Homebrew 僅在確認後安裝）：
+   - **Windows（已實機驗證）**：雙擊 `Windows Launch Tool.bat`（或執行 `.\.venv\Scripts\python.exe converter.py`）
+   - **macOS（實驗性・未實機測試）**：首次先於終端機執行 `chmod +x "macOS Launch Tool.command"`，之後雙擊 `macOS Launch Tool.command`
+   - **Linux（實驗性・未實機測試）**：執行 `chmod +x "Linux Launch Tool.sh" && "./Linux Launch Tool.sh"`
+2. 點擊主畫面 AI 模型旁的 **「AI 設定」** 按鈕，貼上自己的 Gemini API Key（或設定 OpenAI 相容／本機 Ollama 端點）並按下儲存。
+   - Windows 會直接安全寫入使用者環境變數（`GEMINI_API_KEY`）並立即生效，專案資料夾內**不會產生任何明文金鑰檔案**。
+
+---
+
+## `bin/` 選配預編譯二進位檔分離說明
+
+為保持 Git 原始碼庫輕量與授權邊界清晰，`bin/` 內的大型預編譯執行檔與 DLL（如 `bin/whisper-cli.exe`、`bin/whisper.dll`、`bin/ggml*.dll`、`bin/llama.dll`、`bin/parakeet.dll`、`bin/SDL2.dll`、`bin/whisper_gpu/` 及隔離環境目錄）皆已列入 `.gitignore`，**不直接提交至 Git 原始碼庫**。
+
+取得方式（詳見 [bin/README.md](bin/README.md)）：
+- **方式 A（推薦）**：自本專案 **GitHub Releases** 下載預編譯資源包（`bin-windows-x64.zip`）解壓至 `bin/`。
+- **方式 B**：直接由上游官方專案（[Const-me/Whisper](https://github.com/Const-me/Whisper/releases)、[ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases)）下載放置於 `bin/`。
+- **方式 C**：不放置上述二進位檔亦可正常使用 `faster-whisper`（CUDA／CPU）與程式內建按需建置的隔離工具。
+
+---
+
+## 下載會限／私人影片設定（安全免留 `cookies.txt`）
+- 在 **Firefox** 登入你的 YouTube 帳號（或使用程式內建的 Chrome／Edge 專屬登入視窗）。
+- 於程式上方「YT 登入來源」選擇 **`firefox（推薦，最穩）`**，按下 **「測試 YT 登入」** 確認通過即可直接下載會限、不公開與私人影片。
+- 若不需要下載會限／私人影片，可選 `不使用（僅公開／不公開）`。
+
+---
+
+## 影片轉 SRT 字幕與語音模型下載指南（分頁 3）
+
+- **來源語言自動偵測與多語翻譯**：來源語言首項為 `自動偵測`（交由模型原生判定完整語言庫），支援中（繁體台灣／簡體）、日、英、韓、粵（廣東話）、印、德、法等語言辨識與雙語／多語 AI 字幕翻譯。
+- **歌回拆歌整合（分頁 1 主頁／批次排程／表單批次）**：支援 `一般精華（不拆歌）`、`歌曲 ＋ 雜談精華`（時間軸互斥不算兩遍）與 `僅拆歌曲` 三種模式，具備音軌自動偵測歌曲區間與「唱中＋唱完雙截圖為主、前後報歌名為輔」自動辨識歌名，輸出自動加 `[歌曲]` 前綴。
+- **不覆蓋自動編號**：使用不同模型重複轉錄同一支影片時，會自動存成 `檔名 (2).srt`、`檔名 (3).srt`，方便比對效果。
+- **全電腦硬體加速適配**：
+  - **NVIDIA 顯卡**：選擇「自動適配（依硬體挑最快 Whisper）」即可自動啟用 `faster-whisper (CUDA float16 / 低顯存 int8_float16)` 與 FFmpeg `h264_nvenc`。
+  - **AMD 顯卡／Intel 內顯（DirectCompute 全顯卡 GPU 加速）**：無論是 Step 1 局部轉錄或 **分頁 3** 字幕產生，只要於 `bin/whisper_gpu/` 備妥二進位並放入 `.bin` 模型檔即可自動啟用 `Const-me/Whisper` DirectCompute GPU，並自動偵測 FFmpeg `h264_amf` / `h264_qsv`；無獨顯時無縫退回 CPU `int8` 多核心與 `libx264`。
+  - **Cohere Transcribe 2（2B / 450M Nano）選配隔離後端**：支援透過獨立子行程呼叫 `bin/cohere_transcribe/`（不更動主 `.venv`），自動將短於 4 秒片段合併／補齊並保留台灣繁體與專名詞庫後處理；未安裝時自動無縫退回 Whisper。
+  - 官方 `.bin` 模型下載頁（HuggingFace）：https://huggingface.co/ggerganov/whisper.cpp/tree/main
+  - 推薦模型：
+    - `ggml-medium.bin`（約 1.5 GB）：【綜合首選】速度與準度最均衡，多數 4~8GB 顯卡／筆電內顯都能順跑
+    - `ggml-large-v2.bin`（約 2.9 GB）：【最高精準】字準最高、抗幻覺最穩（顯存 >= 8GB 且追求少改錯字）
+    - `ggml-small.bin`（約 466 MB）：【輕量快速】檔案小、秒開秒轉（老電腦／純 CPU）
+  - 下載完放進 `models/` 資料夾，或於 **分頁 3** 點選 **「本機 GGML 模型 (.bin) → 瀏覽...」** 即可自動啟用。
+
+---
+
+## 開源釋出／分享給他人前的安全防洩漏檢查
+
+打包、推送 Git 或分享給他人前，請確認**絕對不要包含**以下個人資料、憑證、快取與大型二進位檔（皆已列入 `.gitignore`）：
+- **金鑰與登入憑證**：`.gemini_api_key`、`.env`、`cookies.txt`、`custom_asr_models.json`（含 `hf_token`）、`browser_extension/bridge_config.json`（瀏覽器插件範本請參考不含機密的 [browser_extension/bridge_config.example.json](browser_extension/bridge_config.example.json)）
+- **個人設定與工作狀態**：`config.json`、`sheet_profiles.json`（含試算表 Webhook URL 與密鑰）、`sheet_batch_state.json`、`streamer_memory.json`、`clips_drafts.json`、`last_clips_draft.json`
+- **本機快取、影音成品與編譯產物**：`cache/`、`downloads/`、`clips/`、`video_downloads/`、`image_downloads/`、`vocal_separated/`、`search_index.db*`、`VTPulse.exe`、`*.bak`、`*.tmp`、`bin/*.exe`、`bin/*.dll`、`bin/whisper_gpu/`
+
+專案內建唯讀自檢與乾淨打包指令碼，釋出前請先執行驗證（**絕不修改或刪除本機既有個人設定檔**）：
+```powershell
+# 執行開源釋出前防洩漏自檢
+python scripts/pre_release_check.py
+
+# 驗證通過後輸出不含任何個人設定與大型二進位的乾淨原始碼 ZIP
+python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
+```
+
+---
+
+## 授權與開源致謝（License & Acknowledgments）
+
+本專案採用 **MIT License** 授權釋出，詳見 [LICENSE](LICENSE)。
+
+VTPulse 的誕生仰賴眾多優秀開源專案與社群貢獻者，特此致謝並列出各專案於本工具中負責的核心功能：
+
+| 開源專案／模型 | 授權 | 在 VTPulse 中負責的功能 |
+| :--- | :--- | :--- |
+| **[yt-dlp](https://github.com/yt-dlp/yt-dlp)** | Unlicense | 全平台直播 VOD 下載、即時側錄（`.mkv` 抗損毀容器）、多段區間抓取、彈幕／字幕與影片中繼資料擷取 |
+| **[FFmpeg / FFprobe](https://ffmpeg.org/)** | LGPL / GPL | 無損切片（`-c copy`）、硬體加速精準影格切片（NVENC／AMF／QSV）、多音軌偵測與無損分軌匯出、多段無損合併（concat）與音訊混音回封 |
+| **[OpenAI Whisper](https://github.com/openai/whisper) / [faster-whisper](https://github.com/SYSTRAN/faster-whisper)** | MIT | CUDA GPU 與 CPU 高速語音辨識（Step 1 局部轉錄、SRT 字幕產生與歌詞時間軸對齊） |
+| **[whisper.cpp](https://github.com/ggerganov/whisper.cpp) / [Const-me/Whisper](https://github.com/Const-me/Whisper)** | MIT / MPL-2.0 | GGML 模型支援與 Windows DirectCompute 跨品牌顯卡（AMD／Intel／NVIDIA）GPU 加速轉錄 |
+| **[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)** | MIT | 隔離式人聲／背景分離引擎框架，統一驅動 RoFormer、MDX-Net 與 Demucs 模型推論 |
+| **[BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training)（MSST 社群）** | MIT / 模型個別授權 | 高品質人聲與伴奏分離、雙模型集成融合、去混響（De-Reverb）與去合聲處理 |
+| **[HTDemucs (Meta Research)](https://github.com/facebookresearch/demucs)** | MIT | 四軌／六軌樂器（人聲、鼓、貝斯、吉他、鋼琴等）多軌音訊分離 |
+| **[Cohere Transcribe](https://huggingface.co/CohereLabs)** | Apache-2.0（選配隔離） | 選配隔離環境高精度語音轉錄後端 |
+| **[PySide6 (Qt for Python)](https://doc.qt.io/qtforpython-6/)** | LGPL-3.0 | 選配硬體加速試聽與時間軸微調剪裁視窗（`trim_qt.py`） |
+| **[NumPy](https://numpy.org/) / [ONNX Runtime](https://onnxruntime.ai/) / [uv](https://github.com/astral-sh/uv)** | BSD-3 / MIT / Apache-2.0 | 音訊波形與熱點訊號運算、GPU 推論執行期，以及免污染主環境的獨立 AI 隔離環境建置 |
+
+此外，本專案亦借鏡了 `zhouxiaoka/autoclip`（MIT）、`naufaljct48/youtube-heatmap-clipper`（MIT）、`mutonby/openshorts`（MIT）與 `Anil-matcha/AI-Youtube-Shorts-Generator`（MIT）等開源社群的精華剪輯理念（所有功能皆為本專案重新設計與實作）。
+
+完整的第三方授權條款與再散布說明請見：[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（分享含 `bin/` 二進位檔的發行包時請務必一併保留該檔案，且勿打包各選配模型權重）。
