@@ -216,7 +216,7 @@ class VodLibraryWindow(tk.Toplevel):
 
             state="readonly",
 
-            width=26,
+            width=46,
 
         )
 
@@ -236,7 +236,7 @@ class VodLibraryWindow(tk.Toplevel):
 
             state="readonly",
 
-            width=16,
+            width=22,
 
         )
 

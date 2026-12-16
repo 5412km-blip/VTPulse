@@ -1617,7 +1617,7 @@ class AppSettingsDialog(tk.Toplevel):
 
             values=_root_candidates,
 
-            width=26,
+            width=44,
 
         )
 

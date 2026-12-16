@@ -28,7 +28,7 @@
    - 全專案 `.py`（目前 37 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **107 / 107 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **112 / 112 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（目前 **68 / 68 通過**）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -65,7 +65,7 @@
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
-| `media_ops.py` | FFmpeg／FFprobe 媒體操作、跨平台 `stream_key` 正規化、同場直播自動歸庫（`register_stream_recording_to_library`）、`scan_local_vod_library`（嚴格排除 `video_downloads/` 與 `image_downloads/`）、無損分段合併、多音軌偵測與分軌匯出、Step 1 Whisper 局部快取清理 |
+| `media_ops.py` | FFmpeg／FFprobe 媒體操作、跨平台 `stream_key` 正規化、同場直播自動歸庫（`register_stream_recording_to_library`）、`scan_local_vod_library`（排除一般 `video_downloads/` 與 `image_downloads/` 下載素材，但放行已登記且具 `stream_key` 的歷史直播側錄紀錄）、無損分段合併、多音軌偵測與分軌匯出、Step 1 Whisper 局部快取清理 |
 | `whisper_engine.py` | 多引擎 ASR 轉錄、模型單一駐留與 VRAM 釋放、Cohere Transcribe 2 隔離 CLI、AI 字幕翻譯（含 `auto_proofread` 與逾時保護） |
 | `lyrics_aligner.py` | 已知歌詞／純文字強制時間軸對齊（保留原文、平滑補齊間奏、輸出 `.srt`） |
 | `vocal_separator.py` / `ui_vocal_sep.py` | 人聲／背景分離核心與分頁 UI（RoFormer／HTDemucs 隔離執行、多音軌指定與全抽） |
@@ -84,7 +84,7 @@
 | `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
 | `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
 | `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
-| `tests/test_regression.py` / `tests/test_gui_smoke.py` | 自動化回歸測試（**107 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、空降預覽層級與四語插件 Manifest 驗證）與真實啟動 GUI 煙霧壓測（**68 項**，含四語真實像素防裁切驗證） |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` | 自動化回歸測試（**112 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、空降預覽層級與四語插件 Manifest 驗證）與真實啟動 GUI 煙霧壓測（**68 項**，含四語真實像素防裁切驗證） |
 
 ---
 
