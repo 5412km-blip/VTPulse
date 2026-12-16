@@ -2356,22 +2356,39 @@ class ClipperApp(tk.Tk):
         return paused_any
 
     def _maybe_resume_paused_vod_after_live(self) -> None:
-        """當平行直播側錄池所有活躍場次歸零後，自動喚醒先前暫停禮讓的 VOD 佇列續傳。"""
-        if self._active_live_records_snapshot():
+        """當平行直播側錄池釋出名額或全部歸零後，接續派發等候名額的直播或自動喚醒暫停禮讓的 VOD 佇列。"""
+        active_lives = self._active_live_records_snapshot()
+        if active_lives:
+            if len(active_lives) < self.MAX_CONCURRENT_LIVE_RECORDS and not getattr(self, "_shutdown_started", False):
+                with self._generic_queue_lock:
+                    has_waiting_live = any(
+                        t.status == "排隊中" and getattr(t, "waiting_live_slot", False)
+                        for t in self._generic_tasks
+                    )
+                if has_waiting_live:
+                    self._generic_bridge_restart_requested = True
+                    try:
+                        self.after(0, self._start_generic_queue_worker)
+                    except (tk.TclError, RuntimeError):
+                        pass
             return
         resumed_cnt = 0
+        pending_cnt = 0
         with self._generic_queue_lock:
             for t in self._generic_tasks:
                 if t.status == "已暫停":
                     t.status = "排隊中"
                     t.note = "斷點續傳中..."
                     resumed_cnt += 1
+                elif t.status == "排隊中":
+                    pending_cnt += 1
         self._vod_paused_for_live = False
-        if resumed_cnt > 0 and not getattr(self, "_shutdown_started", False):
+        if (resumed_cnt > 0 or pending_cnt > 0) and not getattr(self, "_shutdown_started", False):
             self._generic_bridge_restart_requested = True
-            msg = "▶️ 所有直播側錄已完成並入庫，自動恢復先前暫停的 VOD 下載任務。"
-            self.log(msg)
-            self.log_generic(msg)
+            if resumed_cnt > 0:
+                msg = "▶️ 所有直播側錄已完成並入庫，自動恢復先前暫停的 VOD 下載任務。"
+                self.log(msg)
+                self.log_generic(msg)
             try:
                 self.after(0, self._refresh_generic_queue_tree)
                 self.after(0, self._start_generic_queue_worker)
@@ -3487,23 +3504,40 @@ class ClipperApp(tk.Tk):
             ok_cnt = 0
             try:
                 while True:
-                    # 只要平行直播側錄池尚有任何直播錄製中，一般 VOD 佇列保持禮讓等待
-                    if self._active_live_records_snapshot():
-                        self.log_generic(tr_log("[禮讓直播側錄] 目前尚有進行中直播錄製中，一般 VOD 佇列暫停等候全部直播結束後自動續傳。"))
-                        break
+                    # 只要平行直播側錄池尚有任何直播錄製中，一般 VOD 佇列保持禮讓等待；
+                    # 若側錄池釋出空位（< MAX_CONCURRENT_LIVE_RECORDS）且佇列中有因達上限而等候的直播任務，優先放行該直播接續側錄
+                    active_lives = self._active_live_records_snapshot()
                     task: Optional[GenericDownloadTask] = None
-                    with self._generic_queue_lock:
-                        # 若有指定插隊目標，優先抓它；否則依目前佇列順序抓第一個「排隊中」
-                        if self._generic_preempt_target_id:
-                            pid = self._generic_preempt_target_id
-                            self._generic_preempt_target_id = None
-                            task = next((t for t in self._generic_tasks if t.task_id == pid and t.status == "排隊中"), None)
+                    was_waiting_live_slot = False
+                    if active_lives:
+                        if len(active_lives) < self.MAX_CONCURRENT_LIVE_RECORDS:
+                            with self._generic_queue_lock:
+                                task = next(
+                                    (t for t in self._generic_tasks if t.status == "排隊中" and getattr(t, "waiting_live_slot", False)),
+                                    None,
+                                )
+                                if task is not None:
+                                    task.status = "下載中"
+                                    task.note = "探測直播狀態中..."
+                                    task.waiting_live_slot = False
+                                    was_waiting_live_slot = True
                         if task is None:
-                            task = next((t for t in self._generic_tasks if t.status == "排隊中"), None)
-                        if task is None:
+                            self.log_generic(tr_log("[禮讓直播側錄] 目前尚有進行中直播錄製中，一般 VOD 佇列暫停等候全部直播結束後自動續傳。"))
                             break
-                        task.status = "下載中"
-                        task.note = "下載中..."
+                    else:
+                        with self._generic_queue_lock:
+                            # 若有指定插隊目標，優先抓它；否則依目前佇列順序抓第一個「排隊中」
+                            if self._generic_preempt_target_id:
+                                pid = self._generic_preempt_target_id
+                                self._generic_preempt_target_id = None
+                                task = next((t for t in self._generic_tasks if t.task_id == pid and t.status == "排隊中"), None)
+                            if task is None:
+                                task = next((t for t in self._generic_tasks if t.status == "排隊中"), None)
+                            if task is None:
+                                break
+                            task.status = "下載中"
+                            task.note = "下載中..."
+                            task.waiting_live_slot = False
                     try:
                         self.after(0, self._refresh_generic_queue_tree)
                     except (tk.TclError, RuntimeError):
@@ -3523,7 +3557,6 @@ class ClipperApp(tk.Tk):
                             is_live_now, live_meta = probe_is_live_stream(
                                 task.target_url,
                                 cookies_from_browser=browser or None,
-                                timeout_sec=15.0,
                             )
                         except Exception as probe_exc:
                             self.log_generic(tr_log(f"[背景佇列] 直播狀態探測略過（{probe_exc}），改以一般影片下載。"))
@@ -3538,20 +3571,36 @@ class ClipperApp(tk.Tk):
                                 live_session_id=live_meta.get("live_session_id") or "",
                                 live_from_start=snap_live_from_start,
                             )
+                            is_dup_live = "已在平行側錄中" in msg_live
                             with self._generic_queue_lock:
-                                if ok_live:
+                                if ok_live or is_dup_live:
                                     if task in self._generic_tasks:
                                         self._generic_tasks.remove(task)
                                 else:
                                     task.status = "排隊中"
                                     task.note = msg_live[:45]
+                                    task.waiting_live_slot = True
+                            if not ok_live:
+                                self.log_generic(tr_log(f"[平行直播側錄] {msg_live}"))
                             try:
                                 self.after(0, self._refresh_generic_queue_tree)
                             except (tk.TclError, RuntimeError):
                                 pass
                             if ok_live:
                                 break
-                            continue
+                            if is_dup_live:
+                                continue
+                            break
+                        if was_waiting_live_slot and self._active_live_records_snapshot():
+                            # 等候名額期間該場直播已關台轉為 VOD，但仍有其他直播側錄中，改為禮讓暫停
+                            with self._generic_queue_lock:
+                                task.status = "已暫停"
+                                task.note = "已暫停，等待直播側錄完成後自動續傳"
+                            try:
+                                self.after(0, self._refresh_generic_queue_tree)
+                            except (tk.TclError, RuntimeError):
+                                pass
+                            break
                     token = DownloadCancelToken()
                     self._generic_cancel_token = token
 
@@ -8366,6 +8415,7 @@ class ClipperApp(tk.Tk):
                         live_from_start=snap_live_from_start,
                     )
                     requeue_vod = False
+                    has_live_slot = len(self._active_live_records_snapshot()) < self.MAX_CONCURRENT_LIVE_RECORDS
                     with self._generic_queue_lock:
                         if task in self._generic_tasks and task.status == "探測中":
                             if ok_live or ("已在平行側錄中" in msg_live):
@@ -8373,7 +8423,8 @@ class ClipperApp(tk.Tk):
                             else:
                                 task.status = "排隊中"
                                 task.note = msg_live[:45]
-                                requeue_vod = True
+                                task.waiting_live_slot = True
+                                requeue_vod = has_live_slot
                     if not ok_live:
                         self.log_generic(tr_log(f"[平行直播側錄] {msg_live}"))
                     try:

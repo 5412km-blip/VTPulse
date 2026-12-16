@@ -5480,6 +5480,266 @@ console.log(JSON.stringify(report));
         finally:
             i18n.set_language("zh-TW")
 
+    def test_probe_is_live_stream_cdp_auth_and_youtube_fast_flags(self) -> None:
+        """probe_is_live_stream 應經由 resolve_browser_auth 支援 cdp_chrome、帶入 YouTube 加速旗標且不吞掉手動停止例外"""
+        import contextlib
+        import json
+        import types
+        from pathlib import Path
+        import bot
+
+        captured: list[tuple[list[str], float]] = []
+
+        @contextlib.contextmanager
+        def _fake_resolve(browser=None, cookies_path=None, log=None):
+            self.assertEqual(browser, "cdp_chrome")
+            yield None, Path("C:/temp/fake_cdp_ck.txt")
+
+        def _fake_run(cmd, **kwargs):
+            captured.append((list(cmd), float(kwargs.get("timeout", 0))))
+            payload = json.dumps(
+                {
+                    "is_live": True,
+                    "title": "會限歌回直播",
+                    "uploader": "TestVTuber",
+                    "id": "LIVE_CDP_01",
+                },
+                ensure_ascii=False,
+            )
+            return types.SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
+        with mock.patch.object(bot, "resolve_browser_auth", side_effect=_fake_resolve), \
+             mock.patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+             mock.patch.object(bot, "_get_js_runtime_args", return_value=["--js-runtimes", "deno"]), \
+             mock.patch.object(bot.subprocess, "run", side_effect=_fake_run):
+            is_live, meta = bot.probe_is_live_stream(
+                "https://www.youtube.com/watch?v=LIVE_CDP_01",
+                cookies_from_browser="cdp_chrome",
+            )
+
+        self.assertTrue(is_live)
+        self.assertEqual(meta.get("title"), "會限歌回直播")
+        self.assertEqual(meta.get("live_session_id"), "LIVE_CDP_01")
+        self.assertEqual(len(captured), 1)
+        cmd, timeout_val = captured[0]
+        self.assertEqual(timeout_val, 20.0)
+        self.assertIn("--no-check-formats", cmd)
+        self.assertIn("--ignore-no-formats-error", cmd)
+        self.assertIn("--socket-timeout", cmd)
+        self.assertEqual(cmd[cmd.index("--socket-timeout") + 1], "10")
+        self.assertIn("--extractor-args", cmd)
+        self.assertEqual(cmd[cmd.index("--extractor-args") + 1], "youtube:skip=hls,dash")
+        self.assertIn("--cookies", cmd)
+        self.assertEqual(cmd[cmd.index("--cookies") + 1], str(Path("C:/temp/fake_cdp_ck.txt")))
+        self.assertIn("--js-runtimes", cmd)
+
+        # 手動停止例外不可被 probe_is_live_stream 靜默吞掉
+        def _raise_cancel(*_a, **_kw):
+            raise bot.DownloadCancelledError("使用者已手動停止")
+
+        with mock.patch.object(bot, "resolve_browser_auth", side_effect=_raise_cancel):
+            with self.assertRaises(bot.DownloadCancelledError):
+                bot.probe_is_live_stream("https://www.youtube.com/watch?v=LIVE_CDP_01", cookies_from_browser="cdp_chrome")
+
+    def test_download_generic_video_returns_is_live_flag(self) -> None:
+        """download_generic_video 回傳字典必含 is_live 旗標（直播為 True、一般影片為 False）"""
+        import contextlib
+        from pathlib import Path
+        import bot
+
+        @contextlib.contextmanager
+        def _no_auth(*_a, **_kw):
+            yield None, None
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            live_file = out_dir / "live_rec.mkv"
+            vod_file = out_dir / "normal_vod.mp4"
+
+            def _make_fake_popen(target_path: Path):
+                class _FakeProc:
+                    def __init__(self, *_a, **_kw) -> None:
+                        target_path.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 1024)
+                        self.stdout = iter([f"{target_path}\n"])
+                        self.returncode = 0
+
+                    def poll(self):
+                        return 0
+
+                    def wait(self, timeout=None):
+                        return 0
+
+                return _FakeProc
+
+            with mock.patch.object(bot, "resolve_browser_auth", side_effect=_no_auth), \
+                 mock.patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 mock.patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+                 mock.patch.object(bot.subprocess, "Popen", side_effect=_make_fake_popen(live_file)):
+                res_live = bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=LIVEFLAG001",
+                    output_dir=out_dir,
+                    is_live_hint=True,
+                )
+            self.assertIs(res_live.get("is_live"), True)
+            self.assertEqual(Path(res_live["file"]), live_file)
+
+            with mock.patch.object(bot, "resolve_browser_auth", side_effect=_no_auth), \
+                 mock.patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 mock.patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+                 mock.patch.object(bot.subprocess, "Popen", side_effect=_make_fake_popen(vod_file)):
+                res_vod = bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=VODFLAG001",
+                    output_dir=out_dir,
+                    is_live_hint=False,
+                )
+            self.assertIs(res_vod.get("is_live"), False)
+            self.assertEqual(Path(res_vod["file"]), vod_file)
+
+    def test_generic_queue_worker_live_library_registration_and_concurrency_boundary(self) -> None:
+        """_start_generic_queue_worker 依 res['is_live'] 歸庫、隔離非直播影片，並正確處理 3 場上限與重複送出"""
+        from pathlib import Path
+        import threading
+        import types
+        import converter
+        from models import GenericDownloadTask
+
+        generic_dl_root = (Path(converter.__file__).resolve().parent / "video_downloads").resolve()
+        generic_dl_root.mkdir(parents=True, exist_ok=True)
+        live_mkv = generic_dl_root / "_test_reg_live_tmp.mkv"
+        vod_mp4 = generic_dl_root / "_test_reg_vod_tmp.mp4"
+        try:
+            live_mkv.write_bytes(b"\x00" * 64)
+            vod_mp4.write_bytes(b"\x00" * 64)
+
+            def _make_dummy_app(tasks, active_lives=None):
+                registered = []
+                logs = []
+                after_fns = []
+
+                class _Btn:
+                    def configure(self, **_kw):
+                        pass
+
+                app = types.SimpleNamespace(
+                    MAX_CONCURRENT_LIVE_RECORDS=3,
+                    _generic_dl_running=False,
+                    _generic_cancel_token=None,
+                    _generic_preempt_target_id=None,
+                    _generic_bridge_restart_requested=False,
+                    _vod_paused_for_live=False,
+                    _shutdown_started=False,
+                    _generic_queue_lock=threading.Lock(),
+                    _generic_tasks=list(tasks),
+                    live_from_start_var=types.SimpleNamespace(get=lambda: False),
+                    generic_stop_btn=_Btn(),
+                    generic_dl_btn=_Btn(),
+                    _get_selected_browser=lambda: "",
+                    _active_live_records_snapshot=lambda: list(active_lives or []),
+                    _refresh_generic_queue_tree=lambda: None,
+                    _ensure_disk_space=lambda *_a, **_kw: True,
+                    _append_generic_history=lambda *_a, **_kw: None,
+                    _set_generic_progress=lambda *_a, **_kw: None,
+                    _sync_live_stop_buttons=lambda: None,
+                    winfo_exists=lambda: False,
+                    log=lambda m: logs.append(m),
+                    log_generic=lambda m: logs.append(m),
+                    _register_stream_file_to_library=lambda fp, url, **kw: registered.append((Path(fp), url, kw)),
+                    after=lambda _ms, fn: after_fns.append(fn),
+                    _run_in_thread=lambda fn: fn(),
+                )
+                return app, registered, logs, after_fns
+
+            # 1. res["is_live"] == True（即使存放在 video_downloads/）應自動歸入本機直播庫
+            t_live = GenericDownloadTask(
+                task_id="t_live",
+                url="https://www.youtube.com/watch?v=REGLIVE001",
+                target_url="https://www.youtube.com/watch?v=REGLIVE001",
+                quality="最高畫質 MP4（預設）",
+                out_dir=generic_dl_root,
+                display_name="LiveInGenericDir",
+            )
+            app1, reg1, _, _ = _make_dummy_app([t_live])
+            with mock.patch.object(converter, "probe_is_live_stream", return_value=(False, {})), \
+                 mock.patch.object(
+                     converter,
+                     "download_generic_video",
+                     return_value={"file": live_mkv, "files": [live_mkv], "folder": generic_dl_root, "title": "LiveRec", "is_live": True},
+                 ):
+                converter.ClipperApp._start_generic_queue_worker(app1)
+            self.assertEqual(len(reg1), 1)
+            self.assertEqual(reg1[0][0], live_mkv)
+            self.assertEqual(reg1[0][2].get("kind"), "live_record")
+
+            # 2. res["is_live"] == False 且檔案在 video_downloads/ 時絕不誤歸入本機直播庫
+            t_vod = GenericDownloadTask(
+                task_id="t_vod",
+                url="https://www.youtube.com/watch?v=REGVOD001",
+                target_url="https://www.youtube.com/watch?v=REGVOD001",
+                quality="最高畫質 MP4（預設）",
+                out_dir=generic_dl_root,
+                display_name="NormalVod",
+            )
+            app2, reg2, _, _ = _make_dummy_app([t_vod])
+            with mock.patch.object(converter, "probe_is_live_stream", return_value=(False, {})), \
+                 mock.patch.object(
+                     converter,
+                     "download_generic_video",
+                     return_value={"file": vod_mp4, "files": [vod_mp4], "folder": generic_dl_root, "title": "NormalVod", "is_live": False},
+                 ):
+                converter.ClipperApp._start_generic_queue_worker(app2)
+            self.assertEqual(len(reg2), 0)
+
+            # 3. 超過 3 場並發上限時停留佇列（不空轉）並標記 waiting_live_slot；釋出名額後 _maybe_resume_paused_vod_after_live 應喚醒
+            t_cap = GenericDownloadTask(
+                task_id="t_cap",
+                url="https://www.youtube.com/watch?v=LIVECAP004",
+                target_url="https://www.youtube.com/watch?v=LIVECAP004",
+                quality="最高畫質 MP4（預設）",
+                out_dir=generic_dl_root,
+                display_name="Live4",
+            )
+            app3, _, _, after3 = _make_dummy_app([t_cap], active_lives=[])
+            app3._start_parallel_live_recording = lambda *_a, **_kw: (
+                False,
+                "已達平行直播側錄上限（最多同時 3 場），請先停止其中一場再加入。",
+            )
+            with mock.patch.object(converter, "probe_is_live_stream", return_value=(True, {"title": "Live4"})):
+                converter.ClipperApp._start_generic_queue_worker(app3)
+            self.assertEqual(len(app3._generic_tasks), 1)
+            self.assertEqual(app3._generic_tasks[0].status, "排隊中")
+            self.assertTrue(app3._generic_tasks[0].waiting_live_slot)
+            self.assertIn("上限", app3._generic_tasks[0].note)
+
+            # 模擬其中一場直播結束（目前剩 2/3 場），應喚醒 _start_generic_queue_worker 接續處理
+            woke_workers = []
+            app3._active_live_records_snapshot = lambda: [{"job_id": "a"}, {"job_id": "b"}]
+            app3._start_generic_queue_worker = lambda: woke_workers.append(True)
+            app3.after = lambda _ms, fn: fn()
+            converter.ClipperApp._maybe_resume_paused_vod_after_live(app3)
+            self.assertEqual(len(woke_workers), 1)
+
+            # 4. 同一場直播已在平行側錄中的重複送出，應直接移出佇列並記錄提示，不重複重試
+            t_dup = GenericDownloadTask(
+                task_id="t_dup",
+                url="https://www.youtube.com/watch?v=LIVEDUP001",
+                target_url="https://www.youtube.com/watch?v=LIVEDUP001",
+                quality="最高畫質 MP4（預設）",
+                out_dir=generic_dl_root,
+                display_name="LiveDup",
+            )
+            app4, _, logs4, _ = _make_dummy_app([t_dup], active_lives=[])
+            app4._start_parallel_live_recording = lambda *_a, **_kw: (
+                False,
+                "此場直播已在平行側錄中：LiveDup",
+            )
+            with mock.patch.object(converter, "probe_is_live_stream", return_value=(True, {"title": "LiveDup"})):
+                converter.ClipperApp._start_generic_queue_worker(app4)
+            self.assertEqual(len(app4._generic_tasks), 0)
+            self.assertTrue(any("已在平行側錄中" in m for m in logs4))
+        finally:
+            live_mkv.unlink(missing_ok=True)
+            vod_mp4.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

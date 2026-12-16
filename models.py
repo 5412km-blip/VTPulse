@@ -318,6 +318,7 @@ class GenericDownloadTask:
     note: str = ""
     browser: Optional[str] = None
     background_direct: bool = False
+    waiting_live_slot: bool = False
 
 def parse_urls_from_text(raw: str) -> List[str]:
     """從多行文字或 App 分享文案（抖音／小紅書／B站／IG／Threads／X 等）自動擷取不重複網址清單"""

@@ -3651,33 +3651,42 @@ def _try_download_threads_fallback(
 def probe_is_live_stream(
     url: str,
     cookies_from_browser: Optional[str] = None,
-    timeout_sec: float = 15.0,
+    timeout_sec: float = 20.0,
 ) -> tuple[bool, dict[str, Any]]:
     """快速前置探測網址是否為正在進行中的直播（is_live == True），零黑窗、具逾時保護且不下載檔案。"""
     target = str(url or "").strip()
     if not target or is_non_live_social_post_url(target):
         return False, {}
     try:
-        cmd = [
-            _get_yt_dlp_bin(),
-            "--no-playlist",
-            "--skip-download",
-            "--dump-single-json",
-            "--no-warnings",
-            "--socket-timeout", "8",
-        ]
-        if cookies_from_browser and not str(cookies_from_browser).lower().startswith("cdp_"):
-            cmd.extend(["--cookies-from-browser", str(cookies_from_browser)])
-        cmd.extend(["--", target])
-        proc = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_sec,
-            **_win_no_window_kwargs(),
-        )
+        with resolve_browser_auth(cookies_from_browser, None) as (eff_browser, eff_cookies):
+            cmd = [
+                _get_yt_dlp_bin(),
+                *_get_js_runtime_args(),
+                "--no-playlist",
+                "--skip-download",
+                "--dump-single-json",
+                "--no-warnings",
+                "--no-check-formats",
+                "--ignore-no-formats-error",
+                "--socket-timeout", "10",
+            ]
+            low_target = target.lower()
+            if "youtube.com" in low_target or "youtu.be" in low_target:
+                cmd.extend(["--extractor-args", "youtube:skip=hls,dash"])
+            if eff_browser:
+                cmd.extend(["--cookies-from-browser", eff_browser])
+            elif eff_cookies is not None:
+                cmd.extend(["--cookies", str(eff_cookies)])
+            cmd.extend(["--", target])
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                **_win_no_window_kwargs(),
+            )
         if proc.returncode != 0 or not (proc.stdout or "").strip():
             return False, {}
         data: dict[str, Any] = {}
@@ -3696,6 +3705,8 @@ def probe_is_live_stream(
             "is_live": is_live,
         }
         return is_live, meta
+    except (DownloadCancelledError, KeyboardInterrupt):
+        raise
     except Exception:
         return False, {}
 
@@ -3800,6 +3811,7 @@ def download_generic_video(
                 "files": [out_merged],
                 "folder": out_merged.parent,
                 "title": out_merged.stem,
+                "is_live": False,
             }
         finally:
             shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -3828,7 +3840,7 @@ def download_generic_video(
         if fb_file is not None:
             if progress_cb:
                 progress_cb(100.0, tr_log("下載完成！"))
-            return {"file": fb_file, "files": [fb_file], "folder": fb_file.parent, "title": fb_file.stem}
+            return {"file": fb_file, "files": [fb_file], "folder": fb_file.parent, "title": fb_file.stem, "is_live": False}
 
     # 針對 Twitch VOD 最高畫質，優先沿用 TwitchLink 未靜音原檔下載機制
     if not allow_playlist and not audio_only and is_twitch_vod_url(url) and quality_label == "最高畫質 MP4（預設）":
@@ -3847,7 +3859,7 @@ def download_generic_video(
                 log=log,
                 progress_cb=progress_cb,
             ):
-                return {"file": tw_out, "files": [tw_out], "title": tw_out.stem}
+                return {"file": tw_out, "files": [tw_out], "title": tw_out.stem, "is_live": False}
         except Exception:
             pass
 
@@ -4103,7 +4115,7 @@ def download_generic_video(
             if pub_file is not None:
                 if progress_cb:
                     progress_cb(100.0, tr_log("下載完成！"))
-                return {"file": pub_file, "files": [pub_file], "folder": pub_file.parent, "title": pub_file.stem}
+                return {"file": pub_file, "files": [pub_file], "folder": pub_file.parent, "title": pub_file.stem, "is_live": False}
 
         if is_douyin_url(url) and cookies_path is None:
             if log:
@@ -4149,7 +4161,7 @@ def download_generic_video(
         if fb_file is not None:
             if progress_cb:
                 progress_cb(100.0, tr_log("下載完成！"))
-            return {"file": fb_file, "files": [fb_file], "folder": fb_file.parent, "title": fb_file.stem}
+            return {"file": fb_file, "files": [fb_file], "folder": fb_file.parent, "title": fb_file.stem, "is_live": False}
 
     if log and out_txt.strip():
         tail = "\n".join(out_txt.strip().splitlines()[-8:])
@@ -4207,6 +4219,7 @@ def download_generic_video(
         "files": saved_list or [saved_file],
         "folder": saved_file.parent,
         "title": saved_file.parent.name if allow_playlist else saved_file.stem,
+        "is_live": bool(is_live_stream),
     }
 
 
