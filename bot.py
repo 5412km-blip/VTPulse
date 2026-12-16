@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
-from i18n import tr_log
+from i18n import t, tr_log
 import audioop
 import base64
 import concurrent.futures
@@ -1260,32 +1260,70 @@ def _read_dir_video_id(folder: Path) -> Optional[str]:
     return None
 
 
-def _vod_audio_fallback_path(folder: Path, folder_name: str) -> Path:
+def _vod_audio_fallback_path(
+    folder: Path,
+    folder_name: str,
+    start_sec: Optional[int] = None,
+    end_sec: Optional[int] = None,
+) -> Path:
     """回傳依通用下載器 60 字元規則產生的同場備援音訊路徑。"""
     safe_name = sanitize_download_title(str(folder_name or "").strip())
-    audio_stem = sanitize_download_title(f"{safe_name}_audio")[:60]
+    base_stem = sanitize_download_title(f"{safe_name}_audio")[:60]
+    if start_sec is not None or end_sec is not None:
+        range_prefix = format_range_prefix(start_sec, end_sec)
+        audio_stem = sanitize_download_title(f"{range_prefix}{base_stem[:52]}")[:60]
+    else:
+        audio_stem = base_stem
     return folder / f"{audio_stem}.mp3"
 
 
-def _vod_audio_fallback_paths(folder: Path, folder_name: str) -> List[Path]:
+def _vod_audio_fallback_paths(
+    folder: Path,
+    folder_name: str,
+    start_sec: Optional[int] = None,
+    end_sec: Optional[int] = None,
+) -> List[Path]:
     """列出同場備援音訊及下載器自動加上的數字重名檔。"""
-    expected = _vod_audio_fallback_path(folder, folder_name)
+    expected = _vod_audio_fallback_path(folder, folder_name, start_sec, end_sec)
     if not folder.is_dir():
         return []
+    if start_sec is not None or end_sec is not None:
+        return sorted(
+            path for path in folder.iterdir()
+            if path.is_file()
+            and path.suffix.lower() == ".mp3"
+            and (path.stem == expected.stem or re.fullmatch(rf"{re.escape(expected.stem)}_\d+", path.stem))
+        )
+    safe_name = sanitize_download_title(str(folder_name or "").strip())
+    base_stem = sanitize_download_title(f"{safe_name}_audio")[:60]
+    range_prefix_pattern = re.compile(r"^\(\d{4,6}-(?:\d{4,6}|END)\)")
+
+    def _is_ranged_fallback(stem: str) -> bool:
+        match = range_prefix_pattern.match(stem)
+        if not match:
+            return False
+        expected_stem = sanitize_download_title(f"{match.group(0)}{base_stem[:52]}")[:60]
+        return stem == expected_stem or re.fullmatch(rf"{re.escape(expected_stem)}_\d+", stem) is not None
     return sorted(
         path for path in folder.iterdir()
         if path.is_file()
         and path.suffix.lower() == ".mp3"
         and (
-            path.stem == expected.stem
-            or re.fullmatch(rf"{re.escape(expected.stem)}_\d+", path.stem)
+            path.stem == base_stem
+            or re.fullmatch(rf"{re.escape(base_stem)}_\d+", path.stem)
+            or _is_ranged_fallback(path.stem)
         )
     )
 
 
-def find_vod_audio_fallback(folder: str | Path, folder_name: str) -> Optional[Path]:
+def find_vod_audio_fallback(
+    folder: str | Path,
+    folder_name: str,
+    start_sec: Optional[int] = None,
+    end_sec: Optional[int] = None,
+) -> Optional[Path]:
     """找出同場已完成且非空的備援音訊，避免免載模式重複下載。"""
-    for path in _vod_audio_fallback_paths(Path(folder), folder_name):
+    for path in _vod_audio_fallback_paths(Path(folder), folder_name, start_sec, end_sec):
         try:
             if path.stat().st_size > 0:
                 return path
@@ -1310,7 +1348,7 @@ def resolve_unique_vod_name(
 
     # 舊版最多將檔名截成 60 字元；若找到唯一相符的音訊資料夾，沿用它以便完整原片下載後清理備援音訊。
     truncated_matches = [
-        d for d in parent_dir.iterdir()
+        d for d in (parent_dir.iterdir() if parent_dir.is_dir() else [])
         if d.is_dir()
         and len(d.name) >= 55
         and base_name.startswith(d.name)
@@ -2426,7 +2464,7 @@ def _check_av_duration_ok(fpath: Path) -> tuple[bool, float, float]:
     except Exception as exc:
         import logging
 
-        logging.getLogger("vtpulse").warning("[警告] ffprobe 音畫時長檢查異常（%s）：%s", video_path.name, exc)
+        logging.getLogger("vtpulse").warning("[警告] ffprobe 音畫時長檢查異常（%s）：%s", fpath.name, exc)
         return True, 0.0, 0.0
 
 
@@ -2890,7 +2928,7 @@ def trim_and_shift_chat_file(
 
         tmp_path.replace(chat_path)
         if log:
-            rng_str = f"{format_seconds(s_sec)} ~ {format_seconds(e_sec) if e_sec is not None else '片尾'}"
+            rng_str = f"{format_seconds(s_sec)} ~ {format_seconds(e_sec) if e_sec is not None else t('range.tail')}"
             log(tr_log(f"[範圍對齊] 已將彈幕裁切並平移至指定範圍（{rng_str}），保留 {kept} 筆有效彈幕。"))
         return kept
     except Exception as exc:
@@ -2944,7 +2982,7 @@ def download_vod_audio_only(
     """
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    existing_audio = find_vod_audio_fallback(out_dir, prefix)
+    existing_audio = find_vod_audio_fallback(out_dir, prefix, start_sec=start_sec, end_sec=end_sec)
     if existing_audio is not None:
         if log:
             from i18n import t as _t
@@ -2972,12 +3010,14 @@ def cleanup_vod_audio_fallback(
     folder_path: str | Path,
     folder_name: str,
     log: Optional[Callable[[str], None]] = None,
+    start_sec: Optional[int] = None,
+    end_sec: Optional[int] = None,
 ) -> bool:
     """完整原片已可用時，刪除同場次雲端剪輯流程留下的備援音訊。"""
     folder = Path(folder_path)
     if not str(folder_name or "").strip():
         return False
-    audio_paths = _vod_audio_fallback_paths(folder, folder_name)
+    audio_paths = _vod_audio_fallback_paths(folder, folder_name, start_sec, end_sec)
     if not audio_paths:
         return False
     removed = False
@@ -3835,6 +3875,7 @@ def download_generic_video(
             end_sec=end_sec,
             audio_only=audio_only,
             custom_filename=custom_filename,
+            cancel_token=cancel_token,
             log=log,
         )
         if fb_file is not None:
@@ -3858,8 +3899,11 @@ def download_generic_video(
                 end_sec=end_sec,
                 log=log,
                 progress_cb=progress_cb,
+                cancel_token=cancel_token,
             ):
                 return {"file": tw_out, "files": [tw_out], "title": tw_out.stem, "is_live": False}
+        except DownloadCancelledError:
+            raise
         except Exception:
             pass
 

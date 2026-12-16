@@ -1,6 +1,6 @@
 # VTPulse 專案現況總覽（供協作 AI 快速上手）
 
-> **最後更新**：2026-12-15  
+> **最後更新**：2026-12-17
 > **專案路徑**：`D:\vtuber_clipper\`  
 > **品牌名稱**：**VTPulse**（向後相容既有 `downloads/`、`clips/`、`cache/`、`config.json` 路徑與結構）  
 > **目標平台**：Windows 10 / 11（已實機驗證；`macOS`／`Linux` 啟動腳本屬未實機測試之參考檔）  
@@ -25,10 +25,10 @@
    - 新增介面文字、狀態欄、模式欄與進度列必須同步補齊 `locales/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 四份語系檔，狀態與模式一律採**整詞精確語系 Key**（禁止靠子字串拆字拼接），確保 `en`/`ko` 零殘留中文、`ja` 零偽日文、四語零疊字且 `tr_log()`／`tr_text()` 100% 冪等。
    - 4 個 VTuber 特殊舉例 Key（`VTUBER_PRESERVE_ORIGINAL_KEYS`）維持原文白名單。
 4. **每次修改後必跑驗證**：
-   - 全專案 `.py`（目前 37 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`。
+   - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **112 / 112 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **122 / 122 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（目前 **68 / 68 通過**）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -61,7 +61,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **650 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,468 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **666 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,476 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -84,7 +84,7 @@
 | `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
 | `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
 | `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
-| `tests/test_regression.py` / `tests/test_gui_smoke.py` | 自動化回歸測試（**112 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、空降預覽層級與四語插件 Manifest 驗證）與真實啟動 GUI 煙霧壓測（**68 項**，含四語真實像素防裁切驗證） |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` | 自動化回歸測試（**122 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、空降預覽層級與四語插件 Manifest 驗證）與真實啟動 GUI 煙霧壓測（**68 項**，含四語真實像素防裁切驗證） |
 
 ---
 

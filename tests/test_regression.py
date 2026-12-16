@@ -10,11 +10,13 @@ import ast
 import json
 import os
 import pathlib
+from pathlib import Path
 import re
 import socket
 import sys
 import tempfile
 import unittest
+from typing import Any, Optional
 from unittest import mock
 
 import numpy as np
@@ -26,6 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 import bot
 import converter
 import custom_asr
+import i18n
 import nle_export
 import song_detector as sd
 import trim_qt
@@ -67,6 +70,232 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
         self.assertNotIn(b"\n", w_raw.replace(b"\r\n", b""), "Windows bat must use CRLF")
         self.assertNotIn(b"\r", mac_cmd.read_bytes(), "macOS launcher must use LF")
         self.assertNotIn(b"\r", lin_sh.read_bytes(), "Linux launcher must use LF")
+
+
+class TestRecentBugFixes(unittest.TestCase):
+    def test_media_download_log_uses_defined_webp_action(self) -> None:
+        tree = ast.parse((PROJECT_ROOT / "converter.py").read_text(encoding="utf-8"))
+        method = next(
+            node for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "run_media_download"
+        )
+        names = [node.id for node in ast.walk(method) if isinstance(node, ast.Name)]
+        self.assertNotIn("auto_choice", names)
+        self.assertIn("webp_action", names)
+
+    def test_ffprobe_exception_does_not_reference_undefined_video_path(self) -> None:
+        with mock.patch.object(bot.subprocess, "check_output", side_effect=OSError("probe failed")):
+            ok, video_duration, audio_duration = bot._check_av_duration_ok(Path("missing.mp4"))
+        self.assertTrue(ok)
+        self.assertEqual((video_duration, audio_duration), (0.0, 0.0))
+
+    def test_missing_browser_does_not_crash_internal_url_handler(self) -> None:
+        class _Status:
+            def __init__(self) -> None:
+                self.value = ""
+
+            def set(self, value: str) -> None:
+                self.value = value
+
+        class _App:
+            def clipboard_clear(self) -> None:
+                pass
+
+            def clipboard_append(self, _value: str) -> None:
+                pass
+
+            def log(self, _value: str) -> None:
+                pass
+
+        status = _Status()
+        with mock.patch.object(converter, "find_chromium_executable", return_value=None):
+            converter.ClipperApp._open_browser_internal_url(
+                _App(), "chrome://extensions", "chrome", status
+            )
+        self.assertIn("chrome://extensions", status.value)
+
+    def test_multi_range_pipeline_resets_existing_intervals_before_scan(self) -> None:
+        self._assert_pipeline_interval_behavior([(0, 30), (40, 70)], multi=True)
+
+    def test_single_range_incremental_intervals_survive_until_analysis(self) -> None:
+        self._assert_pipeline_interval_behavior([(0, 70)], multi=False)
+
+    def _assert_pipeline_interval_behavior(self, ranges: list[tuple[int, int]], multi: bool) -> None:
+        class _Var:
+            def __init__(self, value: str) -> None:
+                self.value = value
+
+            def get(self) -> str:
+                return self.value
+
+            def set(self, value: str) -> None:
+                self.value = value
+
+        class _Cancel:
+            def clear(self) -> None:
+                pass
+
+            def is_set(self) -> bool:
+                return False
+
+        class _App:
+            _batch_running = False
+            _step1_running = False
+            _batch_dup_clip_choice = None
+            _existing_clip_intervals = [(900, 950)]
+            _clip_start_index = 1
+            _last_cut_count = 1
+
+            def __init__(self) -> None:
+                self.url_var = _Var("https://example.com/video")
+                self.video_var = _Var("")
+                self._step1_cancel_event = _Cancel()
+                self.intervals_seen_at_scan = []
+                self.clip_dir = Path(tempfile.gettempdir()) / "vtpulse_pipeline_interval_test"
+
+            def _get_song_split_flags(self):
+                return False, False
+
+            def _ensure_llm_api_key_ready(self, _purpose):
+                return True
+
+            def _get_vod_download_ranges(self):
+                return ranges
+
+            def _snapshot_pipeline_params(self):
+                return {"browser": "", "cloud_cut_mode": False}
+
+            def _run_in_thread(self, callback):
+                callback()
+
+            def _set_step1_running(self, _value):
+                pass
+
+            def log(self, _message):
+                pass
+
+            def _do_download(self, **_kwargs):
+                return True
+
+            def _refresh_pipeline_params_from_last_download(self, params):
+                return params
+
+            def _register_stream_file_to_library(self, *_args, **_kwargs):
+                pass
+
+            def _prepare_duplicate_clip_policy(self, **kwargs):
+                return converter.ClipperApp._prepare_duplicate_clip_policy(self, **kwargs)
+
+            def _get_target_clip_dir(self, *_args, **_kwargs):
+                return self.clip_dir
+
+            def _ask_duplicate_clip_mode(self, *_args, **_kwargs):
+                return "incremental", True
+
+            def _do_rust_scan(self, **_kwargs):
+                self.intervals_seen_at_scan.append(list(self._existing_clip_intervals))
+                return True
+
+            def _do_gemini_analysis(self, **_kwargs):
+                return True
+
+            def _do_ffmpeg_cut(self, **_kwargs):
+                return True
+
+            def after(self, _delay, callback):
+                callback()
+
+            def _clear_vod_ranges(self):
+                pass
+
+        app = _App()
+        with mock.patch.object(converter, "scan_existing_clips", return_value=([app.clip_dir / "old.mp4"], [(11, 20)], 2)), \
+                mock.patch.object(converter, "load_skipped_history", return_value=[]):
+            converter.ClipperApp.run_full_pipeline(app)
+
+        if multi:
+            self.assertEqual(app.intervals_seen_at_scan, [[], []])
+        else:
+            self.assertEqual(app.intervals_seen_at_scan, [[(11, 20)]])
+
+    def test_open_ended_download_range_keeps_none_end(self) -> None:
+        class _Var:
+            def get(self) -> str:
+                return "01:00:00-"
+
+        app = type("_App", (), {"_vod_ranges": [], "vod_range_start_var": _Var()})()
+        self.assertEqual(converter.ClipperApp._get_vod_download_ranges(app), [(3600, None)])
+
+    def test_ranged_audio_fallback_lookup_and_cleanup_are_range_specific(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            folder = Path(td)
+            first = bot._vod_audio_fallback_path(folder, "vod", 3600, None)
+            second = bot._vod_audio_fallback_path(folder, "vod", 7200, None)
+            first.write_bytes(b"first range")
+            second.write_bytes(b"second range")
+            self.assertEqual(bot.find_vod_audio_fallback(folder, "vod", 3600, None), first)
+            self.assertEqual(bot.find_vod_audio_fallback(folder, "vod", 7200, None), second)
+            self.assertTrue(bot.cleanup_vod_audio_fallback(folder, "vod", start_sec=3600))
+            self.assertFalse(first.exists())
+            self.assertTrue(second.is_file())
+
+    def test_missing_download_directory_is_not_iterated(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "not-created"
+            probe_info = json.dumps({"title": "title", "id": "test-id", "duration": 60})
+            completed = bot.subprocess.CompletedProcess(["yt-dlp"], 0, stdout=probe_info, stderr="")
+            with mock.patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp"), \
+                    mock.patch.object(bot.subprocess, "run", return_value=completed), \
+                    mock.patch.object(Path, "iterdir", side_effect=AssertionError("iterdir called")):
+                result = bot.probe_vod_metadata("https://example.com/video", missing)
+            self.assertEqual(result["expected_folder"], "title")
+
+    def test_threads_and_twitch_shortcuts_propagate_cancel_token_and_cancel(self) -> None:
+        token = object()
+        with tempfile.TemporaryDirectory() as td:
+            threads_dir = Path(td) / "threads"
+            threads_result = threads_dir / "thread.mp4"
+            with mock.patch.object(bot, "_try_download_threads_fallback", return_value=threads_result) as fallback:
+                result = bot.download_generic_video(
+                    "https://www.threads.com/@user/post/ABC", threads_dir, cancel_token=token
+                )
+            self.assertEqual(result["file"], threads_result)
+            self.assertIs(fallback.call_args.kwargs["cancel_token"], token)
+
+            twitch_dir = Path(td) / "twitch"
+            cancellation = bot.DownloadCancelledError("cancelled")
+            with mock.patch.object(bot, "probe_vod_metadata", return_value={"title": "vod"}), \
+                    mock.patch.object(bot, "try_download_twitch_unmuted", side_effect=cancellation) as twitch:
+                with self.assertRaises(bot.DownloadCancelledError):
+                    bot.download_generic_video(
+                        "https://www.twitch.tv/videos/123456", twitch_dir, cancel_token=token
+                    )
+            self.assertIs(twitch.call_args.kwargs["cancel_token"], token)
+
+    def test_range_tail_translation_is_exact_and_idempotent(self) -> None:
+        expected = {
+            "zh-TW": "片尾",
+            "en": "End of video",
+            "ja": "動画の最後まで",
+            "ko": "영상 끝까지",
+        }
+        previous = i18n.get_language()
+        try:
+            for lang, text in expected.items():
+                i18n.set_language(lang)
+                catalog = json.loads((PROJECT_ROOT / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
+                self.assertEqual(catalog["range.tail"], text)
+                self.assertEqual(i18n.t("range.tail"), text)
+                self.assertEqual(i18n.tr_log(text), text)
+                self.assertEqual(i18n.tr_log("片尾"), text)
+                if lang in ("en", "ko"):
+                    self.assertFalse(any("\u4e00" <= ch <= "\u9fff" for ch in text))
+                if lang == "ja":
+                    self.assertTrue(any("\u3040" <= ch <= "\u30ff" for ch in text))
+            phrases = json.loads((PROJECT_ROOT / "locales" / "runtime_phrases.json").read_text(encoding="utf-8"))
+            self.assertEqual(phrases["片尾"], [expected["en"], expected["ja"], expected["ko"]])
+        finally:
+            i18n.set_language(previous)
 
 
 class TestCacheKeyAndRangeShift(unittest.TestCase):

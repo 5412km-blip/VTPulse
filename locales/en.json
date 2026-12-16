@@ -663,5 +663,6 @@
   "sheet.profile_src_google": "Google",
   "sheet.profile_label_fmt": "[{stype}] {name} ({cnt})",
   "sheet.profile_empty_hint": "(No saved sheets yet; imported sheets are remembered automatically)",
-  "queue.status_probing": "Probing"
+  "queue.status_probing": "Probing",
+  "range.tail": "End of video"
 }

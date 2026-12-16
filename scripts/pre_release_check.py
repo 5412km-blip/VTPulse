@@ -11,11 +11,16 @@
 from __future__ import annotations
 
 import argparse
+import ast
+import builtins
 import fnmatch
 import json
 import os
 import re
+import shutil
 import sys
+import symtable
+import subprocess
 import zipfile
 from pathlib import Path
 from typing import Iterable, List, Tuple
@@ -243,6 +248,73 @@ def validate_json_files(root: Path = PROJECT_ROOT) -> List[str]:
     return errors
 
 
+def validate_undefined_names(files: Iterable[Path], root: Path = PROJECT_ROOT) -> List[str]:
+    """以標準庫 AST/symtable 檢查 Python 檔案中的未定義全域名稱（對應 Ruff F821）。"""
+    file_list = [fpath for fpath in files if fpath.suffix.lower() == ".py"]
+    ruff_bin = shutil.which("ruff")
+    if ruff_bin:
+        proc = subprocess.run(
+            [ruff_bin, "check", "--select", "F821", *[str(p) for p in file_list]],
+            cwd=str(root), capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        if proc.returncode == 0:
+            return []
+        return [line for line in (proc.stdout + proc.stderr).splitlines() if line.strip()]
+
+    findings: List[str] = []
+    builtin_names = set(dir(builtins))
+    for fpath in file_list:
+        rel_posix = _norm_rel(fpath, root)
+        try:
+            source = fpath.read_text(encoding="utf-8")
+            ast.parse(source, filename=str(fpath))
+            module_table = symtable.symtable(source, str(fpath), "exec")
+        except (OSError, SyntaxError, UnicodeError) as exc:
+            findings.append(f"{rel_posix}: 無法解析 Python 檔案：{exc}")
+            continue
+        module_bound_names = {
+            symbol.get_name()
+            for symbol in module_table.get_symbols()
+            if symbol.is_assigned() or symbol.is_imported() or symbol.is_parameter()
+        }
+
+        def _walk(table: symtable.SymbolTable) -> None:
+            for symbol in table.get_symbols():
+                if (
+                    symbol.is_global()
+                    and symbol.is_referenced()
+                    and not symbol.is_declared_global()
+                    and symbol.get_name() not in module_bound_names
+                    and symbol.get_name() not in builtin_names
+                    # Python injects this magic module global; it has no source assignment.
+                    and symbol.get_name() != "__file__"
+                ):
+                    findings.append(f"{rel_posix}:{table.get_lineno()}: 未定義名稱 {symbol.get_name()}（F821）")
+            for child in table.get_children():
+                _walk(child)
+
+        _walk(module_table)
+    return findings
+
+
+def collect_python_source_files(root: Path = PROJECT_ROOT) -> List[Path]:
+    """列出專案 Python 原始碼，排除虛擬環境、建置輸出與快取目錄。"""
+    sources: List[Path] = []
+    excluded_dirs = {".git", ".venv", "venv", "build", "__pycache__"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        cur_dir = Path(dirpath)
+        rel_dir = cur_dir.relative_to(root).as_posix()
+        kept: List[str] = []
+        for dirname in dirnames:
+            rel_child = f"{rel_dir}/{dirname}".strip("/")
+            if dirname in excluded_dirs or rel_child == "rust_core/target":
+                continue
+            kept.append(dirname)
+        dirnames[:] = kept
+        sources.extend(cur_dir / name for name in filenames if name.endswith(".py"))
+    return sorted(sources)
+
+
 def export_clean_zip(files: List[Path], output_zip: Path, root: Path = PROJECT_ROOT) -> int:
     output_zip.parent.mkdir(parents=True, exist_ok=True)
     count = 0
@@ -271,9 +343,12 @@ def main(argv: List[str] | None = None) -> int:
     missing_req = validate_required_files(PROJECT_ROOT)
     json_errs = validate_json_files(PROJECT_ROOT)
     secret_hits = scan_text_for_secrets(included, PROJECT_ROOT)
+    python_sources = collect_python_source_files(PROJECT_ROOT)
+    undefined_names = validate_undefined_names(python_sources, PROJECT_ROOT)
 
     print(f"可釋出乾淨檔案數：{len(included)}")
     print(f"已自動隔離排除的本機敏感／二進位項目數：{len(excluded_present)}")
+    print(f"Python 未定義名稱檢查檔案數：{len(python_sources)}（已略過虛擬環境、建置輸出、Rust target 與快取）")
 
     ok = True
     if missing_req:
@@ -293,6 +368,12 @@ def main(argv: List[str] | None = None) -> int:
         print("\n[FAIL] 可釋出檔案中偵測到疑似機密或憑證：")
         for s in secret_hits:
             print(f"  - {s}")
+
+    if undefined_names:
+        ok = False
+        print("\n[FAIL] Python 靜態未定義名稱檢查失敗（F821）：")
+        for name in undefined_names:
+            print(f"  - {name}")
 
     if not ok:
         print("\n結果：FAILED（請先修正上述項目再進行開源釋出）")

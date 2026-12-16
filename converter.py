@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
-from typing import Any, Callable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 from bot import (
     GENERIC_QUALITY_MAP,
@@ -4117,7 +4117,7 @@ class ClipperApp(tk.Tk):
             was_cancelled = False
             succeeded_media_urls: set[str] = set(opened_or_skipped)
             try:
-                self.log_media(tr_log(f"=== 開始下載 {len(download_plan)} 個網址的圖片 / GIF（WebP 處理：{auto_choice}，存至 {out_dir}）==="))
+                self.log_media(tr_log(f"=== 開始下載 {len(download_plan)} 個網址的圖片 / GIF（WebP 處理：{webp_action}，存至 {out_dir}）==="))
                 for i, (u, item_custom_name) in enumerate(download_plan, start=1):
                     if token.is_cancelled():
                         was_cancelled = True
@@ -7894,6 +7894,15 @@ class ClipperApp(tk.Tk):
         self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=520)
         status_var.set(self._bridge_status_text())
 
+        def _update_status() -> None:
+            if not win.winfo_exists():
+                self._bridge_settings_window = None
+                return
+            status_var.set(self._bridge_status_text())
+            win.after(1000, _update_status)
+
+        win.after(1000, _update_status)
+
     def _make_bridge_link(self, parent: tk.Misc, text: str, browser: str, status_var: tk.StringVar) -> None:
         label = tk.Label(parent, text=text, fg="#0563C1", cursor="hand2", font=("Microsoft JhengHei UI", 9, "underline"))
         label.pack(side="left")
@@ -7924,15 +7933,6 @@ class ClipperApp(tk.Tk):
                 self.log(tr_log(f"[瀏覽器插件] 無法啟動{found[0]}：{exc}"))
         if copied:
             status_var.set(tr_log(f"找不到指定瀏覽器，已複製「{url}」，請貼到瀏覽器網址列並按 Enter。"))
-
-        def _update_status() -> None:
-            if not win.winfo_exists():
-                self._bridge_settings_window = None
-                return
-            status_var.set(self._bridge_status_text())
-            win.after(1000, _update_status)
-
-        win.after(1000, _update_status)
 
     def _bridge_stream_mode_display_var(self) -> tk.StringVar:
         var = tk.StringVar(value=BRIDGE_STREAM_MODE_LABELS.get(self.bridge_stream_mode_var.get(), BRIDGE_STREAM_MODE_LABELS["full_analyze"]))
@@ -8331,7 +8331,7 @@ class ClipperApp(tk.Tk):
                 if end_sec is not None:
                     self.vod_range_end_var.set(format_seconds(int(float(end_sec))))
                 rng_hint = (
-                    f"（範圍 {self.vod_range_start_var.get() or '00:00:00'}～{self.vod_range_end_var.get() or '片尾'}）"
+                    f"（範圍 {self.vod_range_start_var.get() or '00:00:00'}～{self.vod_range_end_var.get() or t('range.tail')}）"
                     if (start_sec is not None or end_sec is not None)
                     else ""
                 )
@@ -10933,7 +10933,7 @@ class ClipperApp(tk.Tk):
                         probe_size = 0
                     meta["duration_sec"] = probe_dur
                     meta["filesize_bytes"] = probe_size
-                    rng_disp = f"{format_seconds(start_sec or 0)} ~ {format_seconds(end_sec) if end_sec is not None else '片尾'}"
+                    rng_disp = f"{format_seconds(start_sec or 0)} ~ {format_seconds(end_sec) if end_sec is not None else t('range.tail')}"
                     meta["title"] = f"{meta.get('title')}（僅下載範圍 {rng_disp}）"
                 confirm, _ = self._ask_confirm_new_download(
                     meta,
@@ -10973,7 +10973,7 @@ class ClipperApp(tk.Tk):
             else ("僅下載直播影片" if eff_video_only else "完整下載（影片＋彈幕＋字幕）")
         )
         rng_note = (
-            f"｜範圍 {format_seconds(start_sec or 0)}~{format_seconds(end_sec) if end_sec is not None else '片尾'}"
+            f"｜範圍 {format_seconds(start_sec or 0)}~{format_seconds(end_sec) if end_sec is not None else t('range.tail')}"
             if has_custom_range
             else ""
         )
@@ -11321,14 +11321,14 @@ class ClipperApp(tk.Tk):
         """解析分頁 1 單段或多段時間範圍（優先讀取 _vod_ranges 清單，亦支援逗號／換行分隔）。"""
         if getattr(self, "_vod_ranges", None):
             merged = merge_overlapping_segments(self._vod_ranges)
-            return [(int(a), int(b)) for a, b in merged]
+            return [(int(a) if a is not None else None, int(b) if b is not None else None) for a, b in merged]
         raw_s = self.vod_range_start_var.get().strip()
         if raw_s and any(ch in raw_s for ch in ("-", "~", "～", ",", "，", ";", "；", "\n")):
             parsed_multi = parse_multi_time_ranges(raw_s)
             if not parsed_multi:
                 raise ValueError(tr_log("多段時間範圍格式無效，請使用如 00:15:00-00:35:00, 01:40:00-02:05:00。"))
-            merged_multi = merge_overlapping_segments([(int(a), int(b)) for a, b in parsed_multi])
-            return [(int(a), int(b)) for a, b in merged_multi]
+            merged_multi = merge_overlapping_segments(parsed_multi)
+            return [(int(a) if a is not None else None, int(b) if b is not None else None) for a, b in merged_multi]
         s_sec, e_sec = self._get_vod_download_range()
         return [(s_sec, e_sec)]
 
@@ -13123,8 +13123,9 @@ class ClipperApp(tk.Tk):
                         return
                     seg_tag = f"seg{seg_i:02d}" if is_multi else ""
                     if is_multi:
-                        rng_lbl = f"{format_seconds(int(seg_s or 0))} - {format_seconds(int(seg_e or 0))}"
+                        rng_lbl = format_range_prefix(seg_s, seg_e)
                         self.log(tr_log(f"--- [區間 {seg_i}/{len(dl_ranges)}] 開始處理：{rng_lbl}（輸出標記 _{seg_tag}） ---"))
+                        self._existing_clip_intervals = []
                     dl_start_ts = time.time()
                     run_params = dict(base_params)
                     if has_url:

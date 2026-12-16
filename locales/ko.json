@@ -663,5 +663,6 @@
   "sheet.profile_src_google": "Google",
   "sheet.profile_label_fmt": "[{stype}] {name} ({cnt}건)",
   "sheet.profile_empty_hint": "(저장된 시트 없음 · 가져오면 자동 기억됨)",
-  "queue.status_probing": "확인 중"
+  "queue.status_probing": "확인 중",
+  "range.tail": "영상 끝까지"
 }
