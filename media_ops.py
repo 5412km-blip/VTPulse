@@ -1386,6 +1386,10 @@ def scan_local_vod_library(
             return False
         if path_obj.suffix.lower() in excluded_image_exts:
             return True
+        # 已由 register_stream_recording_to_library() 明確登記且具 stream_key 的直播側錄／區間紀錄，
+        # 即使歷史檔案位於 video_downloads/ 仍放行顯示於本機直播庫；僅排除未登記的一般純下載檔案
+        if str(rec.get("stream_key") or "").strip():
+            return False
         try:
             rp = path_obj.resolve()
         except OSError:

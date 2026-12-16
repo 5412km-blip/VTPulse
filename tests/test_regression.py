@@ -5607,6 +5607,8 @@ console.log(JSON.stringify(report));
         generic_dl_root.mkdir(parents=True, exist_ok=True)
         live_mkv = generic_dl_root / "_test_reg_live_tmp.mkv"
         vod_mp4 = generic_dl_root / "_test_reg_vod_tmp.mp4"
+        import shutil as _shutil
+        live_lib_dir = Path(tempfile.mkdtemp(prefix="vtp_live_lib_"))
         try:
             live_mkv.write_bytes(b"\x00" * 64)
             vod_mp4.write_bytes(b"\x00" * 64)
@@ -5646,7 +5648,14 @@ console.log(JSON.stringify(report));
                     _register_stream_file_to_library=lambda fp, url, **kw: registered.append((Path(fp), url, kw)),
                     after=lambda _ms, fn: after_fns.append(fn),
                     _run_in_thread=lambda fn: fn(),
+                    _live_record_output_dir=lambda: live_lib_dir,
                 )
+                history = []
+                app._append_generic_history = lambda status, url, fp, *a, **kw: history.append((status, Path(fp)))
+                app._relocate_live_file_to_library_dir = (
+                    lambda p: converter.ClipperApp._relocate_live_file_to_library_dir(app, p)
+                )
+                app._history = history
                 return app, registered, logs, after_fns
 
             # 1. res["is_live"] == True（即使存放在 video_downloads/）應自動歸入本機直播庫
@@ -5667,8 +5676,13 @@ console.log(JSON.stringify(report));
                  ):
                 converter.ClipperApp._start_generic_queue_worker(app1)
             self.assertEqual(len(reg1), 1)
-            self.assertEqual(reg1[0][0], live_mkv)
+            # 前置探測漏判而錄進 video_downloads/ 的直播側錄，應自動移入直播素材庫並以新路徑歸庫
+            self.assertEqual(reg1[0][0], live_lib_dir / live_mkv.name)
+            self.assertTrue((live_lib_dir / live_mkv.name).is_file())
+            self.assertFalse(live_mkv.exists())
             self.assertEqual(reg1[0][2].get("kind"), "live_record")
+            # 直播側錄不應寫入分頁 4 一般影片下載歷史
+            self.assertEqual(app1._history, [])
 
             # 2. res["is_live"] == False 且檔案在 video_downloads/ 時絕不誤歸入本機直播庫
             t_vod = GenericDownloadTask(
@@ -5688,6 +5702,9 @@ console.log(JSON.stringify(report));
                  ):
                 converter.ClipperApp._start_generic_queue_worker(app2)
             self.assertEqual(len(reg2), 0)
+            # 非直播一般影片維持留在 video_downloads/ 並寫入分頁 4 下載歷史
+            self.assertTrue(vod_mp4.is_file())
+            self.assertEqual(app2._history, [("已完成", vod_mp4)])
 
             # 3. 超過 3 場並發上限時停留佇列（不空轉）並標記 waiting_live_slot；釋出名額後 _maybe_resume_paused_vod_after_live 應喚醒
             t_cap = GenericDownloadTask(
@@ -5739,6 +5756,99 @@ console.log(JSON.stringify(report));
         finally:
             live_mkv.unlink(missing_ok=True)
             vod_mp4.unlink(missing_ok=True)
+            _shutil.rmtree(live_lib_dir, ignore_errors=True)
+
+    def test_scan_local_vod_library_allows_registered_live_in_video_downloads(self) -> None:
+        """已登記且具 stream_key 的直播側錄即使位於 video_downloads/ 也要出現在本機直播庫；未登記一般檔案仍嚴格排除"""
+        from pathlib import Path
+        import media_ops
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            downloads_dir = root / "downloads"
+            clips_dir = root / "clips"
+            generic_dir = root / "video_downloads"
+            for d in (downloads_dir, clips_dir, generic_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            live_mkv = generic_dir / "old_live_record.mkv"
+            live_mkv.write_bytes(b"\x00" * 128)
+            normal_mp4 = generic_dir / "normal.mp4"
+            normal_mp4.write_bytes(b"\x00" * 128)
+            legacy_mp4 = generic_dir / "legacy_no_key.mp4"
+            legacy_mp4.write_bytes(b"\x00" * 128)
+
+            records: dict = {}
+            entry_key, is_new, total = media_ops.register_stream_recording_to_library(
+                records,
+                live_mkv,
+                "https://www.youtube.com/watch?v=OLDLIVE0001",
+                title="舊直播側錄",
+                uploader="TestVTuber",
+                kind="live_record",
+                duration_sec=10.0,
+                live_session_id="OLDLIVE0001",
+            )
+            self.assertTrue(is_new)
+            self.assertEqual(total, 1)
+            self.assertTrue(str(records[entry_key].get("stream_key") or "").strip())
+            # 未具 stream_key 的舊式紀錄指向 video_downloads/，仍應維持排除
+            records["ext_legacy_no_key"] = {"video_path": str(legacy_mp4), "custom_title": "一般下載"}
+
+            entries = media_ops.scan_local_vod_library(downloads_dir, clips_dir, external_records=records)
+            scanned_paths = {str(Path(e.video_path).resolve()).lower() for e in entries if e.video_path}
+            self.assertIn(str(live_mkv.resolve()).lower(), scanned_paths)
+            self.assertIn(entry_key, {e.folder_name for e in entries})
+            self.assertNotIn(str(normal_mp4.resolve()).lower(), scanned_paths)
+            self.assertNotIn(str(legacy_mp4.resolve()).lower(), scanned_paths)
+
+    def test_parallel_live_recording_output_dir_redirects_to_downloads(self) -> None:
+        """_start_parallel_live_recording 啟動直播側錄時輸出目錄一律導向 downloads/，而非 video_downloads/"""
+        from pathlib import Path
+        import threading
+        import types
+        import converter
+
+        app_root = Path(converter.__file__).resolve().parent
+        expected_dir = (app_root / "downloads").resolve()
+        generic_dir = app_root / "video_downloads"
+
+        for idx, passed_out_dir in enumerate((generic_dir, None)):
+            captured: dict = {}
+            done = threading.Event()
+
+            def _fake_dl(**kwargs):
+                captured.update(kwargs)
+                return {"file": None, "files": [], "title": "", "is_live": True}
+
+            dummy = types.SimpleNamespace(
+                MAX_CONCURRENT_LIVE_RECORDS=3,
+                _live_record_lock=threading.Lock(),
+                _live_record_pool={},
+                _pause_active_vod_for_live=lambda _n: False,
+                _sync_live_stop_buttons=lambda: None,
+                _register_stream_file_to_library=lambda *_a, **_kw: None,
+                _maybe_resume_paused_vod_after_live=lambda: done.set(),
+                log=lambda _m: None,
+                log_generic=lambda _m: None,
+                after=lambda _ms, fn: None,
+            )
+            dummy._live_record_output_dir = converter.ClipperApp._live_record_output_dir
+            kwargs = {"out_dir": passed_out_dir} if passed_out_dir is not None else {}
+            with mock.patch.object(converter, "download_generic_video", side_effect=_fake_dl):
+                ok, _msg = converter.ClipperApp._start_parallel_live_recording(
+                    dummy,
+                    f"https://www.youtube.com/watch?v=LIVEDIR00{idx}",
+                    quality="最高畫質 MP4（預設）",
+                    browser=None,
+                    title=f"LiveDir{idx}",
+                    **kwargs,
+                )
+                self.assertTrue(ok)
+                self.assertTrue(done.wait(timeout=5.0))
+            self.assertEqual(Path(captured["output_dir"]).resolve(), expected_dir)
+            self.assertNotEqual(Path(captured["output_dir"]).resolve(), generic_dir.resolve())
+            self.assertIs(captured.get("is_live_hint"), True)
 
 
 if __name__ == "__main__":

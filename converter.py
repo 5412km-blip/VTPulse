@@ -2395,11 +2395,48 @@ class ClipperApp(tk.Tk):
             except (tk.TclError, RuntimeError):
                 pass
 
+    @staticmethod
+    def _live_record_output_dir() -> Path:
+        """進行中直播側錄一律存入直播素材庫 downloads/，與分頁 4 一般純影片下載（video_downloads/）實體分流。"""
+        live_dir = Path(__file__).resolve().parent / "downloads"
+        try:
+            live_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        return live_dir
+
+    def _relocate_live_file_to_library_dir(self, src: Path) -> Path:
+        """若直播側錄檔誤存於分頁 4 一般影片目錄（video_downloads/），安全移入 downloads/（同名自動加序號）；失敗則保留原位。"""
+        try:
+            if not src.is_file():
+                return src
+            live_dir = self._live_record_output_dir().resolve()
+            try:
+                src.resolve().relative_to(live_dir)
+                return src
+            except ValueError:
+                pass
+            generic_root = (Path(__file__).resolve().parent / "video_downloads").resolve()
+            try:
+                src.resolve().relative_to(generic_root)
+            except ValueError:
+                return src
+            dst = live_dir / src.name
+            idx = 2
+            while dst.exists():
+                dst = live_dir / f"{src.stem}_{idx}{src.suffix}"
+                idx += 1
+            shutil.move(str(src), str(dst))
+            return dst
+        except OSError as exc:
+            self.log_generic(tr_log(f"[直播側錄] 移入直播素材庫失敗，保留原位置（{exc}）"))
+            return src
+
     def _start_parallel_live_recording(
         self,
         url: str,
         *,
-        out_dir: Path,
+        out_dir: Optional[Path] = None,
         quality: str,
         browser: Optional[str],
         title: str = "",
@@ -2407,7 +2444,9 @@ class ClipperApp(tk.Tk):
         live_session_id: str = "",
         live_from_start: bool = False,
     ) -> tuple[bool, str]:
-        """將進行中直播派發至獨立平行側錄池（預設最多 3 場並發），不進入一般 VOD 單線佇列。"""
+        """將進行中直播派發至獨立平行側錄池（預設最多 3 場並發），不進入一般 VOD 單線佇列。
+        直播側錄輸出目錄一律導向 downloads/（out_dir 參數僅保留相容，不再沿用 video_downloads/）。"""
+        out_dir = self._live_record_output_dir()
         now_ts = time.time()
         skey = compute_stream_key(url, live_session_id=live_session_id, recorded_at=now_ts)
         with self._live_record_lock:
@@ -2469,7 +2508,7 @@ class ClipperApp(tk.Tk):
                     fp = Path(f_one)
                     if fp.is_file():
                         saved_any = True
-                        self._append_generic_history("直播側錄", url, fp)
+                        # 直播側錄僅歸入本機直播庫，不寫入分頁 4 一般影片下載歷史
                         self._register_stream_file_to_library(
                             fp,
                             url,
@@ -3563,7 +3602,6 @@ class ClipperApp(tk.Tk):
                         if is_live_now:
                             ok_live, msg_live = self._start_parallel_live_recording(
                                 task.target_url,
-                                out_dir=task.out_dir,
                                 quality=task.quality,
                                 browser=browser or None,
                                 title=live_meta.get("title") or task.display_name,
@@ -3645,8 +3683,6 @@ class ClipperApp(tk.Tk):
                             self.log_generic(tr_log(f"[完成] 清單／頻道共 {len(files_got)} 檔：{folder}"))
                         else:
                             saved = Path(res["file"])
-                            self._append_generic_history("已完成", task.target_url, saved)
-                            self.log_generic(tr_log(f"[完成] 已儲存：{saved}"))
                             # 本機直播庫僅收錄直播側錄／非全平台下載目錄之直播素材，嚴格排除分頁 4 全平台一般影片下載（video_downloads/）
                             generic_dl_root = (Path(__file__).resolve().parent / "video_downloads").resolve()
                             def _in_generic_video_dir(fp: Path) -> bool:
@@ -3656,7 +3692,24 @@ class ClipperApp(tk.Tk):
                                 except (OSError, ValueError):
                                     return False
 
-                            is_live_rec = bool(res.get("is_live")) or (saved.suffix.lower() == ".mkv" and not _in_generic_video_dir(saved))
+                            res_is_live = bool(res.get("is_live"))
+                            if res_is_live:
+                                # 前置探測漏判、改由下載核心偵測為直播側錄：將錄影檔從分頁 4 目錄移入直播素材庫 downloads/ 實體分流
+                                moved_map: dict[str, Path] = {}
+                                relocated: List[Path] = []
+                                for f_one in files_got:
+                                    src_p = Path(f_one)
+                                    dst_p = self._relocate_live_file_to_library_dir(src_p)
+                                    moved_map[str(src_p)] = dst_p
+                                    relocated.append(dst_p)
+                                files_got = relocated
+                                saved = moved_map.get(str(saved)) or self._relocate_live_file_to_library_dir(saved)
+                                self.log_generic(tr_log(f"[直播側錄] 已存入直播素材庫：{saved}"))
+                            else:
+                                self._append_generic_history("已完成", task.target_url, saved)
+                                self.log_generic(tr_log(f"[完成] 已儲存：{saved}"))
+
+                            is_live_rec = res_is_live or (saved.suffix.lower() == ".mkv" and not _in_generic_video_dir(saved))
                             if is_live_rec:
                                 has_range = bool(task.segments) or (task.start_sec is not None) or (task.end_sec is not None)
                                 seg_kind = "range_clip" if has_range else "live_record"
@@ -8406,7 +8459,6 @@ class ClipperApp(tk.Tk):
                 if is_live_now:
                     ok_live, msg_live = self._start_parallel_live_recording(
                         url,
-                        out_dir=out_dir,
                         quality=quality,
                         browser=browser_sel or None,
                         title=live_meta.get("title") or title or url,
