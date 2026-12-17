@@ -665,5 +665,9 @@
   "sheet.profile_empty_hint": "（尚未記住表單，匯入後將自動記憶）",
   "queue.status_probing": "探測中",
   "range.tail": "片尾",
-  "trim.out_of_segment_warn": "原始標記時間超出目前分段片長，已自動定位至有效範圍，請重新微調。"
+  "trim.out_of_segment_warn": "原始標記時間超出目前分段片長，已自動定位至有效範圍，請重新微調。",
+  "ui.clear_loaded_media": "🧹 清空影片與清單",
+  "ui.queue_drag_hint": "3. 下載佇列（拖曳最左側「#」欄排序；其他欄位拖曳連選）",
+  "ui.clear_loaded_media_busy": "Step 1 分析、Step 2 切片、下載載入或批次排程執行中，暫時無法清空。",
+  "log.loaded_media_cleared": "已清空目前載入的直播素材與候選精華清單（未刪除硬碟檔案）。"
 }

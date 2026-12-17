@@ -665,5 +665,9 @@
   "sheet.profile_empty_hint": "(No saved sheets yet; imported sheets are remembered automatically)",
   "queue.status_probing": "Probing",
   "range.tail": "End of video",
-  "trim.out_of_segment_warn": "The original marker time exceeds this segment’s duration. Playback moved to a valid range; please adjust it."
+  "trim.out_of_segment_warn": "The original marker time exceeds this segment’s duration. Playback moved to a valid range; please adjust it.",
+  "ui.clear_loaded_media": "🧹 Clear media and list",
+  "ui.queue_drag_hint": "3. Download queue (drag the # column to reorder; drag other columns to select ranges)",
+  "ui.clear_loaded_media_busy": "Cannot clear while Step 1, Step 2, media loading, or a batch queue is running.",
+  "log.loaded_media_cleared": "Current media and candidate clips cleared (no files were deleted)."
 }

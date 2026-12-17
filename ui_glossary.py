@@ -11,6 +11,7 @@ from i18n import tr_log
 
 from i18n import tr_text
 import tkinter as tk
+from ui_theme import enable_drag_multi_select
 
 
 
@@ -213,6 +214,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
         cols = ("enabled", "scope", "count", "preview")
 
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="tree headings", height=8, selectmode="extended")
+        enable_drag_multi_select(self.tree, exclude_drag=lambda ev: self.tree.identify_region(ev.x, ev.y) == "tree")
 
         self.tree.heading("#0", text="資料夾名稱（樹狀階層）")
 

@@ -665,5 +665,9 @@
   "sheet.profile_empty_hint": "(저장된 시트 없음 · 가져오면 자동 기억됨)",
   "queue.status_probing": "확인 중",
   "range.tail": "영상 끝까지",
-  "trim.out_of_segment_warn": "원래 표시 시간이 현재 구간 길이를 초과하여 유효한 범위로 이동했습니다. 필요에 따라 다시 조정하세요."
+  "trim.out_of_segment_warn": "원래 표시 시간이 현재 구간 길이를 초과하여 유효한 범위로 이동했습니다. 필요에 따라 다시 조정하세요.",
+  "ui.clear_loaded_media": "🧹 미디어 및 목록 비우기",
+  "ui.queue_drag_hint": "3. 다운로드 대기열 (# 열을 끌어 순서 변경, 다른 열을 끌어 범위 선택)",
+  "ui.clear_loaded_media_busy": "Step 1, Step 2, 미디어 로드 또는 일괄 작업이 실행 중이면 비울 수 없습니다.",
+  "log.loaded_media_cleared": "현재 미디어와 후보 클립 목록을 비웠습니다 (파일은 삭제되지 않았습니다)."
 }

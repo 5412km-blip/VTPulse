@@ -25,6 +25,7 @@ import hashlib
 import copy
 
 import tkinter as tk
+from ui_theme import enable_drag_multi_select
 
 
 
@@ -342,6 +343,7 @@ class VodLibraryWindow(tk.Toplevel):
         v_cols = ("group", "game_tags", "title", "video", "chat", "clips", "updated")
 
         self.vod_tree = ttk.Treeview(vod_box, columns=v_cols, show="headings", height=8, selectmode="extended")
+        enable_drag_multi_select(self.vod_tree, exclude_drag=lambda ev: ev.x < 0 or ev.y < 0 or ev.x >= self.vod_tree.winfo_width() or ev.y >= self.vod_tree.winfo_height())
 
         self.vod_tree.heading("group", text="主播")
 
@@ -432,6 +434,7 @@ class VodLibraryWindow(tk.Toplevel):
         c_cols = ("idx", "start", "end", "dur", "title", "summary")
 
         self.clip_tree = ttk.Treeview(clip_box, columns=c_cols, show="headings", height=9, selectmode="extended")
+        enable_drag_multi_select(self.clip_tree)
 
         self.clip_tree.heading("idx", text="#")
 
@@ -529,7 +532,8 @@ class VodLibraryWindow(tk.Toplevel):
 
         s_cols = ("idx", "desc", "filename", "status")
 
-        self.seg_tree = ttk.Treeview(seg_box, columns=s_cols, show="headings", height=7, selectmode="browse")
+        self.seg_tree = ttk.Treeview(seg_box, columns=s_cols, show="headings", height=7, selectmode="extended")
+        enable_drag_multi_select(self.seg_tree)
 
         self.seg_tree.heading("idx", text="#")
 

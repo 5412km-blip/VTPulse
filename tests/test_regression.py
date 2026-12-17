@@ -42,6 +42,110 @@ from trim_shortcuts import (
 
 
 class TestStaticAndCrossPlatform(unittest.TestCase):
+    def test_drag_multi_select_range_and_ctrl_additive(self) -> None:
+        from ui_theme import drag_multi_select_indices
+        self.assertEqual(drag_multi_select_indices(1, 4, 8), [1, 2, 3, 4])
+        self.assertEqual(drag_multi_select_indices(4, 1, 8), [1, 2, 3, 4])
+        self.assertEqual(drag_multi_select_indices(2, 4, 8, True, [0, 6]), [0, 6, 2, 3, 4])
+        self.assertEqual(drag_multi_select_indices(0, 4, 3), [0, 1, 2])
+
+    def test_drag_multi_select_treeview_and_listbox_events(self) -> None:
+        from ui_theme import enable_drag_multi_select
+        class Event:
+            def __init__(self, x=0, y=0, state=0):
+                self.x = x; self.y = y; self.x_root = x; self.y_root = y; self.state = state
+        class FakeTree:
+            def __init__(self):
+                self.rows = ["r0", "r1", "r2", "r3", "r4"]
+                self.chosen = []
+                self.bindings = {}
+                self.tags = ("widget", "Treeview", ".")
+            def bindtags(self, value=None):
+                if value is not None: self.tags = value
+                return self.tags
+            def bind_class(self, tag, seq, fn): self.bindings[seq] = fn
+            def identify_row(self, y): return self.rows[max(0, min(len(self.rows) - 1, y // 10))]
+            def get_children(self, _parent): return self.rows
+            def item(self, _iid, _key): return False
+            def selection(self): return tuple(self.chosen)
+            def selection_set(self, values): self.chosen = list(values)
+            def selection_add(self, values): self.chosen.extend(x for x in values if x not in self.chosen)
+            def see(self, _iid): pass
+        class FakeList:
+            def __init__(self): self.chosen = [0]; self.bindings = {}; self.tags = ("widget", "Listbox", ".")
+            def bindtags(self, value=None):
+                if value is not None: self.tags = value
+                return self.tags
+            def bind_class(self, tag, seq, fn): self.bindings[seq] = fn
+            def nearest(self, y): return max(0, min(4, y // 10))
+            def size(self): return 5
+            def curselection(self): return tuple(self.chosen)
+            def selection_clear(self, _a, _b): self.chosen = []
+            def selection_set(self, idx):
+                if idx not in self.chosen: self.chosen.append(idx)
+            def see(self, _idx): pass
+        for widget in (FakeTree(), FakeList()):
+            enable_drag_multi_select(widget)
+            press = widget.bindings["<ButtonPress-1>"]
+            motion = widget.bindings["<B1-Motion>"]
+            release = widget.bindings["<ButtonRelease-1>"]
+            original = list(widget.chosen)
+            self.assertIsNone(press(Event(0, 0)))  # 單擊流程不被攔截
+            self.assertIsNone(motion(Event(1, 1)))  # 門檻內移動不改選取
+            self.assertEqual(widget.chosen, original)
+            self.assertIsNone(release(Event(1, 1)))
+            press(Event(0, 0, state=0x0004))
+            self.assertEqual(motion(Event(0, 35, state=0x0004)), "break")
+            chosen = widget.chosen if isinstance(widget, FakeTree) else sorted(widget.chosen)
+            expected = ["r0", "r1", "r2", "r3"] if isinstance(widget, FakeTree) else [0, 1, 2, 3]
+            self.assertEqual(chosen, expected)
+            self.assertNotIn("<Double-1>", widget.bindings)  # 雙擊仍交由元件既有回呼
+
+    def test_clear_loaded_media_unbinds_without_saving_or_deleting(self) -> None:
+        from types import SimpleNamespace
+        class Var:
+            def __init__(self): self.value = "old"
+            def set(self, value): self.value = value
+        class Canvas:
+            def winfo_exists(self): return False
+        with tempfile.TemporaryDirectory() as td:
+            media_file = Path(td) / "old_live.mkv"
+            media_file.write_bytes(b"original media")
+            draft_file = Path(td) / "clips_drafts.json"
+            draft_bytes = b'{"last_vod_key":"old_live","drafts":{"old_live":{"clips":[{"title":"keep"}]}}}'
+            draft_file.write_bytes(draft_bytes)
+            refresh_args = []
+            app = SimpleNamespace(
+                _step1_running=False, _step2_running=False, _batch_running=False, _vod_cancel_token=None,
+                _current_vod_url="https://example.test/vod", _current_vod_folder="old", _current_vod_mmdd="0101",
+                _existing_clip_intervals=[(1, 2)], _detected_song_clips=[1], _song_exclude_intervals=[(2, 3)],
+                _cached_video_duration=100.0, _current_heatmap=[1], _timeline_rects=[1],
+                url_var=Var(), video_var=Var(), chat_var=Var(), sub_var=Var(), vod_title_var=Var(), asset_status_var=Var(),
+                clips=[1], clusters=[1], _clip_undo_stack=[1], _clip_redo_stack=[1], _selected_clip_idx=0,
+                _range_offset_sec=80.0, overview_canvas=Canvas(), overview_info_var=Var(), status_var=Var(),
+                clip_tree=SimpleNamespace(selection=lambda: ()),
+                _refresh_clip_tree=lambda **kwargs: refresh_args.append(kwargs), _redraw_overview_timeline=lambda: None,
+                _reset_overview_info=lambda: None,
+                _sync_ui_button_states=lambda: None, log=lambda _m: None,
+                _get_clips_draft_file=lambda: draft_file,
+            )
+            app.video_var.set(str(media_file))
+            self.assertTrue(converter.ClipperApp._clear_loaded_media(app))
+            self.assertEqual((app.url_var.value, app.video_var.value, app.chat_var.value, app.sub_var.value), ("", "", "", ""))
+            self.assertEqual((app.clips, app.clusters, app._clip_undo_stack, app._clip_redo_stack), ([], [], [], []))
+            self.assertEqual((app._current_vod_folder, app._current_vod_url, app._range_offset_sec, app._existing_clip_intervals), ("", "", 0.0, []))
+            self.assertEqual(refresh_args, [{"sync_sheet": False, "save_draft": False}])
+            self.assertTrue(media_file.is_file())
+            self.assertEqual(draft_file.read_bytes(), draft_bytes)
+            self.assertFalse(hasattr(app, "_save_clips_draft"))
+
+    def test_clear_loaded_media_blocks_active_pipeline(self) -> None:
+        from types import SimpleNamespace
+        app = SimpleNamespace(_step1_running=True, _step2_running=False, _batch_running=False, _vod_cancel_token=None)
+        with mock.patch("converter.messagebox.showwarning") as warning:
+            self.assertFalse(converter.ClipperApp._clear_loaded_media(app))
+            warning.assert_called_once()
+
     def test_all_python_files_compile_and_no_duplicates(self) -> None:
         py_files = sorted(PROJECT_ROOT.glob("*.py"))
         self.assertGreaterEqual(len(py_files), 15)

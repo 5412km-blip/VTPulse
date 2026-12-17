@@ -13,6 +13,7 @@ from i18n import tr_text
 import threading
 
 import tkinter as tk
+from ui_theme import enable_drag_multi_select
 
 
 
@@ -235,6 +236,7 @@ class BatchQueueWindow(tk.Toplevel):
         cols = ("idx", "status", "preset", "song_mode", "url", "title", "clips", "note")
 
         self.tree = ttk.Treeview(tree_box, columns=cols, show="headings", selectmode="extended")
+        enable_drag_multi_select(self.tree)
 
         self.tree.heading("idx", text="#")
 
@@ -922,6 +924,7 @@ class StreamerMemoryDialog(tk.Toplevel):
             font=("Microsoft JhengHei UI", 9),
 
         )
+        enable_drag_multi_select(self.pos_lb)
 
         self.pos_lb.pack(fill="both", expand=True, padx=6, pady=(6, 4))
 
@@ -952,6 +955,7 @@ class StreamerMemoryDialog(tk.Toplevel):
             font=("Microsoft JhengHei UI", 9),
 
         )
+        enable_drag_multi_select(self.neg_lb)
 
         self.neg_lb.pack(fill="both", expand=True, padx=6, pady=(6, 4))
 

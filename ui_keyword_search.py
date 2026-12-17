@@ -13,6 +13,7 @@ from i18n import tr_text
 import time
 
 import tkinter as tk
+from ui_theme import enable_drag_multi_select
 
 
 
@@ -333,6 +334,7 @@ class KeywordSearchWindow(tk.Toplevel):
         cols = ("idx", "src", "vod", "time", "author", "text", "clip")
 
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="extended")
+        enable_drag_multi_select(self.tree)
 
         self.tree.heading("idx", text="#")
 

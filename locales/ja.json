@@ -665,5 +665,9 @@
   "sheet.profile_empty_hint": "（保存済みシートなし・読込後に自動記憶）",
   "queue.status_probing": "確認中",
   "range.tail": "動画の最後まで",
-  "trim.out_of_segment_warn": "元のマーカー時刻がこの区間の長さを超えています。有効な範囲に移動しました。必要に応じて調整してください。"
+  "trim.out_of_segment_warn": "元のマーカー時刻がこの区間の長さを超えています。有効な範囲に移動しました。必要に応じて調整してください。",
+  "ui.clear_loaded_media": "🧹 素材と一覧を消去",
+  "ui.queue_drag_hint": "3. ダウンロードキュー（左端の「#」列をドラッグして並べ替え。他の列では範囲選択）",
+  "ui.clear_loaded_media_busy": "Step 1、Step 2、素材の読み込み、または一括処理の実行中は消去できません。",
+  "log.loaded_media_cleared": "読み込み中の素材と候補クリップを消去しました（ファイルは削除されていません）。"
 }

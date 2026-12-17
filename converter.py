@@ -526,6 +526,7 @@ from ui_theme import (
     DEFAULT_THEME_NAME,
     THEME_ORDER,
     apply_theme,
+    enable_drag_multi_select,
     apply_window_icon,
     center_window_on_parent,
     resolve_theme_name,
@@ -663,6 +664,8 @@ class ClipperApp(tk.Tk):
         self._generic_prepare_lock = threading.Lock()
         self._generic_preempt_target_id: Optional[str] = None
         self._generic_drag_idx: Optional[int] = None
+        self._generic_drag_start_xy: tuple[int, int] = (0, 0)
+        self._generic_dragging: bool = False
         self._media_cancel_token: Optional[DownloadCancelToken] = None
         self._generic_dl_history: List[tuple[str, str, Path]] = []
         self._media_dl_history: List[tuple[str, str, Path]] = []
@@ -677,6 +680,7 @@ class ClipperApp(tk.Tk):
         self._song_exclude_intervals: List[tuple[int, int]] = []
         self._step1_cancel_event = threading.Event()
         self._step1_running: bool = False
+        self._step2_running: bool = False
         self._clip_start_index: int = 1
         self._batch_dup_download_choice: Optional[str] = None
         self._batch_dup_clip_choice: Optional[tuple[str, bool]] = None
@@ -1257,6 +1261,7 @@ class ClipperApp(tk.Tk):
 
         cols = ("idx", "start", "end", "dur", "cast", "title", "summary")
         self.clip_tree = ttk.Treeview(tree_box, columns=cols, show="headings", height=6, selectmode="extended")
+        enable_drag_multi_select(self.clip_tree)
         self.clip_tree.heading("idx", text="#")
         self.clip_tree.heading("start", text="起點")
         self.clip_tree.heading("end", text="終點")
@@ -1280,6 +1285,8 @@ class ClipperApp(tk.Tk):
         tree_scroll.pack(side="right", fill="y")
 
         self._clip_drag_anchor: Optional[int] = None
+        self._clip_drag_start_xy: tuple[int, int] = (0, 0)
+        self._clip_drag_ctrl = False
         self.clip_tree.bind("<<TreeviewSelect>>", self._on_clip_select)
         self.clip_tree.bind("<ButtonPress-1>", self._on_clip_drag_start)
         self.clip_tree.bind("<B1-Motion>", self._on_clip_drag_motion)
@@ -1302,6 +1309,7 @@ class ClipperApp(tk.Tk):
         self.write_memory_btn = ttk.Button(edit_bar, text="寫入主播記憶", command=self.save_picked_clips_to_memory)
         self.write_memory_btn.pack(side="left", padx=(0, 6))
         ttk.Button(edit_bar, text="清空候選", command=self._clear_candidate_clips).pack(side="left", padx=(0, 6))
+        ttk.Button(edit_bar, text=t("ui.clear_loaded_media"), command=self._clear_loaded_media).pack(side="left", padx=(0, 6))
         ttk.Button(edit_bar, text="開啟切片資料夾", command=self._open_current_clip_dir).pack(side="left", padx=(0, 8))
         ttk.Label(edit_bar, text="（保留於清單的片段將一併輸出｜支援 Ctrl+A 全選／Ctrl+Z 復原）", style="Muted.TLabel").pack(side="left")
 
@@ -1431,7 +1439,7 @@ class ClipperApp(tk.Tk):
         # 動態下載佇列（滑鼠按住上下拖曳排序；拖到第 1 列或點「⚡ 優先下載此項」立刻停掉慢的改下它）
         q_frame = ttk.LabelFrame(
             parent,
-            text="3. 下載佇列（滑鼠按住上下拖曳排順序｜拖到最上方或點「⚡ 立即改下此項」會先停掉目前慢的、改抓指定項目）",
+            text=t("ui.queue_drag_hint"),
         )
         q_frame.pack(fill="both", expand=True, padx=8, pady=3)
         qb_box = ttk.Frame(q_frame)
@@ -1439,6 +1447,7 @@ class ClipperApp(tk.Tk):
 
         q_cols = ("idx", "status", "name", "quality", "note")
         self.generic_queue_tree = ttk.Treeview(qb_box, columns=q_cols, show="headings", height=4, selectmode="extended")
+        enable_drag_multi_select(self.generic_queue_tree, exclude_drag=lambda ev: self.generic_queue_tree.identify_column(ev.x) == "#1")
         self.generic_queue_tree.heading("idx", text="#")
         self.generic_queue_tree.heading("status", text="狀態")
         self.generic_queue_tree.heading("name", text="檔案名稱")
@@ -1482,6 +1491,7 @@ class ClipperApp(tk.Tk):
 
         h_cols = ("idx", "status", "file", "url", "more")
         self.generic_tree = ttk.Treeview(h_box, columns=h_cols, show="headings", height=4, selectmode="extended")
+        enable_drag_multi_select(self.generic_tree)
         self.generic_tree.heading("idx", text="#")
         self.generic_tree.heading("status", text="狀態")
         self.generic_tree.heading("file", text="儲存檔案 / 資料夾")
@@ -2709,7 +2719,7 @@ class ClipperApp(tk.Tk):
 
     def _on_generic_queue_press(self, event: tk.Event) -> None:
         # 按住 Shift 或 Ctrl 進行多選時不啟動拖曳排序
-        if event.state & (0x1 | 0x4):
+        if event.state & (0x1 | 0x4) or self.generic_queue_tree.identify_column(event.x) != "#1":
             self._generic_drag_idx = None
             return
         row = self.generic_queue_tree.identify_row(event.y)
@@ -2718,10 +2728,18 @@ class ClipperApp(tk.Tk):
             return
         with self._generic_queue_lock:
             self._generic_drag_idx = next((i for i, t in enumerate(self._generic_tasks) if t.task_id == row), None)
+        self._generic_drag_start_xy = (event.x_root, event.y_root)
+        self._generic_dragging = False
 
     def _on_generic_queue_drag(self, event: tk.Event) -> None:
         if self._generic_drag_idx is None:
             return
+        if not self._generic_dragging:
+            dx = abs(event.x_root - self._generic_drag_start_xy[0])
+            dy = abs(event.y_root - self._generic_drag_start_xy[1])
+            if dx + dy < 6:
+                return
+            self._generic_dragging = True
         row = self.generic_queue_tree.identify_row(event.y)
         if not row:
             return
@@ -2742,7 +2760,9 @@ class ClipperApp(tk.Tk):
     def _on_generic_queue_release(self, _event: tk.Event) -> None:
         drag_idx = self._generic_drag_idx
         self._generic_drag_idx = None
-        if drag_idx is None:
+        was_dragging = self._generic_dragging
+        self._generic_dragging = False
+        if drag_idx is None or not was_dragging:
             return
         # 若使用者將一個排隊中項目拖到了「正在下載中」項目的前面，自動觸發立即插隊切換
         preempt_id: Optional[str] = None
@@ -3958,6 +3978,7 @@ class ClipperApp(tk.Tk):
 
         mh_cols = ("idx", "status", "file", "url", "more")
         self.media_tree = ttk.Treeview(mh_box, columns=mh_cols, show="headings", height=6, selectmode="extended")
+        enable_drag_multi_select(self.media_tree)
         self.media_tree.heading("idx", text="#")
         self.media_tree.heading("status", text="狀態")
         self.media_tree.heading("file", text="儲存檔案")
@@ -4357,6 +4378,7 @@ class ClipperApp(tk.Tk):
         tw.pack(fill="both", expand=True, padx=8, pady=(0, 6))
         cols = ("status", "name", "out_srt", "dir")
         self.srt_tree = ttk.Treeview(tw, columns=cols, show="headings", selectmode="extended", height=7)
+        enable_drag_multi_select(self.srt_tree)
         self.srt_tree.heading("status", text="狀態")
         self.srt_tree.heading("name", text="來源影片／音訊")
         self.srt_tree.heading("out_srt", text="輸出 SRT 檔名")
@@ -6350,7 +6372,7 @@ class ClipperApp(tk.Tk):
             active_prof["rows"] = [r.to_dict() for r in rows]
             save_sheet_profiles(pdata, profiles_path)
 
-    def _refresh_clip_tree(self, sync_sheet: bool = True) -> None:
+    def _refresh_clip_tree(self, sync_sheet: bool = True, save_draft: bool = True) -> None:
         for item in self.clip_tree.get_children():
             self.clip_tree.delete(item)
         default_streamers, _ = self.get_vod_meta_tags(
@@ -6386,7 +6408,8 @@ class ClipperApp(tk.Tk):
             )
         self._redraw_overview_timeline()
         self._sync_ui_button_states()
-        self._save_clips_draft()
+        if save_draft:
+            self._save_clips_draft()
         if sync_sheet:
             self._auto_sync_clips_to_sheet()
 
@@ -6627,18 +6650,23 @@ class ClipperApp(tk.Tk):
         state = int(getattr(event, "state", 0) or 0)
         # Shift (0x0001) 或 Ctrl (0x0004) 按住時不介入，保留原生多選
         if state & (0x0001 | 0x0004):
-            self._clip_drag_anchor = None
-            return
+            if state & 0x0001:
+                self._clip_drag_anchor = None
+                return
         region = self.clip_tree.identify("region", event.x, event.y)
         row_id = self.clip_tree.identify_row(event.y)
         if region == "cell" and row_id and row_id.isdigit():
             self._clip_drag_anchor = int(row_id)
+            self._clip_drag_start_xy = (event.x_root, event.y_root)
+            self._clip_drag_ctrl = bool(state & 0x0004)
         else:
             self._clip_drag_anchor = None
 
     def _on_clip_drag_motion(self, event: tk.Event) -> Optional[str]:
         """按住左鍵上下拖曳時，連續框選區間內所有 Clip"""
         if self._clip_drag_anchor is None:
+            return None
+        if abs(event.x_root - self._clip_drag_start_xy[0]) + abs(event.y_root - self._clip_drag_start_xy[1]) < 5:
             return None
         row_id = self.clip_tree.identify_row(event.y)
         if not row_id or not row_id.isdigit():
@@ -6648,7 +6676,10 @@ class ClipperApp(tk.Tk):
         hi = max(self._clip_drag_anchor, cur_idx)
         iids = [str(i) for i in range(lo, hi + 1) if self.clip_tree.exists(str(i))]
         if iids:
-            self.clip_tree.selection_set(iids)
+            if self._clip_drag_ctrl:
+                self.clip_tree.selection_add(iids)
+            else:
+                self.clip_tree.selection_set(iids)
             self.clip_tree.see(row_id)
         return "break"
 
@@ -6764,6 +6795,42 @@ class ClipperApp(tk.Tk):
         self._sync_ui_button_states()
         self._save_clips_draft()
         self.log(t("log.clips_cleared", count=removed))
+
+    def _clear_loaded_media(self) -> bool:
+        """卸載分頁 1 素材與候選畫面；不寫入舊素材草稿、不刪除任何檔案。"""
+        if self._step1_running or self._step2_running or self._batch_running or self._vod_cancel_token is not None:
+            messagebox.showwarning(tr_log("提示"), t("ui.clear_loaded_media_busy"))
+            return False
+        # 解除目前草稿綁定後才清空畫面，避免把空清單存回舊影片的草稿。
+        self._current_vod_url = ""
+        self._current_vod_folder = ""
+        self._current_vod_mmdd = ""
+        self._range_offset_sec = 0.0
+        self._existing_clip_intervals = []
+        self._detected_song_clips = []
+        self._song_exclude_intervals = []
+        self._cached_video_duration = None
+        self._current_heatmap = []
+        self._timeline_rects = []
+        self.url_var.set("")
+        self.video_var.set("")
+        self.chat_var.set("")
+        self.sub_var.set("")
+        self.vod_title_var.set("")
+        self.asset_status_var.set("")
+        self.clips = []
+        self.clusters = []
+        self._clip_undo_stack.clear()
+        self._clip_redo_stack.clear()
+        self._selected_clip_idx = None
+        self._refresh_clip_tree(sync_sheet=False, save_draft=False)
+        self._redraw_overview_timeline()
+        self._reset_overview_info()
+        self._sync_ui_button_states()
+        notice = t("log.loaded_media_cleared")
+        self.status_var.set(notice)
+        self.log(notice)
+        return True
 
     def _delete_selected_clip_files(self) -> None:
         """永久刪除所選候選項目對應的已切出 .mp4 實體檔案，並同步從清單移除"""
@@ -11344,6 +11411,7 @@ class ClipperApp(tk.Tk):
         tree_wrap = ttk.Frame(wrap)
         tree_wrap.pack(fill="both", expand=True, pady=(0, 8))
         tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=7, selectmode="extended")
+        enable_drag_multi_select(tree)
         tree.heading("idx", text="#")
         tree.heading("start", text="起點 (IN)")
         tree.heading("end", text="終點 (OUT)")
@@ -13236,7 +13304,18 @@ class ClipperApp(tk.Tk):
             messagebox.showerror(tr_log("錯誤"), tr_log("請先選擇有效的直播影片或音訊檔，或勾選「免載完整直播檔」載入直播素材！"))
             return
         cut_params = self._snapshot_pipeline_params()
-        self._run_in_thread(lambda: self._do_ffmpeg_cut(params_override=cut_params))
+        if self._step2_running:
+            messagebox.showwarning(tr_log("提示"), t("ui.clear_loaded_media_busy"))
+            return
+        self._step2_running = True
+
+        def _cut_worker() -> None:
+            try:
+                self._do_ffmpeg_cut(params_override=cut_params)
+            finally:
+                self.after(0, lambda: setattr(self, "_step2_running", False))
+
+        self._run_in_thread(_cut_worker)
 
     # --- 一條龍全自動模式 ---
     def run_full_pipeline(self) -> None:

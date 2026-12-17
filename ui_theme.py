@@ -9,6 +9,130 @@ from pathlib import Path
 from tkinter import ttk
 from typing import Any, Dict, List, Optional, Tuple
 
+
+def drag_multi_select_indices(anchor: int, current: int, count: int, additive: bool = False, selected: Optional[List[int]] = None) -> List[int]:
+    """計算清單拖曳連選範圍，供 Tk 元件與離線測試共用。"""
+    if count <= 0:
+        return []
+    lo = max(0, min(anchor, current))
+    hi = min(count - 1, max(anchor, current))
+    result = list(selected or []) if additive else []
+    for index in range(lo, hi + 1):
+        if index not in result:
+            result.append(index)
+    return result
+
+
+def enable_drag_multi_select(widget: Any, threshold: int = 5, exclude_drag: Any = False) -> None:
+    """為 extended Treeview／Listbox 加入左鍵拖曳連選；Ctrl 拖曳會加選。"""
+    if getattr(widget, "_vtpulse_drag_select_enabled", False):
+        return
+    widget._vtpulse_drag_select_enabled = True
+    tag = "VTPulseDragSelect_%x" % id(widget)
+    bindtags = list(widget.bindtags())
+    bindtags.insert(1, tag)
+    widget.bindtags(tuple(bindtags))
+    state = {"anchor": None, "xy": (0, 0), "active": False, "ctrl": False}
+
+    def index_at(event: Any) -> Optional[int]:
+        try:
+            if hasattr(widget, "identify_row"):
+                row = widget.identify_row(event.y)
+                if not row:
+                    return None
+                rows = []
+                def collect(parent: str) -> None:
+                    for child in widget.get_children(parent):
+                        rows.append(child)
+                        if widget.item(child, "open"):
+                            collect(child)
+                collect("")
+                return rows.index(row) if row in rows else None
+            idx = widget.nearest(event.y)
+            return idx if 0 <= idx < widget.size() else None
+        except Exception:
+            return None
+
+    def press(event: Any) -> None:
+        idx = index_at(event)
+        state.update(anchor=idx, xy=(event.x_root, event.y_root), active=False, ctrl=bool(int(getattr(event, "state", 0) or 0) & 0x0004))
+
+    def motion(event: Any) -> Optional[str]:
+        if state["anchor"] is None or (exclude_drag(event) if callable(exclude_drag) else exclude_drag):
+            return None
+        if not state["active"]:
+            if abs(event.x_root - state["xy"][0]) + abs(event.y_root - state["xy"][1]) < threshold:
+                return None
+            state["active"] = True
+        try:
+            height = widget.winfo_height()
+            if event.y < 12:
+                widget.yview_scroll(-1, "units")
+            elif event.y >= height - 12:
+                widget.yview_scroll(1, "units")
+        except Exception:
+            pass
+        idx = index_at(event)
+        if idx is None:
+            try:
+                widget.yview_scroll(-1 if event.y < 8 else 1, "units")
+                idx = index_at(event)
+            except Exception:
+                pass
+        if idx is None:
+            return "break"
+        if hasattr(widget, "get_children"):
+            count = 0
+            def count_rows(parent: str) -> None:
+                nonlocal count
+                for child in widget.get_children(parent):
+                    count += 1
+                    if widget.item(child, "open"):
+                        count_rows(child)
+            count_rows("")
+        else:
+            count = widget.size()
+        try:
+            if hasattr(widget, "selection"):
+                rows = []
+                def collect_selected(parent: str) -> None:
+                    for child in widget.get_children(parent):
+                        rows.append(child)
+                        if widget.item(child, "open"):
+                            collect_selected(child)
+                collect_selected("")
+                previous = [rows.index(x) for x in widget.selection() if x in rows]
+            else:
+                previous = list(widget.curselection())
+            indices = drag_multi_select_indices(int(state["anchor"]), idx, count, state["ctrl"], previous)
+            if hasattr(widget, "get_children"):
+                rows = []
+                def collect(parent: str) -> None:
+                    for child in widget.get_children(parent):
+                        rows.append(child)
+                        if widget.item(child, "open"):
+                            collect(child)
+                collect("")
+                chosen = [rows[x] for x in indices if x < len(rows)]
+                widget.selection_set(tuple(chosen))
+                if chosen:
+                    widget.see(chosen[-1])
+            else:
+                widget.selection_clear(0, "end")
+                for x in indices:
+                    widget.selection_set(x)
+                widget.see(idx)
+        except Exception:
+            return None
+        return "break"
+
+    def release(_event: Any) -> None:
+        state.update(anchor=None, active=False)
+
+    widget.bind_class(tag, "<ButtonPress-1>", press)
+    widget.bind_class(tag, "<B1-Motion>", motion)
+    widget.bind_class(tag, "<ButtonRelease-1>", release)
+
 FONT_FAMILY = "Microsoft JhengHei UI"
 FONT_TITLE = (FONT_FAMILY, 10, "bold")
 FONT_BODY = (FONT_FAMILY, 9)

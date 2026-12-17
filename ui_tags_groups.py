@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
+from ui_theme import enable_drag_multi_select
 from i18n import tr_log
 from i18n import tr_text
 
@@ -1229,6 +1230,7 @@ class VodTagsEditDialog(tk.Toplevel):
                 selectmode="extended",
                 height=9,
             )
+            enable_drag_multi_select(tv, exclude_drag=lambda ev: tv.identify_column(ev.x) == "#1")
             tv.heading("chk", text=tr_text("套用"))
             tv.heading("name", text=tr_text(f"{kind_label}（可拖曳／Ctrl 多選管理）"))
             tv.column("chk", width=48, minwidth=44, stretch=False, anchor="center")
@@ -1291,7 +1293,6 @@ class VodTagsEditDialog(tk.Toplevel):
                 return "break"
 
             tv.bind("<ButtonPress-1>", _on_press)
-            tv.bind("<B1-Motion>", _on_drag)
             tv.bind("<Double-1>", _on_double)
             tv.bind("<space>", _on_space)
 

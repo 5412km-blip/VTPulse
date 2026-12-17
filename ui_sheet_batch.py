@@ -8,6 +8,7 @@ from i18n import apply_i18n_to_widget_tree, get_language, t, to_canonical_zh, tr
 import threading
 import time
 import tkinter as tk
+from ui_theme import enable_drag_multi_select
 
 from bot import (
     DownloadCancelToken,
@@ -366,6 +367,7 @@ class SheetBatchWindow(tk.Toplevel):
 
         cols = ("idx", "status", "mode", "group", "url", "range", "title", "result")
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="extended")
+        enable_drag_multi_select(self.tree)
         self.tree.heading("idx", text="#")
         self.tree.heading("status", text="狀態")
         self.tree.heading("mode", text="模式")

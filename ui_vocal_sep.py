@@ -13,6 +13,7 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
+from ui_theme import enable_drag_multi_select
 from typing import Any, Dict, List, Optional
 
 from media_ops import (
@@ -255,6 +256,7 @@ class VocalSeparatorTab(ttk.Frame):
         tree_wrap.pack(fill="both", expand=True, padx=6, pady=(0, 4))
         cols = ("name", "kind", "status", "result")
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=7, selectmode="extended")
+        enable_drag_multi_select(self.tree)
         self.tree.heading("name", text="檔案名稱")
         self.tree.heading("kind", text="類型")
         self.tree.heading("status", text="狀態")
