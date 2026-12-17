@@ -18,7 +18,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, List, Mapping, MutableMapping, Optional, Sequence
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from bot import (
@@ -1416,12 +1416,23 @@ def scan_local_vod_library(
                 except OSError:
                     external_video_paths.add(vp_str.lower())
 
-    for folder_name, raw_record in external_records.items():
+    stale_live_records: List[str] = []
+    for folder_name, raw_record in list(external_records.items()):
         if not isinstance(raw_record, Mapping):
             continue
         key = str(folder_name).strip()
         raw_path = str(raw_record.get("video_path") or "").strip()
-        if not key or not raw_path:
+        if not key:
+            continue
+        segs = normalize_vod_segments(raw_record.get("segments"))
+        stream_key = str(raw_record.get("stream_key") or "").strip()
+        explicit_import = bool(raw_record.get("explicit_ai_import"))
+        registered_live = bool(stream_key) or any(
+            str(seg.get("kind") or "") in ("live_record", "range_clip", "merged") for seg in segs
+        )
+        if not raw_path and segs:
+            raw_path = str(segs[0].get("path") or "").strip()
+        if not raw_path:
             continue
         try:
             video_path = Path(raw_path)
@@ -1429,6 +1440,45 @@ def scan_local_vod_library(
             continue
         if _is_non_live_download_asset(video_path, raw_record):
             continue
+
+        clip_dir = clips_base_dir / key
+        clip_files = sorted(clip_dir.glob("*.mp4")) if clip_dir.is_dir() else []
+        if registered_live and not explicit_import:
+            existing_segs = []
+            for seg in segs:
+                try:
+                    if Path(str(seg.get("path") or "")).is_file():
+                        existing_segs.append(seg)
+                except (OSError, ValueError):
+                    continue
+            if existing_segs != segs:
+                segs = existing_segs
+                if isinstance(external_records, MutableMapping) and isinstance(raw_record, MutableMapping):
+                    raw_record["segments"] = list(segs)
+
+            if not video_path.is_file() and existing_segs:
+                video_path = Path(str(existing_segs[0]["path"]))
+                if isinstance(external_records, MutableMapping) and isinstance(raw_record, MutableMapping):
+                    raw_record["video_path"] = str(video_path)
+
+            marked_dirs = set()
+            for candidate in [Path(raw_path)] + [Path(str(seg.get("path") or "")) for seg in segs]:
+                try:
+                    parent_dir = candidate.parent
+                    if parent_dir.is_dir() and (parent_dir / ".vtpulse_live_stream").is_file():
+                        marked_dirs.add(str(parent_dir.resolve()).casefold())
+                except (OSError, RuntimeError, ValueError):
+                    continue
+            try:
+                key_dir = downloads_dir / key
+                if key_dir.is_dir() and (key_dir / ".vtpulse_live_stream").is_file():
+                    marked_dirs.add(str(key_dir.resolve()).casefold())
+            except (OSError, RuntimeError):
+                pass
+            if not video_path.is_file() and not existing_segs and not clip_files and not marked_dirs:
+                stale_live_records.append(key)
+                continue
+
         parent = video_path.parent
         stem = video_path.stem
         subtitle_path: Optional[Path] = None
@@ -1457,9 +1507,9 @@ def scan_local_vod_library(
             added_at = float(raw_record.get("added_at") or 0.0)
         except (TypeError, ValueError):
             added_at = 0.0
-        segs = normalize_vod_segments(raw_record.get("segments"))
         if not segs and raw_path:
-            segs = [{
+            if video_path.is_file() or explicit_import:
+                segs = [{
                 "path": raw_path,
                 "kind": "live_record",
                 "recorded_at": added_at,
@@ -1467,7 +1517,7 @@ def scan_local_vod_library(
                 "start_sec": None,
                 "end_sec": None,
                 "label": "",
-            }]
+                }]
         size_bytes = 0
         mtime = added_at
         if video_path.is_file():
@@ -1487,14 +1537,12 @@ def scan_local_vod_library(
                         size_bytes += st_s.st_size
             except OSError:
                 pass
-        clip_dir = clips_base_dir / key
-        clip_files = sorted(clip_dir.glob("*.mp4")) if clip_dir.is_dir() else []
         for clip_file in clip_files:
             try:
                 mtime = max(mtime, clip_file.stat().st_mtime)
             except OSError:
                 pass
-        rec_stream_key = str(raw_record.get("stream_key") or "").strip()
+        rec_stream_key = stream_key
         rec_source_url = str(raw_record.get("source_url") or "").strip()
         entries.append(
             LocalVodEntry(
@@ -1516,6 +1564,11 @@ def scan_local_vod_library(
                 segments=segs,
             )
         )
+
+    if stale_live_records and isinstance(external_records, MutableMapping):
+        for stale_key in stale_live_records:
+            external_records.pop(stale_key, None)
+    external_keys = {str(key) for key in external_records if str(key).strip()}
 
     for fname in folder_names:
         if fname in external_keys:

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 
 import os
-from i18n import tr_log
+from i18n import tr_log, t
 
 from i18n import tr_text
 import re
@@ -26,6 +26,15 @@ import copy
 
 import tkinter as tk
 from ui_theme import enable_drag_multi_select
+from ui_tags_groups import (
+    _FolderTreeDragHelper,
+    VodGroupManagerDialog,
+    delete_group_indices,
+    group_tree_indices_from_selection,
+    is_group_descendant_or_self,
+    move_group_subtrees,
+    remap_group_subtree_paths,
+)
 
 
 
@@ -99,16 +108,19 @@ from typing import (
 
 )
 
-from ui_tags_groups import (
-
-    VodGroupManagerDialog,
-
-    is_group_descendant_or_self,
-
-    remap_group_subtree_paths,
-
-)
-
+def folder_selection_matches_groups(
+    selected_keys: Sequence[str],
+    group_values: Sequence[str],
+) -> bool:
+    """判斷分類樹多選是否命中聯集；內建全部／未分類節點有明確語意。"""
+    keys = list(selected_keys)
+    values = list(group_values)
+    if not keys or "__all__" in keys:
+        return True
+    if "__unassigned__" in keys and not values:
+        return True
+    custom_keys = [key for key in keys if key not in ("__all__", "__unassigned__")]
+    return any(vod_group_matches_filter(value, key) for value in values for key in custom_keys)
 
 
 def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> List[Path]:
@@ -199,6 +211,9 @@ class VodLibraryWindow(tk.Toplevel):
         self._vod_ghost_lbl: Optional[tk.Label] = None
 
         self._folder_iid_to_key: dict[str, str] = {}
+        self._folder_drag_helper: Optional[_FolderTreeDragHelper] = None
+        self._selected_folder_filter_keys: List[str] = []
+        self._folder_filter_active: bool = False
 
         self._vod_undo_stack: List[tuple[dict[str, dict[str, Any]], dict[str, str], dict[str, dict[str, Any]]]] = []
 
@@ -209,6 +224,10 @@ class VodLibraryWindow(tk.Toplevel):
         self._refresh_group_controls()
 
         self.refresh_library()
+
+        self._library_focus_refresh_id: Optional[str] = None
+        self.bind("<FocusIn>", self._queue_focus_refresh, add="+")
+        self.bind("<Activate>", self._queue_focus_refresh, add="+")
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -246,7 +265,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.group_filter_cb.pack(side="left", padx=(2, 6))
 
-        self.group_filter_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
+        self.group_filter_cb.bind("<<ComboboxSelected>>", self._on_group_filter_combo_select)
 
 
 
@@ -298,7 +317,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         folder_box.pack(fill="both", expand=True, padx=4, pady=4)
 
-        self.folder_tree = ttk.Treeview(folder_box, show="tree", selectmode="browse")
+        self.folder_tree = ttk.Treeview(folder_box, show="tree", selectmode="extended")
 
         self.folder_tree.column("#0", width=210, minwidth=150, anchor="w")
 
@@ -319,6 +338,31 @@ class VodLibraryWindow(tk.Toplevel):
         self.folder_tree.bind("<F2>", lambda _e: (self._quick_rename_selected_folder_from_lib(), "break")[1])
 
         self.folder_tree.bind("<Delete>", lambda _e: (self._quick_delete_selected_folder_from_lib(), "break")[1])
+        self.folder_tree.bind("<Control-a>", lambda _e: (self.folder_tree.selection_set(self._all_folder_tree_iids()), "break")[1])
+        self.folder_tree.bind("<Control-A>", lambda _e: (self.folder_tree.selection_set(self._all_folder_tree_iids()), "break")[1])
+
+        self._folder_drag_helper = _FolderTreeDragHelper(
+            owner=self,
+            tree=self.folder_tree,
+            get_groups=lambda: self.app.vod_groups,
+            on_drop=self._move_selected_groups_from_library,
+            default_hint=t("groups.library_drag_hint"),
+            iid_to_index=lambda iid: int(iid[2:]) if iid.startswith("f_") and iid[2:].isdigit() else None,
+        )
+        enable_drag_multi_select(
+            self.folder_tree,
+            exclude_drag=lambda _event: bool(self._folder_drag_helper and self._folder_drag_helper._dragging),
+        )
+
+        folder_drag_hint = ttk.Label(
+            folder_frame,
+            text=t("groups.library_drag_hint"),
+            wraplength=260,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8),
+        )
+        folder_drag_hint._vtp_i18n_key = "groups.library_drag_hint"
+        folder_drag_hint.pack(fill="x", padx=6, pady=(2, 5))
 
 
 
@@ -343,7 +387,10 @@ class VodLibraryWindow(tk.Toplevel):
         v_cols = ("group", "game_tags", "title", "video", "chat", "clips", "updated")
 
         self.vod_tree = ttk.Treeview(vod_box, columns=v_cols, show="headings", height=8, selectmode="extended")
-        enable_drag_multi_select(self.vod_tree, exclude_drag=lambda ev: ev.x < 0 or ev.y < 0 or ev.x >= self.vod_tree.winfo_width() or ev.y >= self.vod_tree.winfo_height())
+        enable_drag_multi_select(
+            self.vod_tree,
+            exclude_drag=lambda ev: self._is_pointer_over_folder_tree(ev.x_root, ev.y_root),
+        )
 
         self.vod_tree.heading("group", text="主播")
 
@@ -684,6 +731,8 @@ class VodLibraryWindow(tk.Toplevel):
                 names.append(n)
 
         choices = ["全部主播", "未分類"] + names
+        if self._folder_filter_active and len(self._selected_folder_filter_keys) > 1:
+            choices.append(t("groups.multi_filter_label"))
 
         self.group_filter_cb.configure(values=choices)
 
@@ -875,21 +924,20 @@ class VodLibraryWindow(tk.Toplevel):
 
             # 同步目前選取狀態
 
-            cur_f = re.sub(r"^\s*└\s*", "", self.group_filter_var.get()).strip()
-
-            if cur_f in ("全部主播", "全部群組", ""):
-
-                self.folder_tree.selection_set("__all__")
-
-            elif cur_f == "未分類":
-
-                self.folder_tree.selection_set("__unassigned__")
-
-            elif cur_f in key_to_iid:
-
-                self.folder_tree.selection_set(key_to_iid[cur_f])
-
-                self.folder_tree.see(key_to_iid[cur_f])
+            if self._folder_filter_active:
+                selected_iids = [iid for iid, key in self._folder_iid_to_key.items() if key in self._selected_folder_filter_keys]
+                if selected_iids:
+                    self.folder_tree.selection_set(selected_iids)
+                    self.folder_tree.see(selected_iids[0])
+            else:
+                cur_f = re.sub(r"^\s*└\s*", "", self.group_filter_var.get()).strip()
+                if cur_f in ("全部主播", "全部群組", ""):
+                    self.folder_tree.selection_set("__all__")
+                elif cur_f == "未分類":
+                    self.folder_tree.selection_set("__unassigned__")
+                elif cur_f in key_to_iid:
+                    self.folder_tree.selection_set(key_to_iid[cur_f])
+                    self.folder_tree.see(key_to_iid[cur_f])
 
         finally:
 
@@ -909,26 +957,116 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        key = self._folder_iid_to_key.get(sel[0], "")
-
-        if not key or key == "__all__":
-
+        keys = [self._folder_iid_to_key.get(iid, "") for iid in sel]
+        self._selected_folder_filter_keys = [key for key in keys if key]
+        self._folder_filter_active = True
+        if "__all__" in self._selected_folder_filter_keys:
             self.group_filter_var.set("全部主播")
-
-        elif key == "__unassigned__":
-
+        elif len(self._selected_folder_filter_keys) > 1:
+            self.group_filter_var.set(t("groups.multi_filter_label"))
+            values = list(self.group_filter_cb.cget("values") or ())
+            if t("groups.multi_filter_label") not in values:
+                values.append(t("groups.multi_filter_label"))
+                self.group_filter_cb.configure(values=values)
+        elif self._selected_folder_filter_keys == ["__unassigned__"]:
             self.group_filter_var.set("未分類")
-
-        else:
-
-            # 尋找下拉選單中最接近的顯示值（含縮排）
-
+        elif self._selected_folder_filter_keys:
+            key = self._selected_folder_filter_keys[0]
             vals = list(self.group_filter_cb.cget("values") or [])
-
             matched_disp = next((v for v in vals if re.sub(r"^\s*└\s*", "", str(v)).strip() == key), key)
-
             self.group_filter_var.set(matched_disp)
+        self._apply_filter()
 
+
+    def _on_group_filter_combo_select(self, _event: Optional[tk.Event] = None) -> None:
+        if self._folder_filter_active and len(self._selected_folder_filter_keys) > 1:
+            if self.group_filter_var.get() == t("groups.multi_filter_label"):
+                return
+        self._folder_filter_active = False
+        self._selected_folder_filter_keys = []
+        self._apply_filter()
+
+
+    def _all_folder_tree_iids(self) -> List[str]:
+        result: List[str] = []
+        def collect(parent: str) -> None:
+            for iid in self.folder_tree.get_children(parent):
+                result.append(iid)
+                collect(iid)
+        collect("")
+        return result
+
+
+    def _refresh_open_group_manager(self) -> None:
+        manager = getattr(self.app, "_vod_group_manager_window", None)
+        if manager is not None:
+            try:
+                if manager.winfo_exists():
+                    manager._refresh_list()
+            except (AttributeError, tk.TclError):
+                pass
+
+
+    def _move_selected_groups_from_library(
+        self,
+        src_indices: List[int],
+        tgt_idx: Optional[int],
+        action: str,
+    ) -> None:
+        groups = self.app.vod_groups
+        roots = sorted(set(i for i in src_indices if 0 <= i < len(groups)))
+        roots = [
+            i for i in roots
+            if not any(
+                i != j and groups[j].get("name") and
+                (format_vod_group_key(groups[i]) == format_vod_group_key(groups[j]) or
+                 format_vod_group_key(groups[i]).startswith(format_vod_group_key(groups[j]) + VOD_GROUP_SEP))
+                for j in roots
+            )
+        ]
+        if action == "into" and tgt_idx is not None:
+            dest_parent = format_vod_group_key(groups[tgt_idx])
+        elif action in ("before", "after") and tgt_idx is not None:
+            dest_parent = str(groups[tgt_idx].get("parent", "")).strip()
+        else:
+            dest_parent = ""
+        old_new = {
+            format_vod_group_key(groups[i]): (
+                f"{dest_parent}{VOD_GROUP_SEP}{str(groups[i].get('name', '')).strip()}" if dest_parent
+                else str(groups[i].get("name", "")).strip()
+            )
+            for i in roots
+        }
+        ok, _new_pos, err = move_group_subtrees(
+            groups,
+            src_indices,
+            tgt_idx,
+            action,
+            group_map=self.app.vod_group_map,
+        )
+        if not ok:
+            if err:
+                messagebox.showwarning(tr_log("提示"), tr_log(err), parent=self)
+            return
+        if self._folder_filter_active:
+            remapped = []
+            for key in self._selected_folder_filter_keys:
+                new_key = key
+                for old_root, new_root in old_new.items():
+                    if key == old_root:
+                        new_key = new_root
+                        break
+                    if key.startswith(old_root + VOD_GROUP_SEP):
+                        new_key = new_root + key[len(old_root):]
+                        break
+                remapped.append(new_key)
+            self._selected_folder_filter_keys = remapped
+        self.app._save_config()
+        self.app._update_auto_group_badge(
+            self.app.vod_group_map.get(self.app._current_vod_folder, "") if self.app._current_vod_folder else ""
+        )
+        self._refresh_group_controls()
+        self._refresh_open_group_manager()
         self._apply_filter()
 
 
@@ -1235,11 +1373,15 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        row = sel[0]
-
-        if row.startswith("f_") and row[2:].isdigit():
-
-            self._quick_delete_folder_from_lib(int(row[2:]))
+        indices = group_tree_indices_from_selection(
+            sel,
+            lambda iid: int(iid[2:]) if iid.startswith("f_") and iid[2:].isdigit() else None,
+            len(self.app.vod_groups),
+        )
+        if not indices:
+            messagebox.showinfo(tr_log("提示"), t("groups.builtin_locked"), parent=self)
+            return
+        self._quick_delete_folder_indices_from_lib(indices)
 
 
 
@@ -1247,68 +1389,33 @@ class VodLibraryWindow(tk.Toplevel):
 
         """從直播庫左側分類資料夾樹右鍵或 Delete 鍵刪除分類資料夾（不刪影片檔，子資料夾往上一層保留）"""
 
-        if not (0 <= idx < len(self.app.vod_groups)):
+        if 0 <= idx < len(self.app.vod_groups):
+            self._quick_delete_folder_indices_from_lib([idx])
 
+
+    def _quick_delete_folder_indices_from_lib(self, indices: List[int]) -> None:
+        indices = sorted(set(i for i in indices if 0 <= i < len(self.app.vod_groups)))
+        if not indices:
             return
-
-        old_g = self.app.vod_groups[idx]
-
-        old_parent = str(old_g.get("parent", "")).strip()
-
-        old_key = format_vod_group_key(old_g)
-
-        child_count = sum(
-
-            1 for g in self.app.vod_groups if str(g.get("parent", "")).strip() == old_key
-
-        )
-
-        extra_note = f"\n（其底下的 {child_count} 個子資料夾會自動往上一層移動，不會遺失）" if child_count > 0 else ""
-
-        if not messagebox.askyesno(
-
-            tr_log("確認刪除資料夾"),
-
-            tr_log(f"確定要刪除分類資料夾「{old_key}」嗎？（已歸類的直播會退回未分類，不會刪任何影片檔）{extra_note}"),
-
-            parent=self,
-
+        names = [format_vod_group_key(self.app.vod_groups[i]) for i in indices]
+        preview = "\n".join(f"• {name}" for name in names[:10])
+        if len(names) > 10:
+            preview += f"\n…以及其他 {len(names) - 10} 個資料夾"
+        message = t("groups.confirm_delete_message", count=len(names), folders=preview)
+        if not self._ask_fitted_confirmation(
+            t("groups.confirm_delete"), message, confirm_key="groups.confirm_delete"
         ):
-
             return
-
-        self.app.vod_groups.pop(idx)
-
-        old_prefix = old_key + VOD_GROUP_SEP
-
-        new_prefix = (old_parent + VOD_GROUP_SEP) if old_parent else ""
-
-        for g in self.app.vod_groups:
-
-            gp = str(g.get("parent", "")).strip()
-
-            if gp == old_key:
-
-                g["parent"] = old_parent
-
-            elif gp.startswith(old_prefix):
-
-                g["parent"] = new_prefix + gp[len(old_prefix):]
-
-        for k, v in list(self.app.vod_group_map.items()):
-
-            if v == old_key:
-
-                del self.app.vod_group_map[k]
-
-            elif v.startswith(old_prefix):
-
-                self.app.vod_group_map[k] = new_prefix + v[len(old_prefix):]
-
+        delete_group_indices(self.app.vod_groups, indices, self.app.vod_group_map)
+        self._folder_filter_active = False
+        self._selected_folder_filter_keys = []
+        self.group_filter_var.set("全部主播")
         self.app._save_config()
-
+        self.app._update_auto_group_badge(
+            self.app.vod_group_map.get(self.app._current_vod_folder, "") if self.app._current_vod_folder else ""
+        )
         self._refresh_group_controls()
-
+        self._refresh_open_group_manager()
         self._apply_filter()
 
 
@@ -1337,7 +1444,8 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        self.folder_tree.selection_set(row)
+        if row not in self.folder_tree.selection():
+            self.folder_tree.selection_set(row)
 
         gkey = self._folder_iid_to_key.get(row, "")
 
@@ -1371,7 +1479,10 @@ class VodLibraryWindow(tk.Toplevel):
 
             menu.add_separator()
 
-            menu.add_command(label=tr_text(f"🗑 刪除「{gname}」資料夾"), command=lambda i=idx: self._quick_delete_folder_from_lib(i))
+            menu.add_command(
+                label=t("groups.delete_selected_label", count=len(self.folder_tree.selection())),
+                command=self._quick_delete_selected_folder_from_lib,
+            )
 
         menu.add_separator()
 
@@ -1531,63 +1642,48 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
+    def _is_pointer_over_folder_tree(self, x_root: int, y_root: int) -> bool:
+        x = x_root - self.folder_tree.winfo_rootx()
+        y = y_root - self.folder_tree.winfo_rooty()
+        return 0 <= x < self.folder_tree.winfo_width() and 0 <= y < self.folder_tree.winfo_height()
+
+
     def _on_vod_drag_motion(self, event: tk.Event) -> None:
-
         if not self._vod_drag_indices:
+            return
 
+        if not self._is_pointer_over_folder_tree(event.x_root, event.y_root):
+            self._set_folder_drop_hover(None)
+            self._hide_vod_drag_ghost()
+            self.configure(cursor="")
+            self._vod_dragging = False
+            return
+
+        fx = event.x_root - self.folder_tree.winfo_rootx()
+        fy = event.y_root - self.folder_tree.winfo_rooty()
+        tgt_iid = self.folder_tree.identify_row(fy)
+        if not tgt_iid or tgt_iid == "__all__":
+            self._set_folder_drop_hover(None)
+            self._hide_vod_drag_ghost()
+            self.configure(cursor="")
+            self._vod_dragging = False
             return
 
         dx = abs(event.x_root - self._vod_drag_start_xy[0])
-
         dy = abs(event.y_root - self._vod_drag_start_xy[1])
-
         if not self._vod_dragging and (dx + dy) < 8:
-
             return
 
         self._vod_dragging = True
-
         self.configure(cursor="hand2")
-
         cnt = len(self._vod_drag_indices)
-
         lead = f"🎬 {cnt} 場直播" if cnt > 1 else f"🎬 {self._filtered_entries[self._vod_drag_indices[0]].title[:18]}"
-
-
-
-        # 換算游標是否在左側資料夾樹區域內
-
-        fx = event.x_root - self.folder_tree.winfo_rootx()
-
-        fy = event.y_root - self.folder_tree.winfo_rooty()
-
-        fw = self.folder_tree.winfo_width()
-
-        fh = self.folder_tree.winfo_height()
-
-        if 0 <= fx <= fw and 0 <= fy <= fh:
-
-            tgt_iid = self.folder_tree.identify_row(fy)
-
-            if tgt_iid and tgt_iid != "__all__":
-
-                self._set_folder_drop_hover(tgt_iid)
-
-                tgt_key = self._folder_iid_to_key.get(tgt_iid, "")
-
-                if tgt_key == "__unassigned__":
-
-                    self._show_vod_drag_ghost(f"{lead}  →  移出至「未分類」", event.x_root, event.y_root)
-
-                else:
-
-                    self._show_vod_drag_ghost(f"{lead}  ↳  放入「{tgt_key}」", event.x_root, event.y_root)
-
-                return
-
-        self._set_folder_drop_hover(None)
-
-        self._show_vod_drag_ghost(f"{lead}（拖曳至左側資料夾放開即可歸類）", event.x_root, event.y_root)
+        self._set_folder_drop_hover(tgt_iid)
+        tgt_key = self._folder_iid_to_key.get(tgt_iid, "")
+        if tgt_key == "__unassigned__":
+            self._show_vod_drag_ghost(f"{lead}  →  移出至「未分類」", event.x_root, event.y_root)
+        else:
+            self._show_vod_drag_ghost(f"{lead}  ↳  放入「{tgt_key}」", event.x_root, event.y_root)
 
 
 
@@ -1807,7 +1903,7 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-    def _ask_fitted_confirmation(self, title: str, message: str) -> bool:
+    def _ask_fitted_confirmation(self, title: str, message: str, confirm_key: str = "common.ok") -> bool:
 
         answer = [False]
 
@@ -1839,9 +1935,13 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-        ttk.Button(buttons, text="確認", command=lambda: _finish(True)).pack(side="right", padx=(6, 0))
+        confirm_button = ttk.Button(buttons, text=t(confirm_key), command=lambda: _finish(True))
+        confirm_button._vtp_i18n_key = confirm_key
+        confirm_button.pack(side="right", padx=(6, 0))
 
-        ttk.Button(buttons, text="取消", command=lambda: _finish(False)).pack(side="right")
+        cancel_button = ttk.Button(buttons, text=t("common.cancel"), command=lambda: _finish(False))
+        cancel_button._vtp_i18n_key = "common.cancel"
+        cancel_button.pack(side="right")
 
         dlg.bind("<Escape>", lambda _event: _finish(False))
 
@@ -2188,6 +2288,7 @@ class VodLibraryWindow(tk.Toplevel):
             "確認移除建檔",
 
             f"只會從直播庫移除索引，外部原始影片與切片都會保留。\n\n{names}",
+            confirm_key="lib.confirm_remove_record",
 
         ):
 
@@ -2220,6 +2321,7 @@ class VodLibraryWindow(tk.Toplevel):
             "確認刪除外部直播",
 
             f"即將永久刪除 {len(entries)} 筆外部直播原檔與對應切片。是否繼續？",
+            confirm_key="lib.confirm_delete",
 
         ):
 
@@ -2238,6 +2340,7 @@ class VodLibraryWindow(tk.Toplevel):
             "第二次確認永久刪除",
 
             "這些檔案將無法復原。請確認外部原始影片完整路徑與切片資料夾：\n\n" + "\n\n".join(detail_lines),
+            confirm_key="lib.confirm_delete",
 
         ):
 
@@ -2665,14 +2768,10 @@ class VodLibraryWindow(tk.Toplevel):
 
             preview += f"\n... 以及其他 {len(entries) - 8} 場"
 
-        if not messagebox.askyesno(
-
+        if not self._ask_fitted_confirmation(
             tr_log(f"確認{mode_title}"),
-
             tr_log(f"確定要執行「{mode_title}」嗎？（此動作無法復原）\n\n目標直播（共 {len(entries)} 場）：\n{preview}"),
-
-            parent=self,
-
+            confirm_key="lib.confirm_delete",
         ):
 
             return
@@ -2907,6 +3006,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         self._clip_meta_cache.clear()
 
+        before_records = copy.deepcopy(self.app.external_vod_records)
         self._all_entries = scan_local_vod_library(
 
             downloads_dir,
@@ -2918,6 +3018,9 @@ class VodLibraryWindow(tk.Toplevel):
             entry_overrides=self.app.vod_library_overrides,
 
         )
+
+        if self.app.external_vod_records != before_records:
+            self.app._save_config()
 
         self._auto_classify_unassigned()
 
@@ -2932,6 +3035,21 @@ class VodLibraryWindow(tk.Toplevel):
         if self.app._sheet_window and self.app._sheet_window.winfo_exists():
 
             self.app._sheet_window.resync_library_status(manual=False)
+
+
+    def _queue_focus_refresh(self, _event: Optional[tk.Event] = None) -> None:
+        pending_id = getattr(self, "_library_focus_refresh_id", None)
+        if pending_id is not None:
+            try:
+                self.after_cancel(pending_id)
+            except tk.TclError:
+                pass
+        self._library_focus_refresh_id = self.after(180, self._refresh_after_focus)
+
+
+    def _refresh_after_focus(self) -> None:
+        self._library_focus_refresh_id = None
+        self.refresh_library()
 
 
 
@@ -2979,14 +3097,13 @@ class VodLibraryWindow(tk.Toplevel):
 
             t_filter_canon = to_canonical_zh(t_filter)
 
-            if g_filter_canon == "未分類" and all_s:
-
+            if self._folder_filter_active:
+                if not folder_selection_matches_groups(self._selected_folder_filter_keys, all_s):
+                    continue
+            elif g_filter_canon == "未分類" and all_s:
                 continue
-
             elif g_filter_canon not in ("全部主播", "全部群組", "未分類"):
-
                 if not any(vod_group_matches_filter(s, g_filter_canon) for s in all_s):
-
                     continue
 
             if t_filter_canon != "全部類型" and t_filter_canon not in game_tags:

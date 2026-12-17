@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import tkinter as tk
 from ui_theme import enable_drag_multi_select
-from i18n import tr_log
+from i18n import tr_log, t
 from i18n import tr_text
 
 from models import (
@@ -63,6 +63,23 @@ def remap_group_subtree_paths(
                 group_map[k] = new_root_key
             elif v.startswith(old_prefix):
                 group_map[k] = new_prefix + v[len(old_prefix):]
+
+
+def group_tree_indices_from_selection(
+    selected_iids: Sequence[str],
+    iid_to_index: Callable[[str], Optional[int]],
+    group_count: int,
+) -> List[int]:
+    """將樹狀選取轉為有效自建資料夾索引，忽略全部／未分類等內建節點。"""
+    result = set()
+    for iid in selected_iids:
+        try:
+            idx = iid_to_index(str(iid))
+        except Exception:
+            idx = None
+        if idx is not None and 0 <= idx < group_count:
+            result.add(idx)
+    return sorted(result)
 
 def move_group_subtree(
     groups: List[dict[str, Any]],
@@ -123,12 +140,143 @@ def move_group_subtree(
     groups[:] = others[:insert_pos] + subtree + others[insert_pos:]
     return True, insert_pos, ""
 
+
+def move_group_subtrees(
+    groups: List[dict[str, Any]],
+    src_indices: Sequence[int],
+    tgt_idx: Optional[int],
+    action: str,
+    group_map: Optional[dict[str, str]] = None,
+) -> tuple[bool, Optional[int], str]:
+    """將多個已選資料夾根節點及其子孫一起移動，保留原始排序並防止循環。"""
+    valid = sorted(set(i for i in src_indices if 0 <= i < len(groups)))
+    if not valid:
+        return False, None, ""
+    roots = [
+        i for i in valid
+        if not any(
+            i != other and is_group_descendant_or_self(
+                format_vod_group_key(groups[i]), format_vod_group_key(groups[other])
+            )
+            for other in valid
+        )
+    ]
+    if not roots:
+        return False, None, ""
+    root_keys = [format_vod_group_key(groups[i]) for i in roots]
+    target_group = None
+
+    target_key = ""
+    if action != "to_root":
+        if tgt_idx is None or not 0 <= tgt_idx < len(groups):
+            return False, None, ""
+        target_group = groups[tgt_idx]
+        target_key = format_vod_group_key(target_group)
+        if target_group in (groups[i] for i in valid):
+            return False, None, ""
+        if any(is_group_descendant_or_self(target_key, root_key) for root_key in root_keys):
+            return False, None, "無法將資料夾移入自身或所選資料夾的子孫。"
+        target_parent = str(groups[tgt_idx].get("parent", "")).strip()
+        new_parent = target_key if action == "into" else target_parent
+    else:
+        new_parent = ""
+
+    moving_groups = [
+        g for g in groups
+        if any(is_group_descendant_or_self(format_vod_group_key(g), root_key) for root_key in root_keys)
+    ]
+    moving_ids = {id(g) for g in moving_groups}
+    remaining = [g for g in groups if id(g) not in moving_ids]
+    proposed_keys: set[str] = set()
+    remaps: List[tuple[str, str]] = []
+    for idx in roots:
+        root = groups[idx]
+        old_key = format_vod_group_key(root)
+        name = str(root.get("name", "")).strip()
+        new_key = f"{new_parent}{VOD_GROUP_SEP}{name}" if new_parent else name
+        if any(format_vod_group_key(g) == new_key for g in remaining) or new_key in proposed_keys:
+            return False, None, f"目標位置已存在同名資料夾「{new_key}」，無法移入。"
+        proposed_keys.add(new_key)
+        remaps.append((old_key, new_key))
+
+    # 對 each moved root 更新 parent 與完整子樹路徑；每個分支互不重疊。
+    for idx, (old_key, new_key) in zip(roots, remaps):
+        groups[idx]["parent"] = new_parent
+        branch = [g for g in moving_groups if is_group_descendant_or_self(format_vod_group_key(g), old_key)]
+        remap_group_subtree_paths(branch, old_key, new_key, group_map=group_map)
+
+    if action == "to_root":
+        insert_pos = len(remaining)
+    elif action == "before":
+        insert_pos = next((i for i, g in enumerate(remaining) if g is target_group), len(remaining))
+    else:
+        target = target_group
+        if target is None:
+            return False, None, ""
+        target_new_key = format_vod_group_key(target)
+        last = max(
+            (i for i, g in enumerate(remaining)
+             if is_group_descendant_or_self(format_vod_group_key(g), target_new_key)),
+            default=-1,
+        )
+        insert_pos = last + 1
+    groups[:] = remaining[:insert_pos] + moving_groups + remaining[insert_pos:]
+    return True, insert_pos, ""
+
+
+def delete_group_indices(
+    groups: List[dict[str, Any]],
+    selected_indices: Sequence[int],
+    group_map: Optional[dict[str, str]] = None,
+) -> int:
+    """刪除選取分類，將仍保留的子分類提升到最近的存續父層並更新映射。"""
+    selected = sorted(set(i for i in selected_indices if 0 <= i < len(groups)))
+    deleted_keys = {format_vod_group_key(groups[i]) for i in selected}
+    if not deleted_keys:
+        return 0
+    key_by_id = {id(g): format_vod_group_key(g) for g in groups}
+    group_by_key = {key_by_id[id(g)]: g for g in groups}
+    parent_by_key = {key_by_id[id(g)]: str(g.get("parent", "")).strip() for g in groups}
+    kept = [g for i, g in enumerate(groups) if i not in selected]
+    new_key_by_old: dict[str, str] = {}
+
+    def remap_key(old_key: str, visiting: Optional[set[str]] = None) -> str:
+        if old_key in new_key_by_old:
+            return new_key_by_old[old_key]
+        g = group_by_key.get(old_key)
+        if g is None:
+            return old_key
+        visiting = set(visiting or ())
+        if old_key in visiting:
+            return old_key
+        visiting.add(old_key)
+        parent = parent_by_key.get(old_key, "")
+        while parent in deleted_keys:
+            parent = parent_by_key.get(parent, "")
+        new_parent = remap_key(parent, visiting) if parent else ""
+        name = str(g.get("name", "")).strip()
+        new_key = f"{new_parent}{VOD_GROUP_SEP}{name}" if new_parent else name
+        new_key_by_old[old_key] = new_key
+        g["parent"] = new_parent
+        return new_key
+
+    for g in kept:
+        remap_key(key_by_id[id(g)])
+    if group_map is not None:
+        for folder, group_key in list(group_map.items()):
+            if group_key in deleted_keys:
+                group_map.pop(folder, None)
+            elif group_key in new_key_by_old:
+                group_map[folder] = new_key_by_old[group_key]
+    groups[:] = kept
+    return len(deleted_keys)
+
 class _FolderTreeDragHelper:
     """
     共用樹狀資料夾拖曳控制器：
     - 拖曳時於游標旁顯示半透明浮動卡片（Toplevel alpha=0.72）
     - 於 Treeview 內即時插入半透明感預覽佔位列，預先看見放開後的正式層級位置
-    - 放開時自動清除預覽並呼叫 on_drop(src_idx, tgt_idx, action) 正式插入填入
+    - 從已選列起拖時搬移全部已選資料夾；未選列／Ctrl／Shift 起拖留給共用連選
     """
 
     PREVIEW_IID = "__drag_preview__"
@@ -138,9 +286,10 @@ class _FolderTreeDragHelper:
         owner: tk.Toplevel,
         tree: ttk.Treeview,
         get_groups: Callable[[], List[dict[str, Any]]],
-        on_drop: Callable[[int, Optional[int], str], None],
+        on_drop: Callable[[List[int], Optional[int], str], None],
         hint_var: Optional[tk.StringVar] = None,
         default_hint: str = "",
+        iid_to_index: Optional[Callable[[str], Optional[int]]] = None,
     ) -> None:
         self.owner = owner
         self.tree = tree
@@ -148,8 +297,10 @@ class _FolderTreeDragHelper:
         self.on_drop = on_drop
         self.hint_var = hint_var
         self.default_hint = default_hint
+        self.iid_to_index = iid_to_index or (lambda iid: int(iid) if iid.isdigit() else None)
 
         self._drag_iid: Optional[str] = None
+        self._drag_indices: List[int] = []
         self._drag_start_xy: tuple[int, int] = (0, 0)
         self._dragging: bool = False
         self._drag_target_iid: Optional[str] = None
@@ -220,7 +371,7 @@ class _FolderTreeDragHelper:
         if action == "to_root":
             parent_iid = ""
             insert_idx = "end"
-            preview_txt = f"⇢ 📁 {src_name}（放開拉出至頂層）"
+            preview_txt = t("groups.drag_preview_root", name=src_name)
         elif tgt_iid and self.tree.exists(tgt_iid):
             if action == "into":
                 try:
@@ -229,13 +380,13 @@ class _FolderTreeDragHelper:
                     pass
                 parent_iid = tgt_iid
                 insert_idx = "end"
-                preview_txt = f"↳ 📁 {src_name}（放開放入此資料夾）"
+                preview_txt = t("groups.drag_preview_into", name=src_name)
             else:
                 parent_iid = self.tree.parent(tgt_iid)
                 siblings = [c for c in self.tree.get_children(parent_iid) if c != self.PREVIEW_IID]
                 pos = siblings.index(tgt_iid) if tgt_iid in siblings else len(siblings)
                 insert_idx = pos if action == "before" else pos + 1
-                preview_txt = f"⇢ 📁 {src_name}（放開移至此處）"
+                preview_txt = t("groups.drag_preview_before" if action == "before" else "groups.drag_preview_after", name=src_name)
         else:
             self._clear_preview_row()
             return
@@ -260,6 +411,8 @@ class _FolderTreeDragHelper:
             self._last_preview_sig = None
 
     def _on_press(self, event: tk.Event) -> None:
+        self._drag_iid = None
+        self._drag_indices = []
         region = self.tree.identify_region(event.x, event.y)
         if region not in ("tree", "cell"):
             self._drag_iid = None
@@ -269,8 +422,15 @@ class _FolderTreeDragHelper:
             self._drag_iid = None
             return
         iid = self.tree.identify_row(event.y)
-        if iid and iid.isdigit():
+        selected = set(self.tree.selection())
+        modifiers = int(getattr(event, "state", 0) or 0)
+        # 已選列起拖＝搬移；未選列、Ctrl 或 Shift 起拖＝交由共用選取器處理。
+        if iid and self.iid_to_index(iid) is not None and iid in selected and not (modifiers & 0x0005):
             self._drag_iid = iid
+            self._drag_indices = sorted({
+                idx for selected_iid in selected
+                for idx in [self.iid_to_index(selected_iid)] if idx is not None
+            })
             self._drag_start_xy = (event.x, event.y)
             self._dragging = False
             self._drag_target_iid = None
@@ -278,8 +438,8 @@ class _FolderTreeDragHelper:
         else:
             self._drag_iid = None
 
-    def _on_motion(self, event: tk.Event) -> None:
-        if not self._drag_iid or not self._drag_iid.isdigit():
+    def _on_motion(self, event: tk.Event) -> Optional[str]:
+        if not self._drag_iid or not self._drag_indices:
             return
         dx = abs(event.x - self._drag_start_xy[0])
         dy = abs(event.y - self._drag_start_xy[1])
@@ -288,43 +448,50 @@ class _FolderTreeDragHelper:
         self._dragging = True
         self.tree.configure(cursor="hand2")
         groups = self.get_groups()
-        src_idx = int(self._drag_iid)
+        src_idx = self.iid_to_index(self._drag_iid)
+        if src_idx is None:
+            return "break"
         if not (0 <= src_idx < len(groups)):
-            return
-        src_g = groups[src_idx]
-        src_key = format_vod_group_key(src_g)
-        src_name = str(src_g.get("name", "")).strip()
+            return "break"
+        src_names = [str(groups[i].get("name", "")).strip() for i in self._drag_indices if i < len(groups)]
+        src_label = src_names[0] if len(src_names) == 1 else t("groups.drag_selected_count", count=len(src_names))
+        source_keys = [format_vod_group_key(groups[i]) for i in self._drag_indices if i < len(groups)]
 
         target_iid = self.tree.identify_row(event.y)
         # 游標剛好停在預覽佔位列上時，保留當前預覽不閃爍
         if target_iid == self.PREVIEW_IID:
-            self._show_ghost(f"📁 {src_name}（放開確認移至此處）", event.x_root, event.y_root)
-            return
+            self._show_ghost(t("groups.drag_preview_into", name=src_label), event.x_root, event.y_root)
+            return "break"
 
-        if not target_iid or not target_iid.isdigit():
+        if not target_iid:
             self._drag_target_iid = None
             self._drag_action = "to_root"
-            msg = f"拖曳「{src_name}」→ 放開拉出至最頂層"
+            msg = t("groups.drag_status_root", name=src_label)
             if self.hint_var is not None:
                 self.hint_var.set(msg)
-            self._place_preview_row(src_name, None, "to_root")
-            self._show_ghost(f"📁 {src_name}  →  最頂層", event.x_root, event.y_root)
-            return
+            self._place_preview_row(src_label, None, "to_root")
+            self._show_ghost(msg, event.x_root, event.y_root)
+            return "break"
 
-        tgt_idx = int(target_iid)
-        if not (0 <= tgt_idx < len(groups)):
-            return
-        tgt_g = groups[tgt_idx]
-        tgt_key = format_vod_group_key(tgt_g)
-        if is_group_descendant_or_self(tgt_key, src_key):
+        tgt_idx = self.iid_to_index(target_iid)
+        if tgt_idx is None:
             self._drag_target_iid = None
             self._drag_action = ""
             self._clear_preview_row()
-            msg = f"拖曳「{src_name}」→ 無法移入自己或自己的子資料夾"
+            return "break"
+        if not (0 <= tgt_idx < len(groups)):
+            return "break"
+        tgt_g = groups[tgt_idx]
+        tgt_key = format_vod_group_key(tgt_g)
+        if any(is_group_descendant_or_self(tgt_key, src_key) for src_key in source_keys):
+            self._drag_target_iid = None
+            self._drag_action = ""
+            self._clear_preview_row()
+            msg = t("groups.drag_status_invalid", name=src_label, target=tgt_key)
             if self.hint_var is not None:
                 self.hint_var.set(msg)
-            self._show_ghost(f"⛔ 無法移入「{tgt_key}」", event.x_root, event.y_root)
-            return
+            self._show_ghost("⛔ " + msg, event.x_root, event.y_root)
+            return "break"
 
         bbox = self.tree.bbox(target_iid)
         action = "into"
@@ -337,38 +504,42 @@ class _FolderTreeDragHelper:
         self._drag_target_iid = target_iid
         self._drag_action = action
         if action == "into":
-            msg = f"拖曳「{src_name}」→ 放入「{tgt_key}」底下"
-            ghost_txt = f"📁 {src_name}  ↳  放入「{tgt_key}」"
+            msg = t("groups.drag_status_into", name=src_label, target=tgt_key)
+            ghost_txt = msg
         elif action == "before":
-            msg = f"拖曳「{src_name}」→ 移至「{tgt_key}」之前（同層排序）"
-            ghost_txt = f"📁 {src_name}  ↑  移至「{tgt_key}」前"
+            msg = t("groups.drag_status_before", name=src_label, target=tgt_key)
+            ghost_txt = msg
         else:
-            msg = f"拖曳「{src_name}」→ 移至「{tgt_key}」之後（同層排序）"
-            ghost_txt = f"📁 {src_name}  ↓  移至「{tgt_key}」後"
+            msg = t("groups.drag_status_after", name=src_label, target=tgt_key)
+            ghost_txt = msg
         if self.hint_var is not None:
             self.hint_var.set(msg)
-        self._place_preview_row(src_name, target_iid, action)
+        self._place_preview_row(src_label, target_iid, action)
         self._show_ghost(ghost_txt, event.x_root, event.y_root)
+        return "break"
 
-    def _on_release(self, _event: tk.Event) -> None:
+    def _on_release(self, _event: tk.Event) -> Optional[str]:
         self.tree.configure(cursor="")
         self._hide_ghost()
         self._clear_preview_row()
         was_dragging = self._dragging
-        src_iid = self._drag_iid
+        src_indices = list(self._drag_indices)
         tgt_iid = self._drag_target_iid
         action = self._drag_action
         self._drag_iid = None
+        self._drag_indices = []
         self._dragging = False
         self._drag_target_iid = None
         self._drag_action = ""
         if self.hint_var is not None and self.default_hint:
             self.hint_var.set(self.default_hint)
-        if not was_dragging or not src_iid or not src_iid.isdigit() or not action:
-            return
-        src_idx = int(src_iid)
-        tgt_idx = int(tgt_iid) if (tgt_iid and tgt_iid.isdigit()) else None
-        self.on_drop(src_idx, tgt_idx, action)
+        if not was_dragging:
+            return None
+        if src_indices and action:
+            tgt_idx = self.iid_to_index(tgt_iid) if tgt_iid else None
+            self.on_drop(src_indices, tgt_idx, action)
+        # 防止 Tk 原生 release 覆寫拖曳搬移前的多選狀態。
+        return "break"
 
 def _confirm_similar_tag_dialog(
     parent: tk.Misc,
@@ -417,6 +588,36 @@ def _confirm_similar_tag_dialog(
     return result["choice"]
 
 
+def _ask_group_delete_confirmation(parent: tk.Misc, app: Any, title: str, message: str) -> bool:
+    """使用專屬分類刪除確認 Key，避免共用短字串被反向翻譯誤配。"""
+    answer = {"value": False}
+    dlg = tk.Toplevel(parent)
+    dlg.title(title)
+    dlg.transient(parent)
+    dlg.grab_set()
+    box = ttk.Frame(dlg, padding=14)
+    box.pack(fill="both", expand=True)
+    ttk.Label(box, text=message, justify="left", wraplength=620).pack(anchor="w", fill="x", pady=(0, 14))
+    buttons = ttk.Frame(box)
+    buttons.pack(fill="x")
+
+    def _finish(value: bool) -> None:
+        answer["value"] = value
+        dlg.destroy()
+
+    confirm = ttk.Button(buttons, text=t("groups.confirm_delete"), command=lambda: _finish(True))
+    confirm._vtp_i18n_key = "groups.confirm_delete"
+    confirm.pack(side="right", padx=(6, 0))
+    cancel = ttk.Button(buttons, text=t("common.cancel"), command=lambda: _finish(False))
+    cancel._vtp_i18n_key = "common.cancel"
+    cancel.pack(side="right")
+    dlg.bind("<Escape>", lambda _event: _finish(False))
+    if hasattr(app, "_fit_dialog_to_content"):
+        app._fit_dialog_to_content(dlg, min_w=440, max_w=720, min_h=150, max_h=420)
+    dlg.wait_window()
+    return bool(answer["value"])
+
+
 class VodGroupManagerDialog(tk.Toplevel):
     """本機直播庫自訂群組與顏色管理視窗（支援多層資料夾樹狀結構、滑鼠拖曳放入／拉出／排序、透明顯色與主畫面層級顯示設定）"""
 
@@ -428,6 +629,7 @@ class VodGroupManagerDialog(tk.Toplevel):
             parent if hasattr(parent, "_refresh_group_controls") else None
         )
         self.app = app
+        self.app._vod_group_manager_window = self
         self.title(tr_text("🎨 管理分類資料夾（樹狀結構 / 拖曳排序 / 透明顯色）"))
         self.geometry("780x610")
         self.minsize(680, 530)
@@ -435,15 +637,14 @@ class VodGroupManagerDialog(tk.Toplevel):
         self.grab_set()
 
         self._selected_idx: Optional[int] = None
+        self._tree_iid_to_key: Dict[str, str] = {}
         self._drag_helper: Optional[_FolderTreeDragHelper] = None
 
         self.name_var = tk.StringVar()
         self.parent_var = tk.StringVar(value=self._TOP_LEVEL_LABEL)
         self.keywords_var = tk.StringVar()
         self.color_var = tk.StringVar(value="")  # 預設空字串＝透明顯色
-        self._default_drag_hint = (
-            "提示：拖曳資料夾可半透明預覽位置（放開正式插入）｜拖到中央＝放入，上下邊緣＝排序，空白處＝拉出｜右鍵可快速改色／設透明。"
-        )
+        self._default_drag_hint = t("groups.drag_hint")
         self.drag_hint_var = tk.StringVar(value=self._default_drag_hint)
         self._default_bg = self.cget("bg")
         self._build_ui()
@@ -464,7 +665,7 @@ class VodGroupManagerDialog(tk.Toplevel):
             columns=("keywords", "color"),
             show="tree headings",
             height=9,
-            selectmode="browse",
+            selectmode="extended",
         )
         self.tree.heading("#0", text="資料夾名稱（樹狀階層）")
         self.tree.heading("keywords", text="自動分類關鍵字（主播名 / 別稱 / 子主題）")
@@ -482,6 +683,9 @@ class VodGroupManagerDialog(tk.Toplevel):
         self.tree.bind("<F2>", lambda _e: (self._quick_rename_selected(), "break")[1])
         self.tree.bind("<Alt-Up>", lambda _e: (self._move_selected(-1), "break")[1])
         self.tree.bind("<Alt-Down>", lambda _e: (self._move_selected(1), "break")[1])
+        self.tree.bind("<Delete>", lambda _e: (self._delete_selected(), "break")[1])
+        self.tree.bind("<Control-a>", lambda _e: (self.tree.selection_set(self._all_folder_iids()), "break")[1])
+        self.tree.bind("<Control-A>", lambda _e: (self.tree.selection_set(self._all_folder_iids()), "break")[1])
         self._drag_helper = _FolderTreeDragHelper(
             owner=self,
             tree=self.tree,
@@ -489,6 +693,10 @@ class VodGroupManagerDialog(tk.Toplevel):
             on_drop=self._apply_drag_drop,
             hint_var=self.drag_hint_var,
             default_hint=self._default_drag_hint,
+        )
+        enable_drag_multi_select(
+            self.tree,
+            exclude_drag=lambda _event: bool(self._drag_helper and self._drag_helper._dragging),
         )
 
         order_bar = ttk.Frame(list_frame)
@@ -598,18 +806,34 @@ class VodGroupManagerDialog(tk.Toplevel):
         raw = self.parent_var.get().strip()
         return "" if (not raw or raw == self._TOP_LEVEL_LABEL) else raw
 
-    def _refresh_list(self, select_idx: Optional[int] = None) -> None:
+    def _all_folder_iids(self) -> List[str]:
+        result: List[str] = []
+        def collect(parent: str) -> None:
+            for child in self.tree.get_children(parent):
+                if child.isdigit():
+                    result.append(child)
+                collect(child)
+        collect("")
+        return result
+
+    def _refresh_list(
+        self,
+        select_idx: Optional[int] = None,
+        select_indices: Optional[Sequence[int]] = None,
+    ) -> None:
         # 記住目前展開狀態
         open_state: dict[str, bool] = {}
         def _collect_open(node: str) -> None:
             for ch in self.tree.get_children(node):
-                if ch.isdigit() and int(ch) < len(self.app.vod_groups):
-                    open_state[format_vod_group_key(self.app.vod_groups[int(ch)])] = bool(self.tree.item(ch, "open"))
+                key = self._tree_iid_to_key.get(ch, "")
+                if key:
+                    open_state[key] = bool(self.tree.item(ch, "open"))
                 _collect_open(ch)
         _collect_open("")
 
         for item in self.tree.get_children():
             self.tree.delete(item)
+        self._tree_iid_to_key.clear()
 
         # 依層級深度由淺入深插入，確保父節點先存在（同層保持原始順序）
         key_to_iid: dict[str, str] = {}
@@ -651,6 +875,7 @@ class VodGroupManagerDialog(tk.Toplevel):
                     open=open_state.get(gkey, True),
                 )
                 key_to_iid[gkey] = iid
+                self._tree_iid_to_key[iid] = gkey
                 progressed = True
             if not progressed:
                 # 孤立節點退回頂層，避免漏顯示
@@ -672,17 +897,20 @@ class VodGroupManagerDialog(tk.Toplevel):
                         tags=tags,
                         open=True,
                     )
+                    self._tree_iid_to_key[iid] = format_vod_group_key(g)
                 break
             remaining = next_rem
 
         self._refresh_parent_choices()
-        if select_idx is not None and 0 <= select_idx < len(self.app.vod_groups):
-            iid = str(select_idx)
-            if self.tree.exists(iid):
-                self.tree.selection_set(iid)
-                self.tree.focus(iid)
-                self.tree.see(iid)
-                self._selected_idx = select_idx
+        selected = list(select_indices or ())
+        if select_idx is not None:
+            selected = [select_idx]
+        selected_iids = [str(i) for i in selected if 0 <= i < len(self.app.vod_groups) and self.tree.exists(str(i))]
+        if selected_iids:
+            self.tree.selection_set(selected_iids)
+            self.tree.focus(selected_iids[0])
+            self.tree.see(selected_iids[0])
+            self._selected_idx = int(selected_iids[0])
 
     def _on_select(self, _event: object = None) -> None:
         sel = self.tree.selection()
@@ -703,9 +931,13 @@ class VodGroupManagerDialog(tk.Toplevel):
             self.keywords_var.set(g.get("keywords", ""))
             self._set_color(str(g.get("color", "")).strip())
 
-    def _sync_parent(self, select_idx: Optional[int] = None) -> None:
+    def _sync_parent(
+        self,
+        select_idx: Optional[int] = None,
+        select_indices: Optional[Sequence[int]] = None,
+    ) -> None:
         self.app._save_config()
-        self._refresh_list(select_idx=select_idx)
+        self._refresh_list(select_idx=select_idx, select_indices=select_indices)
         cur_grp = self.app.vod_group_map.get(self.app._current_vod_folder, "") if self.app._current_vod_folder else ""
         self.app._update_auto_group_badge(cur_grp)
         lib = self.parent_lib
@@ -884,8 +1116,9 @@ class VodGroupManagerDialog(tk.Toplevel):
         idx = int(row)
         if not (0 <= idx < len(self.app.vod_groups)):
             return
-        self.tree.selection_set(row)
-        self._on_select()
+        if row not in self.tree.selection():
+            self.tree.selection_set(row)
+            self._on_select()
         g = self.app.vod_groups[idx]
         gname = str(g.get("name", "")).strip()
         gkey = format_vod_group_key(g)
@@ -920,10 +1153,28 @@ class VodGroupManagerDialog(tk.Toplevel):
     def _remap_subtree_paths(self, old_root_key: str, new_root_key: str) -> None:
         remap_group_subtree_paths(self.app.vod_groups, old_root_key, new_root_key, group_map=self.app.vod_group_map)
 
-    def _apply_drag_drop(self, src_idx: int, tgt_idx: Optional[int], action: str) -> None:
-        ok, new_pos, err = move_group_subtree(
+    def _apply_drag_drop(self, src_indices: Any, tgt_idx: Optional[int], action: str) -> None:
+        if isinstance(src_indices, int):
+            src_indices = [src_indices]
+        groups = self.app.vod_groups
+        roots = sorted(set(i for i in src_indices if 0 <= i < len(groups)))
+        roots = [
+            i for i in roots
+            if not any(i != j and is_group_descendant_or_self(format_vod_group_key(groups[i]), format_vod_group_key(groups[j])) for j in roots)
+        ]
+        if action == "into":
+            dest_parent = format_vod_group_key(groups[tgt_idx]) if tgt_idx is not None else ""
+        elif action in ("before", "after") and tgt_idx is not None:
+            dest_parent = str(groups[tgt_idx].get("parent", "")).strip()
+        else:
+            dest_parent = ""
+        moved_keys = [
+            (f"{dest_parent}{VOD_GROUP_SEP}{groups[i].get('name', '')}" if dest_parent else str(groups[i].get("name", "")).strip())
+            for i in roots
+        ]
+        ok, new_pos, err = move_group_subtrees(
             self.app.vod_groups,
-            src_idx,
+            src_indices,
             tgt_idx,
             action,
             group_map=self.app.vod_group_map,
@@ -932,7 +1183,8 @@ class VodGroupManagerDialog(tk.Toplevel):
             if err:
                 messagebox.showwarning(tr_log("提示"), err, parent=self)
             return
-        self._sync_parent(select_idx=new_pos)
+        new_selection = [i for i, g in enumerate(self.app.vod_groups) if format_vod_group_key(g) in moved_keys]
+        self._sync_parent(select_indices=new_selection or ([new_pos] if new_pos is not None else None))
 
     def _move_selected(self, delta: int) -> None:
         if self._selected_idx is None or not (0 <= self._selected_idx < len(self.app.vod_groups)):
@@ -1087,35 +1339,23 @@ class VodGroupManagerDialog(tk.Toplevel):
         self._sync_parent(select_idx=self._selected_idx)
 
     def _delete_selected(self) -> None:
-        if self._selected_idx is None or not (0 <= self._selected_idx < len(self.app.vod_groups)):
-            return
-        old_g = self.app.vod_groups[self._selected_idx]
-        old_parent = str(old_g.get("parent", "")).strip()
-        old_key = format_vod_group_key(old_g)
-        child_count = sum(
-            1 for g in self.app.vod_groups if str(g.get("parent", "")).strip() == old_key
+        indices = group_tree_indices_from_selection(
+            self.tree.selection(), lambda iid: int(iid) if iid.isdigit() else None, len(self.app.vod_groups)
         )
-        extra_note = f"\n（其底下的 {child_count} 個子資料夾會自動往上一層移動，不會遺失）" if child_count > 0 else ""
-        if not messagebox.askyesno(
-            tr_log("確認刪除"),
-            tr_log(f"確定要刪除資料夾「{old_key}」嗎？（已歸類的直播會退回未分類，不會刪檔）{extra_note}"),
-            parent=self,
+        if not indices and self._selected_idx is not None and 0 <= self._selected_idx < len(self.app.vod_groups):
+            indices = [self._selected_idx]
+        if not indices:
+            return
+        names = [format_vod_group_key(self.app.vod_groups[i]) for i in indices]
+        preview = "\n".join(f"• {name}" for name in names[:10])
+        if len(names) > 10:
+            preview += f"\n…以及其他 {len(names) - 10} 個資料夾"
+        if not _ask_group_delete_confirmation(
+            self, self.app, t("groups.confirm_delete"),
+            t("groups.confirm_delete_message", count=len(names), folders=preview),
         ):
             return
-        self.app.vod_groups.pop(self._selected_idx)
-        old_prefix = old_key + VOD_GROUP_SEP
-        new_prefix = (old_parent + VOD_GROUP_SEP) if old_parent else ""
-        for g in self.app.vod_groups:
-            gp = str(g.get("parent", "")).strip()
-            if gp == old_key:
-                g["parent"] = old_parent
-            elif gp.startswith(old_prefix):
-                g["parent"] = new_prefix + gp[len(old_prefix):]
-        for k, v in list(self.app.vod_group_map.items()):
-            if v == old_key:
-                del self.app.vod_group_map[k]
-            elif v.startswith(old_prefix):
-                self.app.vod_group_map[k] = new_prefix + v[len(old_prefix):]
+        delete_group_indices(self.app.vod_groups, indices, self.app.vod_group_map)
         self._selected_idx = None
         self.name_var.set("")
         self.parent_var.set(self._TOP_LEVEL_LABEL)

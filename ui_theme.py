@@ -32,14 +32,12 @@ def enable_drag_multi_select(widget: Any, threshold: int = 5, exclude_drag: Any 
     bindtags = list(widget.bindtags())
     bindtags.insert(1, tag)
     widget.bindtags(tuple(bindtags))
-    state = {"anchor": None, "xy": (0, 0), "active": False, "ctrl": False}
+    state = {"anchor": None, "xy": (0, 0), "active": False, "ctrl": False, "shift": False}
 
     def index_at(event: Any) -> Optional[int]:
         try:
             if hasattr(widget, "identify_row"):
                 row = widget.identify_row(event.y)
-                if not row:
-                    return None
                 rows = []
                 def collect(parent: str) -> None:
                     for child in widget.get_children(parent):
@@ -47,18 +45,63 @@ def enable_drag_multi_select(widget: Any, threshold: int = 5, exclude_drag: Any 
                         if widget.item(child, "open"):
                             collect(child)
                 collect("")
-                return rows.index(row) if row in rows else None
+                if row in rows:
+                    return rows.index(row)
+                visible = []
+                for idx, iid in enumerate(rows):
+                    try:
+                        box = widget.bbox(iid)
+                        if box and box[3] > 0:
+                            top, bottom = box[1], box[1] + box[3]
+                            distance = 0 if top <= event.y <= bottom else min(abs(event.y - top), abs(event.y - bottom))
+                            visible.append((distance, idx))
+                    except Exception:
+                        continue
+                return min(visible)[1] if visible else None
             idx = widget.nearest(event.y)
             return idx if 0 <= idx < widget.size() else None
         except Exception:
             return None
 
+    def current_anchor() -> Optional[int]:
+        try:
+            if hasattr(widget, "identify_row"):
+                focused = widget.focus()
+                if focused:
+                    rows = []
+                    def collect(parent: str) -> None:
+                        for child in widget.get_children(parent):
+                            rows.append(child)
+                            if widget.item(child, "open"):
+                                collect(child)
+                    collect("")
+                    return rows.index(focused) if focused in rows else None
+            else:
+                idx = int(widget.index("anchor"))
+                return idx if 0 <= idx < widget.size() else None
+        except Exception:
+            return None
+        return None
+
     def press(event: Any) -> None:
         idx = index_at(event)
-        state.update(anchor=idx, xy=(event.x_root, event.y_root), active=False, ctrl=bool(int(getattr(event, "state", 0) or 0) & 0x0004))
+        modifiers = int(getattr(event, "state", 0) or 0)
+        shift = bool(modifiers & 0x0001)
+        anchor = current_anchor() if shift else None
+        state.update(
+            anchor=anchor if anchor is not None else idx,
+            xy=(event.x_root, event.y_root),
+            active=False,
+            ctrl=bool(modifiers & 0x0004),
+            shift=shift,
+        )
 
     def motion(event: Any) -> Optional[str]:
-        if state["anchor"] is None or (exclude_drag(event) if callable(exclude_drag) else exclude_drag):
+        try:
+            excluded = exclude_drag(event) if callable(exclude_drag) else exclude_drag
+        except Exception:
+            excluded = False
+        if state["anchor"] is None or excluded:
             return None
         if not state["active"]:
             if abs(event.x_root - state["xy"][0]) + abs(event.y_root - state["xy"][1]) < threshold:
@@ -126,8 +169,11 @@ def enable_drag_multi_select(widget: Any, threshold: int = 5, exclude_drag: Any 
             return None
         return "break"
 
-    def release(_event: Any) -> None:
+    def release(_event: Any) -> Optional[str]:
+        was_drag_select = bool(state["active"])
         state.update(anchor=None, active=False)
+        # 保留拖曳剛完成的範圍；未跨過門檻的普通點擊仍交給 Tk 原生 release。
+        return "break" if was_drag_select else None
 
     widget.bind_class(tag, "<ButtonPress-1>", press)
     widget.bind_class(tag, "<B1-Motion>", motion)

@@ -67,6 +67,7 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
             def identify_row(self, y): return self.rows[max(0, min(len(self.rows) - 1, y // 10))]
             def get_children(self, _parent): return self.rows
             def item(self, _iid, _key): return False
+            def focus(self): return self.rows[0]
             def selection(self): return tuple(self.chosen)
             def selection_set(self, values): self.chosen = list(values)
             def selection_add(self, values): self.chosen.extend(x for x in values if x not in self.chosen)
@@ -96,10 +97,224 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
             self.assertIsNone(release(Event(1, 1)))
             press(Event(0, 0, state=0x0004))
             self.assertEqual(motion(Event(0, 35, state=0x0004)), "break")
+            self.assertEqual(release(Event(0, 35, state=0x0004)), "break")
             chosen = widget.chosen if isinstance(widget, FakeTree) else sorted(widget.chosen)
             expected = ["r0", "r1", "r2", "r3"] if isinstance(widget, FakeTree) else [0, 1, 2, 3]
             self.assertEqual(chosen, expected)
+            if isinstance(widget, FakeTree):
+                release(Event(0, 35, state=0x0004))
+                press(Event(0, 10, state=0x0001))
+                self.assertEqual(motion(Event(0, 35, state=0x0001)), "break")
+                self.assertEqual(widget.chosen, ["r0", "r1", "r2", "r3"])
+                release(Event(0, 35, state=0x0001))
             self.assertNotIn("<Double-1>", widget.bindings)  # 雙擊仍交由元件既有回呼
+
+    def test_group_tree_selection_batch_delete_and_builtin_guard(self) -> None:
+        from ui_tags_groups import delete_group_indices, group_tree_indices_from_selection
+        groups = [
+            {"name": "甲社群", "parent": ""},
+            {"name": "下層", "parent": "甲社群"},
+            {"name": "乙社群", "parent": ""},
+        ]
+        selected = group_tree_indices_from_selection(
+            ["__all__", "__unassigned__", "f_0", "f_2", "f_99"],
+            lambda iid: int(iid[2:]) if iid.startswith("f_") and iid[2:].isdigit() else None,
+            len(groups),
+        )
+        self.assertEqual(selected, [0, 2])
+        group_map = {"vod-a": "甲社群", "vod-child": "甲社群 / 下層", "vod-b": "乙社群"}
+        self.assertEqual(delete_group_indices(groups, selected, group_map), 2)
+        self.assertEqual([g["name"] for g in groups], ["下層"])
+        self.assertEqual(groups[0]["parent"], "")
+        self.assertEqual(group_map, {"vod-child": "下層"})
+
+    def test_group_tree_multi_drag_move_order_and_cycle_guard(self) -> None:
+        from ui_tags_groups import move_group_subtrees
+        groups = [
+            {"name": "資料夾甲", "parent": ""},
+            {"name": "子項", "parent": "資料夾甲"},
+            {"name": "資料夾乙", "parent": ""},
+            {"name": "目標", "parent": ""},
+        ]
+        group_map = {"vod-a": "資料夾甲", "vod-b": "資料夾乙"}
+        ok, _, err = move_group_subtrees(groups, [0, 2], 3, "into", group_map)
+        self.assertTrue(ok, err)
+        self.assertEqual(groups[0]["name"], "目標")
+        self.assertEqual(groups[1]["parent"], "目標")
+        self.assertEqual(groups[3]["parent"], "目標")
+        self.assertEqual(group_map, {"vod-a": "目標 / 資料夾甲", "vod-b": "目標 / 資料夾乙"})
+        before = [dict(g) for g in groups]
+        ok, _, err = move_group_subtrees(groups, [0], 2, "into", group_map)
+        self.assertFalse(ok)
+        self.assertIn("自身", err)
+        self.assertEqual(groups, before)
+
+        reorder = [{"name": name, "parent": ""} for name in ("甲", "乙", "丙")]
+        ok, _, err = move_group_subtrees(reorder, [0], 2, "after")
+        self.assertTrue(ok, err)
+        self.assertEqual([g["name"] for g in reorder], ["乙", "丙", "甲"])
+        ok, _, err = move_group_subtrees(reorder, [2], 0, "before")
+        self.assertTrue(ok, err)
+        self.assertEqual([g["name"] for g in reorder], ["甲", "乙", "丙"])
+
+    def test_group_manager_and_library_trees_use_extended_selectmode(self) -> None:
+        manager_src = (PROJECT_ROOT / "ui_tags_groups.py").read_text(encoding="utf-8")
+        library_src = (PROJECT_ROOT / "ui_vod_library.py").read_text(encoding="utf-8")
+        self.assertIn('selectmode="extended"', manager_src)
+        self.assertIn('selectmode="extended"', library_src)
+
+    def test_folder_drag_helper_only_moves_from_selected_unmodified_row(self) -> None:
+        from ui_tags_groups import _FolderTreeDragHelper
+        class Event:
+            def __init__(self, y, state=0): self.x = 10; self.y = y; self.x_root = 10; self.y_root = y; self.state = state
+        class Tree:
+            def __init__(self):
+                self.chosen = ("0", "2")
+                self.bound = {}
+            def tag_configure(self, *_args, **_kwargs): pass
+            def bind(self, sequence, callback): self.bound[sequence] = callback
+            def identify_region(self, _x, _y): return "tree"
+            def identify_element(self, _x, _y): return "text"
+            def identify_row(self, y): return str(y // 10)
+            def selection(self): return self.chosen
+        groups = [{"name": "甲"}, {"name": "乙"}, {"name": "丙"}]
+        tree = Tree()
+        helper = _FolderTreeDragHelper(
+            owner=object(), tree=tree, get_groups=lambda: groups,
+            on_drop=lambda *_args: None,
+        )
+        helper._on_press(Event(5))
+        self.assertEqual(helper._drag_indices, [0, 2])
+        helper._on_press(Event(15))  # 從未選列開始，留給拖曳連選
+        self.assertEqual(helper._drag_indices, [])
+        helper._on_press(Event(5, state=0x0004))  # Ctrl 拖曳一律作加選
+        self.assertEqual(helper._drag_indices, [])
+
+    def test_folder_tree_filter_uses_union_and_builtin_nodes(self) -> None:
+        from ui_vod_library import folder_selection_matches_groups
+        self.assertTrue(folder_selection_matches_groups(["甲", "乙"], ["乙 / 子"] ))
+        self.assertTrue(folder_selection_matches_groups(["甲", "乙"], ["甲 / 子"] ))
+        self.assertFalse(folder_selection_matches_groups(["甲", "乙"], ["丙"] ))
+        self.assertTrue(folder_selection_matches_groups(["__all__", "甲"], ["丙"]))
+        self.assertTrue(folder_selection_matches_groups(["__unassigned__", "甲"], []))
+        self.assertFalse(folder_selection_matches_groups(["__unassigned__", "甲"], ["乙"]))
+
+    def test_live_vod_drag_drop_into_left_folder_still_assigns(self) -> None:
+        from types import SimpleNamespace
+        from ui_vod_library import VodLibraryWindow
+        app = SimpleNamespace(
+            vod_group_map={}, _current_vod_folder="",
+            _save_config=lambda: None, _update_auto_group_badge=lambda _key: None,
+            log=lambda _message: None,
+        )
+        window = SimpleNamespace(
+            configure=lambda **_kwargs: None, _hide_vod_drag_ghost=lambda: None,
+            _set_folder_drop_hover=lambda _iid: None, _vod_dragging=True,
+            _vod_drag_indices=[0], _vod_drag_target_iid="f_0",
+            _folder_iid_to_key={"f_0": "甲分類"},
+            _filtered_entries=[SimpleNamespace(folder_name="vod-1")], app=app,
+            _refresh_folder_tree=lambda: None, _apply_filter=lambda: None,
+        )
+        VodLibraryWindow._on_vod_drag_release(window, None)
+        self.assertEqual(app.vod_group_map, {"vod-1": "甲分類"})
+
+    def test_vod_drag_selection_suspends_over_folder_tree(self) -> None:
+        from ui_theme import enable_drag_multi_select
+        class Event:
+            def __init__(self, x, y):
+                self.x = x; self.y = y; self.x_root = x; self.y_root = y; self.state = 0
+        class FakeTree:
+            def __init__(self):
+                self.rows = ["a", "b", "c", "d"]
+                self.chosen = []
+                self.tags = ("widget", "Treeview", ".")
+                self.bindings = {}
+            def bindtags(self, value=None):
+                if value is not None: self.tags = value
+                return self.tags
+            def bind_class(self, tag, seq, fn): self.bindings[seq] = fn
+            def identify_row(self, y): return self.rows[max(0, min(3, y // 10))]
+            def get_children(self, _p): return self.rows
+            def item(self, _i, _k): return False
+            def selection(self): return tuple(self.chosen)
+            def selection_set(self, values): self.chosen = list(values)
+            def selection_add(self, values): self.chosen.extend(v for v in values if v not in self.chosen)
+            def see(self, _i): pass
+            def winfo_height(self): return 100
+            def yview_scroll(self, *_args): pass
+        tree = FakeTree()
+        # 根座標 x >= 200 代表左側分類樹；進入分類樹時由搬移手勢接管。
+        enable_drag_multi_select(tree, exclude_drag=lambda ev: ev.x_root >= 200)
+        press = tree.bindings["<ButtonPress-1>"]
+        motion = tree.bindings["<B1-Motion>"]
+        release = tree.bindings["<ButtonRelease-1>"]
+        press(Event(10, 5))
+        self.assertEqual(motion(Event(10, 25)), "break")
+        self.assertEqual(tree.chosen, ["a", "b", "c"])
+        self.assertIsNone(motion(Event(210, 35)))
+        self.assertEqual(tree.chosen, ["a", "b", "c"])
+        self.assertEqual(release(Event(210, 35)), "break")
+        self.assertEqual(tree.chosen, ["a", "b", "c"])
+
+    def test_vod_delete_confirmation_keys_are_localized_explicitly(self) -> None:
+        class FakeButton:
+            _vtp_i18n_key = ""
+            def __init__(self, key): self._vtp_i18n_key = key; self.text = ""
+            def winfo_exists(self): return True
+            def winfo_class(self): return "TButton"
+            def winfo_children(self): return []
+            def configure(self, **kwargs): self.text = kwargs.get("text", self.text)
+            def cget(self, key): return self.text if key == "text" else ""
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            i18n.set_language(lang)
+            for key in (
+                "lib.confirm_delete", "lib.confirm_remove_record", "groups.confirm_delete",
+                "groups.confirm_delete_message", "common.cancel",
+            ):
+                button = FakeButton(key)
+                i18n.apply_i18n_to_widget_tree(button)
+                self.assertEqual(button.text, i18n.t(key))
+                self.assertNotEqual(button.text, i18n.t("toolbar.test_login"))
+        i18n.set_language("zh-TW")
+
+    def test_local_vod_scan_prunes_missing_registered_segments_and_ghost_card(self) -> None:
+        from media_ops import scan_local_vod_library
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            downloads = base / "downloads"
+            clips = base / "clips"
+            live_dir = downloads / "stream-key"
+            live_dir.mkdir(parents=True)
+            (live_dir / ".vtpulse_live_stream").write_text("{}", encoding="utf-8")
+            first = live_dir / "part-1.mkv"
+            second = live_dir / "part-2.mkv"
+            first.write_bytes(b"one")
+            second.write_bytes(b"two")
+            records = {"stream-key": {
+                "stream_key": "yt:offline-test", "video_path": str(first),
+                "segments": [
+                    {"path": str(first), "kind": "live_record"},
+                    {"path": str(second), "kind": "live_record"},
+                ],
+            }}
+            first.unlink()
+            entries = scan_local_vod_library(downloads, clips, external_records=records)
+            self.assertEqual(len(entries), 1)
+            self.assertEqual([seg["path"] for seg in entries[0].segments], [str(second)])
+            self.assertEqual([seg["path"] for seg in records["stream-key"]["segments"]], [str(second)])
+            second.unlink()
+            (live_dir / ".vtpulse_live_stream").unlink()
+            live_dir.rmdir()
+            entries = scan_local_vod_library(downloads, clips, external_records=records)
+            self.assertEqual(entries, [])
+            self.assertNotIn("stream-key", records)
+            records["external-import"] = {
+                "explicit_ai_import": True,
+                "video_path": str(base / "offline-drive" / "imported.mp4"),
+            }
+            entries = scan_local_vod_library(downloads, clips, external_records=records)
+            self.assertEqual([entry.folder_name for entry in entries], ["external-import"])
+            self.assertIn("external-import", records)
 
     def test_clear_loaded_media_unbinds_without_saving_or_deleting(self) -> None:
         from types import SimpleNamespace

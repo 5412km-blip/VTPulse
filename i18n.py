@@ -772,6 +772,7 @@ def _apply_menu_i18n(menu: Any) -> None:
         end_idx = menu.index("end")
     except Exception:
         return
+
     if end_idx is None:
         return
     orig_map: Dict[int, str] = getattr(menu, "_vtp_i18n_orig_menu_labels", None) or {}
@@ -798,6 +799,19 @@ def apply_i18n_to_widget_tree(widget: Any) -> None:
         if hasattr(widget, "winfo_exists") and not widget.winfo_exists():
             return
     except Exception:
+        return
+
+    explicit_key = getattr(widget, "_vtp_i18n_key", None)
+    if explicit_key:
+        try:
+            widget.configure(text=t(str(explicit_key)))
+        except Exception:
+            pass
+        try:
+            for child in widget.winfo_children():
+                apply_i18n_to_widget_tree(child)
+        except Exception:
+            pass
         return
 
     # 1. 視窗標題（Tk / Toplevel）：一律先正規化為繁中基準原文，避免在非繁中啟動時把外語標題鎖死為原文

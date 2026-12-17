@@ -27,9 +27,9 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **8 / 8 通過**）；插件 `i18n.js` 四語各 **166 個 Key**，主程式四語各 **671 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **8 / 8 通過**）；插件 `i18n.js` 四語各 **166 個 Key**，主程式四語各 **690 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（本次 **132 / 132 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **141 / 141 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（本次 **68 / 68 通過**，含四語像素防裁切）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -62,7 +62,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **671 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **690 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -85,7 +85,7 @@
 | `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
 | `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
 | `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
-| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（**128 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動與插件 Manifest 驗證）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**8 項**，涵蓋直播標記直送、插件備份、斷線備援與 VOD 區間） |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（最新 **141 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動與分類資料夾管理）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**8 項**，涵蓋直播標記直送、插件備份、斷線備援與 VOD 區間） |
 
 ---
 
@@ -138,3 +138,17 @@
 - 分頁 1「清空影片與清單」只卸載畫面狀態，流程執行中會攔截；先解除舊場草稿綁定，不呼叫草稿儲存、不刪除檔案，也不停止直播側錄池、下載佇列或插件橋接。
 - 新增 `ui.clear_loaded_media`、`ui.clear_loaded_media_busy`、`log.loaded_media_cleared`、`ui.queue_drag_hint` 四語 Key；四份語系各 **671 個 Key** 且完全對齊。加入 Treeview／Listbox 拖曳範圍、Ctrl 加選、點擊門檻及保留雙擊回呼測試，以及安全重置離線測試。
 - 2026-12-17 驗證：全專案 **39 支 Python 編譯通過**；回歸 **132 / 132**、GUI **68 / 68**（含四語像素防裁切）、`pre_release_check.py` PASS；驗證前後 `cache/ui_crash.log` 雜湊一致。
+
+### 9. 本機直播庫拖曳、確認文案與磁碟同步（2026-12-17）
+- 共用 Treeview／Listbox 拖曳選取在拖曳釋放時攔截 Tk 原生 release，避免原生選取流程覆寫連選結果；直播清單僅在游標進入左側分類樹時切換為搬移模式，放開仍保留連選範圍。
+- 刪除確認按鈕改用明確語系 Key，區分「確認刪除」與「僅移除紀錄」，避免字面「確認」被反向翻譯誤配為登入測試；按鈕可隨語系更新。
+- 直播庫重新整理及視窗重新取得焦點時重掃磁碟；已登記側錄僅保留存在的分段，所有原片／分段、標記資料夾及精華均消失時清除失效設定登記。外部匯入影片仍保留離線提示。
+- 新增 2 個四語 Key，四語主程式語系各 **673 個 Key** 且完全對齊；離線回歸新增拖曳分流、刪除按鈕多語與磁碟失效清理案例。
+- 2026-12-17 驗證：全專案 **39 支 Python 編譯通過**；回歸 **135 / 135**、GUI **68 / 68**（含四語像素防裁切）、`pre_release_check.py` PASS；驗證前後 `cache/ui_crash.log` 雜湊一致。
+
+### 10. 分類資料夾多選、批次刪除與拖曳階層操作（2026-12-17）
+- 「管理分類資料夾」與本機直播庫左側分類樹均使用 extended 多選，支援 Ctrl 單筆加減選、Shift 範圍選取、Ctrl+A、拖曳連選及 Delete 批次刪除；內建「全部直播／未分類」節點會由操作索引過濾，不會被刪除或搬移。
+- 從已選自建資料夾列起拖會搬移／排序全部已選資料夾；從未選列、空白區或按 Ctrl／Shift 起拖則連選。目標資料夾以列中央表示移入，上下邊緣表示同層排序，空白區表示拉至頂層；循環搬移會拒絕。右側直播清單拖入左側分類仍維持原有歸類流程。
+- 左側分類樹多選篩選採聯集；選取「全部直播」即顯示全部，並可與「未分類」或自建分類合併篩選。批次刪除使用獨立四語確認 Key，分類刪除只調整設定與直播映射，不刪除實體檔案。
+- 新增 17 個四語 Key，主程式語系各 **690 個 Key** 且完全對齊；回歸新增多選過濾、批次刪除、拖曳搬移／循環防護、聯集篩選及原有直播拖曳歸類測試。
+- 2026-12-17 驗證：全專案 **39 支 Python 編譯通過**；回歸 **141 / 141**、GUI **68 / 68**（含四語像素防裁切）、`pre_release_check.py` PASS；四語各 **690 個 Key** 完全對齊，`cache/ui_crash.log` 雜湊未變。
