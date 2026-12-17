@@ -237,6 +237,10 @@ def run_gui_smoke() -> int:
             for label, opener in dialog_openers:
                 try:
                     _close_extra_toplevels()
+                    # 標籤管理在沒有目前直播資料夾時會依設計提示並返回；
+                    # 煙霧測試提供固定資料夾情境，才能驗證其實際視窗與四語版面。
+                    if label == "標籤管理" and not app._current_vod_folder.strip():
+                        app._current_vod_folder = "gui_smoke_vod"
                     opener()
                     app.update()
                     tops = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]
@@ -620,6 +624,8 @@ def run_gui_smoke() -> int:
                         ("管理標籤", app.open_vod_tags_dialog),
                     ):
                         _close_extra_toplevels()
+                        if dlg_label == "管理標籤" and not app._current_vod_folder.strip():
+                            app._current_vod_folder = "gui_smoke_vod"
                         opener()
                         app.update()
                         tops = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]

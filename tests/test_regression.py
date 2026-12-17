@@ -342,8 +342,12 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
                 _refresh_clip_tree=lambda **kwargs: refresh_args.append(kwargs), _redraw_overview_timeline=lambda: None,
                 _reset_overview_info=lambda: None,
                 _sync_ui_button_states=lambda: None, log=lambda _m: None,
+                _save_config=lambda: None,
                 _get_clips_draft_file=lambda: draft_file,
             )
+            app._clear_last_clips_draft_pointer = lambda: converter.ClipperApp._clear_last_clips_draft_pointer(app)
+            app._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(app)
+            app._save_clips_drafts_store = lambda store: converter.ClipperApp._save_clips_drafts_store(app, store)
             app.video_var.set(str(media_file))
             self.assertTrue(converter.ClipperApp._clear_loaded_media(app))
             self.assertEqual((app.url_var.value, app.video_var.value, app.chat_var.value, app.sub_var.value), ("", "", "", ""))
@@ -351,8 +355,41 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
             self.assertEqual((app._current_vod_folder, app._current_vod_url, app._range_offset_sec, app._existing_clip_intervals), ("", "", 0.0, []))
             self.assertEqual(refresh_args, [{"sync_sheet": False, "save_draft": False}])
             self.assertTrue(media_file.is_file())
-            self.assertEqual(draft_file.read_bytes(), draft_bytes)
+            saved_store = json.loads(draft_file.read_text(encoding="utf-8"))
+            self.assertEqual(saved_store["last_vod_key"], "")
+            self.assertEqual(saved_store["drafts"]["old_live"]["clips"], [{"title": "keep"}])
             self.assertFalse(hasattr(app, "_save_clips_draft"))
+
+    def test_startup_skips_deleted_local_media_and_clears_restore_pointer(self) -> None:
+        """清除磁碟上已不存在的本機原片還原指標，但保留該場草稿內容。"""
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            draft_file = Path(td) / "clips_drafts.json"
+            payload = {
+                "last_vod_key": "old_live",
+                "drafts": {
+                    "old_live": {
+                        "video_path": str(Path(td) / "deleted.mkv"),
+                        "chat_path": "",
+                        "sub_path": "",
+                        "vod_url": "https://example.test/old-live",
+                        "clips": [{"title": "keep for later"}],
+                    }
+                },
+            }
+            draft_file.write_text(json.dumps(payload), encoding="utf-8")
+            app = SimpleNamespace(
+                _get_clips_draft_file=lambda: draft_file,
+                clips=[],
+                log=lambda _message: None,
+            )
+            app._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(app)
+            app._save_clips_drafts_store = lambda store: converter.ClipperApp._save_clips_drafts_store(app, store)
+            converter.ClipperApp._restore_last_clips_draft(app)
+            saved = json.loads(draft_file.read_text(encoding="utf-8"))
+            self.assertEqual(app.clips, [])
+            self.assertEqual(saved["last_vod_key"], "")
+            self.assertEqual(saved["drafts"]["old_live"]["clips"], [{"title": "keep for later"}])
 
     def test_clear_loaded_media_blocks_active_pipeline(self) -> None:
         from types import SimpleNamespace

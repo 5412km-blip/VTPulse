@@ -6455,6 +6455,16 @@ class ClipperApp(tk.Tk):
             json.dumps(store, ensure_ascii=False, indent=2),
         )
 
+    def _clear_last_clips_draft_pointer(self) -> None:
+        """清除啟動時自動還原的草稿指標，但保留各場草稿內容。"""
+        try:
+            store = self._load_clips_drafts_store()
+            if str(store.get("last_vod_key") or "").strip():
+                store["last_vod_key"] = ""
+                self._save_clips_drafts_store(store)
+        except Exception as exc:
+            self.log(tr_log(f"[警告] 清除上次候選精華還原狀態失敗：{exc}"))
+
     def _save_clips_draft(self) -> None:
         """自動將目前候選精華清單存為本機草稿（未切片重開也能直接還原，免重跑 AI）"""
         if getattr(self, "_restoring_draft", False):
@@ -6530,6 +6540,28 @@ class ClipperApp(tk.Tk):
         item = (store.get("drafts") or {}).get(last_key)
         if not isinstance(item, dict):
             return
+        # 原片路徑是本機檔案識別依據。檔案已刪除時不以舊 URL 或聊天室／字幕伴隨檔
+        # 復活舊場畫面；只清啟動指標，讓草稿保留供使用者日後從直播庫重新載入。
+        v_str = str(item.get("video_path") or "").strip()
+        if v_str and not Path(v_str).is_file():
+            store["last_vod_key"] = ""
+            try:
+                self._save_clips_drafts_store(store)
+            except Exception as exc:
+                self.log(tr_log(f"[警告] 更新候選精華草稿失敗：{exc}"))
+            return
+        # 僅伴隨檔失效時，清掉該路徑並保留原片及候選草稿。
+        missing_companion = False
+        for field_name in ("chat_path", "sub_path"):
+            companion = str(item.get(field_name) or "").strip()
+            if companion and not Path(companion).is_file():
+                item[field_name] = ""
+                missing_companion = True
+        if missing_companion:
+            try:
+                self._save_clips_drafts_store(store)
+            except Exception as exc:
+                self.log(tr_log(f"[警告] 更新候選精華草稿失敗：{exc}"))
         # 啟動還原草稿時亦比對目前介面語系，避免載入舊語系殘留標題
         draft_lang = str(item.get("ui_language") or DEFAULT_LANGUAGE).strip()
         if draft_lang and draft_lang != get_language():
@@ -6823,6 +6855,10 @@ class ClipperApp(tk.Tk):
         self._clip_undo_stack.clear()
         self._clip_redo_stack.clear()
         self._selected_clip_idx = None
+        # 清空只是卸載畫面；保留 drafts 內每場候選內容，只解除自動還原指標。
+        self._clear_last_clips_draft_pointer()
+        # config.json 目前不保存分頁 1 素材路徑；仍立即寫回一般設定，避免舊版欄位殘留。
+        self._save_config()
         self._refresh_clip_tree(sync_sheet=False, save_draft=False)
         self._redraw_overview_timeline()
         self._reset_overview_info()
