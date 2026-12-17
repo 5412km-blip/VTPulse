@@ -664,5 +664,6 @@
   "sheet.profile_label_fmt": "[{stype}] {name}（{cnt} 筆）",
   "sheet.profile_empty_hint": "（尚未記住表單，匯入後將自動記憶）",
   "queue.status_probing": "探測中",
-  "range.tail": "片尾"
+  "range.tail": "片尾",
+  "trim.out_of_segment_warn": "原始標記時間超出目前分段片長，已自動定位至有效範圍，請重新微調。"
 }

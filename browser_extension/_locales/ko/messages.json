@@ -4,7 +4,7 @@
     "description": "Extension display name in Korean."
   },
   "extDesc": {
-    "message": "방송 URL, 일괄 다운로드, 시청 타임스탬프 및 영상 IN/OUT 구간을 VTPulse로 전송합니다.",
+    "message": "방송 URL, 일괄 다운로드, 시청 타임스탬프 및 영상 IN/OUT 구간을 VTPulse로 전송합니다. Alt+I/O로 시점을 설정하고, Alt+A로 구간을 추가하며, Alt+M으로 IN과 OUT을 차례로 설정할 수 있습니다.",
     "description": "Extension description in Korean."
   }
 }

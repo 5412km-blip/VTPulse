@@ -4,7 +4,7 @@
     "description": "Extension display name in Japanese."
   },
   "extDesc": {
-    "message": "配信URL、一括ダウンロード、視聴タイムスタンプ、動画のIN/OUT区間をVTPulseへ送信します。",
+    "message": "配信URL、一括ダウンロード、視聴タイムスタンプ、動画のIN/OUT区間をVTPulseへ送信します。Alt+I/Oで時点を設定し、Alt+Aで区間を追加、Alt+MでINとOUTを順に設定できます。",
     "description": "Extension description in Japanese."
   }
 }

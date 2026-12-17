@@ -20,9 +20,9 @@
     "음성 전사"
   ],
   "局部轉錄": [
-    "segment transcription",
+    "local transcription",
     "部分文字起こし",
-    "구간 전사"
+    "부분 전사"
   ],
   "無可用": [
     "no available",
@@ -678,11 +678,6 @@
     "speech recognition",
     "音声認識",
     "음성 인식"
-  ],
-  "局部轉錄": [
-    "local transcription",
-    "部分文字起こし",
-    "부분 전사"
   ],
   "語音模型": [
     "ASR model",
@@ -7383,5 +7378,10 @@
     "End of video",
     "動画の最後まで",
     "영상 끝까지"
+  ],
+  "已依側錄開錄時間自動校正分段標記秒數。": [
+    "Marker time was automatically aligned using the segment recording start time.",
+    "マーカー時刻を録画区間の開始時刻に基づいて自動補正しました。",
+    "마커 시간을 녹화 구간의 시작 시각을 기준으로 자동 보정했습니다."
   ]
 }

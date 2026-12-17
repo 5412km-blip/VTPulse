@@ -91,6 +91,7 @@ from trim_shortcuts import (
     get_effective_keymap,
 
     match_shortcut_action,
+    clamp_trim_range,
 
     normalize_event_to_combo,
 
@@ -418,19 +419,13 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        self.start_sec = max(0.0, float(self.clip.start_time))
-
-        self.end_sec = min(self.video_dur, max(self.start_sec + 1.0, float(self.clip.end_time)))
-
-        init_ph = (
-
-            max(0.0, min(self.video_dur, float(initial_playhead_sec)))
-
-            if initial_playhead_sec is not None
-
-            else self.start_sec
-
+        self.start_sec, self.end_sec, init_ph, self.trim_range_out_of_bounds = clamp_trim_range(
+            self.clip.start_time, self.clip.end_time, initial_playhead_sec, self.video_dur
         )
+
+        # 時間範圍已依實際片長夾限。
+
+        # 播放位置由 clamp_trim_range 一併限制。
 
         self.view_start = max(0.0, min(self.start_sec, init_ph) - 35.0)
 
@@ -561,6 +556,11 @@ class ClipTrimDialog(tk.Toplevel):
         )
 
 
+
+        if self.trim_range_out_of_bounds:
+            ttk.Label(self, text=tr_text("trim.out_of_segment_warn"), foreground="#9a6700", wraplength=880, justify="left").pack(
+                anchor="w", padx=12, pady=(0, 8)
+            )
 
         # 內嵌 16:9 畫面預覽監視器（拖曳把柄／點擊時間軸即時顯示該秒畫面，播放時聲畫同步）
 

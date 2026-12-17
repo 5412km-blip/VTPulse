@@ -5,6 +5,7 @@
   let quickToastHost = null;
   let quickToastTimer = null;
   let rangeStart = null;
+  let rangeStartCreatedAt = null;
   let toastTimer = null;
   let timeTimer = null;
   let rangeUrl = location.href;
@@ -104,7 +105,8 @@
     const valid = (Array.isArray(list) ? list : [])
       .map((r) => ({
         start_sec: Math.max(0, Math.floor(Number(r.start_sec))),
-        end_sec: Math.max(0, Math.floor(Number(r.end_sec)))
+        end_sec: Math.max(0, Math.floor(Number(r.end_sec))),
+        ...(String(r.note || "").trim() ? { note: String(r.note).trim() } : {})
       }))
       .filter((r) => Number.isFinite(r.start_sec) && Number.isFinite(r.end_sec) && r.end_sec > r.start_sec)
       .sort((a, b) => a.start_sec - b.start_sec || a.end_sec - b.end_sec);
@@ -116,6 +118,8 @@
         const prev = out[out.length - 1];
         if (seg.start_sec <= prev.end_sec) {
           prev.end_sec = Math.max(prev.end_sec, seg.end_sec);
+          const notes = [...new Set([prev.note, seg.note].filter(Boolean))];
+          if (notes.length) prev.note = notes.join("／");
         } else {
           out.push({ ...seg });
         }
@@ -143,7 +147,8 @@
       return { ok: false, error: _tC("err_out_gt_in_add") };
     }
     const beforeCnt = Array.isArray(prev.ranges) ? prev.ranges.length : 0;
-    const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: s, end_sec: e }]);
+    const note = String(host && host.shadowRoot ? host.shadowRoot.querySelector("input").value : "").trim();
+    const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: s, end_sec: e, note }]);
     map[key] = {
       in_sec: null,
       out_sec: null,
@@ -155,7 +160,7 @@
     return { ok: true, count: merged.length, mergedOverlap: merged.length <= beforeCnt, start_sec: s, end_sec: e };
   }
 
-  async function saveRangePointForUrl(urlStr, field, secValue) {
+  async function saveRangePointForUrl(urlStr, field, secValue, createdAt) {
     const key = normalizeUrlKey(urlStr);
     if (!key) return;
     const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
@@ -164,6 +169,7 @@
       : {};
     const prev = map[key] && typeof map[key] === "object" ? { ...map[key] } : { in_sec: null, out_sec: null };
     prev[field] = Math.floor(Math.max(0, Number(secValue)));
+    if (field === "in_sec") prev.in_created_at = Number(createdAt || Date.now() / 1000);
     prev.updated_at = Date.now();
     map[key] = prev;
     // 僅保留最近 50 筆網址紀錄，避免 storage 膨脹
@@ -190,6 +196,7 @@
   }
 
   function createBar() {
+    syncMarkerUrlState();
     if (host && host.isConnected) {
       const input = host.shadowRoot.querySelector("input");
       input.focus();
@@ -232,6 +239,9 @@
     const timeLabel = shadow.querySelector(".time");
     const rangeLabel = shadow.querySelector(".range-label");
     applyInjectedBarI18n();
+    if (rangeStart !== null) {
+      rangeLabel.textContent = _tC("bar_in_label", { time: clock(rangeStart) });
+    }
     closeButton.addEventListener("click", closeBar);
 
     async function addMarker() {
@@ -273,14 +283,15 @@
         closeBar();
       }
     });
-    inButton.addEventListener("click", () => {
+    inButton.addEventListener("click", async () => {
       rangeStart = currentTime();
       if (rangeStart === null) {
         showToast(_tC("toast_no_video"), true);
         return;
       }
+      rangeStartCreatedAt = Date.now() / 1000;
       rangeLabel.textContent = _tC("bar_in_label", { time: clock(rangeStart) });
-      saveRangePointForUrl(location.href, "in_sec", rangeStart);
+      await saveRangePointForUrl(location.href, "in_sec", rangeStart, rangeStartCreatedAt);
       showToast(_tC("bar_in_set", { time: clock(rangeStart) }));
     });
     outButton.addEventListener("click", async () => {
@@ -297,6 +308,35 @@
         showToast(_tC("bar_out_after_in"), true);
         return;
       }
+      const note = input.value.trim();
+      if (detectPageIsLive()) {
+        const outCreatedAt = Date.now() / 1000;
+        const key = normalizeUrlKey(location.href);
+        const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+        const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object" ? { ...stored.clipperRangesByUrl } : {};
+        const prev = map[key] && typeof map[key] === "object" ? { ...map[key] } : { ranges: [] };
+        const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: rangeStart, end_sec: end, note }]);
+        const next = { ...prev, in_sec: null, out_sec: null, ranges: merged, updated_at: Date.now() };
+        delete next.in_created_at;
+        map[key] = next;
+        await chrome.storage.local.set({ clipperRangesByUrl: map });
+        const response = await send("bridge.add_marker", {
+          url: location.href,
+          title: document.title || "",
+          start_sec: rangeStart,
+          end_sec: end,
+          time_sec: rangeStart,
+          note,
+          in_created_at: rangeStartCreatedAt || outCreatedAt,
+          out_created_at: outCreatedAt
+        });
+        rangeLabel.textContent = _tC("bar_range_label", { start: clock(rangeStart), end: clock(end) });
+        input.value = "";
+        rangeStart = null;
+        rangeStartCreatedAt = null;
+        showToast(_tC(response && response.ok ? "bar_live_marker_sent" : "bar_live_marker_offline", { count: merged.length }));
+        return;
+      }
       saveRangePointForUrl(location.href, "out_sec", end);
       const response = await send("bridge.send_range", {
         url: location.href,
@@ -304,15 +344,18 @@
         action: "download_video",
         mode: "direct",
         start_sec: rangeStart,
-        end_sec: end
+        end_sec: end,
+        note
       });
       if (!response.ok) {
         showToast(response.error || _tC("bar_send_range_fail"), true);
         return;
       }
       rangeLabel.textContent = _tC("bar_range_label", { start: clock(rangeStart), end: clock(end) });
+      input.value = "";
       showToast(_tC("bar_range_sent", { start: clock(rangeStart), end: clock(end) }));
       rangeStart = null;
+      rangeStartCreatedAt = null;
     });
     const updateTime = () => {
       if (!host || !host.isConnected) {
@@ -320,17 +363,24 @@
         timeTimer = null;
         return;
       }
-      if (location.href !== rangeUrl) {
-        rangeUrl = location.href;
-        rangeStart = null;
-        rangeLabel.textContent = _tC("bar_no_in_yet");
-      }
+      if (location.href !== rangeUrl) syncMarkerUrlState();
       const value = currentTime();
       timeLabel.textContent = value === null ? _tC("bar_video_not_ready") : clock(value);
     };
     updateTime();
     timeTimer = setInterval(updateTime, 500);
     input.focus();
+  }
+
+  function syncMarkerUrlState() {
+    if (location.href === rangeUrl) return;
+    rangeUrl = location.href;
+    rangeStart = null;
+    rangeStartCreatedAt = null;
+    if (host && host.isConnected && host.shadowRoot) {
+      const label = host.shadowRoot.querySelector(".range-label");
+      if (label) label.textContent = _tC("bar_no_in_yet");
+    }
   }
 
   function detectPageIsLive() {
@@ -494,12 +544,16 @@
         targetSeg.end_sec = nowSec;
       }
       prev.ranges = mergeRanges(ranges);
+      const mergedIndex = prev.ranges.findIndex((seg) =>
+        seg.start_sec <= targetSeg.start_sec && seg.end_sec >= targetSeg.end_sec
+      );
+      prev.editing_idx = mergedIndex >= 0 ? mergedIndex : null;
       prev.updated_at = Date.now();
       map[key] = prev;
       const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
       await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
       const lbl = whichField === "in_sec" ? "IN" : "OUT";
-      showQuickToast(_tC("toast_seg_updated", { idx: editIdx + 1, which: lbl, time: clock(nowSec) }));
+      showQuickToast(_tC("toast_seg_updated", { idx: (prev.editing_idx === null ? editIdx : prev.editing_idx) + 1, which: lbl, time: clock(nowSec) }));
       return;
     }
 
@@ -515,15 +569,25 @@
     const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
     const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
     if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
+    if (whichField === "in_sec" && host && host.isConnected && host.shadowRoot) {
+      const label = host.shadowRoot.querySelector(".range-label");
+      if (label) label.textContent = _tC("bar_in_label", { time: clock(nowSec) });
+    }
     showQuickToast(_tC("toast_single_set", { which: whichField === "in_sec" ? "IN" : "OUT", time: clock(nowSec) }));
   }
 
-  // 監聽 Alt+M（單鍵循環標記 IN -> OUT 並自動加入清單）、Alt+Shift+M（看台文字標記列）、Alt+I/O/A
+  // Alt+I/O 設定時間點、Alt+A 加入清單、Alt+M 循環設定 IN -> OUT，Alt+Shift+M 開啟備註標記列
   document.addEventListener("keydown", (event) => {
     if (event.repeat) return;
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
-    const target = event.target;
-    if (target && (target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName))) return;
+    if (event.isComposing) return;
+    const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    const targets = path.length ? path : [event.target];
+    if (targets.some((target) => target && (
+      target.isContentEditable ||
+      ["INPUT", "TEXTAREA", "SELECT"].includes(String(target.tagName || "").toUpperCase())
+    ))) return;
+    syncMarkerUrlState();
     const key = event.key.toLowerCase();
     if (key === "m") {
       event.preventDefault();
@@ -562,7 +626,7 @@
           showQuickToast(`VTPulse: ${res.error}`, true);
           return;
         }
-        showQuickToast(_tC("toast_out_added", { time: "", count: res.count }));
+        showQuickToast(_tC("toast_range_added", { count: res.count }));
       });
     }
   }, true);
@@ -581,7 +645,7 @@
     if (inputEl) inputEl.placeholder = _tC("bar_note_placeholder");
     if (markEl) markEl.textContent = _tC("bar_mark_btn");
     if (inEl) inEl.textContent = _tC("bar_in_btn");
-    if (outEl) outEl.textContent = _tC("bar_out_btn");
+    if (outEl) outEl.textContent = _tC(detectPageIsLive() ? "bar_out_live_btn" : "bar_out_btn");
     if (rngEl && rangeStart === null) rngEl.textContent = _tC("range_empty");
   }
 

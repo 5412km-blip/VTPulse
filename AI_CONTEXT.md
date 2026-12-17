@@ -27,8 +27,9 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **8 / 8 通過**）；插件 `i18n.js` 四語各 **166 個 Key**，主程式四語各 **667 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **122 / 122 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（目前 **128 / 128 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（目前 **68 / 68 通過**）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -61,7 +62,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **666 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,476 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **667 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -72,7 +73,7 @@
 | `song_detector.py` | 歌回歌曲區間聲學偵測（NumPy 8kHz 串流）、資訊欄／章節歌單解析 |
 | `llm_client.py` | Gemini／OpenAI 相容／本機 Ollama 統一客戶端、`build_batch_system_prompt()` 四語輸出指令、AI 精華分析、歌名雙截圖與歌詞補救、AI 智慧挑詞庫（含行程級 `VTCLIP_LOCAL_ONLY_PRIVACY` 守門） |
 | `custom_asr.py` / `custom_asr_dialog.py` | 自訂 ASR 模型管理（HF／NeMo／外部指令參數陣列、隔離環境變數剝離敏感金鑰） |
-| `ui_vod_library.py` | 本機直播庫（雙分頁：`已切好的精華切片`＋`關聯錄影分段 / 區間`、單段載入、無損合併全部段落） |
+| `ui_vod_library.py` | 本機直播庫（雙分頁：`已切好的精華切片`＋`關聯錄影分段 / 區間`、單段載入、無損合併全部段落；刪除僅涵蓋已登記素材與具 `.vtpulse_live_stream` 標記的專屬側錄資料夾） |
 | `ui_tags_groups.py` / `models.py` | 主播與遊戲／類型標籤管理、相似度防重複歸併（防版本代數如 `快打旋風` vs `快打旋風6` 及中文短詞誤併）、資料結構定義 |
 | `ui_sheet_batch.py` / `sheet_sync.py` | Google 試算表批次排程、Apps Script `doGet`/`doPost` 私人讀寫與 403 自動降級、空降預覽超連結、`translate_sheet_status()`／`translate_sheet_mode()` 整詞對應（禁止拆字拼接） |
 | `ui_glossary.py` / `streamer_memory.py` | 專名詞庫與主播剪輯記憶 |
@@ -84,7 +85,7 @@
 | `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
 | `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
 | `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
-| `tests/test_regression.py` / `tests/test_gui_smoke.py` | 自動化回歸測試（**122 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、空降預覽層級與四語插件 Manifest 驗證）與真實啟動 GUI 煙霧壓測（**68 項**，含四語真實像素防裁切驗證） |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（**128 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動與插件 Manifest 驗證）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**8 項**，涵蓋直播標記直送、插件備份、斷線備援與 VOD 區間） |
 
 ---
 
@@ -102,22 +103,27 @@
 - 該視窗強制呼叫 `dlg.transient("")`（不綁定父視窗）、維持 `-topmost=True`、不呼叫 `grab_set()`，拖曳／點擊／關閉絕不抬升 VTP 主視窗，確保視窗堆疊維持「空降預覽視窗 > 瀏覽器網頁 > VTP 主視窗」。
 
 ### 3. 平行直播側錄池、安全停止順序與 VOD 禮讓續傳
-- **平行直播側錄池（最多 3 場並發）**：進行中直播直接派發至獨立側錄池同步錄製（加上 `--hls-use-mpegts` 抗斷電）；同時自動優雅暫停正在下載的 VOD（完整保留 `.part`／`.ytdl` 斷點檔），待所有直播側錄結束歸零後自動喚醒 VOD 續傳。
+- **平行直播側錄池（最多 3 場並發）**：每場錄影存放於 `downloads/<日期_安全標題_stream_key 摘要>/` 專屬資料夾；同一 `stream_key` 中斷重錄時重用該資料夾，並以 `.vtpulse_live_stream` 標記供刪除功能精準識別。側錄使用 `--hls-use-mpegts` 抗斷電；同時自動優雅暫停正在下載的 VOD（完整保留 `.part`／`.ytdl` 斷點檔），待所有直播側錄結束歸零後自動喚醒 VOD 續傳。舊版根目錄與 `video_downloads/` 中已登記的側錄仍維持可讀取。
 - **手動停止安全收尾順序（嚴禁先刪暫存檔）**：
   1. 標記 `user_stopped = True`，抓取 Windows 子孫程序 PID 樹，發送 `q\n`＋`CTRL_BREAK_EVENT` 等待最多 5 秒，再以 `taskkill /F /T` 清除任何殘留孤兒 `yt-dlp`／`ffmpeg`。
   2. 掃描 `.mkv`、`.ts`、`.mp4`、`.mkv.part`、`.ts.part`、`.mp4.part`：只要 **大於 512 KB** 且通過 `ffprobe` 有效視／音訊串流驗證，立即無損轉正為 `.mkv`（`.mp4.part` 經 `FFmpeg -c copy` 封裝為可拖曳 `.mkv`），清除殘留 `.ytdl`，並自動呼叫 `_register_stream_file_to_library()` 歸入本機直播庫。
   3. 僅在確認無任何大於 512 KB 有效檔案時，才清理 0 位元組空檔並輸出中性提示 `⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。`（絕不誤報紅字 `[錯誤]` 或 `[失敗]`）。
 
 ### 4. 進行中直播分段下載「雙層防呆鎖」與插件操作
-- **前端鎖（插件）**：透過 `GET_PAGE_LIVE_STATUS`（含 `scripting` 免重整備援）偵測直播狀態；直播中保留 `Alt+M`、IN / OUT 清單暫存與整場側錄按鈕，鎖定區間下載按鈕並顯示「`🔒 直播中鎖定區間下載（關台轉檔後自動解鎖）`」。
+- **前端鎖（插件）**：透過 `GET_PAGE_LIVE_STATUS`（含 `scripting` 免重整備援）偵測直播狀態；直播中保留插件快捷鍵、IN / OUT 清單暫存與僅整場側錄的直接下載按鈕，鎖定區間下載按鈕並顯示「`🔒 直播中鎖定區間下載（關台轉檔後自動解鎖）`」。快捷鍵為 `Alt+I / O` 設定 IN / OUT（只暫存於插件；編輯時更新該段）、`Alt+A` 加入多段清單、`Alt+M` 循環設定 IN → OUT 並自動加入清單、`Alt+Shift+M` 開啟文字備註標記列。
 - **後端鎖（橋接＋核心）**：`local_bridge.py`（回傳 HTTP `400`）與 `bot.py`（拋出 `LiveRangeBlockedError`）在啟動 `yt-dlp --download-sections` 前直接攔截。
 - **彈窗連續貼上與停止面板**：彈窗網址欄預設留空（空值自動抓目前作用中分頁；手動貼上送出後自動清空並聚焦方便連續輸入，支援 `Enter` 送出）；頂部整合即時停止面板支援依 `stream_key` 精準停止單場直播或全部停止。
 
-### 5. 「🔒 僅本機模式」保護範圍（誠實邊界）
+### 5. 看台區段標記、側錄分段校正與剪裁防呆
+- `Alt+Shift+M` 標記列維持單點備註標記；區段 IN 保留備註並記錄建立時間，直播 Out 將 `{start_sec, end_sec, note}` 傳入主程式候選清單，同時合併備份至該網址的插件多段清單。主程式未連線時仍保留插件備份並提示；VOD Out 維持區間下載請求。
+- 待匯入區段標記保存 IN／OUT 建立時間。載入已登記的 `live_record` 側錄分段時，依 `recorded_at` 與實際片長將直播牆上時間校正為分段相對秒數，並保留屬於其他分段的標記。
+- Qt 與 Tk 剪裁視窗會把起訖與播放位置限制在目前影片片長內；原標記超出分段時顯示四語提醒，避免播放器定位至片尾外。
+
+### 6. 「🔒 僅本機模式」保護範圍（誠實邊界）
 - 開啟後透過行程級環境變數 `VTCLIP_LOCAL_ONLY_PRIVACY=1` 與各模組守門，攔截 Gemini API、非 `localhost`/`127.0.0.1` 的遠端 OpenAI 端點（以 `urlsplit` 解析 `hostname` 完全比對）、Ollama `:cloud`/`-cloud` 代理模型、Google 試算表讀取與 Webhook 回寫、以及啟動自動同步模型清單。
 - **已知邊界（不可過度宣稱）**：無法在 Python 層攔截使用者自行啟用的外部自訂指令、`trust_remote_code=True` 模型程式碼自行連網、或本機 Ollama 伺服器內部轉送雲端之行為。
 
-### 6. 不可破壞的資料格式約定與維護備註
+### 7. 不可破壞的資料格式約定與維護備註
 - **切片檔名前綴**：`01_(HHMMSS-HHMMSS)標題.mp4`（多段一條龍附 `_seg01`／`_seg02`）為 `_CLIP_TS_RANGE_RE` 還原時間軸與增量補抓的關鍵格式。
 - **局部下載偏移**：`.info.json` 內的 `_range_offset_sec` 供彈幕、字幕、熱力圖與 NLE 匯出共用同一偏移基準。
 - **敏感檔案（分享專案時務必排除）**：`config.json`、`custom_asr_models.json`（含 `hf_token`）、`sheet_profiles.json`（含 Webhook 網址與密鑰）、`sheet_batch_state.json`、`browser_extension/bridge_config.json`、`.gemini_api_key`、`.env`、`cookies.txt`、`streamer_memory.json`、`search_index.db`、專屬瀏覽器登入設定檔、`cache/`、`downloads/`、`clips/`、`video_downloads/`、`image_downloads/`、`vocal_separated/`。

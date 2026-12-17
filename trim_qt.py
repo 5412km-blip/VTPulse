@@ -39,6 +39,7 @@ from trim_shortcuts import (
     format_shortcut_hint,
     get_effective_keymap,
     match_shortcut_action,
+    clamp_trim_range,
 )
 
 
@@ -494,13 +495,10 @@ class QtTrimWindow(QMainWindow):
         self.clip_idx = int(job.get("clip_idx", 0))
         self.video_path = Path(str(job.get("video_path", "")))
         self.video_dur = max(1.0, float(job.get("video_dur", 300.0) or 300.0))
-        self.start_sec = max(0.0, float(job.get("start_sec", 0.0)))
-        self.end_sec = min(self.video_dur, max(self.start_sec + 1.0, float(job.get("end_sec", self.start_sec + 30.0))))
         raw_ph = job.get("playhead_sec")
-        if raw_ph is not None:
-            self.initial_playhead_sec = max(0.0, min(self.video_dur, float(raw_ph)))
-        else:
-            self.initial_playhead_sec = self.start_sec
+        self.start_sec, self.end_sec, self.initial_playhead_sec, _was_clamped = clamp_trim_range(
+            job.get("start_sec", 0.0), job.get("end_sec", 30.0), raw_ph, self.video_dur
+        )
         self.view_start = max(0.0, min(self.start_sec, self.initial_playhead_sec) - 35.0)
         self.view_end = min(self.video_dur, max(self.end_sec, self.initial_playhead_sec) + 35.0)
         self.playhead_sec = self.initial_playhead_sec
@@ -578,6 +576,12 @@ class QtTrimWindow(QMainWindow):
         self.summary_lbl.setWordWrap(True)
         self.summary_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
         root.addWidget(self.summary_lbl)
+        warning_text = str(self.job.get("trim_range_warning") or "").strip()
+        if warning_text:
+            warning_lbl = QLabel(warning_text)
+            warning_lbl.setWordWrap(True)
+            warning_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: bold;")
+            root.addWidget(warning_lbl)
 
         # 2. 60fps 硬體加速影片預覽區
         self.video_widget = QVideoWidget(self)

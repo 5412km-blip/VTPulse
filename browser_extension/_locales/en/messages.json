@@ -4,7 +4,7 @@
     "description": "Extension display name in English."
   },
   "extDesc": {
-    "message": "Send livestream URLs, batch downloads, watch markers, and video IN/OUT segments to VTPulse.",
+    "message": "Send livestream URLs, batch downloads, watch markers, and video IN/OUT ranges to VTPulse. Use Alt+I/O to set points, Alt+A to add a range, and Alt+M to cycle IN and OUT.",
     "description": "Extension description in English."
   }
 }

@@ -664,5 +664,6 @@
   "sheet.profile_label_fmt": "[{stype}] {name}（{cnt} 件）",
   "sheet.profile_empty_hint": "（保存済みシートなし・読込後に自動記憶）",
   "queue.status_probing": "確認中",
-  "range.tail": "動画の最後まで"
+  "range.tail": "動画の最後まで",
+  "trim.out_of_segment_warn": "元のマーカー時刻がこの区間の長さを超えています。有効な範囲に移動しました。必要に応じて調整してください。"
 }

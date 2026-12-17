@@ -340,3 +340,103 @@ class WinImeGuard:
                     self._imm32.ImmAssociateContext(hwnd, old)
             except Exception:
                 pass
+def clamp_trim_range(start_sec, end_sec, playhead_sec, video_dur):
+    """將剪裁區間與播放位置限制在目前分段片長內。"""
+    duration = max(0.0, float(video_dur or 0.0))
+    start = max(0.0, float(start_sec or 0.0))
+    end = max(0.0, float(end_sec or 0.0))
+    playhead = max(0.0, float(playhead_sec if playhead_sec is not None else start))
+    out_of_bounds = duration > 0.0 and (start >= duration or end > duration)
+    if duration > 0.0:
+        if start >= duration:
+            start = 0.0
+            end = min(duration, 30.0)
+            playhead = 0.0
+        else:
+            start = min(start, duration)
+            end = min(max(start, end), duration)
+            playhead = min(playhead, duration)
+        if end <= start and duration > start:
+            end = min(duration, start + min(1.0, duration))
+    return start, end, playhead, out_of_bounds
+
+
+def correct_live_segment_marker_time(timestamp_sec, created_at, recorded_at, video_dur):
+    """依側錄分段開錄時間校正超出片長的看台時間標記。"""
+    timestamp = max(0.0, float(timestamp_sec or 0.0))
+    created = float(created_at or 0.0)
+    recorded = float(recorded_at or 0.0)
+    duration = max(0.0, float(video_dur or 0.0))
+    if duration and timestamp > duration and recorded - 15.0 <= created <= recorded + duration + 15.0:
+        return max(0.0, min(duration, created - recorded)), True
+    return timestamp, False
+
+
+def marker_belongs_to_live_segment(marker, recorded_at, video_dur):
+    """以區間 IN 建立時間（或 OUT／舊版接收時間）判斷標記所屬側錄分段。"""
+    recorded = float(recorded_at or 0.0)
+    duration = max(0.0, float(video_dur or 0.0))
+    timestamp = marker.get("in_created_at")
+    if timestamp is None:
+        timestamp = marker.get("out_created_at")
+    if timestamp is None:
+        timestamp = marker.get("created_at")
+    if timestamp is None:
+        return True
+    try:
+        created = float(timestamp)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return recorded - 15.0 <= created <= recorded + duration + 15.0
+
+
+def align_live_marker_interval(marker, recorded_at, video_dur):
+    """回傳屬於指定側錄分段的有效區間；其他分段的標記回傳 None。"""
+    if not marker_belongs_to_live_segment(marker, recorded_at, video_dur):
+        return None
+    duration = max(0.0, float(video_dur or 0.0))
+    if duration <= 0.0:
+        return None
+    start = max(0.0, float(marker.get("start_sec", 0.0)))
+    end = max(0.0, float(marker.get("end_sec", 0.0)))
+    recorded = float(recorded_at or 0.0)
+    corrected = False
+    in_created = marker.get("in_created_at")
+    out_created = marker.get("out_created_at")
+    try:
+        in_time = float(in_created) if in_created is not None else None
+    except (TypeError, ValueError, OverflowError):
+        in_time = None
+    try:
+        out_time = float(out_created) if out_created is not None else None
+    except (TypeError, ValueError, OverflowError):
+        out_time = None
+    if start >= duration:
+        if in_time is not None and recorded - 15.0 <= in_time <= recorded + duration + 15.0:
+            start = max(0.0, min(duration, in_time - recorded))
+            corrected = True
+        else:
+            start = min(start, duration)
+    if end > duration:
+        if out_time is not None and recorded - 15.0 <= out_time <= recorded + duration + 15.0:
+            end = max(0.0, min(duration, out_time - recorded))
+            corrected = True
+        else:
+            end = duration
+    if end <= start:
+        end = min(duration, start + min(1.0, duration))
+    if end <= start:
+        return None
+    return start, end, corrected
+
+
+def partition_bridge_markers_for_segment(markers, recorded_at, video_dur):
+    """按牆上時間分割目前側錄分段可匯入與應保留的標記。"""
+    selected = []
+    remaining = []
+    for marker in markers:
+        belongs = marker_belongs_to_live_segment(marker, recorded_at, video_dur)
+        has_interval = marker.get("start_sec") is not None and marker.get("end_sec") is not None
+        valid_interval = not has_interval or align_live_marker_interval(marker, recorded_at, video_dur) is not None
+        (selected if belongs and valid_interval else remaining).append(marker)
+    return selected, remaining

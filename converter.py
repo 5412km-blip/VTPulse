@@ -156,6 +156,11 @@ from trim_shortcuts import (
     get_effective_keymap,
     match_shortcut_action,
     normalize_event_to_combo,
+    clamp_trim_range,
+    correct_live_segment_marker_time,
+    marker_belongs_to_live_segment,
+    align_live_marker_interval,
+    partition_bridge_markers_for_segment,
 )
 from auth_cdp import find_chromium_executable
 
@@ -2397,7 +2402,7 @@ class ClipperApp(tk.Tk):
 
     @staticmethod
     def _live_record_output_dir() -> Path:
-        """進行中直播側錄一律存入直播素材庫 downloads/，與分頁 4 一般純影片下載（video_downloads/）實體分流。"""
+        """回傳直播素材根目錄；每場直播的錄影另存於其專屬子資料夾。"""
         live_dir = Path(__file__).resolve().parent / "downloads"
         try:
             live_dir.mkdir(parents=True, exist_ok=True)
@@ -2405,26 +2410,97 @@ class ClipperApp(tk.Tk):
             pass
         return live_dir
 
-    def _relocate_live_file_to_library_dir(self, src: Path) -> Path:
-        """若直播側錄檔誤存於分頁 4 一般影片目錄（video_downloads/），安全移入 downloads/（同名自動加序號）；失敗則保留原位。"""
+    @staticmethod
+    def _live_record_stream_dir(
+        live_root: Path,
+        stream_key: str,
+        title: str,
+        recorded_at: float,
+    ) -> Path:
+        """建立或重用具安全名稱、日期前綴與 stream_key 標記的直播專屬資料夾。"""
+        root = Path(live_root)
+        root.mkdir(parents=True, exist_ok=True)
+        key = str(stream_key or title or "live-record").strip()
+        digest = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        marker_name = ".vtpulse_live_stream"
+        try:
+            for child in root.iterdir():
+                marker = child / marker_name
+                if child.is_dir() and marker.is_file():
+                    try:
+                        if marker.read_text(encoding="ascii").strip() == digest:
+                            return child
+                    except (OSError, UnicodeError):
+                        continue
+        except OSError:
+            pass
+
+        try:
+            date_tag = datetime.fromtimestamp(float(recorded_at)).strftime("%m%d")
+        except (OSError, OverflowError, TypeError, ValueError):
+            date_tag = datetime.now().strftime("%m%d")
+        safe_title = sanitize_download_title(title, max_len=48) or "直播側錄"
+        base_name = sanitize_download_title(f"{date_tag}_{safe_title}_{digest}", max_len=70) or f"{date_tag}_live_{digest}"
+        candidate = root / base_name
+        index = 2
+        while candidate.exists():
+            candidate = root / f"{base_name}_{index}"
+            index += 1
+        candidate.mkdir(parents=True, exist_ok=True)
+        try:
+            (candidate / marker_name).write_text(digest, encoding="ascii")
+        except OSError:
+            pass
+        return candidate
+
+    def _relocate_live_file_to_library_dir(
+        self,
+        src: Path,
+        *,
+        source_url: str = "",
+        title: str = "",
+        live_session_id: str = "",
+        recorded_at: Optional[float] = None,
+        source_root: Optional[Path] = None,
+    ) -> Path:
+        """將直播側錄移入其專屬 downloads 子資料夾；舊登記路徑與一般影片保持原位。"""
         try:
             if not src.is_file():
                 return src
-            live_dir = self._live_record_output_dir().resolve()
+            live_root = self._live_record_output_dir().resolve()
+            source_path = src.resolve()
             try:
-                src.resolve().relative_to(live_dir)
-                return src
+                source_path.relative_to(live_root)
+                is_library_source = True
             except ValueError:
-                pass
+                is_library_source = False
             generic_root = (Path(__file__).resolve().parent / "video_downloads").resolve()
-            try:
-                src.resolve().relative_to(generic_root)
-            except ValueError:
+            if not is_library_source:
+                try:
+                    source_path.relative_to(generic_root)
+                    is_library_source = True
+                except ValueError:
+                    pass
+            if not is_library_source and source_root is not None:
+                try:
+                    source_path.relative_to(Path(source_root).resolve())
+                    is_library_source = True
+                except ValueError:
+                    pass
+            if not is_library_source:
                 return src
-            dst = live_dir / src.name
+            effective_url = str(source_url or "").strip()
+            recorded_ts = float(recorded_at) if recorded_at is not None else time.time()
+            skey = compute_stream_key(effective_url, live_session_id=live_session_id, recorded_at=recorded_ts)
+            target_dir = ClipperApp._live_record_stream_dir(
+                live_root, skey, title or src.stem, recorded_ts
+            )
+            if source_path.parent == target_dir.resolve():
+                return src
+            dst = target_dir / src.name
             idx = 2
             while dst.exists():
-                dst = live_dir / f"{src.stem}_{idx}{src.suffix}"
+                dst = target_dir / f"{src.stem}_{idx}{src.suffix}"
                 idx += 1
             shutil.move(str(src), str(dst))
             return dst
@@ -2446,9 +2522,10 @@ class ClipperApp(tk.Tk):
     ) -> tuple[bool, str]:
         """將進行中直播派發至獨立平行側錄池（預設最多 3 場並發），不進入一般 VOD 單線佇列。
         直播側錄輸出目錄一律導向 downloads/（out_dir 參數僅保留相容，不再沿用 video_downloads/）。"""
-        out_dir = self._live_record_output_dir()
         now_ts = time.time()
         skey = compute_stream_key(url, live_session_id=live_session_id, recorded_at=now_ts)
+        live_root = self._live_record_output_dir()
+        out_dir = ClipperApp._live_record_stream_dir(live_root, skey, title or url, now_ts)
         with self._live_record_lock:
             for existing in self._live_record_pool.values():
                 if (skey and existing.get("stream_key") == skey) or existing.get("url") == url:
@@ -3699,11 +3776,25 @@ class ClipperApp(tk.Tk):
                                 relocated: List[Path] = []
                                 for f_one in files_got:
                                     src_p = Path(f_one)
-                                    dst_p = self._relocate_live_file_to_library_dir(src_p)
+                                    dst_p = self._relocate_live_file_to_library_dir(
+                                        src_p,
+                                        source_url=task.target_url,
+                                        title=str(res.get("title") or task.display_name or ""),
+                                        live_session_id=str(res.get("live_session_id") or ""),
+                                        recorded_at=dl_start_ts,
+                                        source_root=task.out_dir,
+                                    )
                                     moved_map[str(src_p)] = dst_p
                                     relocated.append(dst_p)
                                 files_got = relocated
-                                saved = moved_map.get(str(saved)) or self._relocate_live_file_to_library_dir(saved)
+                                saved = moved_map.get(str(saved)) or self._relocate_live_file_to_library_dir(
+                                    saved,
+                                    source_url=task.target_url,
+                                    title=str(res.get("title") or task.display_name or ""),
+                                    live_session_id=str(res.get("live_session_id") or ""),
+                                    recorded_at=dl_start_ts,
+                                    source_root=task.out_dir,
+                                )
                                 self.log_generic(tr_log(f"[直播側錄] 已存入直播素材庫：{saved}"))
                             else:
                                 self._append_generic_history("已完成", task.target_url, saved)
@@ -6901,10 +6992,22 @@ class ClipperApp(tk.Tk):
     def load_vod_entry_from_library(self, entry: LocalVodEntry) -> None:
         """從本機直播庫一鍵載入舊直播原片、配對彈幕／字幕，並自動載入該直播所有已切好的精華至清單"""
         self._current_vod_url = ""
+        self._bridge_live_record_context = None
         if entry.video_path and entry.video_path.is_file():
             self.video_var.set(str(entry.video_path))
             self._auto_fill_companion_assets(entry.video_path)
             self._current_vod_folder = entry.folder_name
+            selected_key = os.path.normcase(str(entry.video_path.resolve())).casefold()
+            for segment in entry.segments:
+                segment_path = str(segment.get("path") or "").strip()
+                if segment_path and os.path.normcase(str(Path(segment_path).resolve())).casefold() == selected_key and segment.get("kind") == "live_record":
+                    segment_dur = float(segment.get("duration_sec") or 0.0) or get_video_duration(entry.video_path)
+                    self._bridge_live_record_context = (
+                        float(segment.get("recorded_at") or 0.0),
+                        float(segment_dur or 0.0),
+                        selected_key,
+                    )
+                    break
         else:
             self.video_var.set("")
             self.chat_var.set(str(entry.chat_path) if entry.chat_path else "")
@@ -7079,20 +7182,24 @@ class ClipperApp(tk.Tk):
         tmp_dir = Path(tempfile.mkdtemp(prefix="vtclip_qt_trim_"))
         job_path = tmp_dir / "job.json"
         res_path = tmp_dir / "result.json"
+        start_sec, end_sec, playhead_sec, was_clamped = clamp_trim_range(
+            clip.start_time, clip.end_time, initial_playhead_sec, video_dur
+        )
         job_data: Dict[str, Any] = {
             "clip_idx": clip_idx,
             "video_path": str(video_path),
             "video_dur": float(video_dur),
-            "start_sec": float(clip.start_time),
-            "end_sec": float(clip.end_time),
+            "start_sec": start_sec,
+            "end_sec": end_sec,
             "title": str(clip.title),
             "summary": build_clip_comment(clip) or "（無摘要）",
             "shortcut_preset": self.trim_shortcut_preset,
             "custom_shortcuts": dict(self.trim_custom_shortcuts),
             "accurate_cut": bool(self.accurate_cut_var.get()) if hasattr(self, "accurate_cut_var") else False,
         }
-        if initial_playhead_sec is not None:
-            job_data["playhead_sec"] = float(initial_playhead_sec)
+        job_data["playhead_sec"] = playhead_sec
+        if was_clamped:
+            job_data["trim_range_warning"] = tr_text("trim.out_of_segment_warn")
         try:
             job_path.write_text(json.dumps(job_data, ensure_ascii=False, indent=2), encoding="utf-8")
             _qt_py = Path(sys.executable)
@@ -8388,6 +8495,7 @@ class ClipperApp(tk.Tk):
             return "相同網址與時間範圍已在下載佇列中。"
         out_dir = Path(self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads"))
         title = str(payload.get("title") or "").strip()
+        segment_note = str(payload.get("note") or "").strip()[:500]
         guessed_stem = sanitize_download_title(title or Path(urllib.parse.urlsplit(url).path).stem or "video")
         ext = ".mp3" if "MP3" in quality else ".mp4"
         range_prefix = format_range_prefix(start_sec, end_sec) if (start_sec is not None or end_sec is not None) else ""
@@ -8433,7 +8541,7 @@ class ClipperApp(tk.Tk):
         )
         task = GenericDownloadTask(
             task_id=uuid.uuid4().hex, url=url, target_url=url, quality=quality, out_dir=out_dir,
-            display_name=title or url, start_sec=start_sec, end_sec=end_sec,
+            display_name=((title + "｜" + segment_note) if title and segment_note else (segment_note or title or url)), start_sec=start_sec, end_sec=end_sec,
             segments=merged_segments,
             status="探測中" if need_bg_live_probe else "排隊中",
             note="探測直播狀態中..." if need_bg_live_probe else "",
@@ -8692,7 +8800,9 @@ class ClipperApp(tk.Tk):
 
     def _queue_bridge_marker(self, payload: dict[str, Any]) -> None:
         try:
-            self.after(0, lambda data=dict(payload): self._handle_bridge_marker(data))
+            data = dict(payload)
+            data.setdefault("created_at", time.time())
+            self.after(0, lambda data=data: self._handle_bridge_marker(data))
         except (tk.TclError, RuntimeError):
             pass
 
@@ -8721,30 +8831,70 @@ class ClipperApp(tk.Tk):
     def _handle_bridge_marker(self, payload: dict[str, Any]) -> None:
         url = str(payload.get("url") or "").strip()
         current_url = self._current_vod_url.strip()
+        start_raw = payload.get("start_sec")
+        end_raw = payload.get("end_sec")
+        has_interval = start_raw is not None and end_raw is not None
+        start_sec = float(start_raw) if has_interval else None
+        end_sec = float(end_raw) if has_interval else None
+        if has_interval and (start_sec < 0 or end_sec <= start_sec):
+            has_interval = False
         marker = {
             "url": url,
             "title": str(payload.get("title") or "").strip()[:300],
-            "timestamp_sec": max(0.0, float(payload.get("timestamp_sec", 0.0))),
+            "timestamp_sec": max(0.0, float(payload.get("timestamp_sec", payload.get("time_sec", start_sec or 0.0)))),
+            "created_at": float(payload.get("created_at", time.time())),
             "note": str(payload.get("note") or "").strip()[:500],
             "pre_sec": max(0.0, min(3600.0, float(payload.get("pre_sec", 30.0)))),
             "post_sec": max(0.0, min(3600.0, float(payload.get("post_sec", 45.0)))),
         }
+        if has_interval:
+            marker.update({
+                "start_sec": start_sec,
+                "end_sec": end_sec,
+                "in_created_at": payload.get("in_created_at"),
+                "out_created_at": payload.get("out_created_at"),
+            })
         if self._bridge_urls_match(url, current_url):
-            self._append_bridge_marker(marker)
-            return
+            context = getattr(self, "_bridge_live_record_context", None)
+            current_video = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+            current_video_key = os.path.normcase(str(Path(current_video).resolve())).casefold() if current_video else ""
+            if context and len(context) > 2 and context[2] != current_video_key:
+                context = None
+            if context and has_interval and not marker_belongs_to_live_segment(marker, context[0], context[1]):
+                pass
+            else:
+                self._append_bridge_marker(marker, context[0], context[1]) if context else self._append_bridge_marker(marker)
+                return
         key = self._bridge_marker_key(url)
         self.bridge_pending_markers.setdefault(key, []).append(marker)
         self._save_config()
         self.log(tr_log(f"[瀏覽器插件] 已暫存「{marker['title'] or url}」的時間標記；載入該直播時可匯入。"))
 
-    def _append_bridge_marker(self, marker: Mapping[str, Any]) -> None:
+    def _append_bridge_marker(self, marker: Mapping[str, Any], recorded_at: Optional[float] = None, video_dur: Optional[float] = None) -> None:
+        is_interval = marker.get("start_sec") is not None and marker.get("end_sec") is not None
         timestamp = float(marker.get("timestamp_sec", 0.0))
-        pre_sec = max(0.0, min(3600.0, float(marker.get("pre_sec", 30.0))))
-        post_sec = max(0.0, min(3600.0, float(marker.get("post_sec", 45.0))))
-        start_sec = max(0.0, timestamp - pre_sec)
-        end_sec = max(timestamp + post_sec, start_sec + 1.0)
+        corrected = False
+        if is_interval:
+            start_sec = float(marker.get("start_sec", 0.0))
+            end_sec = float(marker.get("end_sec", 0.0))
+            if recorded_at is not None and video_dur is not None:
+                aligned = align_live_marker_interval(marker, recorded_at, video_dur)
+                if aligned is None:
+                    return
+                start_sec, end_sec, corrected = aligned
+        else:
+            created_at = float(marker.get("created_at", 0.0) or 0.0)
+            if recorded_at is not None and video_dur is not None:
+                timestamp, corrected = correct_live_segment_marker_time(timestamp, created_at, recorded_at, video_dur)
+            pre_sec = max(0.0, min(3600.0, float(marker.get("pre_sec", 30.0))))
+            post_sec = max(0.0, min(3600.0, float(marker.get("post_sec", 45.0))))
+            start_sec = max(0.0, timestamp - pre_sec)
+            end_sec = max(timestamp + post_sec, start_sec + 1.0)
+        if corrected:
+            self.log(tr_log("[瀏覽器插件] 已依側錄開錄時間自動校正分段標記秒數。"))
         note = str(marker.get("note") or "").strip()
-        clip_title = note or f"[手動標記 {format_seconds(int(timestamp))}]"
+        marker_sec = start_sec if is_interval else timestamp
+        clip_title = note or f"[手動標記 {format_seconds(int(marker_sec))}]"
         page_title = str(marker.get("title") or "").strip()
         clip = HighlightClip(
             is_highlight=True,
@@ -8752,7 +8902,7 @@ class ClipperApp(tk.Tk):
             end_time=end_sec,
             title=clip_title,
             reason=(f"瀏覽器看台即時標記｜{page_title}" if page_title else "瀏覽器看台即時標記"),
-            peak_sec=int(timestamp),
+            peak_sec=int(marker_sec),
             setup=note,
             punchline="",
             selected=True,
@@ -8775,25 +8925,49 @@ class ClipperApp(tk.Tk):
     def _maybe_offer_bridge_markers(self, url: str) -> None:
         key = self._bridge_marker_key(url)
         markers = self.bridge_pending_markers.get(key, [])
-        if not markers or key in self._bridge_prompted_marker_keys:
+        context = getattr(self, "_bridge_live_record_context", None)
+        current_video = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+        current_video_key = os.path.normcase(str(Path(current_video).resolve())).casefold() if current_video else ""
+        if context and len(context) > 2 and context[2] != current_video_key:
+            context = None
+        eligible = partition_bridge_markers_for_segment(markers, context[0], context[1])[0] if context else list(markers)
+        if not eligible or key in self._bridge_prompted_marker_keys:
             return
         self._bridge_prompted_marker_keys.add(key)
-        title = str(markers[0].get("title") or self.vod_title_var.get().strip() or url)
+        title = str(eligible[0].get("title") or self.vod_title_var.get().strip() or url)
 
         def _import() -> None:
-            self.bridge_pending_markers.pop(key, None)
+            current = self.bridge_pending_markers.get(key, [])
+            import_context = getattr(self, "_bridge_live_record_context", None)
+            active_video = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+            active_video_key = os.path.normcase(str(Path(active_video).resolve())).casefold() if active_video else ""
+            if import_context and len(import_context) > 2 and import_context[2] != active_video_key:
+                import_context = None
+            if import_context:
+                imported, remaining = partition_bridge_markers_for_segment(current, import_context[0], import_context[1])
+            elif context:
+                imported, remaining = [], list(current)
+            else:
+                imported, remaining = list(current), []
+            if remaining:
+                self.bridge_pending_markers[key] = remaining
+            else:
+                self.bridge_pending_markers.pop(key, None)
             self._bridge_prompted_marker_keys.discard(key)
             self._save_config()
-            for item in markers:
-                self._append_bridge_marker(item)
-            self.log(tr_log(f"[瀏覽器插件] 已匯入 {len(markers)} 個「{title}」的暫存標記。"))
+            for item in imported:
+                if import_context:
+                    self._append_bridge_marker(item, import_context[0], import_context[1])
+                else:
+                    self._append_bridge_marker(item)
+            self.log(tr_log(f"[瀏覽器插件] 已匯入 {len(imported)} 個「{title}」的暫存標記。"))
 
         def _later() -> None:
             self._bridge_prompted_marker_keys.discard(key)
 
         self._show_bridge_confirmation(
             "匯入瀏覽器時間標記",
-            f"找到 {len(markers)} 個屬於「{title}」的看台時間標記，要加入目前精華候選清單嗎？",
+            f"找到 {len(eligible)} 個屬於「{title}」的看台時間標記，要加入目前精華候選清單嗎？",
             _import,
             yes_text="匯入標記",
             no_text="稍後",

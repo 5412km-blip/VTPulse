@@ -664,5 +664,6 @@
   "sheet.profile_label_fmt": "[{stype}] {name} ({cnt}건)",
   "sheet.profile_empty_hint": "(저장된 시트 없음 · 가져오면 자동 기억됨)",
   "queue.status_probing": "확인 중",
-  "range.tail": "영상 끝까지"
+  "range.tail": "영상 끝까지",
+  "trim.out_of_segment_warn": "원래 표시 시간이 현재 구간 길이를 초과하여 유효한 범위로 이동했습니다. 필요에 따라 다시 조정하세요."
 }

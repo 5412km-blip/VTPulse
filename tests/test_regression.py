@@ -33,6 +33,12 @@ import nle_export
 import song_detector as sd
 import trim_qt
 import whisper_engine
+from trim_shortcuts import (
+    align_live_marker_interval,
+    clamp_trim_range,
+    correct_live_segment_marker_time,
+    partition_bridge_markers_for_segment,
+)
 
 
 class TestStaticAndCrossPlatform(unittest.TestCase):
@@ -73,6 +79,161 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
 
 
 class TestRecentBugFixes(unittest.TestCase):
+    def test_trim_range_clamps_out_of_segment_marker(self) -> None:
+        start, end, playhead, warned = clamp_trim_range(950.0, 1030.0, 990.0, 900.0)
+        self.assertTrue(warned)
+        self.assertGreaterEqual(start, 0.0)
+        self.assertLessEqual(start, 900.0)
+        self.assertGreater(end, start)
+        self.assertLessEqual(end, 900.0)
+        self.assertGreaterEqual(playhead, 0.0)
+        self.assertLessEqual(playhead, 900.0)
+        start, end, playhead, warned = clamp_trim_range(950.0, 1030.0, 990.0, 20.0)
+        self.assertTrue(warned)
+        self.assertEqual((start, end, playhead), (0.0, 20.0, 0.0))
+
+    def test_live_segment_marker_uses_wall_clock_offset(self) -> None:
+        recorded_at = 1700000000.0
+        corrected, did_correct = correct_live_segment_marker_time(7200.0, recorded_at + 125.0, recorded_at, 1800.0)
+        self.assertTrue(did_correct)
+        self.assertEqual(corrected, 125.0)
+        unchanged, did_correct = correct_live_segment_marker_time(7200.0, recorded_at - 100.0, recorded_at, 1800.0)
+        self.assertFalse(did_correct)
+        self.assertEqual(unchanged, 7200.0)
+
+    def test_live_interval_marker_candidate_alignment_and_segment_partition(self) -> None:
+        recorded_at = 1700000000.0
+        marker = {
+            "start_sec": 7200.0,
+            "end_sec": 7210.0,
+            "time_sec": 7200.0,
+            "note": "直播片段備註",
+            "in_created_at": recorded_at + 125.0,
+            "out_created_at": recorded_at + 150.0,
+        }
+        aligned = align_live_marker_interval(marker, recorded_at, 1800.0)
+        self.assertEqual(aligned, (125.0, 150.0, True))
+
+        app = mock.Mock()
+        app.clips = []
+        app._clip_undo_stack = []
+        app._clip_redo_stack = []
+        app.clip_tree.exists.return_value = False
+        converter.ClipperApp._append_bridge_marker(app, marker, recorded_at, 1800.0)
+        clip = app.clips[-1]
+        self.assertEqual((clip.start_time, clip.end_time), (125.0, 150.0))
+        self.assertEqual(clip.title, "直播片段備註")
+
+        next_segment_marker = {
+            "start_sec": 7300.0,
+            "end_sec": 7320.0,
+            "in_created_at": recorded_at + 1850.0,
+            "out_created_at": recorded_at + 1870.0,
+        }
+        selected, remaining = partition_bridge_markers_for_segment(
+            [marker, next_segment_marker], recorded_at, 1800.0
+        )
+        self.assertEqual(selected, [marker])
+        self.assertEqual(remaining, [next_segment_marker])
+
+        import_app = mock.Mock()
+        import_app._current_vod_url = "https://www.youtube.com/watch?v=AAAAAAAAAAA"
+        import_app._bridge_marker_key = lambda _url: "youtube:AAAAAAAAAAA"
+        import_app._bridge_live_record_context = (recorded_at, 1800.0, "segment-a.mkv")
+        import_app.video_var.get.return_value = "segment-a.mkv"
+        import_app.vod_title_var.get.return_value = "Test stream"
+        import_app._bridge_prompted_marker_keys = set()
+        import_app.bridge_pending_markers = {"youtube:AAAAAAAAAAA": [marker, next_segment_marker]}
+        import_app._save_config = mock.Mock()
+        import_app._append_bridge_marker = mock.Mock()
+        import_app.log = mock.Mock()
+        confirmation = {}
+        import_app._show_bridge_confirmation.side_effect = lambda *args, **kwargs: confirmation.update(yes=args[2])
+        converter.ClipperApp._maybe_offer_bridge_markers(
+            import_app, "https://www.youtube.com/watch?v=AAAAAAAAAAA"
+        )
+        confirmation["yes"]()
+        self.assertEqual(import_app.bridge_pending_markers["youtube:AAAAAAAAAAA"], [next_segment_marker])
+        import_app._append_bridge_marker.assert_called_once_with(marker, recorded_at, 1800.0)
+
+    def test_add_marker_bridge_accepts_interval_wall_clock_fields(self) -> None:
+        import socket
+        import urllib.request
+        from local_bridge import LocalBridgeServer
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        received = []
+        server = LocalBridgeServer(
+            port=port,
+            token="interval_marker_test_token",
+            get_status=lambda: {"connected": True, "version": "test", "busy": False},
+            on_send_url=lambda _payload: "ok",
+            on_add_marker=received.append,
+        )
+        self.assertTrue(server.start(), server.last_error)
+        try:
+            payload = {
+                "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                "time_sec": 4200.0,
+                "start_sec": 4200.0,
+                "end_sec": 4260.0,
+                "note": "分段區間",
+                "in_created_at": 1700000000.0,
+                "out_created_at": 1700000060.0,
+            }
+            request = urllib.request.Request(
+                "http://127.0.0.1:{}/api/add_marker".format(port),
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": "interval_marker_test_token"},
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=5) as response:
+                self.assertEqual(response.status, 202)
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0]["timestamp_sec"], 4200.0)
+            self.assertEqual(received[0]["start_sec"], 4200.0)
+            self.assertEqual(received[0]["end_sec"], 4260.0)
+            self.assertEqual(received[0]["in_created_at"], 1700000000.0)
+            self.assertEqual(received[0]["out_created_at"], 1700000060.0)
+        finally:
+            server.stop()
+
+    def test_interval_bridge_marker_is_persisted_when_video_not_loaded(self) -> None:
+        app = mock.Mock()
+        app._current_vod_url = ""
+        app.bridge_pending_markers = {}
+        app._bridge_prompted_marker_keys = set()
+        app._bridge_marker_key = lambda _url: "youtube:AAAAAAAAAAA"
+        app._bridge_urls_match.return_value = False
+        app._save_config = mock.Mock()
+        app.log = mock.Mock()
+        payload = {
+            "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+            "time_sec": 4200.0,
+            "start_sec": 4200.0,
+            "end_sec": 4260.0,
+            "note": "分段區間",
+            "in_created_at": 1700000000.0,
+            "out_created_at": 1700000060.0,
+        }
+        converter.ClipperApp._handle_bridge_marker(app, payload)
+        pending = app.bridge_pending_markers["youtube:AAAAAAAAAAA"][0]
+        self.assertEqual((pending["start_sec"], pending["end_sec"], pending["note"]), (4200.0, 4260.0, "分段區間"))
+        self.assertEqual((pending["in_created_at"], pending["out_created_at"]), (1700000000.0, 1700000060.0))
+        app._save_config.assert_called_once()
+
+        loaded_app = mock.Mock()
+        loaded_app._current_vod_url = payload["url"]
+        loaded_app._bridge_urls_match.return_value = True
+        loaded_app._bridge_live_record_context = None
+        loaded_app.video_var.get.return_value = ""
+        loaded_app._append_bridge_marker = mock.Mock()
+        converter.ClipperApp._handle_bridge_marker(loaded_app, payload)
+        sent_marker = loaded_app._append_bridge_marker.call_args[0][0]
+        self.assertEqual((sent_marker["start_sec"], sent_marker["end_sec"], sent_marker["note"]), (4200.0, 4260.0, "分段區間"))
+
     def test_media_download_log_uses_defined_webp_action(self) -> None:
         tree = ast.parse((PROJECT_ROOT / "converter.py").read_text(encoding="utf-8"))
         method = next(
@@ -5832,8 +5993,7 @@ console.log(JSON.stringify(report));
         import converter
         from models import GenericDownloadTask
 
-        generic_dl_root = (Path(converter.__file__).resolve().parent / "video_downloads").resolve()
-        generic_dl_root.mkdir(parents=True, exist_ok=True)
+        generic_dl_root = Path(tempfile.mkdtemp(prefix="vtp_generic_queue_test_"))
         live_mkv = generic_dl_root / "_test_reg_live_tmp.mkv"
         vod_mp4 = generic_dl_root / "_test_reg_vod_tmp.mp4"
         import shutil as _shutil
@@ -5882,7 +6042,7 @@ console.log(JSON.stringify(report));
                 history = []
                 app._append_generic_history = lambda status, url, fp, *a, **kw: history.append((status, Path(fp)))
                 app._relocate_live_file_to_library_dir = (
-                    lambda p: converter.ClipperApp._relocate_live_file_to_library_dir(app, p)
+                    lambda p, **kw: converter.ClipperApp._relocate_live_file_to_library_dir(app, p, **kw)
                 )
                 app._history = history
                 return app, registered, logs, after_fns
@@ -5905,9 +6065,11 @@ console.log(JSON.stringify(report));
                  ):
                 converter.ClipperApp._start_generic_queue_worker(app1)
             self.assertEqual(len(reg1), 1)
-            # 前置探測漏判而錄進 video_downloads/ 的直播側錄，應自動移入直播素材庫並以新路徑歸庫
-            self.assertEqual(reg1[0][0], live_lib_dir / live_mkv.name)
-            self.assertTrue((live_lib_dir / live_mkv.name).is_file())
+            # 前置探測漏判而錄進 video_downloads/ 的直播側錄，應移入 downloads/<直播專屬資料夾>/。
+            self.assertEqual(reg1[0][0].name, live_mkv.name)
+            self.assertEqual(reg1[0][0].parent.parent, live_lib_dir)
+            self.assertTrue((reg1[0][0].parent / ".vtpulse_live_stream").is_file())
+            self.assertTrue(reg1[0][0].is_file())
             self.assertFalse(live_mkv.exists())
             self.assertEqual(reg1[0][2].get("kind"), "live_record")
             # 直播側錄不應寫入分頁 4 一般影片下載歷史
@@ -5986,6 +6148,7 @@ console.log(JSON.stringify(report));
             live_mkv.unlink(missing_ok=True)
             vod_mp4.unlink(missing_ok=True)
             _shutil.rmtree(live_lib_dir, ignore_errors=True)
+            _shutil.rmtree(generic_dl_root, ignore_errors=True)
 
     def test_scan_local_vod_library_allows_registered_live_in_video_downloads(self) -> None:
         """已登記且具 stream_key 的直播側錄即使位於 video_downloads/ 也要出現在本機直播庫；未登記一般檔案仍嚴格排除"""
@@ -6031,53 +6194,97 @@ console.log(JSON.stringify(report));
             self.assertNotIn(str(normal_mp4.resolve()).lower(), scanned_paths)
             self.assertNotIn(str(legacy_mp4.resolve()).lower(), scanned_paths)
 
-    def test_parallel_live_recording_output_dir_redirects_to_downloads(self) -> None:
-        """_start_parallel_live_recording 啟動直播側錄時輸出目錄一律導向 downloads/，而非 video_downloads/"""
+    def test_parallel_live_recording_uses_reusable_private_subfolder(self) -> None:
+        """平行直播側錄建立專屬子資料夾，同場 stream_key 隔日重錄仍共用；全程使用暫存路徑。"""
         from pathlib import Path
         import threading
         import types
         import converter
 
-        app_root = Path(converter.__file__).resolve().parent
-        expected_dir = (app_root / "downloads").resolve()
-        generic_dir = app_root / "video_downloads"
+        with tempfile.TemporaryDirectory() as td:
+            downloads_root = Path(td) / "downloads"
+            generic_dir = Path(td) / "video_downloads"
+            generic_dir.mkdir()
+            captured = []
+            url = "https://www.youtube.com/watch?v=LIVEDIR00001"
+            key = converter.compute_stream_key(url, live_session_id="session-1", recorded_at=1700000000)
 
-        for idx, passed_out_dir in enumerate((generic_dir, None)):
-            captured: dict = {}
-            done = threading.Event()
+            for passed_out_dir in (generic_dir, None):
+                call = {}
+                done = threading.Event()
 
-            def _fake_dl(**kwargs):
-                captured.update(kwargs)
-                return {"file": None, "files": [], "title": "", "is_live": True}
+                def _fake_dl(**kwargs):
+                    call.update(kwargs)
+                    return {"file": None, "files": [], "title": "", "is_live": True}
 
-            dummy = types.SimpleNamespace(
-                MAX_CONCURRENT_LIVE_RECORDS=3,
-                _live_record_lock=threading.Lock(),
-                _live_record_pool={},
-                _pause_active_vod_for_live=lambda _n: False,
-                _sync_live_stop_buttons=lambda: None,
-                _register_stream_file_to_library=lambda *_a, **_kw: None,
-                _maybe_resume_paused_vod_after_live=lambda: done.set(),
-                log=lambda _m: None,
-                log_generic=lambda _m: None,
-                after=lambda _ms, fn: None,
-            )
-            dummy._live_record_output_dir = converter.ClipperApp._live_record_output_dir
-            kwargs = {"out_dir": passed_out_dir} if passed_out_dir is not None else {}
-            with mock.patch.object(converter, "download_generic_video", side_effect=_fake_dl):
-                ok, _msg = converter.ClipperApp._start_parallel_live_recording(
-                    dummy,
-                    f"https://www.youtube.com/watch?v=LIVEDIR00{idx}",
-                    quality="最高畫質 MP4（預設）",
-                    browser=None,
-                    title=f"LiveDir{idx}",
-                    **kwargs,
+                dummy = types.SimpleNamespace(
+                    MAX_CONCURRENT_LIVE_RECORDS=3,
+                    _live_record_lock=threading.Lock(),
+                    _live_record_pool={},
+                    _pause_active_vod_for_live=lambda _n: False,
+                    _sync_live_stop_buttons=lambda: None,
+                    _register_stream_file_to_library=lambda *_a, **_kw: None,
+                    _maybe_resume_paused_vod_after_live=lambda: done.set(),
+                    log=lambda _m: None,
+                    log_generic=lambda _m: None,
+                    after=lambda _ms, fn: None,
                 )
-                self.assertTrue(ok)
-                self.assertTrue(done.wait(timeout=5.0))
-            self.assertEqual(Path(captured["output_dir"]).resolve(), expected_dir)
-            self.assertNotEqual(Path(captured["output_dir"]).resolve(), generic_dir.resolve())
-            self.assertIs(captured.get("is_live_hint"), True)
+                dummy._live_record_output_dir = lambda: downloads_root
+                kwargs = {"out_dir": passed_out_dir} if passed_out_dir is not None else {}
+                with mock.patch.object(converter, "download_generic_video", side_effect=_fake_dl), \
+                     mock.patch.object(converter.time, "time", return_value=1700000000):
+                    ok, _msg = converter.ClipperApp._start_parallel_live_recording(
+                        dummy,
+                        url,
+                        quality="最高畫質 MP4（預設）",
+                        browser=None,
+                        title="LiveDir",
+                        live_session_id="session-1",
+                        **kwargs,
+                    )
+                    self.assertTrue(ok)
+                    self.assertTrue(done.wait(timeout=5.0))
+                output_dir = Path(call["output_dir"]).resolve()
+                self.assertEqual(output_dir.parent, downloads_root.resolve())
+                self.assertNotEqual(output_dir, downloads_root.resolve())
+                self.assertTrue((output_dir / ".vtpulse_live_stream").is_file())
+                self.assertIs(call.get("is_live_hint"), True)
+                captured.append(output_dir)
+
+            resumed_dir = converter.ClipperApp._live_record_stream_dir(
+                downloads_root, key, "LiveDir renamed", 1700086400
+            )
+            self.assertEqual(captured[0], captured[1])
+            self.assertEqual(captured[0], resumed_dir.resolve())
+            self.assertEqual(len(list(downloads_root.iterdir())), 1)
+
+    def test_library_delete_folder_selection_only_includes_registered_live_subfolders(self) -> None:
+        """直播庫只將與該場登記分段相連的標記子資料夾列入刪除，不會選到 downloads 根目錄或其他場次。"""
+        from pathlib import Path
+        import types
+        import ui_vod_library
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "downloads"
+            stream_a = root / "0101_Title_aabbccdd"
+            stream_b = root / "0101_Other_11223344"
+            stream_a.mkdir(parents=True)
+            stream_b.mkdir(parents=True)
+            (stream_a / ".vtpulse_live_stream").write_text("digest-a", encoding="ascii")
+            (stream_b / ".vtpulse_live_stream").write_text("digest-b", encoding="ascii")
+            first = stream_a / "part01.mkv"
+            second = stream_a / "part02.mkv"
+            unrelated = stream_b / "other.mkv"
+            for path in (first, second, unrelated):
+                path.write_bytes(b"offline")
+            entry = types.SimpleNamespace(
+                video_path=first,
+                segments=[{"path": str(first)}, {"path": str(second)}],
+            )
+            selected = ui_vod_library._registered_live_subfolders(entry, root)
+            self.assertEqual(selected, [stream_a.resolve()])
+            self.assertNotIn(root.resolve(), selected)
+            self.assertNotIn(stream_b.resolve(), selected)
 
 
 if __name__ == "__main__":

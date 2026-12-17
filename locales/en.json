@@ -664,5 +664,6 @@
   "sheet.profile_label_fmt": "[{stype}] {name} ({cnt})",
   "sheet.profile_empty_hint": "(No saved sheets yet; imported sheets are remembered automatically)",
   "queue.status_probing": "Probing",
-  "range.tail": "End of video"
+  "range.tail": "End of video",
+  "trim.out_of_segment_warn": "The original marker time exceeds this segment’s duration. Playback moved to a valid range; please adjust it."
 }

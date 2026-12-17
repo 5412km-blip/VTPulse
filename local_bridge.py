@@ -1187,7 +1187,10 @@ class LocalBridgeServer:
                             if rs_v is None or re_v is None or rs_v < 0 or re_v <= rs_v:
                                 self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
                                 return
-                            norm_ranges.append({"start_sec": rs_v, "end_sec": re_v})
+                            normalized = {"start_sec": rs_v, "end_sec": re_v}
+                            if isinstance(item, dict) and str(item.get("note") or "").strip():
+                                normalized["note"] = str(item.get("note")).strip()[:500]
+                            norm_ranges.append(normalized)
                         body["ranges"] = norm_ranges
                     has_range_req = bool(
                         parsed_start is not None
@@ -1212,10 +1215,34 @@ class LocalBridgeServer:
                     self._send_json(202, result_body)
                     return
 
+                marker_has_range = body.get("start_sec") is not None or body.get("end_sec") is not None
+                if marker_has_range:
+                    if body.get("start_sec") is None or body.get("end_sec") is None:
+                        self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
+                        return
+                    if not _is_finite_number(body["start_sec"]) or not _is_finite_number(body["end_sec"]):
+                        self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
+                        return
+                    body["start_sec"] = float(body["start_sec"])
+                    body["end_sec"] = float(body["end_sec"])
+                    if body["start_sec"] < 0 or body["end_sec"] <= body["start_sec"]:
+                        self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
+                        return
+                for created_key in ("in_created_at", "out_created_at"):
+                    if created_key in body:
+                        if not _is_finite_number(body[created_key]) or float(body[created_key]) < 0:
+                            self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
+                            return
+                        body[created_key] = float(body[created_key])
                 timestamp = body.get("timestamp_sec")
+                if timestamp is None:
+                    timestamp = body.get("time_sec")
+                if timestamp is None and marker_has_range:
+                    timestamp = body.get("start_sec")
                 if not _is_finite_number(timestamp) or float(timestamp) < 0:
                     self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
                     return
+                body["timestamp_sec"] = float(timestamp)
                 for key in ("pre_sec", "post_sec"):
                     if key in body:
                         if not _is_finite_number(body[key]):

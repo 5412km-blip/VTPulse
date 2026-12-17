@@ -110,6 +110,29 @@ from ui_tags_groups import (
 
 
 
+def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> List[Path]:
+    """只回傳登記分段所屬、且具側錄標記的 downloads 直屬子資料夾。"""
+    root = Path(downloads_root).resolve()
+    paths: List[Path] = []
+    if entry.video_path:
+        paths.append(Path(entry.video_path))
+    for segment in entry.segments or []:
+        raw_path = segment.get("path") if isinstance(segment, dict) else ""
+        if raw_path:
+            paths.append(Path(str(raw_path)))
+    folders: dict[str, Path] = {}
+    for path in paths:
+        try:
+            parent = path.resolve().parent
+            if parent == root or parent.parent != root:
+                continue
+            if parent.is_dir() and (parent / ".vtpulse_live_stream").is_file():
+                folders[str(parent).casefold()] = parent
+        except (OSError, RuntimeError):
+            continue
+    return list(folders.values())
+
+
 class VodLibraryWindow(tk.Toplevel):
 
     """本機舊直播庫與已切精華檢視視窗（支援主播辨識、自訂群組與顏色分類、搜尋舊直播、播放切片、一鍵載回主畫面）"""
@@ -2535,24 +2558,39 @@ class VodLibraryWindow(tk.Toplevel):
         for e in entries:
 
             dl_folder = downloads_dir / e.folder_name
+            try:
+                safe_dl_folder = (
+                    dl_folder.resolve().parent == downloads_dir.resolve()
+                    and dl_folder.resolve() != downloads_dir.resolve()
+                )
+            except (OSError, RuntimeError):
+                safe_dl_folder = False
+            live_subfolders = _registered_live_subfolders(e, downloads_dir)
+            segment_paths = [
+                Path(str(seg.get("path")))
+                for seg in (e.segments or [])
+                if isinstance(seg, dict) and str(seg.get("path") or "").strip()
+            ]
 
             if mode == "video_only":
 
                 if e.video_path and e.video_path.is_file():
 
                     targets.append(e.video_path)
+                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
 
             elif mode == "video_and_chat":
 
                 if e.video_path and e.video_path.is_file():
 
                     targets.append(e.video_path)
+                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
 
                 if e.chat_path and e.chat_path.is_file():
 
                     targets.append(e.chat_path)
 
-                if dl_folder.is_dir():
+                if safe_dl_folder and dl_folder.is_dir():
 
                     for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
 
@@ -2561,12 +2599,19 @@ class VodLibraryWindow(tk.Toplevel):
                             if fp.is_file() and fp not in targets:
 
                                 targets.append(fp)
+                for folder in live_subfolders:
+                    for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
+                        for fp in folder.glob(pat):
+                            if fp.is_file() and fp not in targets:
+                                targets.append(fp)
 
             elif mode == "downloads_all":
 
-                if dl_folder.is_dir():
+                if safe_dl_folder and dl_folder.is_dir():
 
                     targets.append(dl_folder)
+                targets.extend(live_subfolders)
+                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
 
             elif mode == "clips_only":
 
@@ -2576,9 +2621,11 @@ class VodLibraryWindow(tk.Toplevel):
 
             else:
 
-                if dl_folder.is_dir():
+                if safe_dl_folder and dl_folder.is_dir():
 
                     targets.append(dl_folder)
+                targets.extend(live_subfolders)
+                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
 
                 if e.clip_dir.is_dir():
 

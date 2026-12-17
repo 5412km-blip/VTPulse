@@ -449,7 +449,8 @@ function mergeRangesList(items) {
   const valid = (Array.isArray(items) ? items : [])
     .map((r) => ({
       start_sec: Math.max(0, Math.floor(Number(r.start_sec))),
-      end_sec: Math.max(0, Math.floor(Number(r.end_sec)))
+      end_sec: Math.max(0, Math.floor(Number(r.end_sec))),
+      ...(String(r.note || "").trim() ? { note: String(r.note).trim() } : {})
     }))
     .filter((r) => Number.isFinite(r.start_sec) && Number.isFinite(r.end_sec) && r.end_sec > r.start_sec)
     .sort((a, b) => a.start_sec - b.start_sec || a.end_sec - b.end_sec);
@@ -462,6 +463,8 @@ function mergeRangesList(items) {
     const prev = merged[merged.length - 1];
     if (seg.start_sec <= prev.end_sec) {
       prev.end_sec = Math.max(prev.end_sec, seg.end_sec);
+      const notes = [...new Set([prev.note, seg.note].filter(Boolean))];
+      if (notes.length) prev.note = notes.join("／");
     } else {
       merged.push({ ...seg });
     }
@@ -559,7 +562,7 @@ function renderRangesList() {
           return;
         }
         const nextList = currentRangesList.map((item, i) =>
-          i === idx ? { start_sec: Math.floor(pIn.sec), end_sec: Math.floor(pOut.sec) } : item
+          i === idx ? { ...item, start_sec: Math.floor(pIn.sec), end_sec: Math.floor(pOut.sec) } : item
         );
         currentRangesList = mergeRangesList(nextList);
         editingRangeIdx = -1;
@@ -628,7 +631,7 @@ function renderRangesList() {
 
     const dur = Math.max(0, seg.end_sec - seg.start_sec);
     const lbl = document.createElement("span");
-    lbl.textContent = `#${idx + 1}  ${formatClock(seg.start_sec)} - ${formatClock(seg.end_sec)} (${formatShortDur(dur)})`;
+    lbl.textContent = `#${idx + 1}  ${formatClock(seg.start_sec)} - ${formatClock(seg.end_sec)} (${formatShortDur(dur)})${seg.note ? `　${seg.note}` : ""}`;
     lbl.title = _t("seg_lbl_title");
 
     const startEdit = (ev) => {

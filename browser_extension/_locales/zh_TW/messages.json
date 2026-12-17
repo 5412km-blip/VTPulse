@@ -4,7 +4,7 @@
     "description": "Extension display name in Traditional Chinese (Taiwan)."
   },
   "extDesc": {
-    "message": "將直播網址、多網址批次下載、看台時間標記與影片 IN／OUT 區間傳送至 VTPulse。",
+    "message": "將直播網址、時間標記與影片 IN／OUT 區間傳送至 VTPulse；支援 Alt+I／O 設定、Alt+A 加入清單及 Alt+M 循環標記。",
     "description": "Extension description in Traditional Chinese (Taiwan)."
   }
 }
