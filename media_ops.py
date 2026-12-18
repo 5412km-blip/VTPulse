@@ -480,6 +480,27 @@ def get_video_duration(video_path: Path) -> Optional[float]:
     except Exception:
         return None
 
+
+def has_video_stream(file_path: Path) -> bool:
+    """確認媒體含可播放影像串流；封面影像不視為影片畫面。"""
+    path = Path(file_path)
+    if not path.is_file():
+        return False
+    if path.suffix.lower() in {".m4a", ".mp3", ".wav", ".opus", ".ogg", ".flac", ".aac", ".wma", ".mka", ".weba"}:
+        return False
+    try:
+        proc = subprocess.run(
+            [get_ffprobe_bin(), "-v", "error", "-show_entries", "stream=codec_type,disposition",
+             "-of", "json", str(path)], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=8, creationflags=_WIN_NO_WINDOW,
+        )
+        if proc.returncode != 0:
+            return False
+        streams = json.loads(proc.stdout or "{}").get("streams") or []
+        return any(s.get("codec_type") == "video" and not bool((s.get("disposition") or {}).get("attached_pic")) for s in streams)
+    except Exception:
+        return False
+
 _WIN_RESERVED_NAMES = {
     "CON", "PRN", "AUX", "NUL",
     "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",

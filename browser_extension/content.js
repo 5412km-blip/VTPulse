@@ -427,6 +427,20 @@
   // 供 Popup 抓取目前頁面 <video> 播放時間與進行中直播狀態
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return false;
+    if (message.type === "SEEK_VIDEO") {
+      const video = activeVideo();
+      if (!video) { sendResponse({ ok: false, error: "video_not_found" }); return false; }
+      const sec = Math.max(0, Number(message.seek_sec) || 0);
+      try {
+        video.currentTime = sec;
+        if (message.autoplay) {
+          const playResult = video.play();
+          if (playResult && typeof playResult.catch === "function") playResult.catch(() => {});
+        }
+        sendResponse({ ok: true, seek_sec: sec });
+      } catch (_e) { sendResponse({ ok: false, error: "seek_failed" }); }
+      return false;
+    }
     if (message.type === "GET_PAGE_LIVE_STATUS") {
       sendResponse({ ok: true, isLive: detectPageIsLive(), url: location.href });
       return false;
@@ -606,7 +620,20 @@
         showQuickToast(_tC("toast_no_video"), true);
         return;
       }
-      enqueueStorageOp(() => applyAltIOToEditingOrDraft(location.href, "in_sec", t));
+      enqueueStorageOp(async () => {
+        try {
+          const synced = await chrome.runtime.sendMessage({ type: "bridge.cloud_trim_point", payload: { url: location.href, action: "in", time_sec: t } });
+          if (synced && synced.synced && synced.ok === false) {
+            showQuickToast(_tC("toast_trim_invalid", { error: synced.error || "" }), true);
+            return;
+          }
+          if (synced && synced.synced) {
+            showQuickToast(_tC("toast_trim_synced", { which: "IN", time: clock(t) }));
+            return;
+          }
+        } catch (_e) {}
+        await applyAltIOToEditingOrDraft(location.href, "in_sec", t);
+      });
     } else if (key === "o") {
       event.preventDefault();
       event.stopPropagation();
@@ -616,7 +643,20 @@
         showQuickToast(_tC("toast_no_video"), true);
         return;
       }
-      enqueueStorageOp(() => applyAltIOToEditingOrDraft(location.href, "out_sec", t));
+      enqueueStorageOp(async () => {
+        try {
+          const synced = await chrome.runtime.sendMessage({ type: "bridge.cloud_trim_point", payload: { url: location.href, action: "out", time_sec: t } });
+          if (synced && synced.synced && synced.ok === false) {
+            showQuickToast(_tC("toast_trim_invalid", { error: synced.error || "" }), true);
+            return;
+          }
+          if (synced && synced.synced) {
+            showQuickToast(_tC("toast_trim_synced", { which: "OUT", time: clock(t) }));
+            return;
+          }
+        } catch (_e) {}
+        await applyAltIOToEditingOrDraft(location.href, "out_sec", t);
+      });
     } else if (key === "a") {
       event.preventDefault();
       event.stopPropagation();
@@ -676,4 +716,17 @@
       syncContentLanguage(message.uiLang);
     }
   });
+
+  // 已開啟的 YouTube 播放頁以短輪詢接收主程式的單頁跳轉；每頁同時只保留一個請求。
+  let seekPollPending = false;
+  if (/youtube\.com$/.test(location.hostname) && location.pathname === "/watch" ||
+      /(?:twitch\.tv|bilibili\.com|x\.com|twitter\.com)$/.test(location.hostname)) {
+    setInterval(() => {
+      if (seekPollPending || document.visibilityState === "prerender") return;
+      seekPollPending = true;
+      chrome.runtime.sendMessage({ type: "bridge.poll_seek" })
+        .catch(() => {})
+        .finally(() => { seekPollPending = false; });
+    }, 250);
+  }
 })();

@@ -295,7 +295,7 @@
   "set.confirm_dl": "Confirm filename before download",
   "set.bg_run": "Run in background on close (keeps downloads & extension active)",
   "set.auto_sync_models": "Auto-sync latest LLM model list on startup (off by default)",
-  "set.lyrics_fallback": "Enable 2nd-pass chorus lyrics fallback for unnamed songs (text-only)",
+  "set.lyrics_fallback": "Retry unrecognized songs with 25s of lyrics (no extra text request charge).",
   "set.ext_stream_mode": "Extension Pipeline:",
   "set.ext_vid_quality": "Extension Quality:",
   "set.tab1_asr": "Tab 1 Local ASR:",
@@ -688,5 +688,10 @@
   "groups.drag_preview_after": "⇢ 📁 {name} (release to place here)",
   "groups.confirm_delete_message": "Delete the {count} selected category folders? Child folders will move to the nearest remaining parent and assigned streams will become unassigned. No files will be deleted.\n\n{folders}",
   "groups.delete_selected_label": "Delete {count} selected folders",
-  "groups.drag_selected_count": "{count} selected folders"
+  "groups.drag_selected_count": "{count} selected folders",
+  "cloud_trim.shortcut_hint": "Cloud trim: enter HH:MM:SS, MM:SS, seconds, or a digit shortcut. Press Alt+I / Alt+O on the Chrome player to sync IN / OUT.",
+  "cloud_trim.previous": "◀ Previous",
+  "cloud_trim.next": "Next ▶",
+  "cloud_trim.candidate_prefix": "Clip #{index}: ",
+  "cloud_trim.unnamed": "Untitled clip"
 }

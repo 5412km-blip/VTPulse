@@ -37,6 +37,10 @@ from pathlib import Path
 from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
+# 必須在 UI 對話框類別定義前安裝，讓 Toplevel 子類別也能使用隱藏建構流程。
+from ui_theme import install_toplevel_auto_prepare as _install_toplevel_auto_prepare
+_install_toplevel_auto_prepare()
+
 from bot import (
     GENERIC_QUALITY_MAP,
     DownloadCancelToken,
@@ -412,6 +416,7 @@ from media_ops import (  # noqa: F401,E402
     format_filename_timestamp,
     get_transcript_for_window,
     get_video_duration,
+    has_video_stream,
     grab_video_frame_ppm,
     is_clip_overlapping_existing,
     load_clip_from_mp4,
@@ -500,6 +505,8 @@ from lyrics_aligner import (  # noqa: F401,E402
 from local_bridge import (
     DEFAULT_BRIDGE_PORT,
     LocalBridgeServer,
+    allow_any_process_foreground_window,
+    focus_browser_window,
     generate_bridge_token,
     register_vtpulse_url_protocol,
     write_bridge_pairing_config,
@@ -527,6 +534,8 @@ from ui_theme import (
     THEME_ORDER,
     apply_theme,
     enable_drag_multi_select,
+    get_screen_work_area,
+    install_toplevel_auto_prepare,
     apply_window_icon,
     center_window_on_parent,
     resolve_theme_name,
@@ -539,6 +548,22 @@ BRIDGE_STREAM_MODE_LABELS = {
     "full_assets": "下載完整原片＋彈幕",
     "full_analyze": "下載完整原片＋彈幕＋自動分析",
 }
+
+
+def parse_cloud_trim_time(raw: str) -> Optional[float]:
+    """解析空降微調時間，支援標準格式、秒數及 3–6 位數字簡碼。"""
+    value = (raw or "").strip().replace("：", ":")
+    if not value:
+        return None
+    if value.isdigit():
+        if len(value) in (3, 4, 5, 6):
+            value = value.zfill(6)
+            return float(int(value[:2]) * 3600 + int(value[2:4]) * 60 + int(value[4:]))
+        return float(value)
+    try:
+        return float(parse_time_to_sec(value))
+    except Exception:
+        return None
 
 _UI_CRASH_LOG_PATH = Path(__file__).resolve().parent / "cache" / "ui_crash.log"
 _CRASH_LOG_LOCK = threading.Lock()
@@ -619,6 +644,7 @@ class ClipperApp(tk.Tk):
             pass
         set_windows_app_user_model_id("VTPulse.DesktopApp.1")
         super().__init__()
+        install_toplevel_auto_prepare()
         _ACTIVE_APP_REF = self
         # 建立所有 UI 元件期間先隱藏視窗，避免 Windows 逐元件重繪拖慢啟動 2 秒以上
         self.withdraw()
@@ -2232,14 +2258,19 @@ class ClipperApp(tk.Tk):
         w = event.widget
         if not isinstance(w, tk.Toplevel):
             return
+        if getattr(w, "_vtp_prepared", False):
+            return
         wid = id(w)
         if wid in self._styled_toplevels:
             return
         self._styled_toplevels.add(wid)
         try:
             w.bind("<Destroy>", lambda _e, _id=wid: self._styled_toplevels.discard(_id), add="+")
-            style_toplevel_window(w, Path(__file__).resolve().parent)
-            apply_i18n_to_widget_tree(w)
+            if not getattr(w, "_vtp_styled", False):
+                style_toplevel_window(w, Path(__file__).resolve().parent)
+            if not getattr(w, "_vtp_i18n_applied", False):
+                apply_i18n_to_widget_tree(w)
+                w._vtp_i18n_applied = True
             if not w.overrideredirect():
                 center_window_on_parent(w, self)
         except Exception:
@@ -2253,24 +2284,43 @@ class ClipperApp(tk.Tk):
         max_w: int = 700,
         min_h: int = 190,
         max_h: int = 520,
+        show: bool = True,
+        position: str = "center",
     ) -> None:
         """依彈窗實際內容高度自動調整大小並置中，徹底避免長檔名／多行文字把下方按鈕擠出視窗"""
         try:
-            style_toplevel_window(win, Path(__file__).resolve().parent)
-            apply_i18n_to_widget_tree(win)
+            if not getattr(win, "_vtp_styled", False):
+                style_toplevel_window(win, Path(__file__).resolve().parent)
+            if not getattr(win, "_vtp_i18n_applied", False):
+                apply_i18n_to_widget_tree(win)
+                win._vtp_i18n_applied = True
         except Exception:
             pass
         win.minsize(min_w, min_h)
         win.update_idletasks()
         req_w = max(min_w, min(max_w, win.winfo_reqwidth() + 16))
         req_h = max(min_h, min(max_h, win.winfo_reqheight() + 14))
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        px = self.winfo_rootx() + (self.winfo_width() - req_w) // 2
-        py = self.winfo_rooty() + (self.winfo_height() - req_h) // 2
-        px = max(12, min(px, max(12, sw - req_w - 12)))
-        py = max(12, min(py, max(12, sh - req_h - 48)))
+        work_left, work_top, work_right, work_bottom = get_screen_work_area(win)
+        if position == "top_right":
+            px = work_right - req_w - 20
+            py = work_top + 88
+            px = max(work_left + 12, min(px, work_right - req_w - 12))
+            py = max(work_top + 12, min(py, work_bottom - req_h - 12))
+        elif self.winfo_exists() and self.winfo_viewable():
+            px = self.winfo_rootx() + (self.winfo_width() - req_w) // 2
+            py = self.winfo_rooty() + (self.winfo_height() - req_h) // 2
+        else:
+            px = work_left + (work_right - work_left - req_w) // 2
+            py = work_top + (work_bottom - work_top - req_h) // 2
+        px = max(work_left + 12, min(px, max(work_left + 12, work_right - req_w - 12)))
+        py = max(work_top + 12, min(py, max(work_top + 12, work_bottom - req_h - 12)))
         win.geometry(f"{req_w}x{req_h}+{px}+{py}")
+        try:
+            win._vtp_prepared = True
+            if show:
+                win.deiconify()
+        except Exception:
+            pass
 
     def _ask_yt_collection_mode(self, url: str, kind: str) -> str:
         """
@@ -6543,7 +6593,7 @@ class ClipperApp(tk.Tk):
         # 原片路徑是本機檔案識別依據。檔案已刪除時不以舊 URL 或聊天室／字幕伴隨檔
         # 復活舊場畫面；只清啟動指標，讓草稿保留供使用者日後從直播庫重新載入。
         v_str = str(item.get("video_path") or "").strip()
-        if v_str and not Path(v_str).is_file():
+        if v_str and not Path(v_str).exists():
             store["last_vod_key"] = ""
             try:
                 self._save_clips_drafts_store(store)
@@ -6616,8 +6666,7 @@ class ClipperApp(tk.Tk):
             self._current_vod_folder = str(item.get("vod_folder") or last_key)
             if vod_url:
                 self._current_vod_url = vod_url
-                if not has_v:
-                    self.url_var.set(vod_url)
+                self.url_var.set(vod_url)
             self.clips = restored
             self._selected_clip_idx = 0
             self._refresh_clip_tree(sync_sheet=False)
@@ -7427,27 +7476,78 @@ class ClipperApp(tk.Tk):
             messagebox.showwarning(tr_log("提示"), tr_log("找不到此場直播的來源網址，無法在瀏覽器空降預覽。"))
             return
         clip = self.clips[self._selected_clip_idx]
-        jump_url = build_timestamp_jump_url(vod_url, clip.start_time)
-        try:
-            webbrowser.open(jump_url)
-            self.log(tr_log(f"[空降預覽] 已在瀏覽器開啟 {format_seconds(int(clip.start_time))}：{clip.title}"))
-        except Exception as exc:
-            messagebox.showerror(tr_log("開啟瀏覽器失敗"), str(exc))
+        self._seek_or_open_browser(vod_url, clip.start_time, clip.title)
+
+    def _seek_or_open_browser(
+        self,
+        vod_url: str,
+        seek_sec: float,
+        title: str = "",
+        on_complete: Optional[Callable[[], None]] = None,
+    ) -> None:
+        """先請插件在既有相符分頁定位；短逾時或未找到分頁才開啟網址。"""
+        jump_url = build_timestamp_jump_url(vod_url, seek_sec)
+        payload = {
+            "url": vod_url,
+            "stream_key": compute_stream_key(vod_url),
+            "seek_sec": max(0.0, float(seek_sec)),
+            "title": str(title or ""),
+            "autoplay": True,
+        }
+
+        def worker() -> None:
+            try:
+                server = getattr(self, "_bridge_server", None)
+                allow_any_process_foreground_window()
+                ack = server.request_seek(payload, timeout=0.78) if server and server.running else {"tab_found": False}
+                if ack.get("shutdown"):
+                    return
+                if not ack.get("tab_found"):
+                    webbrowser.open(jump_url)
+                    status = "已開啟瀏覽器分頁"
+                else:
+                    focus_browser_window(str(ack.get("tab_title") or ""))
+                    status = "已在既有瀏覽器分頁跳轉"
+                def finish_on_ui() -> None:
+                    self.log(tr_log(f"[空降預覽] {status}至 {format_seconds(int(seek_sec))}：{title}"))
+                    if on_complete is not None:
+                        on_complete()
+                self.after(0, finish_on_ui)
+            except Exception as exc:
+                def fail_on_ui(error_text: str = str(exc)) -> None:
+                    self.log(tr_log(f"[空降預覽] 瀏覽器跳轉失敗：{error_text}"))
+                    if on_complete is not None:
+                        on_complete()
+                self.after(0, fail_on_ui)
+
+        threading.Thread(target=worker, name="VTPulseCloudSeek", daemon=True).start()
 
     def _open_cloud_clip_trim_dialog(self, clip_idx: int, vod_url: str, open_browser_now: bool = True) -> None:
         """無本機原片（免載原片模式）時：自動在瀏覽器空降該精華時間點，並提供 IN / OUT 精準微調視窗。"""
         if not (0 <= clip_idx < len(self.clips)):
             return
         clip = self.clips[clip_idx]
-        if open_browser_now:
-            jump_url = build_timestamp_jump_url(vod_url, clip.start_time)
-            try:
-                webbrowser.open(jump_url)
-                self.log(tr_log(f"[空降預覽] 無本機原片，已自動在瀏覽器空降 {format_seconds(int(clip.start_time))}：{clip.title}"))
-            except Exception as exc:
-                self.log(tr_log(f"[空降預覽] 無法開啟瀏覽器：{exc}"))
-
         prev_dlg = getattr(self, "_cloud_trim_dlg", None)
+        switch_existing = getattr(self, "_cloud_trim_switch_clip", None)
+        if prev_dlg is not None and switch_existing is not None:
+            try:
+                if prev_dlg.winfo_exists():
+                    if switch_existing(clip_idx, vod_url):
+                        try:
+                            was_visible = prev_dlg.winfo_viewable() and prev_dlg.state() != "iconic"
+                        except Exception:
+                            was_visible = False
+                        if open_browser_now:
+                            callback = None
+                            if not was_visible:
+                                callback = lambda dlg=prev_dlg: dlg.deiconify() if dlg.winfo_exists() else None
+                            self._seek_or_open_browser(vod_url, clip.start_time, clip.title, on_complete=callback)
+                        elif not was_visible:
+                            prev_dlg.deiconify()
+                        return
+            except Exception:
+                pass
+
         if prev_dlg is not None:
             try:
                 if prev_dlg.winfo_exists():
@@ -7457,6 +7557,8 @@ class ClipperApp(tk.Tk):
             self._cloud_trim_dlg = None
 
         dlg = tk.Toplevel(self)
+        # The shared Toplevel hook withdraws during construction; this dialog owns its final map.
+        dlg._vtp_manual_show = True
         self._cloud_trim_dlg = dlg
         dlg.title(tr_text("🌐 瀏覽器空降預覽與 IN / OUT 微調"))
         # 明確解除與主視窗的 transient 綁定，避免拖曳或點擊空降預覽視窗時連帶抬升 VTP 主視窗蓋住瀏覽器網頁
@@ -7473,31 +7575,32 @@ class ClipperApp(tk.Tk):
         wrap = ttk.Frame(dlg, padding=14)
         wrap.pack(fill="both", expand=True)
 
-        ttk.Label(
+        clip_title_label = ttk.Label(
             wrap,
-            text=f"精華 #{clip_idx + 1}：{clip.title or '未命名精華'}",
+            text=f"{t('cloud_trim.candidate_prefix', index=clip_idx + 1)}{clip.title or t('cloud_trim.unnamed')}",
             style="SectionTitle.TLabel",
             wraplength=500,
-        ).pack(anchor="w", pady=(0, 4))
+        )
+        clip_title_label.pack(anchor="w", pady=(0, 4))
         ttk.Label(
             wrap,
-            text="已在瀏覽器自動跳至起點時間，可一邊觀看一邊微調下方 IN / OUT（支援 HH:MM:SS、MM:SS 或秒數）：",
+            text=t("cloud_trim.shortcut_hint"),
             style="Muted.TLabel",
             wraplength=500,
         ).pack(anchor="w", pady=(0, 10))
 
         in_var = tk.StringVar(value=format_seconds(int(max(0.0, clip.start_time))))
         out_var = tk.StringVar(value=format_seconds(int(max(clip.start_time + 1.0, clip.end_time))))
+        current_clip = [clip]
+        current_idx = [clip_idx]
+        current_url = [vod_url]
+        self._cloud_trim_in_var = in_var
+        self._cloud_trim_out_var = out_var
+        self._cloud_trim_url = vod_url
         dur_var = tk.StringVar(value="")
 
         def _parse_sec(raw: str) -> Optional[float]:
-            s = (raw or "").strip().replace("：", ":")
-            if not s:
-                return None
-            try:
-                return float(parse_time_to_sec(s))
-            except Exception:
-                return None
+            return parse_cloud_trim_time(raw)
 
         def _refresh_dur(*_a: Any) -> None:
             s_v = _parse_sec(in_var.get())
@@ -7522,45 +7625,49 @@ class ClipperApp(tk.Tk):
             if sec is None or sec < 0:
                 messagebox.showwarning(tr_log("格式錯誤"), tr_log(f"{label_txt} 時間格式不正確。"), parent=dlg)
                 return
-            u = build_timestamp_jump_url(vod_url, sec)
-            try:
-                webbrowser.open(u)
-            except Exception as exc:
-                messagebox.showerror(tr_log("開啟瀏覽器失敗"), str(exc), parent=dlg)
+            self._seek_or_open_browser(current_url[0], sec, current_clip[0].title)
 
         grid = ttk.Frame(wrap)
         grid.pack(fill="x", pady=(0, 8))
         grid.columnconfigure(1, weight=1)
 
         ttk.Label(grid, text="IN（起點）：").grid(row=0, column=0, sticky="w", padx=(0, 6), pady=4)
-        ttk.Entry(grid, textvariable=in_var, width=14).grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=4)
+        in_entry = ttk.Entry(grid, textvariable=in_var, width=14)
+        in_entry.grid(row=0, column=1, sticky="ew", padx=(0, 6), pady=4)
         ttk.Button(grid, text="-5s", width=5, command=lambda: _nudge(in_var, -5)).grid(row=0, column=2, padx=2, pady=4)
         ttk.Button(grid, text="+5s", width=5, command=lambda: _nudge(in_var, 5)).grid(row=0, column=3, padx=2, pady=4)
         ttk.Button(grid, text="🌐 跳至 IN", command=lambda: _jump_to(in_var, "IN")).grid(row=0, column=4, padx=(6, 0), pady=4)
 
         ttk.Label(grid, text="OUT（終點）：").grid(row=1, column=0, sticky="w", padx=(0, 6), pady=4)
-        ttk.Entry(grid, textvariable=out_var, width=14).grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=4)
+        out_entry = ttk.Entry(grid, textvariable=out_var, width=14)
+        out_entry.grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=4)
         ttk.Button(grid, text="-5s", width=5, command=lambda: _nudge(out_var, -5)).grid(row=1, column=2, padx=2, pady=4)
         ttk.Button(grid, text="+5s", width=5, command=lambda: _nudge(out_var, 5)).grid(row=1, column=3, padx=2, pady=4)
         ttk.Button(grid, text="🌐 跳至 OUT", command=lambda: _jump_to(out_var, "OUT")).grid(row=1, column=4, padx=(6, 0), pady=4)
 
         in_var.trace_add("write", _refresh_dur)
         out_var.trace_add("write", _refresh_dur)
+        def _normalize_entry(var: tk.StringVar) -> None:
+            value = _parse_sec(var.get())
+            if value is not None and value >= 0:
+                var.set(format_seconds(int(value)))
+        in_entry.bind("<FocusOut>", lambda _e: _normalize_entry(in_var))
+        out_entry.bind("<FocusOut>", lambda _e: _normalize_entry(out_var))
         _refresh_dur()
 
         ttk.Label(wrap, textvariable=dur_var, style="Muted.TLabel").pack(anchor="w", pady=(0, 10))
 
-        def _apply() -> None:
+        def _store_current() -> bool:
             s_v = _parse_sec(in_var.get())
             e_v = _parse_sec(out_var.get())
             if s_v is None or e_v is None or s_v < 0:
                 messagebox.showwarning(tr_log("格式錯誤"), tr_log("請輸入有效的 IN 與 OUT 時間碼。"), parent=dlg)
-                return
+                return False
             if e_v <= s_v:
                 messagebox.showwarning(tr_log("區間無效"), tr_log("OUT（終點）必須大於 IN（起點）。"), parent=dlg)
-                return
-            clip.start_time = float(s_v)
-            clip.end_time = float(e_v)
+                return False
+            current_clip[0].start_time = float(s_v)
+            current_clip[0].end_time = float(e_v)
             self._refresh_clip_tree()
             self._save_clips_draft()
             if getattr(self, "_sheet_window", None) is not None and self._sheet_window.winfo_exists():
@@ -7568,12 +7675,42 @@ class ClipperApp(tk.Tk):
                     self._sheet_window.auto_sync_from_main(silent=True)
                 except Exception as exc:
                     self.log(tr_log(f"[警告] 空降預覽微調後同步試算表視窗失敗：{exc}"))
-            self.log(tr_log(f"[IN / OUT 微調] 已更新精華 #{clip_idx + 1}：{format_seconds(int(s_v))} - {format_seconds(int(e_v))}"))
-            dlg.destroy()
+            self.log(tr_log(f"[IN / OUT 微調] 已更新精華 #{current_idx[0] + 1}：{format_seconds(int(s_v))} - {format_seconds(int(e_v))}"))
+
+            return True
+
+        def _apply() -> None:
+            if not _store_current():
+                return
+            _close_dlg()
 
         btn_row = ttk.Frame(wrap)
         btn_row.pack(fill="x", pady=(4, 0))
         ttk.Button(btn_row, text="✓ 套用 IN / OUT", command=_apply, style="Primary.TButton").pack(side="left", padx=(0, 8))
+
+        def _switch_clip(new_idx: int, new_url: str) -> bool:
+            if new_idx < 0 or new_idx >= len(self.clips) or not _store_current():
+                return False
+            next_clip = self.clips[new_idx]
+            current_clip[0] = next_clip
+            current_idx[0] = new_idx
+            current_url[0] = new_url
+            self._cloud_trim_url = new_url
+            in_var.set(format_seconds(int(max(0.0, next_clip.start_time))))
+            out_var.set(format_seconds(int(max(next_clip.start_time + 1.0, next_clip.end_time))))
+            clip_title_label.configure(text=f"{t('cloud_trim.candidate_prefix', index=new_idx + 1)}{next_clip.title or t('cloud_trim.unnamed')}")
+            _refresh_dur()
+            return True
+
+        self._cloud_trim_switch_clip = _switch_clip
+
+        def _adjacent_clip(delta: int) -> None:
+            next_idx = current_idx[0] + delta
+            if 0 <= next_idx < len(self.clips) and _switch_clip(next_idx, current_url[0]):
+                self._seek_or_open_browser(current_url[0], current_clip[0].start_time, current_clip[0].title)
+
+        ttk.Button(btn_row, text=t("cloud_trim.previous"), command=lambda: _adjacent_clip(-1)).pack(side="left", padx=3)
+        ttk.Button(btn_row, text=t("cloud_trim.next"), command=lambda: _adjacent_clip(1)).pack(side="left", padx=3)
 
         from ui_theme import THEME_PALETTES, resolve_theme_name as _res_tname
 
@@ -7619,11 +7756,16 @@ class ClipperApp(tk.Tk):
             try:
                 if getattr(self, "_cloud_trim_dlg", None) is dlg:
                     self._cloud_trim_dlg = None
+                self._cloud_trim_switch_clip = None
             except Exception:
                 pass
             try:
                 if dlg.winfo_exists():
                     dlg.destroy()
+            except Exception:
+                pass
+            try:
+                self.after(80, self._return_to_main_after_cloud_trim)
             except Exception:
                 pass
 
@@ -7635,19 +7777,100 @@ class ClipperApp(tk.Tk):
         dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
         dlg.bind("<Return>", lambda _e: _apply())
         dlg.bind("<Escape>", lambda _e: _close_dlg())
-        self._fit_dialog_to_content(dlg, min_w=480, max_w=600, min_h=220, max_h=340)
+        self._fit_dialog_to_content(
+            dlg, min_w=480, max_w=600, min_h=220, max_h=340,
+            show=False, position="top_right",
+        )
 
-        def _ensure_on_top() -> None:
-            if dlg.winfo_exists() and pin_top_var.get():
+        shown = [False]
+
+        def _show_once_after_browser_handoff() -> None:
+            if shown[0] or not dlg.winfo_exists():
+                return
+            shown[0] = True
+            dlg.deiconify()
+
+        if open_browser_now:
+            self._seek_or_open_browser(
+                vod_url, clip.start_time, clip.title,
+                on_complete=_show_once_after_browser_handoff,
+            )
+        else:
+            _show_once_after_browser_handoff()
+
+    def _return_to_main_after_cloud_trim(self) -> None:
+        """只在空降微調已關閉時恢復主視窗前景；預覽操作期間不改變層級。"""
+        try:
+            if not self.winfo_exists():
+                return
+            if self.state() == "withdrawn":
+                self.deiconify()
+            elif self.state() == "iconic":
+                self.state("normal")
+            self.attributes("-topmost", True)
+            self.lift()
+            self.focus_force()
+
+            def release_topmost() -> None:
                 try:
-                    dlg.transient("")
-                    dlg.attributes("-topmost", True)
-                    dlg.lift()
+                    self.attributes("-topmost", False)
+                    self.lift()
+                    self.focus_force()
                 except Exception:
                     pass
 
-        dlg.after(150, _ensure_on_top)
-        dlg.after(700, _ensure_on_top)
+            self.after(180, release_topmost)
+        except Exception:
+            pass
+
+    def _bridge_cloud_trim_point(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """橋接執行緒只交付純 Python 資料；Tk 讀寫一律排入主執行緒。"""
+        target_url = str(payload.get("url") or "")
+        target_id = extract_video_id(target_url)
+        current_url = str(getattr(self, "_cloud_trim_url", "") or "")
+        current_id = extract_video_id(current_url)
+        same_stream = bool(target_id and target_id == current_id)
+        if not same_stream:
+            try:
+                same_stream = bool(compute_stream_key(target_url) and compute_stream_key(target_url) == compute_stream_key(current_url))
+            except Exception:
+                same_stream = False
+        dlg = getattr(self, "_cloud_trim_dlg", None)
+        if not same_stream or dlg is None:
+            return {"ok": True, "synced": False}
+        result: dict[str, Any] = {"ok": True, "synced": False}
+        done = threading.Event()
+        action = str(payload.get("action") or "")
+        sec = float(payload.get("time_sec") or 0)
+
+        def apply_point() -> None:
+            try:
+                if not dlg.winfo_exists():
+                    return
+                in_var = self._cloud_trim_in_var
+                out_var = self._cloud_trim_out_var
+                if action == "out":
+                    raw_in = in_var.get().strip()
+                    in_sec = float(parse_time_to_sec(raw_in))
+                    if sec <= in_sec:
+                        result.update({"ok": False, "synced": True, "error": tr_log("OUT 必須大於目前 IN，時間點未套用。")})
+                        return
+                    out_var.set(format_seconds(int(sec)))
+                else:
+                    in_var.set(format_seconds(int(sec)))
+                result.update({"ok": True, "synced": True, "target": "cloud_trim", "action": action, "time_sec": sec})
+            except Exception:
+                result.update({"ok": True, "synced": False})
+            finally:
+                done.set()
+
+        try:
+            self.after(0, apply_point)
+            if not done.wait(0.8):
+                return {"ok": True, "synced": False}
+        except Exception:
+            return {"ok": True, "synced": False}
+        return result
 
     def export_timeline_dialog(self) -> None:
         """將目前勾選的精華片段無損匯出為 FCPXML（Resolve/FCP/PR）或 EDL 專業剪輯時間軸"""
@@ -7941,6 +8164,7 @@ class ClipperApp(tk.Tk):
             on_stop_task=self._queue_bridge_stop,
             on_set_language=self._queue_bridge_set_language,
             check_live_url=self._bridge_check_live_url,
+            on_cloud_trim_point=self._bridge_cloud_trim_point,
         )
         register_vtpulse_url_protocol(Path(__file__).resolve().parent, log=self.log)
         if not server.start():
@@ -9080,6 +9304,10 @@ class ClipperApp(tk.Tk):
     def _on_close(self) -> None:
         if self._shutdown_started:
             return
+        try:
+            self._save_clips_draft()
+        except Exception as exc:
+            self.log(tr_log(f"[警告] 關閉前保存候選精華草稿失敗：{exc}"))
         if bool(self.background_run_var.get()):
             self._save_config()
             self.withdraw()
@@ -9180,6 +9408,10 @@ class ClipperApp(tk.Tk):
         if self._shutdown_started:
             return
         self._shutdown_started = True
+        try:
+            self._save_clips_draft()
+        except Exception as exc:
+            self.log(tr_log(f"[警告] 結束前保存候選精華草稿失敗：{exc}"))
         # 僅在使用者明確選擇完全結束時停止執行中的工作。
         self._batch_stop_event.set()
         self._srt_stop_evt.set()
@@ -13214,11 +13446,13 @@ class ClipperApp(tk.Tk):
 
         video_str = str(p["video_path"] if "video_path" in p else self.video_var.get()).strip()
         video_path = Path(video_str) if video_str else Path()
-        has_local_video = video_path.is_file() and video_path.suffix.lower() in {".mp4", ".mkv", ".mov", ".flv", ".ts", ".webm", ".m4v", ".avi", ".mpg", ".mpeg", ".m2ts"}
-        has_local_audio = video_path.is_file() and video_path.suffix.lower() in {".mp3", ".m4a", ".wav", ".opus", ".m4b", ".aac", ".flac"}
+        has_local_video = bool(video_path.is_file() and has_video_stream(video_path))
+        has_local_audio = video_path.is_file() and video_path.suffix.lower() in {".mp3", ".m4a", ".wav", ".opus", ".ogg", ".m4b", ".aac", ".flac", ".wma", ".mka", ".weba"}
         has_local_media = has_local_video or has_local_audio
         eff_vod_url = str(p["vod_url"] if "vod_url" in p else self._current_vod_url).strip()
-        use_cloud_cut = (not has_local_media) and bool(eff_vod_url)
+        use_cloud_cut = (not has_local_video) and bool(eff_vod_url)
+        if has_local_audio and use_cloud_cut:
+            self.log(tr_log("偵測到本機僅有分析用音檔，已改由來源網址下載該時間軸的影像檔進行切片。"))
         if not has_local_media and not use_cloud_cut:
             self.log(tr_log(f"[錯誤] 找不到直播影片：{video_path}"))
             return False

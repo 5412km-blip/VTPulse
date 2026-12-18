@@ -444,7 +444,6 @@ def apply_windows_titlebar_theme(win: tk.Misc, is_dark: bool) -> None:
     if os.name != "nt":
         return
     try:
-        win.update_idletasks()
         hwnd = ctypes.windll.user32.GetParent(win.winfo_id())
         if not hwnd:
             hwnd = win.winfo_id()
@@ -1019,21 +1018,58 @@ def center_window_on_parent(win: tk.Toplevel, parent: Optional[tk.Misc] = None) 
         if win.overrideredirect():
             return
         win.update_idletasks()
+        work_left, work_top, work_right, work_bottom = get_screen_work_area(win)
         w = max(win.winfo_width(), win.winfo_reqwidth())
         h = max(win.winfo_height(), win.winfo_reqheight())
-        sw = win.winfo_screenwidth()
-        sh = win.winfo_screenheight()
+        w = min(w, max(1, work_right - work_left - 24))
+        h = min(h, max(1, work_bottom - work_top - 24))
         if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
-            px = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-            py = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+            parent_bounds = (parent.winfo_rootx(), parent.winfo_rooty(), parent.winfo_width(), parent.winfo_height())
         else:
-            px = (sw - w) // 2
-            py = (sh - h) // 2
-        px = max(12, min(px, max(12, sw - w - 12)))
-        py = max(12, min(py, max(12, sh - h - 48)))
-        win.geometry(f"+{px}+{py}")
+            parent_bounds = None
+        _w, _h, px, py = calculate_centered_geometry(w, h, (work_left, work_top, work_right, work_bottom), parent_bounds)
+        win.geometry(f"{w}x{h}+{px}+{py}")
     except Exception:
         pass
+
+
+def calculate_centered_geometry(
+    width: int,
+    height: int,
+    work_area: Tuple[int, int, int, int],
+    parent_bounds: Optional[Tuple[int, int, int, int]] = None,
+    margin: int = 12,
+) -> Tuple[int, int, int, int]:
+    """Clamp requested dimensions to the work area and center within parent or work area."""
+    left, top, right, bottom = work_area
+    available_w = max(1, right - left - margin * 2)
+    available_h = max(1, bottom - top - margin * 2)
+    width = min(max(1, int(width)), available_w)
+    height = min(max(1, int(height)), available_h)
+    if parent_bounds is not None:
+        parent_x, parent_y, parent_w, parent_h = parent_bounds
+        x = parent_x + (parent_w - width) // 2
+        y = parent_y + (parent_h - height) // 2
+    else:
+        x = left + (right - left - width) // 2
+        y = top + (bottom - top - height) // 2
+    x = max(left + margin, min(x, right - width - margin))
+    y = max(top + margin, min(y, bottom - height - margin))
+    return width, height, x, y
+
+
+def get_screen_work_area(win: tk.Misc) -> Tuple[int, int, int, int]:
+    """回傳目前主螢幕工作區 (left, top, right, bottom)，排除 Windows 工作列。"""
+    if os.name == "nt":
+        class _RECT(ctypes.Structure):
+            _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+        try:
+            rect = _RECT()
+            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        except Exception:
+            pass
+    return 0, 0, int(win.winfo_screenwidth()), int(win.winfo_screenheight())
 
 
 def style_toplevel_window(win: tk.Toplevel, project_root: Optional[Path] = None) -> None:
@@ -1041,3 +1077,83 @@ def style_toplevel_window(win: tk.Toplevel, project_root: Optional[Path] = None)
     p = get_theme_palette()
     apply_window_icon(win, project_root)
     style_tk_widget_tree(win, p)
+    try:
+        win._vtp_styled = True
+    except Exception:
+        pass
+
+
+_NATIVE_TOPLEVEL = tk.Toplevel
+_TOPLEVEL_AUTO_PREPARE_INSTALLED = False
+
+
+def install_toplevel_auto_prepare() -> None:
+    """建立時立即隱藏輔助視窗，待呼叫端完成元件配置後一次量測、定位及顯示。"""
+    global _TOPLEVEL_AUTO_PREPARE_INSTALLED
+    if _TOPLEVEL_AUTO_PREPARE_INSTALLED:
+        return
+
+    class PreparedToplevel(_NATIVE_TOPLEVEL):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._vtp_explicit_geometry = False
+            self._vtp_prepared = False
+            try:
+                super().withdraw()
+            except Exception:
+                pass
+            try:
+                self._vtp_prepare_id = self.after_idle(self._prepare_and_show)
+            except Exception:
+                self._vtp_prepare_id = None
+
+        def geometry(self, newGeometry: Optional[str] = None) -> str:
+            if newGeometry is not None:
+                self._vtp_explicit_geometry = True
+            return super().geometry(newGeometry)
+
+        def _prepare_and_show(self) -> None:
+            try:
+                if not self.winfo_exists() or self.winfo_viewable() or getattr(self, "_vtp_manual_show", False):
+                    return
+                if not getattr(self, "_vtp_prepared", False):
+                    if not getattr(self, "_vtp_styled", False):
+                        try:
+                            style_toplevel_window(self)
+                        except Exception:
+                            pass
+                    if not getattr(self, "_vtp_i18n_applied", False):
+                        try:
+                            from i18n import apply_i18n_to_widget_tree
+                            apply_i18n_to_widget_tree(self)
+                            self._vtp_i18n_applied = True
+                        except Exception:
+                            pass
+                    self.update_idletasks()
+                    if not getattr(self, "_vtp_preserve_position", False) and not self.overrideredirect():
+                        work_left, work_top, work_right, work_bottom = get_screen_work_area(self)
+                        w = max(self.winfo_reqwidth(), self.winfo_width())
+                        h = max(self.winfo_reqheight(), self.winfo_height())
+                        w = min(w, max(1, work_right - work_left - 24))
+                        h = min(h, max(1, work_bottom - work_top - 48))
+                        parent = self.master
+                        if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
+                            x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
+                            y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
+                        else:
+                            x = work_left + (work_right - work_left - w) // 2
+                            y = work_top + (work_bottom - work_top - h) // 2
+                        x = max(work_left + 12, min(x, work_right - w - 12))
+                        y = max(work_top + 12, min(y, work_bottom - h - 12))
+                        super().geometry(f"{w}x{h}+{x}+{y}")
+                    self._vtp_prepared = True
+                super().deiconify()
+            except Exception:
+                try:
+                    super().deiconify()
+                except Exception:
+                    pass
+
+    PreparedToplevel.__name__ = "Toplevel"
+    tk.Toplevel = PreparedToplevel
+    _TOPLEVEL_AUTO_PREPARE_INSTALLED = True

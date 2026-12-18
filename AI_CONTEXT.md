@@ -1,6 +1,6 @@
 # VTPulse 專案現況總覽（供協作 AI 快速上手）
 
-> **最後更新**：2026-12-17
+> **最後更新**：2026-12-18
 > **專案路徑**：`D:\vtuber_clipper\`  
 > **品牌名稱**：**VTPulse**（向後相容既有 `downloads/`、`clips/`、`cache/`、`config.json` 路徑與結構）  
 > **目標平台**：Windows 10 / 11（已實機驗證；`macOS`／`Linux` 啟動腳本屬未實機測試之參考檔）  
@@ -27,9 +27,9 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **8 / 8 通過**）；插件 `i18n.js` 四語各 **166 個 Key**，主程式四語各 **690 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **695 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **141 / 141 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **153 / 153 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（本次 **68 / 68 通過**，含四語像素防裁切）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -62,7 +62,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **690 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **695 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -85,7 +85,7 @@
 | `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
 | `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
 | `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
-| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（最新 **141 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動與分類資料夾管理）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**8 項**，涵蓋直播標記直送、插件備份、斷線備援與 VOD 區間） |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（最新 **153 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、草稿還原與視窗前景順序）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**12 項**，涵蓋既有分頁啟用與前景聚焦、直播標記直送、插件備份與斷線備援） |
 
 ---
 
@@ -158,3 +158,38 @@
 - 啟動還原先檢查草稿 `video_path`：只有欄位明確非空且本機檔案不存在時才略過還原並清除 `last_vod_key`；免載原片的純網址草稿 `video_path` 為空，不會被誤判。聊天室／字幕伴隨檔若單獨失效，只清除失效欄位並保留其餘草稿。
 - GUI 煙霧測試的標籤管理視窗需要直播資料夾上下文；測試以固定資料夾名建立該情境，避免無載入直播時產品依設計提示並返回，卻被誤報為視窗建立失敗。
 - 2026-12-17 驗證：回歸 **142 / 142**、GUI **68 / 68**（四語像素防裁切全數通過）、`pre_release_check.py` PASS；`cache/ui_crash.log` 驗證前後雜湊一致。
+
+
+### 12. 空降微調快捷同步與分析音檔輸出影像（2026-12-18）
+- 新增受 `X-Clipper-Token` 保護的 `POST /api/cloud_trim_point`；Chrome 播放頁 `Alt+I / Alt+O` 會在 1 秒內嘗試同步至已開啟且影片 ID 相符的空降微調視窗，未同步時仍寫入插件原有 `chrome.storage.local` 草稿。橋接回寫 Tk 欄位透過 `after(0, ...)`，OUT 不大於 IN 時拒絕套用。
+- 空降微調支援 `HH:MM:SS`、`MM:SS`、秒數和 3–6 位數字簡碼；Enter 套用、Esc 關閉，並預設放在工作區右上方。
+- `media_ops.has_video_stream()` 以純音訊副檔名快速排除，其他容器用 FFprobe 排除封面軌。Step 2 有來源網址而本機僅有分析音檔時改走遠端影像區段下載；純本機音檔仍走音訊切片。
+- 本次離線驗證：插件語法／JSON 檢查通過，插件回歸 10 項通過；Python 編譯通過。完整回歸及 GUI 測試在受限環境遭本機 loopback socket（WinError 10013）與暫存目錄原子替換 ACL 阻擋，GUI 為 61 項通過、8 項失敗；釋出自檢 PASS。
+- 此項為第一階段交接時的待辦；後續完成紀錄見第 13 節。
+
+
+### 13. 候選精華單頁審核與彈窗延後顯示（2026-12-18）
+- 本機橋接新增受 Token 驗證的 `/api/seek_next` 短輪詢與 `/api/seek_ack`。插件以 YouTube／Twitch／Bilibili／X 的正規化影片識別碼尋找既有分頁，`content.js` 直接設定播放器時間並播放；主程式最多等候 780 ms，成功 ACK 不另開分頁，逾時或無匹配分頁才用瀏覽器開啟時間連結。伺服器停止 Event 會喚醒 ACK 等待與輪詢。
+- 空降微調視窗重用同一個 Toplevel 與控制項；切換前先驗證、保存目前 IN／OUT，再更新候選編號、標題、時間和片長。新增四語上一段／下一段按鈕，保留視窗位置與 Chrome 焦點。
+- `ui_theme.install_toplevel_auto_prepare()` 在主程式啟動時為所有後續 Toplevel 安裝延後顯示：建構時立即 withdraw，idle 階段一次套用主題／i18n、量測、幾何定位後才 deiconify。已明確設定幾何的工具提示與空降視窗保留自訂位置；`_fit_dialog_to_content()` 支援隱藏狀態下完成最終定位後顯示。
+- 本輪完成的一般本機權限驗證：主程式 locale 四語各 **695 個 Key**、插件 i18n 四語各 **168 個 Key**；回歸 **146 / 146**、GUI **68 / 68**（四語像素防裁切全通過）、插件 **11 / 11**；全專案編譯及 `pre_release_check.py` PASS。`cache/ui_crash.log` 前後 SHA-256 相同。
+
+### 14. 實機問題修正：空降翻譯、彈窗置中、關閉焦點與音檔草稿（2026-12-18）
+- 空降微調快捷提示及上一段／下一段使用 dotted i18n key，呼叫端改用 `t()`，避免 `tr_text()` 將 key 原樣顯示；四語逐 key 驗證翻譯值不等於原始 key。另將過長的副歌補救辨識設定說明改成四語精簡翻譯，避免設定視窗裁切。
+- 一般 `Toplevel` 不再因呼叫端曾設尺寸便跳過置中；隱藏期間套用樣式／i18n、量測後相對可見父視窗置中，否則置中於螢幕工作區。空降視窗仍以自訂 geometry 放在工作區右上且 `transient("")`、置頂；插件時間標記仍固定網頁右上。
+- 空降視窗操作與同步期間不抬升主視窗；套用、取消、Esc 或關閉後才短暫置頂並恢復主視窗前景，隨即解除置頂。
+- 草稿路徑原已把存在的 `.mp3` 視為有效檔案；實際缺口是主視窗關閉流程未主動保存，且載入本機來源時未回填原網址。現在關閉／完全結束前保存候選草稿，存在的本機音訊檔照常還原影片路徑、候選區間及來源網址；只有記錄路徑不存在才清除自動還原指標。
+- 最終驗證：主程式 locale 四語各 **695 個 Key** 且完全對齊；插件語法與 **185 份 JSON**（含逐行 JSON 的 live chat）通過；插件回歸 **11 / 11**、Python 編譯 **39 支**、回歸 **149 / 149**、GUI **68 / 68**（含四語像素防裁切）、`pre_release_check.py` PASS。驗證前後 `cache/ui_crash.log` SHA-256 均為 `056EADC9CCB927F3CD4139DE2CC477E424F0C87943DB9781E0D6F35A8C0BACFE`。
+
+### 15. 系統設定全內容置中、既有瀏覽器前景移交與空降單次顯示（2026-12-18）
+- 系統設定移除固定最大高度；建構及翻譯完成後量測第 1 至第 5 區與底部按鈕的真實需求尺寸。內容可容納時完整展開；超出工作區時才夾限並保留捲動，最後相對可見父視窗或工作區置中後一次顯示。
+- 插件命中既有影片分頁時先 `tabs.update(..., {active:true})`，再以 `windows.update(..., {focused:true})` 聚焦所屬視窗；不設定 `state:"normal"`，避免最大化視窗被還原。ACK 附帶 `tab_title` 與 `window_focused`。主程式在送出命令前呼叫標準庫 Win32 `AllowSetForegroundWindow(ASFW_ANY)`，收到命中 ACK 後按分頁標題尋找 Chrome／Edge 視窗，僅最小化時 `SW_RESTORE`，再 `SetForegroundWindow`。空降視窗仍維持置頂；只有關閉後主程式才回前景。
+- 自管顯示的系統設定與空降微調視窗標記 `_vtp_manual_show`，略過共用 idle hook 的二次定位／顯示。空降視窗移除重複手動 `withdraw()`；可見時切換候選只更新內容，隱藏或最小化才重新顯示。Treeview 僅有一個 `<Double-1>` 綁定。
+- 本輪一般本機權限驗證：插件回歸 **12 / 12**、Python 編譯 **39 支**、回歸 **152 / 152**、GUI **68 / 68**、`pre_release_check.py` PASS；185 份 JSON 及插件 JS 語法通過。`cache/ui_crash.log` 驗證前後 SHA-256 一致。
+
+### 16. 空降微調視窗延後到瀏覽器前景後單次現身（2026-12-18）
+- 首次開啟時先保持 Toplevel 隱藏，完成 transient、置頂、標題列主題／圖示、元件、單次 i18n、單次 idle 量測與單次右上角 geometry；等待插件 ACK 及 Chrome／Edge 前景移交（或開啟備援網址）後才執行唯一一次 `deiconify()`。
+- `_fit_dialog_to_content(position="top_right")` 在同一次量測中直接算出最終右上 geometry，避免先置中再覆寫位置。DWM 標題列套色不再額外呼叫 `update_idletasks()`。移除顯示後重設 transient／topmost 的延遲 timer；自管視窗的共用 idle 與 Map 掛鉤不會重複顯示、定位或套樣式。
+- 已開啟視窗若可見，雙擊或切換候選只更新欄位並跳轉瀏覽器；隱藏／最小化時才在瀏覽器移交完成後恢復顯示。候選 Treeview 的雙擊只有一個事件綁定。
+- 新增離線事件順序回歸，逐項記錄 transient、置頂、樣式／圖示、i18n、量測、geometry、瀏覽器移交及唯一顯示的先後，並確認顯示後沒有二次重繪設定。
+- 本輪驗證：插件 **12 / 12**、全專案 Python 編譯 **39 支**、回歸 **153 / 153**、GUI **68 / 68**（四語防裁切全通過）、`pre_release_check.py` PASS；插件 JavaScript 語法及 **185 份 JSON** 通過。`cache/ui_crash.log` 前後 SHA-256 相同。

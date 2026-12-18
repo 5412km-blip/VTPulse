@@ -218,6 +218,80 @@ async function sendMarker(payload) {
   return await bridgeRequest("/api/add_marker", payload, true);
 }
 
+function normalizedSeekKey(rawUrl) {
+  try {
+    const url = new URL(rawUrl);
+    if (url.hostname.endsWith("youtu.be")) return `youtube:${url.pathname.split("/").filter(Boolean)[0] || ""}`;
+    if (url.hostname.includes("youtube.com")) {
+      if (url.pathname === "/watch") return `youtube:${url.searchParams.get("v") || ""}`;
+      const match = url.pathname.match(/^\/(?:shorts|live|embed)\/([^/?]+)/);
+      return match ? `youtube:${match[1]}` : "";
+    }
+    if (url.hostname.includes("twitch.tv")) {
+      const vod = url.pathname.match(/(?:^|\/)videos\/(\d+)/);
+      if (vod) return `twitch:${vod[1]}`;
+      const clip = url.pathname.match(/(?:^|\/)clip\/([^/]+)/);
+      return clip ? `twitch-clip:${clip[1]}` : "";
+    }
+    if (url.hostname.startsWith("live.bilibili.com")) return `bilibili-live:${url.pathname.split("/").filter(Boolean)[0] || ""}`;
+    if (url.hostname.includes("bilibili.com")) {
+      const match = url.pathname.match(/(BV[0-9A-Za-z]+|av\d+)/i);
+      return match ? `bilibili:${match[1]}` : "";
+    }
+    if (/^(?:www\.)?(?:x|twitter)\.com$/.test(url.hostname)) {
+      const status = url.pathname.match(/\/status\/(\d+)/);
+      return status ? `x:${status[1]}` : "";
+    }
+  } catch (_e) { return ""; }
+  return "";
+}
+
+async function activateSeekTab(tab) {
+  if (!tab || typeof tab.id !== "number") return false;
+  try {
+    await chrome.tabs.update(tab.id, { active: true });
+  } catch (_e) {
+    return false;
+  }
+  if (typeof tab.windowId !== "number") return false;
+  try {
+    // Focusing a minimized Chrome window restores its previous normal/maximized state.
+    // Do not set state="normal": that would unmaximize a maximized browser window.
+    await chrome.windows.get(tab.windowId);
+    await chrome.windows.update(tab.windowId, { focused: true });
+    return true;
+  } catch (_e) {
+    return false;
+  }
+}
+
+async function pollSeekForTab(senderTab) {
+  const senderKey = normalizedSeekKey(senderTab.url || "");
+  if (!senderKey) return { ok: true, pending: false };
+  const cmd = await bridgeRequest(`/api/seek_next?video_key=${encodeURIComponent(senderKey)}`, null, true);
+  if (!cmd || !cmd.command || !senderTab || typeof senderTab.id !== "number") return { ok: true, pending: false };
+  const targetKey = normalizedSeekKey(cmd.command.url);
+  let result = { tab_found: false };
+  try {
+    const tabs = await chrome.tabs.query({});
+    const match = tabs.find((tab) => tab && normalizedSeekKey(tab.url || "") === targetKey);
+    if (match) {
+      const windowFocused = await activateSeekTab(match);
+      const response = await chrome.tabs.sendMessage(match.id, { type: "SEEK_VIDEO", seek_sec: cmd.command.seek_sec, autoplay: true });
+      if (response && response.ok) {
+        result = {
+          tab_found: true,
+          tab_id: match.id,
+          tab_title: String(match.title || ""),
+          window_focused: windowFocused,
+        };
+      }
+    }
+  } catch (_e) {}
+  await bridgeRequest("/api/seek_ack", { seq: cmd.command.seq, ...result }, true).catch(() => {});
+  return { ok: true, pending: false };
+}
+
 async function openSettings() {
   return await requestWithAutoLaunch(() => bridgeRequest("/api/open_settings", {}, true), true);
 }
@@ -291,6 +365,27 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === "bridge.send_range") {
     sendRange(message.payload || {}).then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message.type === "bridge.cloud_trim_point") {
+    const payload = message.payload || {};
+    const configPromise = getConfig(false);
+    const timeoutPromise = new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1000));
+    Promise.race([configPromise.then((config) => {
+      if (!config.token) throw new Error("offline");
+      const headers = { "Content-Type": "application/json", "X-Clipper-Token": config.token };
+      return fetch(`${bridgeBase(config.port)}/api/cloud_trim_point`, {
+        method: "POST", headers, body: JSON.stringify(payload), cache: "no-store",
+        signal: AbortSignal.timeout ? AbortSignal.timeout(900) : undefined
+      }).then(async (response) => {
+        const body = await response.json().catch(() => ({}));
+        return response.ok ? body : { ok: false, synced: true, error: body.error || "" };
+      });
+    }), timeoutPromise]).then(sendResponse).catch(() => sendResponse({ ok: true, synced: false }));
+    return true;
+  }
+  if (message.type === "bridge.poll_seek") {
+    pollSeekForTab(sender && sender.tab).then(sendResponse).catch(() => sendResponse({ ok: true, pending: false }));
     return true;
   }
   if (message.type === "bridge.send_urls_batch") {

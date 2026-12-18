@@ -295,7 +295,7 @@
   "set.confirm_dl": "ダウンロード前にファイル名確認を表示",
   "set.bg_run": "ウィンドウを閉じてもバックグラウンド継続",
   "set.auto_sync_models": "起動時に最新 LLM モデル一覧を自動同期（初期設定オフ）",
-  "set.lyrics_fallback": "歌枠の未判定曲にサビ歌詞2次判定を有効化（テキストのみ）",
+  "set.lyrics_fallback": "歌枠で未認識の曲を歌詞25秒分で一度だけ補完認識（テキスト再課金なし）",
   "set.ext_stream_mode": "拡張パイプライン：",
   "set.ext_vid_quality": "拡張動画画質：",
   "set.tab1_asr": "タブ1 局所認識：",
@@ -688,5 +688,10 @@
   "groups.drag_preview_after": "⇢ 📁 {name}（放すとここへ移動）",
   "groups.confirm_delete_message": "選択した分類フォルダーを {count} 件削除しますか？子フォルダーは最も近い残存する親へ移動し、配信の分類は解除されます。ファイルは削除されません。\n\n{folders}",
   "groups.delete_selected_label": "選択したフォルダー {count} 件を削除",
-  "groups.drag_selected_count": "選択したフォルダー {count} 件"
+  "groups.drag_selected_count": "選択したフォルダー {count} 件",
+  "cloud_trim.shortcut_hint": "空降トリム：HH:MM:SS、MM:SS、秒数または数字の短縮入力に対応します。Chrome の再生ページで Alt+I / Alt+O を押すと IN / OUT を同期します。",
+  "cloud_trim.previous": "◀ 前へ",
+  "cloud_trim.next": "次へ ▶",
+  "cloud_trim.candidate_prefix": "クリップ #{index}：",
+  "cloud_trim.unnamed": "無題のクリップ"
 }

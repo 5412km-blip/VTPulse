@@ -4,20 +4,23 @@ from __future__ import annotations
 
 import hmac
 import ipaddress
+from collections import deque
 from i18n import get_language, to_canonical_zh, tr_log
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import ctypes
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 DEFAULT_BRIDGE_PORT = 17865
 MAX_REQUEST_BYTES = 64 * 1024
@@ -308,6 +311,66 @@ def wake_existing_instance(config_path: Path, window_title: str) -> bool:
         except Exception:
             pass
     return False
+
+
+def allow_any_process_foreground_window() -> bool:
+    """Allow the browser process to accept the foreground handoff for a seek request."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint]
+        user32.AllowSetForegroundWindow.restype = ctypes.c_bool
+        return bool(user32.AllowSetForegroundWindow(0xFFFFFFFF))  # ASFW_ANY
+    except Exception:
+        return False
+
+
+def focus_browser_window(tab_title: str = "") -> bool:
+    """Raise the browser window matching an acknowledged tab title, restoring only if minimized."""
+    if os.name != "nt":
+        return False
+    try:
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_ssize_t)
+        user32.EnumWindows.argtypes = [enum_proc, ctypes.c_ssize_t]
+        user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        wanted = str(tab_title or "").strip().casefold()
+        candidates: list[tuple[int, int]] = []
+
+        def visit(hwnd: int, _lparam: int) -> bool:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            title_buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, title_buf, length + 1)
+            title = title_buf.value
+            low = title.casefold()
+            is_browser = any(name in low for name in ("google chrome", "microsoft edge", "chromium", "brave"))
+            if not is_browser:
+                return True
+            title_match = bool(wanted and wanted in low)
+            candidates.append((0 if title_match else 1, int(hwnd)))
+            return True
+
+        callback = enum_proc(visit)
+        user32.EnumWindows(callback, 0)
+        if not candidates:
+            return False
+        candidates.sort()
+        hwnd = ctypes.c_void_p(candidates[0][1])
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE only for minimized windows
+        return bool(user32.SetForegroundWindow(hwnd))
+    except Exception:
+        return False
 
 
 _VTPULSE_LAUNCHER_CS = r'''using System;
@@ -705,6 +768,41 @@ def _is_valid_bridge_url(raw_url: str) -> bool:
     return True
 
 
+def _seek_video_key(raw_url: str) -> str:
+    """以平台影片識別碼建立穩定鍵，略過追蹤參數。"""
+    try:
+        parsed = urlsplit(str(raw_url or ""))
+        host = (parsed.hostname or "").lower()
+        path = parsed.path.strip("/")
+        query = parse_qs(parsed.query)
+        if "youtube.com" in host:
+            video_id = (query.get("v") or [""])[0]
+            if not video_id and path:
+                parts = path.split("/")
+                if len(parts) > 1 and parts[0] in ("shorts", "live", "embed"):
+                    video_id = parts[1]
+            return "youtube:" + video_id if video_id else ""
+        if "youtu.be" in host:
+            return "youtube:" + (path.split("/")[0] if path else "")
+        if "twitch.tv" in host:
+            match = re.search(r"(?:^|/)videos/(\d+)", path)
+            if match:
+                return "twitch:" + match.group(1)
+            match = re.search(r"(?:^|/)clip/([^/]+)", path)
+            return "twitch-clip:" + match.group(1) if match else ""
+        if host.startswith("live.bilibili.com"):
+            return "bilibili-live:" + (path.split("/")[0] if path else "")
+        if "bilibili.com" in host:
+            match = re.search(r"(BV[0-9A-Za-z]+|av\d+)", path, re.I)
+            return "bilibili:" + match.group(1) if match else ""
+        if host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com"):
+            match = re.search(r"/status/(\d+)", "/" + path)
+            return "x:" + match.group(1) if match else ""
+    except Exception:
+        pass
+    return ""
+
+
 def _is_finite_number(value: Any) -> bool:
     if isinstance(value, bool):
         return False
@@ -775,6 +873,7 @@ class LocalBridgeServer:
         on_stop_task: Optional[Callable[[dict[str, Any]], Any]] = None,
         on_set_language: Optional[Callable[[dict[str, Any]], Any]] = None,
         check_live_url: Optional[Callable[[str], bool]] = None,
+        on_cloud_trim_point: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.token = str(token)
@@ -787,10 +886,17 @@ class LocalBridgeServer:
         self.on_stop_task = on_stop_task
         self.on_set_language = on_set_language
         self.check_live_url = check_live_url
+        self.on_cloud_trim_point = on_cloud_trim_point
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self.last_error = ""
+        self._shutdown_event = threading.Event()
+        self._seek_lock = threading.Lock()
+        self._seek_event = threading.Event()
+        self._seek_commands: Any = deque()
+        self._seek_acks: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._seek_seq = 0
 
     @property
     def running(self) -> bool:
@@ -805,6 +911,7 @@ class LocalBridgeServer:
                 return False
             server: Optional[_LoopbackThreadingHTTPServer] = None
             try:
+                self._shutdown_event.clear()
                 server = _LoopbackThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
                 server.timeout = 0.5
                 thread = threading.Thread(
@@ -828,6 +935,11 @@ class LocalBridgeServer:
             return True
 
     def stop(self) -> None:
+        self._shutdown_event.set()
+        self._seek_event.set()
+        with self._seek_lock:
+            for ack_event, _result in self._seek_acks.values():
+                ack_event.set()
         with self._lock:
             server = self._server
             thread = self._thread
@@ -844,6 +956,66 @@ class LocalBridgeServer:
                 pass
         if thread is not None and thread.is_alive():
             thread.join(timeout=2.0)
+
+    def request_seek(self, payload: Mapping[str, Any], timeout: float = 0.65) -> dict[str, Any]:
+        """排入單頁跳轉並短暫等待插件 ACK；停止時 Event 立即解除等待。"""
+        if self._shutdown_event.is_set():
+            return {"tab_found": False, "shutdown": True}
+        with self._seek_lock:
+            self._seek_seq += 1
+            seq = str(self._seek_seq)
+            ack_event = threading.Event()
+            ack_result: dict[str, Any] = {}
+            self._seek_acks[seq] = (ack_event, ack_result)
+            command = dict(payload)
+            command["seq"] = seq
+            self._seek_commands.append(command)
+            self._seek_event.set()
+        try:
+            ack_event.wait(max(0.0, min(float(timeout), 0.8)))
+            if self._shutdown_event.is_set():
+                return {"tab_found": False, "shutdown": True}
+            return dict(ack_result) if ack_result else {"tab_found": False, "timeout": True}
+        finally:
+            with self._seek_lock:
+                self._seek_acks.pop(seq, None)
+                try:
+                    self._seek_commands.remove(command)
+                except ValueError:
+                    pass
+                if not self._seek_commands:
+                    self._seek_event.clear()
+
+    def poll_seek(self, timeout: float = 0.5, video_id: str = "") -> Optional[dict[str, Any]]:
+        deadline = time.monotonic() + max(0.0, min(float(timeout), 0.6))
+        while not self._shutdown_event.is_set():
+            with self._seek_lock:
+                if self._seek_commands:
+                    requested = str(video_id or "")
+                    for idx, queued in enumerate(self._seek_commands):
+                        target_key = _seek_video_key(str(queued.get("url") or ""))
+                        if requested and target_key == requested:
+                            command = queued
+                            del self._seek_commands[idx]
+                            if not self._seek_commands:
+                                self._seek_event.clear()
+                            return command
+                    self._seek_event.clear()
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            self._seek_event.wait(min(remaining, 0.05))
+        return None
+
+    def acknowledge_seek(self, seq: str, result: Mapping[str, Any]) -> bool:
+        with self._seek_lock:
+            entry = self._seek_acks.get(str(seq))
+            if not entry:
+                return False
+            event, stored = entry
+            stored.update(dict(result))
+            event.set()
+            return True
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         bridge = self
@@ -934,6 +1106,13 @@ class LocalBridgeServer:
 
             def do_GET(self) -> None:
                 path = urlsplit(self.path).path
+                if path == "/api/seek_next":
+                    if not self._authorized():
+                        return
+                    requested_video_id = str((parse_qs(urlsplit(self.path).query).get("video_key") or [""])[0])
+                    command = bridge.poll_seek(0.5, requested_video_id)
+                    self._send_json(200, {"ok": True, "command": command})
+                    return
                 if path == "/api/ping":
                     try:
                         raw_status = dict(bridge.get_status())
@@ -999,6 +1178,8 @@ class LocalBridgeServer:
                     "/api/open_settings",
                     "/api/stop",
                     "/api/set_language",
+                    "/api/cloud_trim_point",
+                    "/api/seek_ack",
                 ):
                     self._send_json(404, {"ok": False, "error": _bt("not_found")})
                     return
@@ -1021,6 +1202,34 @@ class LocalBridgeServer:
                         self._send_json(status_code, res)
                     else:
                         self._send_json(200, {"ok": True, "language_locked": False})
+                    return
+                if path == "/api/cloud_trim_point":
+                    url = str(body.get("url") or "").strip()
+                    action = str(body.get("action") or "").strip().lower()
+                    try:
+                        time_sec = float(body.get("time_sec"))
+                    except (TypeError, ValueError):
+                        time_sec = -1
+                    if (not _is_valid_bridge_url(url) or action not in ("in", "out")
+                            or not 0 <= time_sec < 1e9):
+                        self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
+                        return
+                    try:
+                        result = bridge.on_cloud_trim_point({"url": url, "action": action, "time_sec": time_sec}) if bridge.on_cloud_trim_point else {"ok": True, "synced": False}
+                    except Exception as exc:
+                        result = {"ok": False, "error": str(exc)}
+                    self._send_json(200 if result.get("ok", True) else 400, result)
+                    return
+                if path == "/api/seek_ack":
+                    seq = str(body.get("seq") or "")
+                    result = {
+                        "tab_found": bool(body.get("tab_found")),
+                        "tab_id": body.get("tab_id"),
+                        "tab_title": str(body.get("tab_title") or ""),
+                        "window_focused": bool(body.get("window_focused")),
+                    }
+                    accepted = bridge.acknowledge_seek(seq, result)
+                    self._send_json(200, {"ok": True, "accepted": accepted})
                     return
                 if path == "/api/stop":
                     if bridge.on_stop_task is None:

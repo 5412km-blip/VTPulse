@@ -67,11 +67,12 @@ class FakeShadowRoot {
   }
 }
 
-function makeEnvironment(url, videoTime, seed, live, bridgeConnected) {
+function makeEnvironment(url, videoTime, seed, live, bridgeConnected, trimResponse) {
   const storage = Object.assign({}, seed || {});
   const video = { currentTime: videoTime, duration: 1000, paused: false, ended: false, clientWidth: 800, clientHeight: 450 };
   const documentListeners = {};
   const sentMessages = [];
+  const runtimeListeners = [];
   const html = new FakeElement("html");
   const document = {
     title: "offline test",
@@ -87,10 +88,12 @@ function makeEnvironment(url, videoTime, seed, live, bridgeConnected) {
   const chrome = {
     runtime: {
       lastError: null,
-      onMessage: { addListener() {} },
+      onMessage: { addListener(listener) { runtimeListeners.push(listener); } },
       sendMessage(message, callback) {
         sentMessages.push(message);
-        const response = message.type === "bridge.add_marker" && bridgeConnected === false
+        const response = message.type === "bridge.cloud_trim_point" && trimResponse
+          ? trimResponse
+          : message.type === "bridge.add_marker" && bridgeConnected === false
           ? { ok: false, error: "Failed to fetch" }
           : { ok: true };
         if (callback) callback(response);
@@ -168,10 +171,96 @@ function makeEnvironment(url, videoTime, seed, live, bridgeConnected) {
     await new Promise((resolve) => setImmediate(resolve));
   }
 
-  return { storage, video, document, html, location, sentMessages, translations, keydown, settle };
+  function contentMessage(message) {
+    let response = null;
+    for (const listener of runtimeListeners) listener(message, {}, (value) => { response = value; });
+    return response;
+  }
+
+  return { storage, video, document, html, location, sentMessages, translations, keydown, settle, contentMessage };
 }
 
 async function run() {
+  {
+    const source = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "background.js"), "utf8");
+    const start = source.indexOf("function normalizedSeekKey(");
+    const end = source.indexOf("async function openSettings(", start);
+    const seekFunctions = source.slice(start, end);
+    for (const state of ["maximized", "minimized"]) {
+      const calls = [];
+      const target = { id: 7, windowId: 3, title: "Target stream", url: "https://www.youtube.com/watch?v=focus-seek" };
+      const chrome = {
+        tabs: {
+          async query() { return [target]; },
+          async update(id, info) { calls.push(["tabs.update", id, info]); return target; },
+          async sendMessage(id, message) { calls.push(["sendMessage", id, message]); return { ok: true }; },
+        },
+        windows: {
+          async get(id) { calls.push(["windows.get", id]); return { id, state }; },
+          async update(id, info) { calls.push(["windows.update", id, info]); return { id, state }; },
+        },
+      };
+      const sandbox = {
+        chrome, URL, encodeURIComponent, String, Number,
+        async bridgeRequest(path, payload) {
+          calls.push(["bridge", path, payload]);
+          if (path.startsWith("/api/seek_next")) {
+            return { command: { seq: "23", url: target.url, seek_sec: 74 } };
+          }
+          return { ok: true };
+        },
+      };
+      const result = await vm.runInNewContext(
+        `${seekFunctions}\npollSeekForTab({ id: 99, url: ${JSON.stringify(target.url)} })`, sandbox
+      );
+      assert.strictEqual(result.pending, false);
+      const tabActivation = calls.findIndex((call) => call[0] === "tabs.update");
+      const windowFocus = calls.findIndex((call) => call[0] === "windows.update");
+      const seek = calls.findIndex((call) => call[0] === "sendMessage");
+      assert.ok(tabActivation >= 0 && windowFocus > tabActivation && seek > windowFocus, "activate tab and focus browser before seeking");
+      assert.strictEqual(JSON.stringify(calls[tabActivation][2]), JSON.stringify({ active: true }));
+      assert.strictEqual(JSON.stringify(calls[windowFocus][2]), JSON.stringify({ focused: true }));
+      assert.ok(!Object.prototype.hasOwnProperty.call(calls[windowFocus][2], "state"), "focusing must preserve maximized state");
+      const ack = calls.find((call) => call[0] === "bridge" && call[1] === "/api/seek_ack")[2];
+      assert.strictEqual(ack.tab_title, target.title);
+      assert.strictEqual(ack.window_focused, true);
+      assert.strictEqual(ack.tab_found, true);
+    }
+  }
+
+  {
+    const env = makeEnvironment("https://www.youtube.com/watch?v=seek-reuse", 12);
+    env.video.play = () => Promise.resolve();
+    const result = env.contentMessage({ type: "SEEK_VIDEO", seek_sec: 321, autoplay: true });
+    assert.strictEqual(result.ok, true, "SEEK_VIDEO must ACK successful in-tab seeks");
+    assert.strictEqual(env.video.currentTime, 321, "SEEK_VIDEO must update the existing player's currentTime");
+    const content = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "content.js"), "utf8");
+    assert.match(content, /position:fixed;top:14px;right:16px;z-index:2147483647/, "The marker bar must remain fixed at the page's top right");
+    const background = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "background.js"), "utf8");
+    assert.match(background, /chrome\.tabs\.query\(\{\}\)/, "The worker must search existing tabs before acknowledging a seek");
+    assert.match(background, /\/api\/seek_next\?video_key=/);
+    assert.match(background, /\/api\/seek_ack/);
+  }
+
+  {
+    const url = "https://www.youtube.com/watch?v=trim-sync";
+    const env = makeEnvironment(url, 65, {}, false, true, { ok: true, synced: true, target: "cloud_trim", action: "in", time_sec: 65 });
+    env.keydown("i");
+    await env.settle();
+    assert.ok(env.sentMessages.some((message) => message.type === "bridge.cloud_trim_point" && message.payload.action === "in"));
+    assert.ok(env.translations.some((entry) => entry.key === "toast_trim_synced"));
+    assert.strictEqual(env.storage.clipperRangesByUrl, undefined, "Successful cloud trim sync must not update extension draft storage");
+  }
+
+  {
+    const url = "https://www.youtube.com/watch?v=trim-offline";
+    const env = makeEnvironment(url, 530, {}, false, true, { ok: true, synced: false });
+    env.keydown("o");
+    await env.settle();
+    assert.ok(env.sentMessages.some((message) => message.type === "bridge.cloud_trim_point" && message.payload.action === "out"));
+    assert.strictEqual(env.storage.clipperRangesByUrl[url].out_sec, 530, "Unsynced cloud trim must fall back to the existing extension draft");
+  }
+
   {
     const env = makeEnvironment("https://www.youtube.com/watch?v=bar-vod", 10);
     env.keydown("m", { shiftKey: true });
@@ -309,7 +398,7 @@ async function run() {
     assert.ok(!env.translations.some((entry) => entry.key === "toast_out_added"));
   }
 
-  process.stdout.write("browser extension offline regression tests: 8 passed\n");
+  process.stdout.write("browser extension offline regression tests: 12 passed\n");
 }
 
 run().catch((error) => {

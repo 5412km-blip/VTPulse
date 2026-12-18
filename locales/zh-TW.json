@@ -295,7 +295,7 @@
   "set.confirm_dl": "下載前顯示確認檔名視窗",
   "set.bg_run": "關閉主視窗時改為背景運行（不中斷下載與插件連線）",
   "set.auto_sync_models": "開程式時背景自動同步最新 LLM 模型清單（預設關閉，勾選後才會在啟動時連網刷新）",
-  "set.lyrics_fallback": "歌回啟用「副歌歌詞」二次補救辨識（僅對畫面沒抓到的歌補轉 25 秒歌詞，單次純文字請求不重複耗額度）",
+  "set.lyrics_fallback": "歌回未辨識歌曲時，以 25 秒歌詞補救辨識（純文字請求不重複計費）",
   "set.ext_stream_mode": "插件直播一條龍：",
   "set.ext_vid_quality": "插件影片下載畫質：",
   "set.tab1_asr": "分頁 1 局部轉錄引擎：",
@@ -688,5 +688,10 @@
   "groups.drag_preview_after": "⇢ 📁 {name}（放開移至此處）",
   "groups.confirm_delete_message": "確定要刪除所選 {count} 個分類資料夾嗎？子資料夾會提升至最近的存續父層，直播會退回未分類；不會刪除任何實體檔案。\n\n{folders}",
   "groups.delete_selected_label": "刪除選取的 {count} 個資料夾",
-  "groups.drag_selected_count": "{count} 個資料夾"
+  "groups.drag_selected_count": "{count} 個資料夾",
+  "cloud_trim.shortcut_hint": "空降微調提示：支援 HH:MM:SS、MM:SS、純秒數或數字簡碼；Chrome 播放頁可按 Alt+I／Alt+O 即時同步起訖點。",
+  "cloud_trim.previous": "◀ 上一段",
+  "cloud_trim.next": "下一段 ▶",
+  "cloud_trim.candidate_prefix": "精華 #{index}：",
+  "cloud_trim.unnamed": "未命名精華"
 }

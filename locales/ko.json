@@ -295,7 +295,7 @@
   "set.confirm_dl": "다운로드 전 파일명 확인 창 표시",
   "set.bg_run": "창 닫기 시 백그라운드 실행 유지 (다운로드/확장 유지)",
   "set.auto_sync_models": "시작 시 최신 LLM 모델 목록 자동 동기화 (기본 꺼짐)",
-  "set.lyrics_fallback": "노래방 미인식 곡 후렴 가사 2차 보완 인식 사용 (텍스트 전용)",
+  "set.lyrics_fallback": "노래 방송에서 인식되지 않은 곡을 가사 25초로 한 번 보완 인식 (텍스트 재과금 없음)",
   "set.ext_stream_mode": "확장 파이프라인:",
   "set.ext_vid_quality": "확장 영상 화질:",
   "set.tab1_asr": "탭 1 로컬 ASR:",
@@ -688,5 +688,10 @@
   "groups.drag_preview_after": "⇢ 📁 {name}(놓으면 여기로 이동)",
   "groups.confirm_delete_message": "선택한 분류 폴더 {count}개를 삭제할까요? 하위 폴더는 가장 가까운 남은 상위 폴더로 이동하고 방송 분류는 해제됩니다. 파일은 삭제되지 않습니다.\n\n{folders}",
   "groups.delete_selected_label": "선택한 폴더 {count}개 삭제",
-  "groups.drag_selected_count": "선택한 폴더 {count}개"
+  "groups.drag_selected_count": "선택한 폴더 {count}개",
+  "cloud_trim.shortcut_hint": "클라우드 트림: HH:MM:SS, MM:SS, 초 또는 숫자 단축 입력을 지원합니다. Chrome 재생 페이지에서 Alt+I / Alt+O를 눌러 IN / OUT을 동기화하세요.",
+  "cloud_trim.previous": "◀ 이전",
+  "cloud_trim.next": "다음 ▶",
+  "cloud_trim.candidate_prefix": "클립 #{index}: ",
+  "cloud_trim.unnamed": "제목 없는 클립"
 }

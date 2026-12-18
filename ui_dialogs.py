@@ -7,13 +7,13 @@ from __future__ import annotations
 
 
 import copy
-from i18n import tr_log
+from i18n import apply_i18n_to_widget_tree, t, tr_log
 
 from i18n import tr_text
 import threading
 
 import tkinter as tk
-from ui_theme import enable_drag_multi_select
+from ui_theme import calculate_centered_geometry, enable_drag_multi_select, get_screen_work_area, style_toplevel_window
 
 
 
@@ -1259,15 +1259,12 @@ class AppSettingsDialog(tk.Toplevel):
 
         super().__init__(app)
 
+        # This dialog measures its complete translated content before its only visible map.
+        self._vtp_manual_show = True
+
         self.app = app
 
         self.title(tr_text("⚙ 系統設定（下載確認 / 自動分類 / 偏好設置 / MCP 連線）"))
-
-        screen_height = max(600, self.winfo_screenheight() - 80)
-
-        self.geometry("700x{}".format(min(840, screen_height)))
-
-        self.minsize(620, 480)
 
         self.transient(app)
 
@@ -1373,6 +1370,42 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        self._prepare_settings_geometry_and_show()
+
+
+    def _prepare_settings_geometry_and_show(self) -> None:
+        """Measure translated sections, fit the work area, center, then show once."""
+        try:
+            if not getattr(self, "_vtp_styled", False):
+                style_toplevel_window(self)
+            if not getattr(self, "_vtp_i18n_applied", False):
+                apply_i18n_to_widget_tree(self)
+                self._vtp_i18n_applied = True
+            self.update_idletasks()
+            content = self._settings_content
+            footer = self._settings_button_bar
+            content_h = max(content.winfo_reqheight(), content.winfo_height())
+            content_w = max(content.winfo_reqwidth(), content.winfo_width())
+            footer_h = max(footer.winfo_reqheight(), footer.winfo_height()) + 18
+            work_area = get_screen_work_area(self)
+            requested_w = max(700, content_w + 48)
+            requested_h = max(480, content_h + footer_h + 18)
+            parent_bounds = None
+            if self.app.winfo_exists() and self.app.winfo_viewable():
+                parent_bounds = (
+                    self.app.winfo_rootx(), self.app.winfo_rooty(),
+                    self.app.winfo_width(), self.app.winfo_height(),
+                )
+            width, height, x, y = calculate_centered_geometry(
+                requested_w, requested_h, work_area, parent_bounds
+            )
+            self.minsize(min(620, width), min(480, height))
+            self.geometry(f"{width}x{height}+{x}+{y}")
+            self._vtp_prepared = True
+        except Exception:
+            pass
+        self.deiconify()
+
 
 
     def _build_ui(self) -> None:
@@ -1394,6 +1427,8 @@ class AppSettingsDialog(tk.Toplevel):
         scrollbar.pack(side="right", fill="y")
 
         content = ttk.Frame(self._settings_canvas)
+
+        self._settings_content = content
 
         self._settings_canvas_window = self._settings_canvas.create_window(
 
@@ -1659,7 +1694,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         ttk.Spinbox(ai_row, from_=20, to=300, increment=10, textvariable=self.ai_timeout_sec_var, width=6).pack(side="left", padx=(4, 6))
 
-        ttk.Label(ai_row, text="秒（建議：每批 5 個熱點、逾時 90 秒）", foreground="#555", font=("Microsoft JhengHei UI", 8)).pack(side="left")
+        ttk.Label(ai_row, text="秒（建議：每批 5 個熱點、逾時 90 秒）", foreground="#555", font=("Microsoft JhengHei UI", 8), wraplength=180, justify="left").pack(side="left")
 
 
 
@@ -1741,7 +1776,7 @@ class AppSettingsDialog(tk.Toplevel):
 
             lyrics_row,
 
-            text="歌回啟用「副歌歌詞」二次補救辨識（僅對畫面沒抓到的歌補轉 25 秒歌詞，單次純文字請求不重複耗額度）",
+            text=t("set.lyrics_fallback"),
 
             variable=self.song_lyrics_fallback_var,
 
@@ -1892,6 +1927,8 @@ class AppSettingsDialog(tk.Toplevel):
         # 底部動作列
 
         btn_bar = ttk.Frame(self)
+
+        self._settings_button_bar = btn_bar
 
         btn_bar.pack(fill="x", padx=12, pady=(4, 10))
 

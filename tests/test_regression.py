@@ -14,6 +14,7 @@ from pathlib import Path
 import re
 import socket
 import sys
+import threading
 import tempfile
 import unittest
 from typing import Any, Optional
@@ -42,6 +43,336 @@ from trim_shortcuts import (
 
 
 class TestStaticAndCrossPlatform(unittest.TestCase):
+    def test_seek_bridge_ack_reuses_command_and_shutdown_wakes_waiter(self) -> None:
+        from local_bridge import LocalBridgeServer
+        server = LocalBridgeServer(17865, "test", lambda: {}, lambda _p: None, lambda _p: None)
+        results = []
+        worker = threading.Thread(target=lambda: results.append(server.request_seek({"url": "https://www.youtube.com/watch?v=seek-case", "seek_sec": 19}, 0.7)))
+        worker.start()
+        command = server.poll_seek(0.4, "youtube:seek-case")
+        self.assertIsNotNone(command)
+        self.assertTrue(server.acknowledge_seek(command["seq"], {"tab_found": True, "tab_id": 7}))
+        worker.join(0.3)
+        self.assertEqual(results[0]["tab_found"], True)
+
+        blocked = threading.Thread(target=lambda: results.append(server.request_seek({"url": "https://www.youtube.com/watch?v=shutdown-case"}, 0.8)))
+        blocked.start()
+        server.stop()
+        blocked.join(0.3)
+        self.assertFalse(blocked.is_alive(), "shutdown Event must wake a seek ACK wait immediately")
+        self.assertTrue(results[-1].get("shutdown"))
+
+    def test_seek_poll_and_ack_http_routes_require_bridge_token(self) -> None:
+        import urllib.error
+        import urllib.request
+        from local_bridge import LocalBridgeServer
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = int(probe.getsockname()[1])
+        token = "seek-route-test-token"
+        server = LocalBridgeServer(port, token, lambda: {}, lambda _p: None, lambda _p: None)
+        self.assertTrue(server.start())
+        outcome = []
+        worker = threading.Thread(target=lambda: outcome.append(server.request_seek({"url": "https://www.youtube.com/watch?v=http-seek", "seek_sec": 42}, 0.7)))
+        worker.start()
+        try:
+            no_token = urllib.request.Request(f"http://127.0.0.1:{port}/api/seek_next?video_key=youtube%3Ahttp-seek")
+            with self.assertRaises(urllib.error.HTTPError) as err:
+                urllib.request.urlopen(no_token, timeout=1.0)
+            self.assertEqual(err.exception.code, 403)
+            poll = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/seek_next?video_key=youtube%3Ahttp-seek",
+                headers={"X-Clipper-Token": token},
+            )
+            with urllib.request.urlopen(poll, timeout=1.0) as response:
+                command = json.loads(response.read().decode("utf-8"))["command"]
+            self.assertEqual(command["seek_sec"], 42)
+            ack = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/seek_ack",
+                data=json.dumps({
+                    "seq": command["seq"], "tab_found": True, "tab_id": 9,
+                    "tab_title": "Test stream - Google Chrome", "window_focused": True,
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": token}, method="POST",
+            )
+            with urllib.request.urlopen(ack, timeout=1.0) as response:
+                self.assertTrue(json.loads(response.read().decode("utf-8"))["accepted"])
+            worker.join(0.4)
+            self.assertTrue(outcome[0]["tab_found"])
+            self.assertEqual(outcome[0]["tab_title"], "Test stream - Google Chrome")
+            self.assertTrue(outcome[0]["window_focused"])
+        finally:
+            server.stop()
+
+    def test_audio_stream_shortcut_and_toplevel_hidden_preparation_contract(self) -> None:
+        from media_ops import has_video_stream
+        self.assertEqual(converter.parse_cloud_trim_time("10530"), 3930)
+        self.assertEqual(converter.parse_cloud_trim_time("0530"), 330)
+        self.assertEqual(converter.parse_cloud_trim_time("530"), 330)
+        self.assertEqual(converter.parse_cloud_trim_time("90"), 90)
+        with tempfile.TemporaryDirectory() as tmp:
+            audio = Path(tmp) / "analysis.mp3"
+            audio.write_bytes(b"audio")
+            with mock.patch("media_ops.subprocess.run") as probe:
+                self.assertFalse(has_video_stream(audio))
+                probe.assert_not_called()
+        import ui_theme
+        source = pathlib.Path(ui_theme.__file__).read_text(encoding="utf-8")
+        init_body = source[source.index("class PreparedToplevel") : source.index("PreparedToplevel.__name__")]
+        self.assertLess(init_body.index("super().__init__"), init_body.index("super().withdraw()"))
+        prep_body = init_body[init_body.index("def _prepare_and_show") :]
+        self.assertLess(prep_body.index("self.update_idletasks()"), prep_body.index("super().geometry("))
+        self.assertLess(prep_body.index("super().geometry("), prep_body.index("super().deiconify()"))
+        import inspect
+        trim_body = inspect.getsource(converter.ClipperApp._open_cloud_clip_trim_dialog)
+        self.assertIn("switch_existing", trim_body)
+        self.assertIn("_cloud_trim_switch_clip", trim_body)
+        self.assertIn("cloud_trim.previous", trim_body)
+        self.assertIn("cloud_trim.next", trim_body)
+        self.assertIn('position="top_right"', trim_body)
+        self.assertNotIn("self.focus_force()", trim_body)
+        self.assertNotIn("self.lift()", trim_body)
+        trim_file = pathlib.Path(converter.__file__).read_text(encoding="utf-8")
+        trim_dialog_impl = trim_file[trim_file.index("def _open_cloud_clip_trim_dialog") : trim_file.index("def _return_to_main_after_cloud_trim")]
+        close_start = trim_dialog_impl.index("def _close_dlg")
+        close_end = trim_dialog_impl.index("        _sync_pin_btn_style()\n        pin_toggle_btn.bind", close_start)
+        close_body = trim_dialog_impl[close_start:close_end]
+        self.assertIn("self.after(80, self._return_to_main_after_cloud_trim)", close_body)
+        restore_body = inspect.getsource(converter.ClipperApp._return_to_main_after_cloud_trim)
+        self.assertIn('self.attributes("-topmost", True)', restore_body)
+        self.assertIn('self.attributes("-topmost", False)', restore_body)
+        self.assertIn("self.focus_force()", restore_body)
+
+    def test_cloud_trim_translation_keys_are_resolved_in_all_locales(self) -> None:
+        import inspect
+        import converter
+        trim_body = inspect.getsource(converter.ClipperApp._open_cloud_clip_trim_dialog)
+        for key in ("cloud_trim.shortcut_hint", "cloud_trim.previous", "cloud_trim.next"):
+            self.assertIn(f't("{key}")', trim_body)
+            self.assertNotIn(f'tr_text("{key}")', trim_body)
+        try:
+            for lang in i18n.SUPPORTED_LANGUAGES:
+                i18n.set_language(lang)
+                for key in ("cloud_trim.shortcut_hint", "cloud_trim.previous", "cloud_trim.next"):
+                    value = i18n.t(key)
+                    self.assertNotEqual(value, key, f"{lang}: raw i18n key leaked: {key}")
+                    self.assertNotIn("cloud_trim.", value)
+            i18n.set_language("zh-TW")
+            self.assertEqual(i18n.t("cloud_trim.previous"), "◀ 上一段")
+            self.assertEqual(i18n.t("cloud_trim.next"), "下一段 ▶")
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_audio_draft_survives_close_and_restart_with_url_and_audio_file(self) -> None:
+        from types import SimpleNamespace
+        from models import HighlightClip
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "stream"
+            folder.mkdir()
+            audio = folder / "stream_audio.mp3"
+            audio.write_bytes(b"analysis audio")
+            draft_file = Path(tmp) / "clips_drafts.json"
+
+            # Small Tk variable stand-in with mutable state.
+            class Var:
+                def __init__(self, value=""):
+                    self.value = value
+                def get(self):
+                    return self.value
+                def set(self, value):
+                    self.value = value
+
+            clip = HighlightClip(is_highlight=True, start_time=125.0, end_time=161.0, title="已微調精華", reason="offline", peak_sec=143.0)
+            save_errors = []
+            saved_app = SimpleNamespace(
+                _current_vod_folder="", _current_vod_url="https://www.youtube.com/watch?v=draft-audio",
+                _restoring_draft=False, clips=[clip], video_var=Var(str(audio)), chat_var=Var(""), sub_var=Var(""),
+                vod_title_var=Var("免載音訊測試"), log=save_errors.append,
+            )
+            saved_app._get_clips_draft_file = lambda: draft_file
+            saved_app._get_current_draft_key = lambda: converter.ClipperApp._get_current_draft_key(saved_app)
+            saved_app._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(saved_app)
+            saved_app._save_clips_drafts_store = lambda store: converter.ClipperApp._save_clips_drafts_store(saved_app, store)
+            saved_app._save_clips_draft = lambda: converter.ClipperApp._save_clips_draft(saved_app)
+            saved_app._shutdown_started = False
+            saved_app.background_run_var = Var(False)
+            saved_app._has_active_background_tasks = lambda: False
+            saved_app._shutdown_and_exit = lambda: None
+            with mock.patch.object(
+                converter, "_atomic_write_text",
+                side_effect=lambda path, data: Path(path).write_text(data, encoding="utf-8"),
+            ):
+                converter.ClipperApp._on_close(saved_app)
+            self.assertFalse(save_errors, save_errors)
+            store = json.loads(draft_file.read_text(encoding="utf-8"))
+            self.assertEqual(store["last_vod_key"], "stream")
+            self.assertEqual(store["drafts"]["stream"]["vod_url"], saved_app._current_vod_url)
+
+            restored = SimpleNamespace(
+                _current_vod_folder="", _current_vod_url="", _restoring_draft=False, clips=[],
+                video_var=Var(), chat_var=Var(), sub_var=Var(), vod_title_var=Var(),
+                url_var=Var(), log=lambda _m: None, _selected_clip_idx=-1,
+                clip_tree=SimpleNamespace(exists=lambda _iid: False),
+                _auto_fill_companion_assets=lambda _path: None, _update_asset_status_label=lambda: None,
+                _refresh_clip_tree=lambda **_kw: None,
+            )
+            restored._get_clips_draft_file = lambda: draft_file
+            restored._load_clips_drafts_store = lambda: converter.ClipperApp._load_clips_drafts_store(restored)
+            restored._save_clips_drafts_store = lambda data: converter.ClipperApp._save_clips_drafts_store(restored, data)
+            with mock.patch.object(
+                converter, "_atomic_write_text",
+                side_effect=lambda path, data: Path(path).write_text(data, encoding="utf-8"),
+            ):
+                converter.ClipperApp._restore_last_clips_draft(restored)
+            self.assertEqual(len(restored.clips), 1)
+            self.assertEqual((restored.clips[0].start_time, restored.clips[0].end_time), (125.0, 161.0))
+            self.assertEqual(restored.video_var.get(), str(audio))
+            self.assertEqual(restored.url_var.get(), "https://www.youtube.com/watch?v=draft-audio")
+            self.assertEqual(restored._current_vod_url, restored.url_var.get())
+
+    def test_cloud_seek_ack_skips_browser_open_and_timeout_falls_back_once(self) -> None:
+        done = threading.Event()
+        app = converter.ClipperApp.__new__(converter.ClipperApp)
+        app._bridge_server = type("Server", (), {"running": True, "request_seek": lambda _s, _p, timeout: {"tab_found": True}})()
+        app.after = lambda _delay, callback: callback()
+        app.log = lambda _message: done.set()
+        with mock.patch("converter.webbrowser.open") as open_browser:
+            converter.ClipperApp._seek_or_open_browser(app, "https://www.youtube.com/watch?v=seek-case", 19, "test")
+            self.assertTrue(done.wait(1.0))
+            open_browser.assert_not_called()
+
+        done.clear()
+        app._bridge_server.request_seek = lambda _p, timeout: {"tab_found": False, "timeout": True}
+        app.log = lambda _message: done.set()
+        with mock.patch("converter.webbrowser.open") as open_browser:
+            converter.ClipperApp._seek_or_open_browser(app, "https://www.youtube.com/watch?v=seek-case", 20, "test")
+            self.assertTrue(done.wait(1.0))
+            open_browser.assert_called_once()
+
+    def test_cloud_seek_handoff_allow_foreground_then_focuses_browser_not_main(self) -> None:
+        events = []
+        done = threading.Event()
+
+        class Server:
+            running = True
+            def request_seek(self, _payload, timeout):
+                events.append(("request_seek", timeout))
+                return {"tab_found": True, "tab_title": "Stream - Google Chrome", "window_focused": True}
+
+        app = converter.ClipperApp.__new__(converter.ClipperApp)
+        app._bridge_server = Server()
+        app.after = lambda _delay, callback: callback()
+        app.log = lambda _message: done.set()
+        app.lift = mock.Mock(side_effect=lambda: events.append(("main_lift",)))
+        app.focus_force = mock.Mock(side_effect=lambda: events.append(("main_focus",)))
+        with mock.patch.object(converter, "allow_any_process_foreground_window", side_effect=lambda: events.append(("allow_foreground",))), \
+             mock.patch.object(converter, "focus_browser_window", side_effect=lambda title: events.append(("focus_browser", title))):
+            converter.ClipperApp._seek_or_open_browser(
+                app, "https://www.youtube.com/watch?v=focus-case", 33, "clip",
+                on_complete=lambda: events.append(("completion",)),
+            )
+            self.assertTrue(done.wait(1.0))
+        self.assertEqual([event[0] for event in events[:3]], ["allow_foreground", "request_seek", "focus_browser"])
+        self.assertEqual(events[2][1], "Stream - Google Chrome")
+        self.assertEqual(events[3], ("completion",))
+        app.lift.assert_not_called()
+        app.focus_force.assert_not_called()
+
+    def test_win32_browser_focus_helper_matches_title_and_restores_only_minimized_window(self) -> None:
+        import local_bridge
+
+        calls = []
+        titles = {101: "Unrelated - Google Chrome", 202: "Target stream - Microsoft Edge"}
+
+        class FakeFunction:
+            def __init__(self, fn): self.fn = fn
+            def __call__(self, *args): return self.fn(*args)
+
+        class FakeUser32:
+            def __init__(self):
+                self.AllowSetForegroundWindow = FakeFunction(lambda value: calls.append(("allow", value)) or 1)
+                self.EnumWindows = FakeFunction(self.enum_windows)
+                self.GetWindowTextLengthW = FakeFunction(lambda hwnd: len(titles.get(self.as_int(hwnd), "")))
+                self.GetWindowTextW = FakeFunction(self.get_title)
+                self.IsWindowVisible = FakeFunction(lambda _hwnd: 1)
+                self.IsIconic = FakeFunction(lambda hwnd: int(self.as_int(hwnd) == 202))
+                self.ShowWindow = FakeFunction(lambda hwnd, cmd: calls.append(("restore", self.as_int(hwnd), cmd)) or 1)
+                self.SetForegroundWindow = FakeFunction(lambda hwnd: (calls.append(("set_foreground", self.as_int(hwnd))), 1)[1])
+            @staticmethod
+            def as_int(value): return value.value if hasattr(value, "value") else int(value)
+            def enum_windows(self, callback, _lparam):
+                callback(101, 0)
+                callback(202, 0)
+                return 1
+            def get_title(self, hwnd, buffer, _size):
+                buffer.value = titles[self.as_int(hwnd)]
+                return len(buffer.value)
+
+        fake_user32 = FakeUser32()
+        with mock.patch.object(local_bridge.os, "name", "nt"), mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=fake_user32):
+            self.assertTrue(local_bridge.allow_any_process_foreground_window())
+            self.assertTrue(local_bridge.focus_browser_window("Target stream"), repr(calls))
+        self.assertIn(("allow", 0xFFFFFFFF), calls)
+        self.assertIn(("restore", 202, 9), calls)
+        self.assertIn(("set_foreground", 202), calls)
+        self.assertNotIn(("restore", 101, 9), calls)
+
+    def test_settings_dialog_uses_full_translated_content_and_safe_centered_bounds(self) -> None:
+        import inspect
+        from types import SimpleNamespace
+        import ui_dialogs
+        from ui_theme import calculate_centered_geometry
+
+        full_work_area = (0, 40, 1400, 1040)
+        parent = SimpleNamespace(winfo_exists=lambda: True, winfo_viewable=lambda: True,
+                                 winfo_rootx=lambda: 100, winfo_rooty=lambda: 80,
+                                 winfo_width=lambda: 1200, winfo_height=lambda: 850)
+
+        class MetricWidget:
+            def __init__(self, width, height): self.width, self.height = width, height
+            def winfo_reqwidth(self): return self.width
+            def winfo_width(self): return self.width
+            def winfo_reqheight(self): return self.height
+            def winfo_height(self): return self.height
+
+        class FakeSettings:
+            def __init__(self):
+                self.app = parent
+                self._settings_content = MetricWidget(640, 780)
+                self._settings_button_bar = MetricWidget(280, 44)
+                self._vtp_styled = True
+                self._vtp_i18n_applied = True
+                self._vtp_manual_show = True
+                self.calls = []
+            def update_idletasks(self): self.calls.append("measure")
+            def minsize(self, w, h): self.calls.append(("minsize", w, h))
+            def geometry(self, value): self.calls.append(("geometry", value))
+            def deiconify(self): self.calls.append("deiconify")
+
+        full = FakeSettings()
+        with mock.patch.object(ui_dialogs, "get_screen_work_area", return_value=full_work_area):
+            ui_dialogs.AppSettingsDialog._prepare_settings_geometry_and_show(full)
+        geom = next(item[1] for item in full.calls if isinstance(item, tuple) and item[0] == "geometry")
+        self.assertEqual(geom, "700x860+350+75")
+        self.assertEqual(full.calls.count("deiconify"), 1)
+        self.assertLess(full.calls.index("measure"), full.calls.index(("geometry", geom)))
+
+        short_work_area = (0, 40, 1000, 700)
+        small = FakeSettings()
+        with mock.patch.object(ui_dialogs, "get_screen_work_area", return_value=short_work_area):
+            ui_dialogs.AppSettingsDialog._prepare_settings_geometry_and_show(small)
+        small_geom = next(item[1] for item in small.calls if isinstance(item, tuple) and item[0] == "geometry")
+        self.assertEqual(small_geom, "700x636+288+52")
+        self.assertEqual(small.calls.count("deiconify"), 1)
+        bounded = calculate_centered_geometry(1200, 900, short_work_area, None)
+        self.assertEqual(bounded, (976, 636, 12, 52))
+
+        source = pathlib.Path(ui_dialogs.__file__).read_text(encoding="utf-8")
+        constructor = source[source.index("class AppSettingsDialog") : source.index("    def _build_ui(self)", source.index("class AppSettingsDialog"))]
+        self.assertIn("self._vtp_manual_show = True", constructor)
+        self.assertIn("self._prepare_settings_geometry_and_show()", constructor)
+        self.assertIn("content.winfo_reqheight()", inspect.getsource(ui_dialogs.AppSettingsDialog._prepare_settings_geometry_and_show))
+
     def test_drag_multi_select_range_and_ctrl_additive(self) -> None:
         from ui_theme import drag_multi_select_indices
         self.assertEqual(drag_multi_select_indices(1, 4, 8), [1, 2, 3, 4])
@@ -3240,6 +3571,12 @@ class TestI18nMultiLanguage(unittest.TestCase):
         self.assertNotIn("dlg.grab_set()", src)
         self.assertNotIn("self.lift()", src)
         self.assertNotIn("self.focus_force()", src)
+        self.assertIn("dlg._vtp_manual_show = True", src)
+        self.assertNotIn("dlg.withdraw()", src)
+        create_at = src.index("dlg = tk.Toplevel(self)")
+        self.assertEqual(src[create_at:].count("dlg.deiconify()"), 1)
+        converter_source = pathlib.Path(converter.__file__).read_text(encoding="utf-8")
+        self.assertEqual(converter_source.count('self.clip_tree.bind("<Double-1>", self._on_clip_double_click)'), 1)
 
         root = tk.Tk()
         root.withdraw()
@@ -3252,21 +3589,165 @@ class TestI18nMultiLanguage(unittest.TestCase):
             root._save_clips_draft = lambda: None
             root._fit_dialog_to_content = lambda win, **kw: converter.ClipperApp._fit_dialog_to_content(root, win, **kw)
 
-            converter.ClipperApp._open_cloud_clip_trim_dialog(
-                root, 0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", open_browser_now=False
-            )
+            toplevel_cls = converter.tk.Toplevel
+            original_deiconify = toplevel_cls.deiconify
+            visible_calls = []
+            def counted_deiconify(win):
+                visible_calls.append(win)
+                return original_deiconify(win)
+            with mock.patch.object(toplevel_cls, "deiconify", new=counted_deiconify):
+                converter.ClipperApp._open_cloud_clip_trim_dialog(
+                    root, 0, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", open_browser_now=False
+                )
+                root.update_idletasks()
             dlg = getattr(root, "_cloud_trim_dlg", None)
             self.assertIsNotNone(dlg)
             self.assertTrue(dlg.winfo_exists())
+            self.assertEqual(visible_calls, [dlg], "manual cloud trim display must deiconify exactly once")
+            self.assertTrue(dlg._vtp_manual_show)
             # 核心斷言：不得綁定 transient 父視窗，且維持 -topmost=True
             self.assertEqual(str(dlg.transient()), "")
             self.assertTrue(bool(int(dlg.attributes("-topmost"))))
+            dlg.destroy()
+
+            reuse_dialog = types.SimpleNamespace(
+                winfo_exists=lambda: True, winfo_viewable=lambda: True, state=lambda: "normal",
+                deiconify=mock.Mock(),
+            )
+            reuse_app = types.SimpleNamespace(
+                clips=[types.SimpleNamespace(start_time=10, title="first"), types.SimpleNamespace(start_time=30, title="second")],
+                _cloud_trim_dlg=reuse_dialog, _cloud_trim_switch_clip=mock.Mock(return_value=True),
+                _seek_or_open_browser=mock.Mock(),
+            )
+            with mock.patch.object(converter.tk, "Toplevel", side_effect=AssertionError("reuse must not build another window")):
+                converter.ClipperApp._open_cloud_clip_trim_dialog(
+                    reuse_app, 1, "https://www.youtube.com/watch?v=dQw4w9WgXcQ", open_browser_now=False
+                )
+            reuse_app._cloud_trim_switch_clip.assert_called_once_with(1, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            reuse_dialog.deiconify.assert_not_called()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_cloud_trim_browser_handoff_precedes_single_show_with_no_post_map_restyle(self) -> None:
+        import tkinter as tk
+        import types
+        import converter
+        import ui_theme
+
+        root = tk.Tk()
+        root.withdraw()
+        events = []
+        try:
+            root.clips = [types.SimpleNamespace(start_time=42.0, end_time=60.0, title="handoff", reason="test")]
+            root.ui_theme_var = tk.StringVar(value="輕鬆明亮（Light Pro）")
+            root._current_vod_url = "https://www.youtube.com/watch?v=handoff-order"
+            root.log = lambda _message: None
+            root._refresh_clip_tree = lambda: None
+            root._save_clips_draft = lambda: None
+            root._fit_dialog_to_content = lambda win, **kw: converter.ClipperApp._fit_dialog_to_content(root, win, **kw)
+
+            def handoff(_url, _sec, _title="", on_complete=None):
+                events.append("browser_handoff")
+                root.after(0, on_complete)
+            root._seek_or_open_browser = handoff
+
+            toplevel_cls = converter.tk.Toplevel
+
+            def record_method(name, event_name, predicate):
+                original = getattr(toplevel_cls, name)
+                def wrapped(win, *args, **kwargs):
+                    if predicate(win, args, kwargs):
+                        events.append(event_name)
+                    return original(win, *args, **kwargs)
+                return wrapped
+
+            is_trim = lambda win: bool(getattr(win, "_vtp_manual_show", False))
+            patches = [
+                mock.patch.object(toplevel_cls, "transient", new=record_method("transient", "transient", lambda w, a, _k: is_trim(w) and bool(a))),
+                mock.patch.object(toplevel_cls, "attributes", new=record_method("attributes", "topmost", lambda w, a, _k: is_trim(w) and len(a) > 1 and a[0] == "-topmost")),
+                mock.patch.object(toplevel_cls, "geometry", new=record_method("geometry", "geometry", lambda w, a, _k: is_trim(w) and bool(a))),
+                mock.patch.object(toplevel_cls, "deiconify", new=record_method("deiconify", "show", lambda w, _a, _k: is_trim(w))),
+                mock.patch.object(tk.Misc, "update_idletasks", new=record_method("update_idletasks", "measure", lambda w, _a, _k: is_trim(w))),
+                mock.patch.object(converter, "style_toplevel_window", side_effect=lambda win, *_args: (events.append("style"), original_style(win, *_args))[1]),
+                mock.patch.object(converter, "apply_i18n_to_widget_tree", side_effect=lambda win: (events.append("i18n"), original_i18n(win))[1]),
+                mock.patch.object(ui_theme, "apply_window_icon", side_effect=lambda win, *_args: (events.append("icon"), original_icon(win, *_args))[1]),
+            ]
+            original_style = converter.style_toplevel_window
+            original_i18n = converter.apply_i18n_to_widget_tree
+            original_icon = ui_theme.apply_window_icon
+            with mock.patch.object(toplevel_cls, "transient", new=patches[0].new), \
+                 mock.patch.object(toplevel_cls, "attributes", new=patches[1].new), \
+                 mock.patch.object(toplevel_cls, "geometry", new=patches[2].new), \
+                 mock.patch.object(toplevel_cls, "deiconify", new=patches[3].new), \
+                 mock.patch.object(tk.Misc, "update_idletasks", new=patches[4].new), \
+                 patches[5], patches[6], patches[7]:
+                converter.ClipperApp._open_cloud_clip_trim_dialog(
+                    root, 0, root._current_vod_url, open_browser_now=True
+                )
+                dlg = root._cloud_trim_dlg
+                self.assertFalse(dlg.winfo_viewable(), "dialog must remain withdrawn until browser handoff completes")
+                self.assertNotIn("show", events)
+                root.update()
+
+            self.assertEqual(events.count("show"), 1)
+            self.assertEqual(events.count("geometry"), 1)
+            self.assertEqual(events.count("topmost"), 1)
+            self.assertEqual(events.count("transient"), 1)
+            self.assertEqual(events.count("style"), 1)
+            self.assertEqual(events.count("icon"), 1)
+            self.assertEqual(events.count("i18n"), 1)
+            self.assertEqual(events.count("measure"), 1)
+            self.assertLess(events.index("transient"), events.index("show"))
+            self.assertLess(events.index("topmost"), events.index("show"))
+            self.assertLess(events.index("style"), events.index("show"))
+            self.assertLess(events.index("icon"), events.index("show"))
+            self.assertLess(events.index("i18n"), events.index("show"))
+            self.assertLess(events.index("measure"), events.index("geometry"))
+            self.assertLess(events.index("geometry"), events.index("browser_handoff"))
+            self.assertLess(events.index("browser_handoff"), events.index("show"))
+            self.assertEqual(dlg.winfo_viewable(), True)
             dlg.destroy()
         finally:
             try:
                 root.destroy()
             except Exception:
                 pass
+
+    def test_general_toplevel_center_geometry_uses_parent_and_workarea(self) -> None:
+        import ui_theme
+
+        class FakeParent:
+            def winfo_exists(self): return True
+            def winfo_viewable(self): return True
+            def winfo_rootx(self): return 100
+            def winfo_rooty(self): return 80
+            def winfo_width(self): return 800
+            def winfo_height(self): return 600
+
+        class FakeDialog:
+            def __init__(self): self.result = None
+            def overrideredirect(self): return False
+            def update_idletasks(self): pass
+            def winfo_width(self): return 400
+            def winfo_height(self): return 240
+            def winfo_reqwidth(self): return 400
+            def winfo_reqheight(self): return 240
+            def geometry(self, value): self.result = value
+
+        dlg = FakeDialog()
+        with mock.patch.object(ui_theme, "get_screen_work_area", return_value=(0, 40, 1200, 800)):
+            ui_theme.center_window_on_parent(dlg, FakeParent())
+        self.assertEqual(dlg.result, "400x240+300+260")
+
+        source = pathlib.Path(ui_theme.__file__).read_text(encoding="utf-8")
+        hook = source[source.index("def _prepare_and_show") : source.index("PreparedToplevel.__name__")]
+        self.assertIn("_vtp_preserve_position", hook)
+        self.assertIn("parent.winfo_rootx()", hook)
+        self.assertIn("get_screen_work_area(self)", hook)
+        self.assertLess(hook.index("super().geometry("), hook.index("super().deiconify()"))
 
     def test_i18n_config_and_sheet_profile_canonical_normalization_and_self_heal(self) -> None:
         """回歸測試：驗證非繁中語系下 preset/song_split_mode/quality/webp 正規化比對與舊檔自癒"""
@@ -3457,6 +3938,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
         dummy._tray_icon = None
         dummy._stop_local_bridge = mock.Mock()
         dummy._save_config = mock.Mock()
+        dummy._save_clips_draft = mock.Mock()
         dummy._save_transcript_cache = mock.Mock()
         dummy.destroy = mock.Mock()
 
