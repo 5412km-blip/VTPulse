@@ -9,7 +9,7 @@ from __future__ import annotations
 import os
 from i18n import tr_log
 
-from i18n import tr_text
+from i18n import tr_text, t
 import queue
 
 import shutil
@@ -53,6 +53,7 @@ from media_ops import (
     grab_video_frame_ppm,
 
 )
+from models import HighlightClip
 
 from nle_export import build_clip_comment
 
@@ -110,6 +111,23 @@ from typing import (
     Sequence,
 
 )
+
+
+def _calculate_trim_window_layout(work_area: tuple[int, int, int, int]) -> tuple[int, int, int, int, int, int]:
+    """依工作區計算完整視窗幾何與約 16:9 的大型預覽畫布尺寸。"""
+    left, top, right, bottom = work_area
+    area_w = max(1, int(right - left))
+    area_h = max(1, int(bottom - top))
+    width = min(max(940, int(area_w * 0.68)), max(320, area_w - 24))
+    height = min(max(750, int(area_h * 0.94)), max(320, area_h - 24))
+    width = min(area_w, max(320, width))
+    height = min(area_h, max(320, height))
+    x = left + max(0, (area_w - width) // 2)
+    y = top + max(0, (area_h - height) // 2)
+    preview_h = max(90, min(480, int(height * 0.48)))
+    preview_w = min(max(160, area_w - 48), int(preview_h * 16 / 9))
+    preview_h = min(preview_h, int(preview_w * 9 / 16))
+    return width, height, x, y, max(160, preview_w), max(90, preview_h)
 
 
 
@@ -403,17 +421,20 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-    def __init__(self, app: "ClipperApp", clip_idx: int, initial_playhead_sec: Optional[float] = None) -> None:
+    def __init__(self, app: "ClipperApp", clip_idx: int, initial_playhead_sec: Optional[float] = None,
+                 clip_override: Optional[HighlightClip] = None, on_apply: Optional[Callable[[HighlightClip], None]] = None,
+                 video_path: Optional[Path] = None) -> None:
 
         super().__init__(app)
 
         self.app = app
 
-        self.clip_idx = clip_idx
+        self._pending_apply = on_apply
+        self._is_pending_preview = on_apply is not None
+        self.clip_idx = max(0, len(app.clips)) if self._is_pending_preview else clip_idx
+        self.clip = clip_override if clip_override is not None else app.clips[clip_idx]
 
-        self.clip = app.clips[clip_idx]
-
-        self.video_path = Path(app.video_var.get().strip())
+        self.video_path = Path(video_path) if video_path is not None else Path(app.video_var.get().strip())
 
         self.video_dur = get_video_duration(self.video_path) or max(self.clip.end_time + 120.0, 300.0)
 
@@ -483,23 +504,19 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        self.title(tr_text(f"聲畫同步預覽與剪裁 - 第 {clip_idx + 1:02d} 支精華"))
+        if self._is_pending_preview:
+            self.title(t("keyword_search.preview_title"))
+        else:
+            self.title(tr_text(f"聲畫同步預覽與剪裁 - 第 {clip_idx + 1:02d} 支精華"))
 
-        sw = self.winfo_screenwidth()
+        from ui_theme import get_screen_work_area
 
-        sh = self.winfo_screenheight()
-
-        dw = min(max(940, int(sw * 0.68)), max(780, sw - 60))
-
-        dh = min(max(750, int(sh * 0.82)), max(640, sh - 80))
-
-        dx = max(10, (sw - dw) // 2)
-
-        dy = max(10, (sh - dh) // 2)
+        dw, dh, dx, dy, preview_w, preview_h = _calculate_trim_window_layout(get_screen_work_area(self))
+        self._initial_monitor_size = (preview_w, preview_h)
 
         self.geometry(f"{dw}x{dh}+{dx}+{dy}")
 
-        self.minsize(780, 640)
+        self.minsize(min(780, dw), min(640, dh))
 
         self.transient(app)
 
@@ -568,9 +585,12 @@ class ClipTrimDialog(tk.Toplevel):
 
         mon_frame.pack(fill="both", expand=True, padx=12, pady=(2, 4))
 
-        self.monitor_canvas = tk.Canvas(mon_frame, width=820, height=340, bg="#080b12", highlightthickness=0)
+        preview_w, preview_h = self._initial_monitor_size
+        self.monitor_canvas = tk.Canvas(mon_frame, width=preview_w, height=preview_h, bg="#080b12", highlightthickness=0)
 
-        self.monitor_canvas.pack(fill="both", expand=True, padx=6, pady=6)
+        self.monitor_canvas.pack(expand=True, padx=6, pady=6)
+
+        mon_frame.bind("<Configure>", self._resize_monitor_canvas)
 
         self.monitor_canvas.bind("<Configure>", self._on_monitor_configure)
 
@@ -1358,6 +1378,21 @@ class ClipTrimDialog(tk.Toplevel):
 
             self._request_static_frame(self._playhead_sec)
 
+    def _resize_monitor_canvas(self, _event: Optional[tk.Event] = None) -> None:
+        """讓畫布維持 16:9 並盡量填滿可用預覽區，避免寬畫布造成大片黑邊。"""
+        if self._closed or not hasattr(self, "monitor_canvas"):
+            return
+        parent = self.monitor_canvas.master
+        avail_w = max(160, parent.winfo_width() - 24)
+        avail_h = max(90, parent.winfo_height() - 38)
+        height = max(90, min(480, avail_h, int(avail_w * 9 / 16)))
+        width = max(160, int(height * 16 / 9))
+        try:
+            if (self.monitor_canvas.winfo_width(), self.monitor_canvas.winfo_height()) != (width, height):
+                self.monitor_canvas.configure(width=width, height=height)
+        except tk.TclError:
+            pass
+
 
 
     def _toggle_play_selection(self) -> None:
@@ -1440,9 +1475,9 @@ class ClipTrimDialog(tk.Toplevel):
 
             gen = self._frame_gen
 
-            mw = max(320, self.monitor_canvas.winfo_width())
+            mw = max(160, self.monitor_canvas.winfo_width())
 
-            mh = max(180, self.monitor_canvas.winfo_height())
+            mh = max(90, self.monitor_canvas.winfo_height())
 
             self._last_mon_size = (mw, mh)
 
@@ -2218,9 +2253,9 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._pgen += 1
 
-        mw = max(320, self.monitor_canvas.winfo_width())
+        mw = max(160, self.monitor_canvas.winfo_width())
 
-        mh = max(180, self.monitor_canvas.winfo_height())
+        mh = max(90, self.monitor_canvas.winfo_height())
 
         ffp = _find_ffplay_bin()
 
@@ -2405,6 +2440,11 @@ class ClipTrimDialog(tk.Toplevel):
         self.clip.selected = True
 
         self.clip.manual_trimmed = True
+        if self._pending_apply is not None:
+            callback, self._pending_apply = self._pending_apply, None
+            callback(self.clip)
+            self.app._learn_from_clip_trim(self.clip)
+            return
 
         self.app._learn_from_clip_trim(self.clip)
 

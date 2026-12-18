@@ -693,5 +693,8 @@
   "cloud_trim.previous": "◀ 이전",
   "cloud_trim.next": "다음 ▶",
   "cloud_trim.candidate_prefix": "클립 #{index}: ",
-  "cloud_trim.unnamed": "제목 없는 클립"
+  "cloud_trim.unnamed": "제목 없는 클립",
+  "keyword_search.duplicate_notice": "이 구간은 후보 목록에 이미 있어 중복 추가하지 않았습니다.",
+  "keyword_search.add_summary": "{added}개 추가, 중복 {skipped}개 건너뜀.",
+  "keyword_search.preview_title": "키워드 검색 클립 미리보기"
 }

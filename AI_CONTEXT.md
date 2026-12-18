@@ -27,9 +27,9 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **695 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **698 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **153 / 153 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **162 / 162 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（本次 **68 / 68 通過**，含四語像素防裁切）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -62,7 +62,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **695 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **698 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -85,7 +85,7 @@
 | `browser_extension/` | Chrome／Edge Manifest V3 插件（`manifest.json` 採 `default_locale: "zh_TW"` 與 `_locales/{zh_TW,en,ja,ko}/messages.json` 四語中繼資料、`bridge_config.example.json` 範本、`background.js`、`content.js`、`popup.html`、`popup.js`、`i18n.js`、`icons/`） |
 | `scripts/pre_release_check.py` | 開源釋出前唯讀合規／防洩漏自檢與乾淨原始碼 ZIP 打包工具（自動排除個人設定、金鑰、快取與 `bin/` 大型二進位） |
 | `LICENSE` / `THIRD_PARTY_LICENSES.md` / `bin/README.md` | 專案主 MIT 授權檔（2026）、與 `requirements.txt` 對齊的第三方授權清單、`bin/` 選配預編譯二進位分離與下載指引 |
-| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（最新 **153 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、草稿還原與視窗前景順序）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**12 項**，涵蓋既有分頁啟用與前景聚焦、直播標記直送、插件備份與斷線備援） |
+| `tests/test_regression.py` / `tests/test_gui_smoke.py` / `tests/test_browser_extension.js` | 回歸測試（最新 **162 項**，含四語防疊字／防偽日文／冪等性、Payload 斷言、冷啟動、草稿還原、視窗前景順序、關鍵字搜尋待新增 Qt／Tk 預覽與候選去重）、GUI 煙霧壓測（**68 項**，含四語像素防裁切）及插件離線測試（**12 項**，涵蓋既有分頁啟用與前景聚焦、直播標記直送、插件備份與斷線備援） |
 
 ---
 
@@ -101,6 +101,13 @@
 ### 2. 瀏覽器空降預覽獨立置頂層級
 - 無本機原片（或已刪除原片）時，雙擊候選精華自動在瀏覽器空降該秒數並開啟「🌐 瀏覽器空降預覽與 IN / OUT 微調」（`_open_cloud_clip_trim_dialog`）。
 - 該視窗強制呼叫 `dlg.transient("")`（不綁定父視窗）、維持 `-topmost=True`、不呼叫 `grab_set()`，拖曳／點擊／關閉絕不抬升 VTP 主視窗，確保視窗堆疊維持「空降預覽視窗 > 瀏覽器網頁 > VTP 主視窗」。
+
+### 3. 關鍵字搜尋預覽與候選去重
+- 搜尋結果雙擊先開本機剪裁或瀏覽器空降預覽；只有確認套用才將片段加入候選，取消／關閉不新增、不改動原項目。若命中對應現有候選，預覽以既有 IN／OUT 為起點並在套用時原地更新。
+- 「加入候選精華清單」仍可直接加入；同場以正規化來源句＋命中錨點（容差 1 秒）或 IN／OUT 近似區間（各容差 1 秒）防重，單筆選回既有項，多選批次去重並回報新增／略過數量。
+- 命中來源句與時間錨點隨 `clips_drafts.json` 保存；跨場切換先保存原場草稿，再載入目標場次草稿，避免搜尋結果覆蓋其他直播的候選清單。
+- 本機影像搜尋命中優先使用 `trim_qt.py` 流暢播放器；Qt6 不可用或啟動失敗才退回 Tk 剪裁器。兩者都以暫存片段預覽，套用才提交。
+- Tk 備援剪裁器使用工作區夾限置中，預覽畫布維持 16:9 並依視窗配置調整；1080p 工作區目標約 832 × 468，FFmpeg 擷取尺寸跟隨畫布。
 
 ### 3. 平行直播側錄池、安全停止順序與 VOD 禮讓續傳
 - **平行直播側錄池（最多 3 場並發）**：每場錄影存放於 `downloads/<日期_安全標題_stream_key 摘要>/` 專屬資料夾；同一 `stream_key` 中斷重錄時重用該資料夾，並以 `.vtpulse_live_stream` 標記供刪除功能精準識別。側錄使用 `--hls-use-mpegts` 抗斷電；同時自動優雅暫停正在下載的 VOD（完整保留 `.part`／`.ytdl` 斷點檔），待所有直播側錄結束歸零後自動喚醒 VOD 續傳。舊版根目錄與 `video_downloads/` 中已登記的側錄仍維持可讀取。
@@ -192,4 +199,4 @@
 - `_fit_dialog_to_content(position="top_right")` 在同一次量測中直接算出最終右上 geometry，避免先置中再覆寫位置。DWM 標題列套色不再額外呼叫 `update_idletasks()`。移除顯示後重設 transient／topmost 的延遲 timer；自管視窗的共用 idle 與 Map 掛鉤不會重複顯示、定位或套樣式。
 - 已開啟視窗若可見，雙擊或切換候選只更新欄位並跳轉瀏覽器；隱藏／最小化時才在瀏覽器移交完成後恢復顯示。候選 Treeview 的雙擊只有一個事件綁定。
 - 新增離線事件順序回歸，逐項記錄 transient、置頂、樣式／圖示、i18n、量測、geometry、瀏覽器移交及唯一顯示的先後，並確認顯示後沒有二次重繪設定。
-- 本輪驗證：插件 **12 / 12**、全專案 Python 編譯 **39 支**、回歸 **153 / 153**、GUI **68 / 68**（四語防裁切全通過）、`pre_release_check.py` PASS；插件 JavaScript 語法及 **185 份 JSON** 通過。`cache/ui_crash.log` 前後 SHA-256 相同。
+- 本輪驗證：主程式四語各 **698 個 Key** 且完全對齊；插件 **12 / 12**、全專案 Python 編譯 **39 支**、回歸 **162 / 162**、GUI **68 / 68**（四語防裁切全通過）、`pre_release_check.py` PASS；插件 JavaScript 語法與本機 JSON／JSONL 格式檢查通過。`cache/ui_crash.log` 前後 SHA-256 相同。

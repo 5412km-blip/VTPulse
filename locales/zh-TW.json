@@ -693,5 +693,8 @@
   "cloud_trim.previous": "◀ 上一段",
   "cloud_trim.next": "下一段 ▶",
   "cloud_trim.candidate_prefix": "精華 #{index}：",
-  "cloud_trim.unnamed": "未命名精華"
+  "cloud_trim.unnamed": "未命名精華",
+  "keyword_search.duplicate_notice": "此時間點已在候選精華清單中，未重複加入。",
+  "keyword_search.add_summary": "新增 {added} 筆，略過重複 {skipped} 筆。",
+  "keyword_search.preview_title": "關鍵字搜尋剪裁預覽"
 }

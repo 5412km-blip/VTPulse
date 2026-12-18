@@ -7,7 +7,8 @@ from __future__ import annotations
 
 
 import threading
-from i18n import tr_log
+import copy
+from i18n import tr_log, t
 
 from i18n import tr_text
 import time
@@ -802,6 +803,8 @@ class KeywordSearchWindow(tk.Toplevel):
 
                             clip_dir=entry.clip_dir,
 
+                            vod_url=entry.source_url,
+
                             transcript_cache=tr_cache,
 
                             clip_meta_loader=self._load_clip_meta_cached,
@@ -955,12 +958,9 @@ class KeywordSearchWindow(tk.Toplevel):
         first = hits[0]
 
         if first.matched_clip_path and first.matched_clip_path.is_file():
-
             self.app._open_local_file(first.matched_clip_path)
-
-        else:
-
-            self._jump_to_trim()
+            return
+        self._jump_to_trim()
 
 
 
@@ -1054,55 +1054,47 @@ class KeywordSearchWindow(tk.Toplevel):
 
             return -1
 
-        self._ensure_hit_vod_loaded(hits[0])
-
         last_idx = -1
-
-        for h in hits:
-
-            s_sec = max(0.0, h.time_sec - 20.0)
-
-            e_sec = h.time_sec + 25.0
-
-            clean_title = sanitize_filename(h.text[:28]) or f"搜尋命中_{format_seconds(int(h.time_sec))}"
-
-            self.app.clips.append(
-
-                HighlightClip(
-
-                    is_highlight=True,
-
-                    start_time=round(s_sec, 1),
-
-                    end_time=round(e_sec, 1),
-
-                    title=clean_title,
-
-                    reason=f"關鍵字命中（{h.source_type}）：{h.text[:80]}",
-
-                    peak_sec=int(h.time_sec),
-
-                    selected=True,
-
-                )
-
-            )
-
+        skipped = 0
+        added = 0
+        undo_pushed = False
+        for hit in hits:
+            self.app._activate_keyword_hit_context(hit)
+            clip = self._make_keyword_clip(hit)
+            duplicate = self.app._find_duplicate_candidate(clip)
+            if duplicate is not None:
+                last_idx = duplicate
+                skipped += 1
+                continue
+            if not undo_pushed:
+                self.app._push_clip_undo()
+                undo_pushed = True
+            self.app.clips.append(clip)
             last_idx = len(self.app.clips) - 1
-
-        self.app._refresh_clip_tree()
-
+            added += 1
+            self.app._refresh_clip_tree()
         if last_idx >= 0:
-
             self.app.clip_tree.selection_set(str(last_idx))
-
             self.app._selected_clip_idx = last_idx
-
             self.app._redraw_overview_timeline()
-
-            self.app.log(tr_log(f"[關鍵字搜尋] 已將 {len(hits)} 筆命中片段加入候選精華清單。"))
-
+            self.app._save_clips_draft()
+            if len(hits) == 1 and skipped:
+                self.app.log(t("keyword_search.duplicate_notice"))
+            else:
+                self.app.log(t("keyword_search.add_summary", added=added, skipped=skipped))
         return last_idx
+
+    @staticmethod
+    def _make_keyword_clip(hit: SearchHit) -> HighlightClip:
+        start = round(max(0.0, hit.time_sec - 20.0), 1)
+        end = round(hit.time_sec + 25.0, 1)
+        title = sanitize_filename(hit.text[:28]) or f"搜尋命中_{format_seconds(int(hit.time_sec))}"
+        return HighlightClip(
+            is_highlight=True, start_time=start, end_time=end, title=title,
+            reason=f"關鍵字命中（{hit.source_type}）：{hit.text[:80]}",
+            peak_sec=int(hit.time_sec), selected=True,
+            keyword_anchor=float(hit.time_sec), keyword_text=hit.text,
+        )
 
 
 
@@ -1138,6 +1130,8 @@ class KeywordSearchWindow(tk.Toplevel):
 
         has_video = bool(first and first.video_path and first.video_path.is_file())
 
+        can_preview = bool(has_video or (first and first.vod_url))
+
         can_index = self._indexing_voice or (self._resolve_target_video_for_index() is not None)
 
         self.btn_play_clip.configure(state="normal" if has_clip else "disabled")
@@ -1146,7 +1140,7 @@ class KeywordSearchWindow(tk.Toplevel):
 
         self.btn_add_clip.configure(state="normal" if has_sel else "disabled")
 
-        self.btn_jump_trim.configure(state="normal" if has_video else "disabled")
+        self.btn_jump_trim.configure(state="normal" if can_preview else "disabled")
 
         self.btn_copy_sel.configure(state="normal" if has_sel else "disabled")
 
@@ -1446,31 +1440,50 @@ class KeywordSearchWindow(tk.Toplevel):
 
             return
 
-        first = hits[0]
+        hit = hits[0]
+        clip = self._make_keyword_clip(hit)
+        hit_key = (
+            hit.video_path.stem if hit.video_path and hit.video_path.parent.name.lower() == "downloads"
+            else (hit.video_path.parent.name if hit.video_path else sanitize_filename(hit.vod_title or ""))
+        )
+        current_key = self.app._get_current_draft_key()
+        same_context = bool(hit_key and current_key and hit_key.casefold() == current_key.casefold())
+        target_clips = self.app.clips if same_context else self.app._load_clips_draft_for_key(hit_key)
+        duplicate_idx = self.app._find_duplicate_in_candidates(target_clips, clip)
+        commit_idx = duplicate_idx if same_context else None
+        if duplicate_idx is not None:
+            clip = copy.deepcopy(target_clips[duplicate_idx])
+            clip.keyword_anchor = float(hit.time_sec)
+            clip.keyword_text = hit.text
 
-        if not (first.video_path and first.video_path.is_file()):
+        def commit_preview(updated: HighlightClip) -> None:
+            self.app._activate_keyword_hit_context(hit)
+            self.app._commit_keyword_candidate(updated, preferred_idx=commit_idx)
 
-            messagebox.showinfo(
-
-                tr_log("免載完整直播檔提示"),
-
-                tr_log("此筆命中結果目前沒有下載完整本機原片，無法開啟整場波形預覽。\n\n"
-
-                "請先點「＋ 加入候選精華清單」，再回主畫面按「Step 2: 開始無損切片」即可直接從雲端切出該段！"),
-
-                parent=self,
-
+        local_path = hit.video_path if hit.video_path and hit.video_path.is_file() else None
+        video_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".flv", ".avi", ".mpg", ".mpeg", ".m2ts"}
+        if local_path and local_path.suffix.lower() in video_exts:
+            if self.app._launch_qt_trim_dialog(
+                -1, local_path, initial_playhead_sec=hit.time_sec,
+                clip_override=clip, on_apply=commit_preview,
+            ):
+                return
+            ClipTrimDialog(
+                self.app, -1, initial_playhead_sec=hit.time_sec,
+                clip_override=clip, on_apply=commit_preview, video_path=local_path,
             )
-
-            return
-
-        idx = self._add_selected_to_clips()
-
-        if idx >= 0:
-
-            if not self.app._launch_qt_trim_dialog(idx, first.video_path, initial_playhead_sec=first.time_sec):
-
-                ClipTrimDialog(self.app, idx, initial_playhead_sec=first.time_sec)
+        elif hit.vod_url:
+            self.app._open_cloud_clip_trim_dialog(
+                -1, hit.vod_url, open_browser_now=True,
+                pending_clip=clip, on_apply=commit_preview,
+            )
+        elif local_path and local_path.is_file():
+            ClipTrimDialog(
+                self.app, -1, initial_playhead_sec=hit.time_sec,
+                clip_override=clip, on_apply=commit_preview, video_path=local_path,
+            )
+        else:
+            messagebox.showwarning(tr_log("提示"), tr_log("找不到可預覽的本機素材或來源網址。"), parent=self)
 
 
 

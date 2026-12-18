@@ -693,5 +693,8 @@
   "cloud_trim.previous": "◀ Previous",
   "cloud_trim.next": "Next ▶",
   "cloud_trim.candidate_prefix": "Clip #{index}: ",
-  "cloud_trim.unnamed": "Untitled clip"
+  "cloud_trim.unnamed": "Untitled clip",
+  "keyword_search.duplicate_notice": "This moment is already in the candidate list; it was not added again.",
+  "keyword_search.add_summary": "Added {added}; skipped {skipped} duplicates.",
+  "keyword_search.preview_title": "Keyword Search Trim Preview"
 }

@@ -693,5 +693,8 @@
   "cloud_trim.previous": "◀ 前へ",
   "cloud_trim.next": "次へ ▶",
   "cloud_trim.candidate_prefix": "クリップ #{index}：",
-  "cloud_trim.unnamed": "無題のクリップ"
+  "cloud_trim.unnamed": "無題のクリップ",
+  "keyword_search.duplicate_notice": "この時間帯は候補リストに登録済みのため、重複して追加しませんでした。",
+  "keyword_search.add_summary": "{added} 件追加し、重複 {skipped} 件をスキップしました。",
+  "keyword_search.preview_title": "キーワード検索のトリミングプレビュー"
 }

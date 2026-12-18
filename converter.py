@@ -17,6 +17,7 @@ import math
 import os
 import queue
 import re
+import unicodedata
 import shutil
 import subprocess
 import sys
@@ -6480,6 +6481,89 @@ class ClipperApp(tk.Tk):
         vt = self.vod_title_var.get().strip() if hasattr(self, "vod_title_var") else ""
         return sanitize_filename(vt) if vt else ""
 
+    @staticmethod
+    def _normalized_keyword_text(value: str) -> str:
+        return " ".join(unicodedata.normalize("NFKC", str(value or "")).casefold().split())
+
+    def _find_duplicate_candidate(self, clip: HighlightClip) -> Optional[int]:
+        """以來源命中錨點或近似 IN／OUT 區間尋找既有候選。"""
+        return ClipperApp._find_duplicate_in_candidates(self.clips, clip)
+
+    @staticmethod
+    def _find_duplicate_in_candidates(candidates: Sequence[HighlightClip], clip: HighlightClip) -> Optional[int]:
+        anchor = getattr(clip, "keyword_anchor", None)
+        text = ClipperApp._normalized_keyword_text(getattr(clip, "keyword_text", ""))
+        for idx, existing in enumerate(candidates):
+            old_anchor = getattr(existing, "keyword_anchor", None)
+            old_text = ClipperApp._normalized_keyword_text(getattr(existing, "keyword_text", ""))
+            same_hit = (anchor is not None and old_anchor is not None and
+                        abs(float(anchor) - float(old_anchor)) <= 1.0 and text and text == old_text)
+            same_range = (abs(float(existing.start_time) - float(clip.start_time)) <= 1.0 and
+                          abs(float(existing.end_time) - float(clip.end_time)) <= 1.0)
+            if same_hit or same_range:
+                return idx
+        return None
+
+    def _activate_keyword_hit_context(self, hit: SearchHit) -> None:
+        """切到搜尋命中所屬直播前先保存舊草稿，再還原目標場次草稿。"""
+        target_path = hit.video_path if hit.video_path and hit.video_path.is_file() else None
+        if target_path:
+            target_key = target_path.stem if target_path.parent.name.lower() == "downloads" else target_path.parent.name
+        else:
+            target_key = sanitize_filename(hit.vod_title or "")
+        if not target_key:
+            target_key = sanitize_filename(hit.vod_url or "搜尋結果")
+        current_key = self._get_current_draft_key()
+        if current_key.casefold() != target_key.casefold():
+            self._save_clips_draft()
+            if target_path:
+                self.video_var.set(str(target_path))
+                self._auto_fill_companion_assets(target_path)
+            else:
+                self.video_var.set("")
+                self.chat_var.set("")
+                self.sub_var.set("")
+            self._current_vod_folder = target_key
+            self.vod_title_var.set(hit.vod_title or target_key)
+            self.clips = self._load_clips_draft_for_key(target_key)
+            self._selected_clip_idx = 0 if self.clips else None
+            self._refresh_clip_tree(sync_sheet=False, save_draft=False)
+        elif target_path and self.video_var.get().strip() != str(target_path):
+            self.video_var.set(str(target_path))
+            self._auto_fill_companion_assets(target_path)
+        if hit.vod_url:
+            self._current_vod_url = hit.vod_url
+            self.url_var.set(hit.vod_url)
+            video_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".flv", ".avi", ".mpg", ".mpeg", ".m2ts"}
+            use_cloud = not (target_path and target_path.suffix.lower() in video_exts)
+            self._cloud_cut_active = use_cloud
+            self.cloud_cut_mode_var.set(use_cloud)
+
+    def _commit_keyword_candidate(self, clip: HighlightClip, preferred_idx: Optional[int] = None) -> int:
+        """確認搜尋預覽後才加入或原地更新候選，並立即保存草稿。"""
+        dup_idx = preferred_idx if preferred_idx is not None and 0 <= preferred_idx < len(self.clips) else ClipperApp._find_duplicate_in_candidates(self.clips, clip)
+        self._push_clip_undo()
+        if dup_idx is None:
+            self.clips.append(clip)
+            dup_idx = len(self.clips) - 1
+            message = "[關鍵字搜尋] 已將預覽片段加入候選精華清單。"
+        else:
+            old = self.clips[dup_idx]
+            old.start_time, old.end_time = clip.start_time, clip.end_time
+            old.title, old.reason = clip.title, clip.reason
+            old.peak_sec = clip.peak_sec
+            old.manual_trimmed = True
+            old.keyword_anchor = getattr(clip, "keyword_anchor", None)
+            old.keyword_text = getattr(clip, "keyword_text", "")
+            message = "[關鍵字搜尋] " + t("keyword_search.duplicate_notice")
+        self._selected_clip_idx = dup_idx
+        self._refresh_clip_tree()
+        self.clip_tree.selection_set(str(dup_idx))
+        self._on_clip_select()
+        self._save_clips_draft()
+        self.log(tr_log(message))
+        return dup_idx
+
     def _load_clips_drafts_store(self) -> dict[str, Any]:
         p = self._get_clips_draft_file()
         if not p.is_file():
@@ -7238,6 +7322,8 @@ class ClipperApp(tk.Tk):
         video_path: Path,
         video_dur: float,
         payload: Dict[str, Any],
+        pending_clip: Optional[HighlightClip] = None,
+        on_apply: Optional[Callable[[HighlightClip], None]] = None,
     ) -> None:
         """將 PySide6 60fps 剪裁視窗回傳的結果套用至清單，必要時立即無損輸出單支 Clip"""
         new_preset = str(payload.get("shortcut_preset") or "").strip()
@@ -7248,11 +7334,12 @@ class ClipperApp(tk.Tk):
         action = str(payload.get("action") or "cancel")
         if action not in ("apply", "apply_and_export"):
             return
-        if not (0 <= clip_idx < len(self.clips)):
+        if pending_clip is None and not (0 <= clip_idx < len(self.clips)):
             return
 
-        self._push_clip_undo()
-        clip = self.clips[clip_idx]
+        if pending_clip is None:
+            self._push_clip_undo()
+        clip = pending_clip if pending_clip is not None else self.clips[clip_idx]
         start_sec = max(0.0, float(payload.get("start_sec", clip.start_time)))
         end_sec = max(start_sec + 0.5, float(payload.get("end_sec", clip.end_time)))
         clip.start_time = round(start_sec, 2)
@@ -7262,19 +7349,28 @@ class ClipperApp(tk.Tk):
             clip.title = new_title
         clip.selected = True
         clip.manual_trimmed = True
-        self._learn_from_clip_trim(clip)
 
-        self._refresh_clip_tree()
-        self.clip_tree.selection_set(str(clip_idx))
-        self._on_clip_select()
-        self.log(
-            tr_log(f"[60fps 剪裁] 已更新第 {clip_idx + 1:02d} 支精華：{clip.title} "
-            f"({format_seconds(int(clip.start_time))} ~ {format_seconds(int(clip.end_time))})")
-        )
+        if on_apply is not None:
+            on_apply(clip)
+            self._learn_from_clip_trim(clip)
+            selected_idx = getattr(self, "_selected_clip_idx", None)
+            effective_idx = int(selected_idx) if selected_idx is not None else max(0, clip_idx)
+            self.log(tr_log(f"[60fps 剪裁] 已套用搜尋預覽：{clip.title} "
+                            f"({format_seconds(int(clip.start_time))} ~ {format_seconds(int(clip.end_time))})"))
+        else:
+            self._learn_from_clip_trim(clip)
+            effective_idx = clip_idx
+            self._refresh_clip_tree()
+            self.clip_tree.selection_set(str(clip_idx))
+            self._on_clip_select()
+            self.log(
+                tr_log(f"[60fps 剪裁] 已更新第 {clip_idx + 1:02d} 支精華：{clip.title} "
+                f"({format_seconds(int(clip.start_time))} ~ {format_seconds(int(clip.end_time))})")
+            )
 
         if action == "apply_and_export":
             out_dir = clip.source_clip_path.parent if clip.source_clip_path else self._get_target_clip_dir()
-            idx = clip.original_index if clip.original_index is not None else (clip_idx + 1)
+            idx = clip.original_index if clip.original_index is not None else (effective_idx + 1)
             is_overwrite = clip.source_clip_path is not None
             is_audio_source = video_path.suffix.lower() in {".mp3", ".m4a", ".wav", ".opus", ".m4b", ".aac", ".flac"}
             est_bytes = estimate_clips_output_bytes(video_path, [clip], video_dur)
@@ -7320,6 +7416,8 @@ class ClipperApp(tk.Tk):
         clip_idx: int,
         video_path: Path,
         initial_playhead_sec: Optional[float] = None,
+        clip_override: Optional[HighlightClip] = None,
+        on_apply: Optional[Callable[[HighlightClip], None]] = None,
     ) -> bool:
         """嘗試以獨立子進程啟動 PySide6 60fps 硬體加速剪裁視窗；若環境無 PySide6 則回傳 False"""
         import importlib.util
@@ -7328,8 +7426,10 @@ class ClipperApp(tk.Tk):
         if not trim_qt_script.is_file() or importlib.util.find_spec("PySide6") is None:
             return False
 
-        self._push_clip_undo()
-        clip = self.clips[clip_idx]
+        pending_preview = on_apply is not None
+        if not pending_preview:
+            self._push_clip_undo()
+        clip = clip_override if clip_override is not None else self.clips[clip_idx]
         video_dur = get_video_duration(video_path) or max(float(clip.end_time) + 120.0, 300.0)
         tmp_dir = Path(tempfile.mkdtemp(prefix="vtclip_qt_trim_"))
         job_path = tmp_dir / "job.json"
@@ -7338,7 +7438,9 @@ class ClipperApp(tk.Tk):
             clip.start_time, clip.end_time, initial_playhead_sec, video_dur
         )
         job_data: Dict[str, Any] = {
-            "clip_idx": clip_idx,
+            "clip_idx": max(0, len(self.clips)) if pending_preview else clip_idx,
+            "pending_preview": pending_preview,
+            "window_title": t("keyword_search.preview_title") if pending_preview else "",
             "video_path": str(video_path),
             "video_dur": float(video_dur),
             "start_sec": start_sec,
@@ -7370,7 +7472,8 @@ class ClipperApp(tk.Tk):
             self.log(tr_log(f"[60fps 剪裁] 啟動 PySide6 視窗失敗，自動退回內建預覽：{exc}"))
             return False
 
-        self.log(tr_log(f"[60fps 剪裁] 已啟動 PySide6 硬體加速剪裁視窗（第 {clip_idx + 1:02d} 支精華）。"))
+        self.log(tr_log("[60fps 剪裁] 已啟動 PySide6 硬體加速搜尋預覽。" if pending_preview else
+                         f"[60fps 剪裁] 已啟動 PySide6 硬體加速剪裁視窗（第 {clip_idx + 1:02d} 支精華）。"))
 
         def _wait_worker() -> None:
             try:
@@ -7384,14 +7487,19 @@ class ClipperApp(tk.Tk):
                 if payload is not None:
                     self.after(
                         0,
-                        lambda p=payload: self._apply_qt_trim_result(clip_idx, video_path, video_dur, p),
+                        lambda p=payload, c=clip_override, cb=on_apply: self._apply_qt_trim_result(
+                            clip_idx, video_path, video_dur, p, pending_clip=c, on_apply=cb
+                        ),
                     )
                 elif rc != 0:
                     self.after(
                         0,
                         lambda: (
                             self.log(tr_log(f"[60fps 剪裁] Qt 視窗異常結束（exit={rc}），自動退回內建剪裁視窗。")),
-                            ClipTrimDialog(self, clip_idx),
+                            ClipTrimDialog(
+                                self, clip_idx, initial_playhead_sec=initial_playhead_sec,
+                                clip_override=clip_override, on_apply=on_apply, video_path=video_path,
+                            ),
                         ),
                     )
             finally:
@@ -7522,16 +7630,25 @@ class ClipperApp(tk.Tk):
 
         threading.Thread(target=worker, name="VTPulseCloudSeek", daemon=True).start()
 
-    def _open_cloud_clip_trim_dialog(self, clip_idx: int, vod_url: str, open_browser_now: bool = True) -> None:
+    def _open_cloud_clip_trim_dialog(
+        self, clip_idx: int, vod_url: str, open_browser_now: bool = True,
+        pending_clip: Optional[HighlightClip] = None,
+        on_apply: Optional[Callable[[HighlightClip], None]] = None,
+    ) -> None:
         """無本機原片（免載原片模式）時：自動在瀏覽器空降該精華時間點，並提供 IN / OUT 精準微調視窗。"""
-        if not (0 <= clip_idx < len(self.clips)):
+        if pending_clip is None and not (0 <= clip_idx < len(self.clips)):
             return
-        clip = self.clips[clip_idx]
+        clip = pending_clip if pending_clip is not None else self.clips[clip_idx]
         prev_dlg = getattr(self, "_cloud_trim_dlg", None)
         switch_existing = getattr(self, "_cloud_trim_switch_clip", None)
         if prev_dlg is not None and switch_existing is not None:
             try:
                 if prev_dlg.winfo_exists():
+                    pending_loader = getattr(self, "_cloud_trim_load_pending", None)
+                    if pending_clip is not None and pending_loader is not None and pending_loader(pending_clip, vod_url, on_apply):
+                        if open_browser_now:
+                            self._seek_or_open_browser(vod_url, pending_clip.start_time, pending_clip.title)
+                        return
                     if switch_existing(clip_idx, vod_url):
                         try:
                             was_visible = prev_dlg.winfo_viewable() and prev_dlg.state() != "iconic"
@@ -7577,7 +7694,7 @@ class ClipperApp(tk.Tk):
 
         clip_title_label = ttk.Label(
             wrap,
-            text=f"{t('cloud_trim.candidate_prefix', index=clip_idx + 1)}{clip.title or t('cloud_trim.unnamed')}",
+            text=f"{t('cloud_trim.candidate_prefix', index=max(1, clip_idx + 1))}{clip.title or t('cloud_trim.unnamed')}",
             style="SectionTitle.TLabel",
             wraplength=500,
         )
@@ -7594,6 +7711,8 @@ class ClipperApp(tk.Tk):
         current_clip = [clip]
         current_idx = [clip_idx]
         current_url = [vod_url]
+        pending_mode = [pending_clip is not None]
+        pending_callback = [on_apply]
         self._cloud_trim_in_var = in_var
         self._cloud_trim_out_var = out_var
         self._cloud_trim_url = vod_url
@@ -7668,6 +7787,8 @@ class ClipperApp(tk.Tk):
                 return False
             current_clip[0].start_time = float(s_v)
             current_clip[0].end_time = float(e_v)
+            if pending_mode[0]:
+                return True
             self._refresh_clip_tree()
             self._save_clips_draft()
             if getattr(self, "_sheet_window", None) is not None and self._sheet_window.winfo_exists():
@@ -7682,6 +7803,9 @@ class ClipperApp(tk.Tk):
         def _apply() -> None:
             if not _store_current():
                 return
+            if pending_mode[0] and pending_callback[0] is not None:
+                current_clip[0].manual_trimmed = True
+                pending_callback[0](current_clip[0])
             _close_dlg()
 
         btn_row = ttk.Frame(wrap)
@@ -7689,6 +7813,8 @@ class ClipperApp(tk.Tk):
         ttk.Button(btn_row, text="✓ 套用 IN / OUT", command=_apply, style="Primary.TButton").pack(side="left", padx=(0, 8))
 
         def _switch_clip(new_idx: int, new_url: str) -> bool:
+            if pending_mode[0]:
+                return False
             if new_idx < 0 or new_idx >= len(self.clips) or not _store_current():
                 return False
             next_clip = self.clips[new_idx]
@@ -7703,6 +7829,23 @@ class ClipperApp(tk.Tk):
             return True
 
         self._cloud_trim_switch_clip = _switch_clip
+
+        def _load_pending_clip(next_clip: HighlightClip, next_url: str, callback: Optional[Callable[[HighlightClip], None]]) -> bool:
+            if not _store_current():
+                return False
+            pending_mode[0] = True
+            pending_callback[0] = callback
+            current_clip[0] = next_clip
+            current_idx[0] = -1
+            current_url[0] = next_url
+            self._cloud_trim_url = next_url
+            in_var.set(format_seconds(int(max(0.0, next_clip.start_time))))
+            out_var.set(format_seconds(int(max(next_clip.start_time + 1.0, next_clip.end_time))))
+            clip_title_label.configure(text=f"{t('cloud_trim.candidate_prefix', index=1)}{next_clip.title or t('cloud_trim.unnamed')}")
+            _refresh_dur()
+            return True
+
+        self._cloud_trim_load_pending = _load_pending_clip
 
         def _adjacent_clip(delta: int) -> None:
             next_idx = current_idx[0] + delta
@@ -7757,6 +7900,7 @@ class ClipperApp(tk.Tk):
                 if getattr(self, "_cloud_trim_dlg", None) is dlg:
                     self._cloud_trim_dlg = None
                 self._cloud_trim_switch_clip = None
+                self._cloud_trim_load_pending = None
             except Exception:
                 pass
             try:

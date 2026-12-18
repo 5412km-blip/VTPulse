@@ -40,6 +40,8 @@ class HighlightClip:
     ai_orig_end: Optional[float] = None
     streamers: List[str] = field(default_factory=list)
     clip_type: str = "talk"  # "talk"（一般精華／雜談）| "song"（歌回歌曲）
+    keyword_anchor: Optional[float] = None
+    keyword_text: str = ""
 
 _SONG_TAG_PREFIXES = ("[歌曲]", "[Song]", "[歌]", "[노래]")
 
@@ -214,6 +216,8 @@ def clip_to_draft_dict(c: HighlightClip) -> dict[str, Any]:
         "ai_orig_end": c.ai_orig_end,
         "streamers": list(c.streamers or []),
         "clip_type": str(getattr(c, "clip_type", "talk") or "talk"),
+        "keyword_anchor": getattr(c, "keyword_anchor", None),
+        "keyword_text": str(getattr(c, "keyword_text", "") or ""),
     }
 
 def clip_from_draft_dict(d: dict[str, Any]) -> Optional[HighlightClip]:
@@ -241,6 +245,8 @@ def clip_from_draft_dict(d: dict[str, Any]) -> Optional[HighlightClip]:
             ai_orig_end=float(d["ai_orig_end"]) if d.get("ai_orig_end") is not None else None,
             streamers=[str(x).strip() for x in (d.get("streamers") or []) if str(x).strip()],
             clip_type="song" if raw_type == "song" else "talk",
+            keyword_anchor=float(d["keyword_anchor"]) if d.get("keyword_anchor") is not None else None,
+            keyword_text=str(d.get("keyword_text") or ""),
         )
     except Exception:
         return None

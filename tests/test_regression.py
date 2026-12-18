@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import ast
 import json
+import inspect
 import os
 import pathlib
 from pathlib import Path
@@ -7123,6 +7124,237 @@ console.log(JSON.stringify(report));
             self.assertEqual(selected, [stream_a.resolve()])
             self.assertNotIn(root.resolve(), selected)
             self.assertNotIn(stream_b.resolve(), selected)
+
+
+class TestKeywordSearchPreviewAndDeduplication(unittest.TestCase):
+    def test_keyword_double_click_opens_detached_preview_without_adding_first(self) -> None:
+        import types
+        import ui_keyword_search
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "vod.mp4"
+            video.write_bytes(b"offline")
+            hit = ui_keyword_search.SearchHit(
+                vod_title="vod", source_type="字幕", time_sec=120.0,
+                author="", text="相同句子", video_path=video,
+            )
+            clips = []
+            app = types.SimpleNamespace(
+                clips=clips,
+                _get_current_draft_key=lambda: Path(td).name,
+                _normalized_keyword_text=converter.ClipperApp._normalized_keyword_text,
+                _find_duplicate_candidate=lambda clip: converter.ClipperApp._find_duplicate_candidate(app, clip),
+                _find_duplicate_in_candidates=converter.ClipperApp._find_duplicate_in_candidates,
+                _activate_keyword_hit_context=mock.Mock(),
+                _launch_qt_trim_dialog=mock.Mock(return_value=False),
+                _commit_keyword_candidate=mock.Mock(side_effect=lambda clip, preferred_idx=None: clips.append(clip)),
+            )
+            search = types.SimpleNamespace(
+                _get_selected_hits=lambda: [hit], app=app,
+                _make_keyword_clip=ui_keyword_search.KeywordSearchWindow._make_keyword_clip,
+            )
+            with mock.patch.object(ui_keyword_search, "ClipTrimDialog") as preview:
+                ui_keyword_search.KeywordSearchWindow._jump_to_trim(search)
+            self.assertEqual(clips, [], "double-click must not mutate candidate_clips before apply")
+            kwargs = preview.call_args.kwargs
+            self.assertEqual(kwargs["video_path"], video)
+            self.assertIsNotNone(kwargs["on_apply"])
+            app._launch_qt_trim_dialog.assert_called_once()
+            self.assertEqual(app._launch_qt_trim_dialog.call_args.kwargs["clip_override"], kwargs["clip_override"])
+            # Closing/cancelling means the callback is never invoked.
+            self.assertEqual(clips, [])
+            kwargs["on_apply"](kwargs["clip_override"])
+            self.assertEqual(len(clips), 1)
+
+    def test_keyword_search_prefers_qt_pending_preview_when_available(self) -> None:
+        import types
+        import ui_keyword_search
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "vod.mp4"
+            video.write_bytes(b"offline")
+            hit = ui_keyword_search.SearchHit("vod", "字幕", 60.0, "", "Qt 預覽", video_path=video)
+            clips = []
+            app = types.SimpleNamespace(
+                clips=clips, _get_current_draft_key=lambda: Path(td).name,
+                _find_duplicate_in_candidates=converter.ClipperApp._find_duplicate_in_candidates,
+                _load_clips_draft_for_key=lambda _key: [],
+                _launch_qt_trim_dialog=mock.Mock(return_value=True),
+                _activate_keyword_hit_context=mock.Mock(),
+                _commit_keyword_candidate=mock.Mock(side_effect=lambda clip, preferred_idx=None: clips.append(clip)),
+            )
+            search = types.SimpleNamespace(
+                _get_selected_hits=lambda: [hit], app=app,
+                _make_keyword_clip=ui_keyword_search.KeywordSearchWindow._make_keyword_clip,
+            )
+            with mock.patch.object(ui_keyword_search, "ClipTrimDialog") as tk_preview:
+                ui_keyword_search.KeywordSearchWindow._jump_to_trim(search)
+            app._launch_qt_trim_dialog.assert_called_once()
+            self.assertEqual(app._launch_qt_trim_dialog.call_args.args[:2], (-1, video))
+            self.assertEqual(clips, [])
+            tk_preview.assert_not_called()
+            call_kwargs = app._launch_qt_trim_dialog.call_args.kwargs
+            call_kwargs["on_apply"](call_kwargs["clip_override"])
+            self.assertEqual(len(clips), 1)
+
+    def test_qt_pending_trim_cancel_is_noop_and_apply_calls_commit(self) -> None:
+        import types
+        from models import HighlightClip
+
+        clip = HighlightClip(True, 10.0, 30.0, "預覽", "", 15)
+        committed = []
+        app = types.SimpleNamespace(
+            trim_shortcut_preset="", clips=[], _selected_clip_idx=None,
+            _learn_from_clip_trim=mock.Mock(), log=mock.Mock(),
+        )
+        callback = mock.Mock(side_effect=lambda value: committed.append(value))
+        cancel = {"action": "cancel", "start_sec": 12.0, "end_sec": 32.0, "title": "新標題"}
+        converter.ClipperApp._apply_qt_trim_result(app, 0, Path("offline.mp4"), 120.0,
+                                                   cancel, pending_clip=clip, on_apply=callback)
+        self.assertEqual((clip.start_time, clip.end_time, clip.title), (10.0, 30.0, "預覽"))
+        callback.assert_not_called()
+        apply = dict(cancel, action="apply")
+        converter.ClipperApp._apply_qt_trim_result(app, 0, Path("offline.mp4"), 120.0,
+                                                   apply, pending_clip=clip, on_apply=callback)
+        callback.assert_called_once_with(clip)
+        self.assertEqual((clip.start_time, clip.end_time, clip.title), (12.0, 32.0, "新標題"))
+        self.assertEqual(committed, [clip])
+
+    def test_qt_launcher_passes_detached_pending_job_and_returns_false_without_qt(self) -> None:
+        import types
+        from models import HighlightClip
+
+        with tempfile.TemporaryDirectory() as td:
+            video = Path(td) / "source.mp4"
+            video.write_bytes(b"offline")
+            clip = HighlightClip(True, 10.0, 25.0, "暫存命中", "", 15)
+            app = types.SimpleNamespace(
+                clips=[], trim_shortcut_preset="DaVinci", trim_custom_shortcuts={},
+                _push_clip_undo=mock.Mock(), log=mock.Mock(),
+            )
+            callback = mock.Mock()
+            with mock.patch("importlib.util.find_spec", return_value=None):
+                self.assertFalse(converter.ClipperApp._launch_qt_trim_dialog(
+                    app, -1, video, 15.0, clip_override=clip, on_apply=callback,
+                ))
+            self.assertEqual(app.clips, [])
+            app._push_clip_undo.assert_not_called()
+
+            job_dir = Path(td) / "qt-job"
+            job_dir.mkdir()
+            with mock.patch("importlib.util.find_spec", return_value=object()), \
+                 mock.patch.object(converter.tempfile, "mkdtemp", return_value=str(job_dir)), \
+                 mock.patch.object(converter.subprocess, "Popen", return_value=mock.Mock()), \
+                 mock.patch.object(converter.threading, "Thread") as thread_class, \
+                 mock.patch.object(converter, "get_video_duration", return_value=120.0):
+                started = converter.ClipperApp._launch_qt_trim_dialog(
+                    app, -1, video, 15.0, clip_override=clip, on_apply=callback,
+                )
+            self.assertTrue(started)
+            job = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            self.assertTrue(job["pending_preview"])
+            self.assertEqual(job["video_path"], str(video))
+            self.assertEqual(job["start_sec"], 10.0)
+            self.assertEqual(job["playhead_sec"], 15.0)
+            self.assertTrue(job["window_title"])
+            thread_class.return_value.start.assert_called_once()
+            app._push_clip_undo.assert_not_called()
+            self.assertEqual(app.clips, [])
+
+    def test_tk_trim_preview_is_large_16_9_and_fits_1080p_work_area(self) -> None:
+        from ui_trim_tk import _calculate_trim_window_layout
+        width, height, x, y, preview_w, preview_h = _calculate_trim_window_layout((0, 0, 1920, 1040))
+        self.assertLessEqual(height, 1040)
+        self.assertGreaterEqual(preview_h, 420)
+        self.assertLessEqual(preview_h, 480)
+        self.assertGreaterEqual(preview_w, 746)
+        self.assertLessEqual(preview_w, 854)
+        self.assertAlmostEqual(preview_w / float(preview_h), 16.0 / 9.0, delta=0.01)
+        self.assertGreaterEqual(x, 0)
+        self.assertGreaterEqual(y, 0)
+        self.assertLessEqual(x + width, 1920)
+        self.assertLessEqual(y + height, 1040)
+
+    def test_keyword_duplicate_rules_match_anchor_sentence_and_nearby_interval(self) -> None:
+        import types
+        from models import HighlightClip
+
+        existing = HighlightClip(True, 100.0, 145.0, "舊標題", "", 120,
+                                 keyword_anchor=120.0, keyword_text="  相同　句子 ")
+        app = types.SimpleNamespace(clips=[existing])
+        app._normalized_keyword_text = converter.ClipperApp._normalized_keyword_text
+        app._find_duplicate_in_candidates = converter.ClipperApp._find_duplicate_in_candidates
+        incoming = HighlightClip(True, 108.0, 149.0, "新標題", "", 121,
+                                 keyword_anchor=120.8, keyword_text="相同 句子")
+        self.assertEqual(converter.ClipperApp._find_duplicate_candidate(app, incoming), 0)
+        interval_only = HighlightClip(True, 100.5, 145.5, "其他", "", 140)
+        self.assertEqual(converter.ClipperApp._find_duplicate_candidate(app, interval_only), 0)
+        distinct = HighlightClip(True, 200.0, 245.0, "新段", "", 220,
+                                 keyword_anchor=220.0, keyword_text="另一句")
+        self.assertIsNone(converter.ClipperApp._find_duplicate_candidate(app, distinct))
+        tree = types.SimpleNamespace(selection_set=mock.Mock())
+        app.clip_tree = tree
+        app._push_clip_undo = mock.Mock()
+        app._refresh_clip_tree = mock.Mock()
+        app._on_clip_select = mock.Mock()
+        app._save_clips_draft = mock.Mock()
+        app.log = mock.Mock()
+        incoming.start_time = 101.25
+        incoming.end_time = 146.25
+        idx = converter.ClipperApp._commit_keyword_candidate(app, incoming)
+        self.assertEqual(idx, 0)
+        self.assertEqual(len(app.clips), 1)
+        self.assertIs(app.clips[0], existing)
+        self.assertEqual((existing.start_time, existing.end_time), (101.25, 146.25))
+
+    def test_keyword_batch_deduplicates_existing_and_repeated_hits(self) -> None:
+        import types
+        import ui_keyword_search
+
+        hit = ui_keyword_search.SearchHit("vod", "字幕", 120.0, "", "同一句")
+        clips = []
+        tree = types.SimpleNamespace(selection_set=mock.Mock())
+        app = types.SimpleNamespace(clips=clips, clip_tree=tree, _selected_clip_idx=None)
+        app._activate_keyword_hit_context = mock.Mock()
+        app._find_duplicate_candidate = lambda clip: converter.ClipperApp._find_duplicate_candidate(app, clip)
+        app._find_duplicate_in_candidates = converter.ClipperApp._find_duplicate_in_candidates
+        app._push_clip_undo = mock.Mock()
+        app._refresh_clip_tree = mock.Mock()
+        app._redraw_overview_timeline = mock.Mock()
+        app._save_clips_draft = mock.Mock()
+        app.log = mock.Mock()
+        search = types.SimpleNamespace(
+            _get_selected_hits=lambda: [hit, hit], app=app,
+            _make_keyword_clip=ui_keyword_search.KeywordSearchWindow._make_keyword_clip,
+        )
+        result = ui_keyword_search.KeywordSearchWindow._add_selected_to_clips(search)
+        self.assertEqual(result, 0)
+        self.assertEqual(len(clips), 1)
+        app._find_duplicate_candidate = lambda clip: 0
+        search._get_selected_hits = lambda: [hit]
+        ui_keyword_search.KeywordSearchWindow._add_selected_to_clips(search)
+        self.assertEqual(len(clips), 1, "a repeated explicit add must select the existing entry")
+
+    def test_pending_preview_paths_do_not_commit_until_apply(self) -> None:
+        from pathlib import Path
+        trim_src = inspect.getsource(converter.ClipperApp._open_cloud_clip_trim_dialog)
+        self.assertIn("pending_clip", trim_src)
+        self.assertIn("pending_callback[0](current_clip[0])", trim_src)
+        self.assertIn("if pending_mode[0]:", trim_src)
+        local_apply = inspect.getsource(__import__("ui_trim_tk").ClipTrimDialog._apply_to_clip)
+        self.assertIn("callback(self.clip)", local_apply)
+        jump_src = inspect.getsource(__import__("ui_keyword_search").KeywordSearchWindow._jump_to_trim)
+        self.assertNotIn("_add_selected_to_clips", jump_src)
+        self.assertIn("on_apply=commit_preview", jump_src)
+
+    def test_keyword_draft_roundtrip_keeps_duplicate_source_anchor(self) -> None:
+        from models import HighlightClip, clip_from_draft_dict, clip_to_draft_dict
+        clip = HighlightClip(True, 4.0, 20.0, "測試", "", 10,
+                             keyword_anchor=10.25, keyword_text="來源原句")
+        restored = clip_from_draft_dict(clip_to_draft_dict(clip))
+        self.assertIsNotNone(restored)
+        self.assertEqual(restored.keyword_anchor, 10.25)
+        self.assertEqual(restored.keyword_text, "來源原句")
 
 
 if __name__ == "__main__":

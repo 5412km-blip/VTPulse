@@ -520,7 +520,9 @@ class QtTrimWindow(QMainWindow):
         self._ime_guard = WinImeGuard()
         self._ime_target = _QtImeWrapper(self)
 
-        self.setWindowTitle(f"⚡ 60fps 硬體加速預覽與剪裁 - 第 {self.clip_idx + 1:02d} 支精華")
+        self.setWindowTitle(
+            str(job.get("window_title") or f"⚡ 60fps 硬體加速預覽與剪裁 - 第 {self.clip_idx + 1:02d} 支精華")
+        )
         self.resize(1040, 780)
         self.setMinimumSize(820, 650)
 
