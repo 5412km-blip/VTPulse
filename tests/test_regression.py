@@ -9648,6 +9648,51 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             finally:
                 root.destroy()
 
+    def test_pyav_19_open_metadata_errors_compat_shim(self) -> None:
+        """驗證 _ensure_pyav_open_compat() 針對 PyAV 18/19、無關 TypeError 與冪等防重複包裝之行為。"""
+        import types
+        import whisper_engine as we
+
+        # 1. 模擬 PyAV 18（接受 metadata_errors）：參數原封不動傳入
+        calls_18: list[dict[str, Any]] = []
+
+        def _open_18(path: Any, **kwargs: Any) -> str:
+            calls_18.append(dict(kwargs))
+            return f"ok18:{path}"
+
+        av18 = types.SimpleNamespace(open=_open_18)
+        self.assertTrue(we._ensure_pyav_open_compat(av18))
+        self.assertEqual(av18.open("demo.mp4", mode="r", metadata_errors="ignore"), "ok18:demo.mp4")
+        self.assertEqual(calls_18, [{"mode": "r", "metadata_errors": "ignore"}])
+
+        # 2. 模擬 PyAV 19（不接受 metadata_errors）：自動剔除並重試，後續直接略過
+        calls_19: list[dict[str, Any]] = []
+
+        def _open_19(path: Any, mode: str = "r", **kwargs: Any) -> str:
+            if "metadata_errors" in kwargs:
+                raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+            if "bad_kw" in kwargs:
+                raise TypeError("open() got an unexpected keyword argument 'bad_kw'")
+            calls_19.append({"mode": mode, **kwargs})
+            return f"ok19:{path}"
+
+        av19 = types.SimpleNamespace(open=_open_19)
+        self.assertTrue(we._ensure_pyav_open_compat(av19))
+        self.assertEqual(av19.open("a.mp4", mode="r", metadata_errors="ignore"), "ok19:a.mp4")
+        self.assertEqual(av19.open("b.mp4", mode="r", metadata_errors="ignore"), "ok19:b.mp4")
+        self.assertEqual(calls_19, [{"mode": "r"}, {"mode": "r"}])
+
+        # 3. 其他無關的 TypeError 不會被吞掉
+        with self.assertRaises(TypeError) as ctx:
+            av19.open("c.mp4", bad_kw=123)
+        self.assertIn("bad_kw", str(ctx.exception))
+
+        # 4. 重複呼叫 _ensure_pyav_open_compat() 冪等，不會多層套娃包裝
+        wrapped_once = av19.open
+        self.assertTrue(we._ensure_pyav_open_compat(av19))
+        self.assertIs(av19.open, wrapped_once)
+        self.assertIs(getattr(av19.open, "_vtp_pyav_orig_open", None), _open_19)
+
 
 if __name__ == "__main__":
     unittest.main()

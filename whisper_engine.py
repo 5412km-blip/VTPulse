@@ -2126,12 +2126,50 @@ def _extract_wav_16k_mono(
     return out_wav
 
 
+def _ensure_pyav_open_compat(av_module: Optional[Any] = None) -> bool:
+    """為 PyAV 19.x 補上 av.open 執行期相容墊片，避免 faster-whisper 傳入 metadata_errors 失敗。"""
+    mod = av_module
+    if mod is None:
+        try:
+            import av as mod  # type: ignore
+        except Exception:
+            return False
+    orig_open = getattr(mod, "open", None)
+    if orig_open is None or not callable(orig_open):
+        return False
+    if getattr(orig_open, "_vtp_pyav_compat", False):
+        return True
+
+    drop_metadata_errors = [False]
+
+    def _compat_open(*args: Any, **kwargs: Any) -> Any:
+        if drop_metadata_errors[0] and "metadata_errors" in kwargs:
+            trimmed = dict(kwargs)
+            trimmed.pop("metadata_errors", None)
+            return orig_open(*args, **trimmed)
+        try:
+            return orig_open(*args, **kwargs)
+        except TypeError as exc:
+            if "metadata_errors" in kwargs and "metadata_errors" in str(exc):
+                drop_metadata_errors[0] = True
+                trimmed = dict(kwargs)
+                trimmed.pop("metadata_errors", None)
+                return orig_open(*args, **trimmed)
+            raise
+
+    setattr(_compat_open, "_vtp_pyav_compat", True)
+    setattr(_compat_open, "_vtp_pyav_orig_open", orig_open)
+    mod.open = _compat_open
+    return True
+
+
 def _get_cached_faster_whisper(
     model_size: str,
     log: Optional[Callable[[str], None]] = None,
     device: str = "auto",
 ) -> Any:
     requested_device = _normalize_whisper_device(device)
+    _ensure_pyav_open_compat()
     use_cuda = requested_device == "cuda" or (requested_device == "auto" and _has_nvidia_cuda())
     selected_device = "cuda" if use_cuda else "cpu"
     _register_cuda_dll_directories()
