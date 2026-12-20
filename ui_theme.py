@@ -472,49 +472,182 @@ def set_windows_app_user_model_id(app_id: str = "VTPulse.DesktopApp.1") -> None:
         pass
 
 
-_WIN32_ICON_CACHE: Dict[str, Tuple[int, int]] = {}
+_WIN32_ICON_APIS_BOUND = False
+
+
+def _bind_win32_icon_apis() -> Tuple[Any, Optional[Any]]:
+    """為 64 位元 Windows 嚴格宣告所有圖示相關 Win32 API 的 argtypes 與 restype。"""
+    global _WIN32_ICON_APIS_BOUND
+    from ctypes import wintypes
+
+    user32 = ctypes.windll.user32
+    comctl32: Optional[Any] = None
+    try:
+        comctl32 = ctypes.windll.comctl32
+    except Exception:
+        comctl32 = None
+
+    if not _WIN32_ICON_APIS_BOUND:
+        lresult_t = ctypes.c_ssize_t
+        user32.LoadImageW.argtypes = [
+            wintypes.HINSTANCE,
+            wintypes.LPCWSTR,
+            wintypes.UINT,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.LoadImageW.restype = wintypes.HANDLE
+
+        user32.GetAncestor.argtypes = [wintypes.HWND, wintypes.UINT]
+        user32.GetAncestor.restype = wintypes.HWND
+
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+
+        user32.SendMessageW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+        ]
+        user32.SendMessageW.restype = lresult_t
+
+        user32.DestroyIcon.argtypes = [wintypes.HICON]
+        user32.DestroyIcon.restype = wintypes.BOOL
+
+        if hasattr(user32, "GetDpiForWindow"):
+            user32.GetDpiForWindow.argtypes = [wintypes.HWND]
+            user32.GetDpiForWindow.restype = wintypes.UINT
+        if hasattr(user32, "GetSystemMetricsForDpi"):
+            user32.GetSystemMetricsForDpi.argtypes = [ctypes.c_int, wintypes.UINT]
+            user32.GetSystemMetricsForDpi.restype = ctypes.c_int
+
+        if comctl32 is not None and hasattr(comctl32, "LoadIconWithScaleDown"):
+            comctl32.LoadIconWithScaleDown.argtypes = [
+                wintypes.HINSTANCE,
+                wintypes.LPCWSTR,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.POINTER(wintypes.HICON),
+            ]
+            comctl32.LoadIconWithScaleDown.restype = ctypes.c_long
+
+        _WIN32_ICON_APIS_BOUND = True
+    return user32, comctl32
+
+
+def _destroy_window_hicons(win: tk.Misc) -> None:
+    """釋放掛載於視窗物件上的 Win32 HICON handle。"""
+    handles = getattr(win, "_vtp_win32_hicons", None)
+    if not handles:
+        return
+    setattr(win, "_vtp_win32_hicons", ())
+    if os.name != "nt":
+        return
+    try:
+        user32, _ = _bind_win32_icon_apis()
+        for hicon in handles:
+            if hicon:
+                try:
+                    user32.DestroyIcon(int(hicon))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+
+def _resolve_win32_top_hwnd(user32: Any, win: tk.Misc) -> int:
+    """依序以 GetAncestor(GA_ROOT=2) -> GetParent -> winfo_id 取得頂層外框 HWND。"""
+    raw_hwnd = int(win.winfo_id() or 0)
+    if not raw_hwnd:
+        return 0
+    GA_ROOT = 2
+    top_hwnd = int(user32.GetAncestor(raw_hwnd, GA_ROOT) or 0)
+    if top_hwnd:
+        return top_hwnd
+    parent_hwnd = int(user32.GetParent(raw_hwnd) or 0)
+    return parent_hwnd or raw_hwnd
+
+
+def _load_win32_hicon(user32: Any, comctl32: Optional[Any], ico_path_str: str, width: int, height: int) -> int:
+    """優先使用 comctl32.LoadIconWithScaleDown 載入原生高 DPI 圖示，不可用時退回 LoadImageW。"""
+    from ctypes import wintypes
+
+    if comctl32 is not None and hasattr(comctl32, "LoadIconWithScaleDown"):
+        try:
+            out_hicon = wintypes.HICON(0)
+            hr = int(comctl32.LoadIconWithScaleDown(None, ico_path_str, int(width), int(height), ctypes.byref(out_hicon)))
+            if hr == 0 and int(out_hicon.value or 0):
+                return int(out_hicon.value)
+        except Exception:
+            pass
+    # IMAGE_ICON=1, LR_LOADFROMFILE=0x0010
+    return int(user32.LoadImageW(None, ico_path_str, 1, int(width), int(height), 0x0010) or 0)
 
 
 def _apply_win32_multires_icon(win: tk.Misc, ico_path: Path) -> bool:
-    """透過 Win32 LoadImageW + WM_SETICON 依目前 DPI 載入多圖層 .ico（ICON_BIG 給工作列、ICON_SMALL 給標題列）。"""
+    """透過 Win32 高 DPI API 與 WM_SETICON 為頂層視窗套用清晰工作列（ICON_BIG）與標題列（ICON_SMALL）圖示。"""
     if os.name != "nt" or not ico_path.is_file():
         return False
     try:
-        user32 = ctypes.windll.user32
-        key = str(ico_path.resolve())
-        cached = _WIN32_ICON_CACHE.get(key)
-        if cached is None:
-            sm_cxicon = int(user32.GetSystemMetrics(11)) or 32
-            sm_cyicon = int(user32.GetSystemMetrics(12)) or 32
-            sm_cxsmicon = int(user32.GetSystemMetrics(49)) or 16
-            sm_cysmicon = int(user32.GetSystemMetrics(50)) or 16
-            user32.LoadImageW.argtypes = [
-                ctypes.c_void_p,
-                ctypes.c_wchar_p,
-                ctypes.c_uint,
-                ctypes.c_int,
-                ctypes.c_int,
-                ctypes.c_uint,
-            ]
-            user32.LoadImageW.restype = ctypes.c_void_p
-            # IMAGE_ICON=1, LR_LOADFROMFILE=0x0010
-            h_big = int(user32.LoadImageW(None, key, 1, sm_cxicon, sm_cyicon, 0x0010) or 0)
-            h_small = int(user32.LoadImageW(None, key, 1, sm_cxsmicon, sm_cysmicon, 0x0010) or 0)
-            if not h_big and not h_small:
-                return False
-            cached = (h_big, h_small)
-            _WIN32_ICON_CACHE[key] = cached
-        h_big, h_small = cached
-        hwnd = int(win.winfo_id())
-        parent_hwnd = int(user32.GetParent(hwnd) or 0)
-        target_hwnd = parent_hwnd or hwnd
-        if not target_hwnd:
+        user32, comctl32 = _bind_win32_icon_apis()
+        top_hwnd = _resolve_win32_top_hwnd(user32, win)
+        if not top_hwnd:
             return False
+        dpi = 96
+        if hasattr(user32, "GetDpiForWindow"):
+            try:
+                dpi = int(user32.GetDpiForWindow(top_hwnd) or 96)
+            except Exception:
+                dpi = 96
+        if hasattr(user32, "GetSystemMetricsForDpi"):
+            big_px = int(user32.GetSystemMetricsForDpi(11, dpi) or 32)
+            small_px = int(user32.GetSystemMetricsForDpi(49, dpi) or 16)
+        else:
+            big_px = int(user32.GetSystemMetrics(11) or 32)
+            small_px = int(user32.GetSystemMetrics(49) or 16)
+
+        ico_str = str(ico_path.resolve())
+        h_big = _load_win32_hicon(user32, comctl32, ico_str, big_px, big_px)
+        h_small = _load_win32_hicon(user32, comctl32, ico_str, small_px, small_px)
+        if not h_big and not h_small:
+            return False
+
         WM_SETICON = 0x0080
+        ICON_SMALL = 0
+        ICON_BIG = 1
         if h_big:
-            user32.SendMessageW(target_hwnd, WM_SETICON, 1, ctypes.c_void_p(h_big))
+            user32.SendMessageW(top_hwnd, WM_SETICON, ICON_BIG, h_big)
         if h_small:
-            user32.SendMessageW(target_hwnd, WM_SETICON, 0, ctypes.c_void_p(h_small))
+            user32.SendMessageW(top_hwnd, WM_SETICON, ICON_SMALL, h_small)
+
+        # 替換並釋放舊 handle，新 handle 保存在視窗物件直到 <Destroy> 或下次替換
+        _destroy_window_hicons(win)
+        setattr(win, "_vtp_win32_hicons", (h_big, h_small))
+        setattr(
+            win,
+            "_vtp_win32_icon_info",
+            {
+                "top_hwnd": top_hwnd,
+                "dpi": dpi,
+                "big_px": big_px,
+                "small_px": small_px,
+                "h_big": h_big,
+                "h_small": h_small,
+            },
+        )
+        if not getattr(win, "_vtp_win32_icon_destroy_bound", False):
+            setattr(win, "_vtp_win32_icon_destroy_bound", True)
+
+            def _on_destroy(event: Any = None, target: tk.Misc = win) -> None:
+                if event is None or getattr(event, "widget", None) is target:
+                    _destroy_window_hicons(target)
+
+            try:
+                win.bind("<Destroy>", _on_destroy, add="+")
+            except Exception:
+                pass
         return True
     except Exception:
         return False
@@ -532,6 +665,27 @@ def apply_window_icon(win: tk.Misc, project_root: Optional[Path] = None) -> None
             win.iconbitmap(default=str(ico_path))
             win_ico_applied = True
             _apply_win32_multires_icon(win, ico_path)
+            # 若於 deiconify() 隱藏期間套用，於首次 <Map> 與 after_idle 補送一次 WM_SETICON 避免被 Tk 預設圖示覆蓋
+            if not getattr(win, "_vtp_win32_icon_map_bound", False):
+                setattr(win, "_vtp_win32_icon_map_bound", True)
+
+                def _reapply_after_map(event: Any = None, target: tk.Misc = win, p: Path = ico_path) -> None:
+                    if event is not None and getattr(event, "widget", None) is not target:
+                        return
+                    try:
+                        if target.winfo_exists():
+                            _apply_win32_multires_icon(target, p)
+                    except Exception:
+                        pass
+
+                try:
+                    win.bind("<Map>", _reapply_after_map, add="+")
+                except Exception:
+                    pass
+                try:
+                    win.after_idle(lambda: _reapply_after_map(None))
+                except Exception:
+                    pass
     except Exception:
         pass
     if win_ico_applied:

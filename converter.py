@@ -2395,6 +2395,11 @@ class ClipperApp(tk.Tk):
             self._refresh_song_split_lock_ui()
         except Exception:
             pass
+        try:
+            if hasattr(self, "vocal_sep_tab") and self.vocal_sep_tab is not None and hasattr(self.vocal_sep_tab, "refresh_i18n"):
+                self.vocal_sep_tab.refresh_i18n()
+        except Exception:
+            pass
         self._sync_ui_language_lock()
         # 同步寫入瀏覽器插件配對檔（讓插件即時跟隨主程式語言）
         try:

@@ -802,6 +802,38 @@ def run_gui_smoke() -> int:
                         )
                         _close_extra_toplevels()
 
+                # 檢查分頁 2（人聲分離）在「背景變小聲」與「進階自訂」展開狀態與 800x600 低解析度下零裁切
+                import ui_vocal_sep as uvs
+                orig_geom = app.geometry()
+                app.notebook.select(app.vocal_sep_tab)
+                for lang_code in ("zh-TW", "en", "ja", "ko"):
+                    app.geometry(orig_geom)
+                    app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS[lang_code])
+                    app._apply_ui_language(save=False, force=True)
+                    vsep_issues: list[str] = []
+                    for mode_key in (uvs.OUTPUT_MODE_REMIX_LOWER_BGM, uvs.OUTPUT_MODE_CUSTOM):
+                        app.vocal_sep_tab.set_output_mode(mode_key)
+                        app.update_idletasks()
+                        app.update()
+                        vsep_issues.extend(_audit_real_pixels(app.vocal_sep_tab, f"vsep-{lang_code}-{mode_key}"))
+                    # 800x600 低解析度檢查：確認輸出成品選單、dB 列與同資料夾勾選框皆在可視區內
+                    app.geometry("800x600")
+                    app.vocal_sep_tab.set_output_mode(uvs.OUTPUT_MODE_REMIX_LOWER_BGM)
+                    app.update_idletasks()
+                    app.update()
+                    lowres_ok = (
+                        app.vocal_sep_tab.output_mode_combo.winfo_ismapped()
+                        and app.vocal_sep_tab.remix_db_row.winfo_ismapped()
+                        and app.vocal_sep_tab.same_dir_cb.winfo_ismapped()
+                    )
+                    _check(
+                        f"分頁 2 展開狀態與 800x600 零裁切（{lang_code}）",
+                        len(vsep_issues) == 0 and lowres_ok,
+                        "; ".join(vsep_issues[:5]) if vsep_issues else "lowres widget not mapped",
+                    )
+                app.vocal_sep_tab.set_output_mode(uvs.OUTPUT_MODE_AUDIO_ONLY)
+                app.geometry(orig_geom)
+
                 # 還原為繁體中文
                 app._update_cuda_runtime_widgets({"has_nvidia": False, "runtime_ready": False})
                 app.notebook.select(0)

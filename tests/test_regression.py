@@ -9532,6 +9532,122 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         self.assertEqual(res_msg, "ok")
         self.assertEqual(called_modes, ["assets_analyze"])
 
+    def test_vocal_sep_output_mode_mapping_and_legacy_compat(self) -> None:
+        """驗證分頁 2 輸出成品 5 種模式映射、舊設定向後相容與切換不遺失 dB 數值。"""
+        import tkinter as tk
+        from tkinter import ttk
+        import ui_vocal_sep as uvs
+
+        # 1. 純函式向後相容對應
+        self.assertEqual(uvs.resolve_output_mode_from_flags(False, False, False, False), uvs.OUTPUT_MODE_AUDIO_ONLY)
+        self.assertEqual(uvs.resolve_output_mode_from_flags(True, False, False, False), uvs.OUTPUT_MODE_REMUX_VOCALS)
+        self.assertEqual(uvs.resolve_output_mode_from_flags(False, False, True, True), uvs.OUTPUT_MODE_REMIX_LOWER_BGM)
+        self.assertEqual(uvs.resolve_output_mode_from_flags(False, True, False, False), uvs.OUTPUT_MODE_REMUX_INST)
+        self.assertEqual(uvs.resolve_output_mode_from_flags(True, True, False, False), uvs.OUTPUT_MODE_CUSTOM)
+        self.assertEqual(uvs.resolve_output_mode_from_flags(False, False, True, False), uvs.OUTPUT_MODE_CUSTOM)
+
+        # 2. UI 切換 5 種模式並驗證保留 dB 數值
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            nb = ttk.Notebook(root)
+            tab = uvs.VocalSeparatorTab(nb, app=None)
+            tab.remix_vocals_db_var.set("2.5")
+            tab.remix_inst_db_var.set("-15.0")
+
+            tab.set_output_mode(uvs.OUTPUT_MODE_REMUX_VOCALS)
+            self.assertTrue(tab.remux_vocals_var.get())
+            self.assertFalse(tab.remux_inst_var.get())
+            self.assertFalse(tab.export_remix_var.get())
+            self.assertFalse(tab.remix_remux_var.get())
+
+            tab.set_output_mode(uvs.OUTPUT_MODE_REMIX_LOWER_BGM)
+            self.assertFalse(tab.remux_vocals_var.get())
+            self.assertTrue(tab.export_remix_var.get())
+            self.assertTrue(tab.remix_remux_var.get())
+            self.assertEqual(tab.remix_vocals_db_var.get(), "2.5")
+            self.assertEqual(tab.remix_inst_db_var.get(), "-15.0")
+
+            tab.set_output_mode(uvs.OUTPUT_MODE_REMUX_INST)
+            self.assertTrue(tab.remux_inst_var.get())
+            self.assertFalse(tab.export_remix_var.get())
+
+            tab.set_output_mode(uvs.OUTPUT_MODE_AUDIO_ONLY)
+            self.assertFalse(any([
+                tab.remux_vocals_var.get(),
+                tab.remux_inst_var.get(),
+                tab.export_remix_var.get(),
+                tab.remix_remux_var.get(),
+            ]))
+            self.assertEqual(tab.remix_vocals_db_var.get(), "2.5")
+            self.assertEqual(tab.remix_inst_db_var.get(), "-15.0")
+
+            # 舊版設定同時勾選多項 -> 自動切進階自訂
+            tab.apply_settings({
+                "vocal_sep_remux_vocals": True,
+                "vocal_sep_remux_inst": True,
+                "vocal_sep_remix_vocals_db": "1.5",
+                "vocal_sep_remix_inst_db": "-18.0",
+            })
+            self.assertEqual(tab._output_mode_key, uvs.OUTPUT_MODE_CUSTOM)
+            self.assertEqual(tab.remix_vocals_db_var.get(), "1.5")
+            self.assertEqual(tab.remix_inst_db_var.get(), "-18.0")
+        finally:
+            root.destroy()
+
+    def test_vocal_sep_same_dir_output_and_persistence(self) -> None:
+        """驗證分頁 2 勾選「輸出至原檔案同資料夾」的多目錄解析、反灰與設定持久化。"""
+        import tkinter as tk
+        from tkinter import ttk
+        import ui_vocal_sep as uvs
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dir_a = base / "folder_a"
+            dir_b = base / "folder_b"
+            custom_dir = base / "custom_out"
+            dir_a.mkdir()
+            dir_b.mkdir()
+            custom_dir.mkdir()
+            src_a = dir_a / "clip_a.mp4"
+            src_b = dir_b / "clip_b.mkv"
+            src_a.write_bytes(b"a")
+            src_b.write_bytes(b"b")
+
+            # 勾選同資料夾：多檔各自解析至 parent
+            self.assertEqual(uvs.resolve_item_output_dir(src_a, True, str(custom_dir)), dir_a.resolve())
+            self.assertEqual(uvs.resolve_item_output_dir(src_b, True, str(custom_dir)), dir_b.resolve())
+            # 取消勾選：回到自訂目錄
+            self.assertEqual(uvs.resolve_item_output_dir(src_a, False, str(custom_dir)), custom_dir)
+
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                nb = ttk.Notebook(root)
+                tab = uvs.VocalSeparatorTab(nb, app=None)
+                self.assertFalse(tab.same_dir_var.get())
+                tab.out_dir_var.set(str(custom_dir))
+                tab.same_dir_var.set(True)
+                tab._sync_same_dir_ui()
+                self.assertEqual(str(tab.out_dir_entry.cget("state")), "disabled")
+                self.assertEqual(str(tab.out_dir_browse_btn.cget("state")), "disabled")
+
+                exported = tab.export_settings()
+                self.assertTrue(exported["vocal_sep_same_dir"])
+                self.assertEqual(exported["vocal_sep_out_dir"], str(custom_dir))
+
+                tab2 = uvs.VocalSeparatorTab(nb, app=None)
+                tab2.apply_settings(exported)
+                self.assertTrue(tab2.same_dir_var.get())
+                self.assertEqual(str(tab2.out_dir_entry.cget("state")), "disabled")
+
+                tab2.same_dir_var.set(False)
+                tab2._sync_same_dir_ui()
+                self.assertEqual(str(tab2.out_dir_entry.cget("state")), "normal")
+                self.assertEqual(str(tab2.out_dir_browse_btn.cget("state")), "normal")
+            finally:
+                root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

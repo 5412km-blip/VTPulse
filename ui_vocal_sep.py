@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
-from i18n import to_canonical_zh, tr_log, tr_text
+from i18n import t, to_canonical_zh, tr_log, tr_text
 import os
 import subprocess
 import sys
@@ -61,6 +61,53 @@ def _open_path_in_os(path: Path) -> None:
         pass
 
 
+OUTPUT_MODE_AUDIO_ONLY = "audio_only"
+OUTPUT_MODE_REMUX_VOCALS = "remux_vocals"
+OUTPUT_MODE_REMIX_LOWER_BGM = "remix_lower_bgm"
+OUTPUT_MODE_REMUX_INST = "remux_inst"
+OUTPUT_MODE_CUSTOM = "custom"
+
+OUTPUT_MODE_SPECS: List[tuple[str, str]] = [
+    (OUTPUT_MODE_AUDIO_ONLY, "vsep.out_mode_audio_only"),
+    (OUTPUT_MODE_REMUX_VOCALS, "vsep.out_mode_remux_vocals"),
+    (OUTPUT_MODE_REMIX_LOWER_BGM, "vsep.out_mode_remix_lower_bgm"),
+    (OUTPUT_MODE_REMUX_INST, "vsep.out_mode_remux_inst"),
+    (OUTPUT_MODE_CUSTOM, "vsep.out_mode_custom"),
+]
+
+
+def resolve_output_mode_from_flags(
+    remux_vocals: bool,
+    remux_inst: bool,
+    export_remix: bool,
+    remix_remux: bool,
+) -> str:
+    """依既有 4 個布林旗標推導最匹配的「輸出成品」模式，確保舊版 config.json 向後相容。"""
+    rv = bool(remux_vocals)
+    ri = bool(remux_inst)
+    er = bool(export_remix)
+    rr = bool(remix_remux)
+    if not rv and not ri and not er and not rr:
+        return OUTPUT_MODE_AUDIO_ONLY
+    if rv and not ri and not er and not rr:
+        return OUTPUT_MODE_REMUX_VOCALS
+    if not rv and ri and not er and not rr:
+        return OUTPUT_MODE_REMUX_INST
+    if not rv and not ri and er and rr:
+        return OUTPUT_MODE_REMIX_LOWER_BGM
+    return OUTPUT_MODE_CUSTOM
+
+
+def resolve_item_output_dir(src_path: Path, same_dir: bool, custom_out_dir: str) -> Path:
+    """解析單一輸入檔的輸出目錄：勾選同資料夾時輸出至來源檔所在目錄，否則用自訂目錄。"""
+    if same_dir:
+        try:
+            return Path(src_path).resolve().parent
+        except Exception:
+            return Path(src_path).parent
+    return Path(str(custom_out_dir or "").strip() or (PROJECT_ROOT / "vocal_separated"))
+
+
 class VocalSeparatorTab(ttk.Frame):
     """第 3 頁：人聲與背景音軌分離工作台（融合 audio-separator / MSST-GUI / pymss / Demucs 優點）"""
 
@@ -76,6 +123,8 @@ class VocalSeparatorTab(ttk.Frame):
         # --- 設定變數 ---
         default_out = str(PROJECT_ROOT / "vocal_separated")
         self.out_dir_var = tk.StringVar(value=default_out)
+        self.same_dir_var = tk.BooleanVar(value=False)
+        self._last_output_dir: Optional[Path] = None
         self.preset_label_var = tk.StringVar(value=MODEL_PRESETS[0].label)
         self.custom_model_var = tk.StringVar(value="")
         self.stem_mode_var = tk.StringVar(value="both")
@@ -88,6 +137,8 @@ class VocalSeparatorTab(ttk.Frame):
         self.remix_vocals_db_var = tk.StringVar(value="0.0")
         self.remix_inst_db_var = tk.StringVar(value="-12.0")
         self.remix_remux_var = tk.BooleanVar(value=False)
+        self._output_mode_key: str = OUTPUT_MODE_AUDIO_ONLY
+        self.output_mode_var = tk.StringVar(value=t("vsep.out_mode_audio_only"))
 
         self.env_status_var = tk.StringVar(value="切換至此分頁時自動偵測隔離分離引擎狀態...")
         self.preset_hint_var = tk.StringVar(value="")
@@ -96,6 +147,8 @@ class VocalSeparatorTab(ttk.Frame):
 
         self._build_ui()
         self._on_preset_changed()
+        self._sync_output_mode_ui(apply_flags=False)
+        self._sync_same_dir_ui()
 
     def ensure_env_status_loaded(self) -> None:
         """首次切換至人聲分離分頁時再背景探測隔離引擎狀態，避免拖慢主程式冷啟動。"""
@@ -167,36 +220,85 @@ class VocalSeparatorTab(ttk.Frame):
             variable=self.chain_deverb_var,
         ).pack(side="left")
 
-        # VTuber 剪輯專用後處理列（影片無損回封 ＋ 獨立 dB 混音）
+        # VTuber 剪輯專用輸出成品（新手極簡 5 選 1 ＋ 按需展開）
         row2 = ttk.Frame(cfg_frame)
-        row2.pack(fill="x", padx=6, pady=(2, 4))
-        ttk.Checkbutton(
+        row2.pack(fill="x", padx=6, pady=(2, 2))
+        self.output_mode_lbl = ttk.Label(row2, text=t("vsep.out_mode_label"))
+        self.output_mode_lbl._vtp_i18n_key = "vsep.out_mode_label"
+        self.output_mode_lbl.pack(side="left")
+        self.output_mode_combo = ttk.Combobox(
             row2,
+            textvariable=self.output_mode_var,
+            values=[t(i18n_k) for _m, i18n_k in OUTPUT_MODE_SPECS],
+            state="readonly",
+            width=44,
+        )
+        self.output_mode_combo.pack(side="left", padx=(4, 8))
+        self.output_mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_output_mode_selected())
+
+        # 按需展開容器 1：僅「背景變小聲」模式展開 dB 微調＋白話提示
+        self.remix_db_row = ttk.Frame(cfg_frame)
+        self.remix_v_lbl = ttk.Label(self.remix_db_row, text=t("vsep.remix_vocals_db"))
+        self.remix_v_lbl._vtp_i18n_key = "vsep.remix_vocals_db"
+        self.remix_v_lbl.pack(side="left", padx=(0, 2))
+        ttk.Spinbox(
+            self.remix_db_row, from_=-24.0, to=12.0, increment=1.0,
+            textvariable=self.remix_vocals_db_var, width=5,
+        ).pack(side="left")
+        self.remix_i_lbl = ttk.Label(self.remix_db_row, text=t("vsep.remix_inst_db"))
+        self.remix_i_lbl._vtp_i18n_key = "vsep.remix_inst_db"
+        self.remix_i_lbl.pack(side="left", padx=(8, 2))
+        ttk.Spinbox(
+            self.remix_db_row, from_=-36.0, to=6.0, increment=1.0,
+            textvariable=self.remix_inst_db_var, width=5,
+        ).pack(side="left")
+        self.remix_db_hint_lbl = ttk.Label(self.remix_db_row, text=t("vsep.remix_db_hint"), foreground="#445566")
+        self.remix_db_hint_lbl._vtp_i18n_key = "vsep.remix_db_hint"
+        self.remix_db_hint_lbl.pack(side="left", padx=(10, 0))
+
+        # 按需展開容器 2：僅「進階自訂」模式展開原本 4 個獨立勾選框
+        self.custom_flags_row = ttk.Frame(cfg_frame)
+        ttk.Checkbutton(
+            self.custom_flags_row,
             text="🎬 影片回封純人聲 MP4",
             variable=self.remux_vocals_var,
         ).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(
-            row2,
+            self.custom_flags_row,
             text="🎬 影片回封純伴奏 MP4",
             variable=self.remux_inst_var,
         ).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(
-            row2,
+            self.custom_flags_row,
             text="🎚️ 輸出自訂混音：",
             variable=self.export_remix_var,
+        ).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            self.custom_flags_row,
+            text="混音也回封 MP4",
+            variable=self.remix_remux_var,
         ).pack(side="left")
-        ttk.Label(row2, text="人聲(dB)").pack(side="left", padx=(2, 2))
-        ttk.Spinbox(row2, from_=-24.0, to=12.0, increment=1.0, textvariable=self.remix_vocals_db_var, width=5).pack(side="left")
-        ttk.Label(row2, text="背景(dB)").pack(side="left", padx=(6, 2))
-        ttk.Spinbox(row2, from_=-36.0, to=6.0, increment=1.0, textvariable=self.remix_inst_db_var, width=5).pack(side="left")
-        ttk.Checkbutton(row2, text="混音也回封 MP4", variable=self.remix_remux_var).pack(side="left", padx=(8, 0))
 
-        # 輸出目錄列
+        self.audio_only_note_lbl = ttk.Label(cfg_frame, text=t("vsep.audio_only_note"), foreground="#445566")
+        self.audio_only_note_lbl._vtp_i18n_key = "vsep.audio_only_note"
+        self.audio_only_note_lbl.pack(fill="x", padx=8, pady=(0, 3))
+
+        # 輸出目錄列（支援「輸出至原檔案同資料夾」）
         row3 = ttk.Frame(cfg_frame)
         row3.pack(fill="x", padx=6, pady=(2, 6))
+        self.same_dir_cb = ttk.Checkbutton(
+            row3,
+            text=t("vsep.same_dir"),
+            variable=self.same_dir_var,
+            command=self._sync_same_dir_ui,
+        )
+        self.same_dir_cb._vtp_i18n_key = "vsep.same_dir"
+        self.same_dir_cb.pack(side="left", padx=(0, 10))
         ttk.Label(row3, text="輸出資料夾：").pack(side="left")
-        ttk.Entry(row3, textvariable=self.out_dir_var).pack(side="left", fill="x", expand=True, padx=(4, 6))
-        ttk.Button(row3, text="瀏覽...", command=self._choose_out_dir).pack(side="left", padx=(0, 4))
+        self.out_dir_entry = ttk.Entry(row3, textvariable=self.out_dir_var)
+        self.out_dir_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.out_dir_browse_btn = ttk.Button(row3, text="瀏覽...", command=self._choose_out_dir)
+        self.out_dir_browse_btn.pack(side="left", padx=(0, 4))
         ttk.Button(row3, text="📂 開啟輸出資料夾", command=self._open_out_dir).pack(side="left")
 
         # 多音軌控制列（僅在偵測到 2 條以上音軌時自動顯示，單音軌不干擾畫面）
@@ -307,6 +409,7 @@ class VocalSeparatorTab(ttk.Frame):
         preset = PRESET_BY_LABEL.get(to_canonical_zh(self.preset_label_var.get()), MODEL_PRESETS[0])
         return {
             "vocal_sep_out_dir": self.out_dir_var.get().strip(),
+            "vocal_sep_same_dir": bool(self.same_dir_var.get()),
             "vocal_sep_preset_key": preset.key,
             "vocal_sep_custom_model": self.custom_model_var.get().strip(),
             "vocal_sep_stem_mode": self.stem_mode_var.get(),
@@ -338,6 +441,7 @@ class VocalSeparatorTab(ttk.Frame):
         if cfg.get("vocal_sep_output_format") in ("WAV", "FLAC", "MP3"):
             self.output_format_var.set(str(cfg["vocal_sep_output_format"]))
         for k, var in (
+            ("vocal_sep_same_dir", self.same_dir_var),
             ("vocal_sep_use_autocast", self.use_autocast_var),
             ("vocal_sep_chain_deverb", self.chain_deverb_var),
             ("vocal_sep_remux_vocals", self.remux_vocals_var),
@@ -366,6 +470,14 @@ class VocalSeparatorTab(ttk.Frame):
                     val = default_db
                 val = max(-36.0, min(18.0, val))
                 db_var.set(f"{val:.1f}")
+        self._output_mode_key = resolve_output_mode_from_flags(
+            self.remux_vocals_var.get(),
+            self.remux_inst_var.get(),
+            self.export_remix_var.get(),
+            self.remix_remux_var.get(),
+        )
+        self._sync_output_mode_ui(apply_flags=False)
+        self._sync_same_dir_ui()
         self._on_preset_changed()
 
     # ==========================================================
@@ -392,11 +504,82 @@ class VocalSeparatorTab(ttk.Frame):
             pass
 
     def _on_preset_changed(self) -> None:
-        from i18n import to_canonical_zh
         preset = PRESET_BY_LABEL.get(to_canonical_zh(self.preset_label_var.get()), MODEL_PRESETS[0])
-        self.preset_hint_var.set(
-            tr_text(f"架構：{preset.arch} ｜ {preset.stems_desc} ｜ 說明：{preset.usage_hint}")
-        )
+        hint_key = f"vsep.preset_hint_{preset.key}"
+        hint_txt = t(hint_key)
+        if hint_txt == hint_key:
+            hint_txt = tr_text(f"架構：{preset.arch} ｜ {preset.stems_desc} ｜ 說明：{preset.usage_hint}")
+        self.preset_hint_var.set(hint_txt)
+
+    def _on_output_mode_selected(self) -> None:
+        cur_label = self.output_mode_var.get().strip()
+        matched_key = OUTPUT_MODE_AUDIO_ONLY
+        for mode_k, i18n_k in OUTPUT_MODE_SPECS:
+            if cur_label == t(i18n_k):
+                matched_key = mode_k
+                break
+        self.set_output_mode(matched_key)
+
+    def set_output_mode(self, mode_key: str) -> None:
+        """切換輸出成品模式並同步底層 4 個布林旗標與按需展開列（保留 dB 數值）。"""
+        valid_keys = {m for m, _ in OUTPUT_MODE_SPECS}
+        self._output_mode_key = mode_key if mode_key in valid_keys else OUTPUT_MODE_AUDIO_ONLY
+        self._sync_output_mode_ui(apply_flags=True)
+
+    def _sync_output_mode_ui(self, apply_flags: bool = True) -> None:
+        mode = self._output_mode_key
+        if apply_flags:
+            if mode == OUTPUT_MODE_AUDIO_ONLY:
+                self.remux_vocals_var.set(False)
+                self.remux_inst_var.set(False)
+                self.export_remix_var.set(False)
+                self.remix_remux_var.set(False)
+            elif mode == OUTPUT_MODE_REMUX_VOCALS:
+                self.remux_vocals_var.set(True)
+                self.remux_inst_var.set(False)
+                self.export_remix_var.set(False)
+                self.remix_remux_var.set(False)
+            elif mode == OUTPUT_MODE_REMIX_LOWER_BGM:
+                self.remux_vocals_var.set(False)
+                self.remux_inst_var.set(False)
+                self.export_remix_var.set(True)
+                self.remix_remux_var.set(True)
+            elif mode == OUTPUT_MODE_REMUX_INST:
+                self.remux_vocals_var.set(False)
+                self.remux_inst_var.set(True)
+                self.export_remix_var.set(False)
+                self.remix_remux_var.set(False)
+        for m_k, i18n_k in OUTPUT_MODE_SPECS:
+            if m_k == mode:
+                self.output_mode_var.set(t(i18n_k))
+                break
+        try:
+            self.custom_flags_row.pack_forget()
+            self.remix_db_row.pack_forget()
+            if mode == OUTPUT_MODE_REMIX_LOWER_BGM:
+                self.remix_db_row.pack(fill="x", padx=8, pady=(2, 2), before=self.audio_only_note_lbl)
+            elif mode == OUTPUT_MODE_CUSTOM:
+                self.custom_flags_row.pack(fill="x", padx=8, pady=(2, 2), before=self.audio_only_note_lbl)
+                self.remix_db_row.pack(fill="x", padx=8, pady=(0, 2), before=self.audio_only_note_lbl)
+        except tk.TclError:
+            pass
+
+    def _sync_same_dir_ui(self) -> None:
+        state = "disabled" if bool(self.same_dir_var.get()) else "normal"
+        try:
+            self.out_dir_entry.configure(state=state)
+            self.out_dir_browse_btn.configure(state=state)
+        except tk.TclError:
+            pass
+
+    def refresh_i18n(self) -> None:
+        """語系切換時刷新下拉選單項目與即時白話說明。"""
+        try:
+            self.output_mode_combo.configure(values=[t(i18n_k) for _m, i18n_k in OUTPUT_MODE_SPECS])
+            self._sync_output_mode_ui(apply_flags=False)
+            self._on_preset_changed()
+        except Exception:
+            pass
 
     def _refresh_env_status_async(self) -> None:
         self.env_status_var.set(tr_log("正在偵測隔離分離引擎狀態..."))
@@ -510,9 +693,25 @@ class VocalSeparatorTab(ttk.Frame):
             self.out_dir_var.set(d)
 
     def _open_out_dir(self) -> None:
-        p = Path(self.out_dir_var.get().strip() or (PROJECT_ROOT / "vocal_separated"))
-        p.mkdir(parents=True, exist_ok=True)
-        _open_path_in_os(p)
+        target_dir: Optional[Path] = None
+        if bool(self.same_dir_var.get()):
+            if self._last_output_dir is not None and self._last_output_dir.is_dir():
+                target_dir = self._last_output_dir
+            else:
+                sel = self.tree.selection()
+                if sel:
+                    try:
+                        idx = int(sel[0])
+                        if 0 <= idx < len(self._items):
+                            target_dir = self._items[idx].path.resolve().parent
+                    except Exception:
+                        pass
+                if target_dir is None and self._items:
+                    target_dir = self._items[0].path.resolve().parent
+        if target_dir is None:
+            target_dir = Path(self.out_dir_var.get().strip() or (PROJECT_ROOT / "vocal_separated"))
+        target_dir.mkdir(parents=True, exist_ok=True)
+        _open_path_in_os(target_dir)
 
     # ==========================================================
     # 佇列操作（含 Ctrl+Z 復原）
@@ -642,7 +841,8 @@ class VocalSeparatorTab(ttk.Frame):
                 messagebox.showinfo(tr_log("提示"), tr_log("請先載入包含多音軌的影片或音訊檔案。"), parent=self.winfo_toplevel())
                 return
         tracks_snap = list(self._detected_tracks)
-        out_dir = Path(self.out_dir_var.get().strip() or (PROJECT_ROOT / "vocal_separated"))
+        out_dir = resolve_item_output_dir(target, bool(self.same_dir_var.get()), self.out_dir_var.get())
+        self._last_output_dir = out_dir
         raw_fmt = self.extract_track_fmt_var.get().strip().upper()
         fmt = "COPY" if raw_fmt.startswith("COPY") else raw_fmt
 
@@ -837,7 +1037,8 @@ class VocalSeparatorTab(ttk.Frame):
             return
 
         preset = PRESET_BY_LABEL.get(to_canonical_zh(self.preset_label_var.get()), MODEL_PRESETS[0])
-        out_dir = Path(self.out_dir_var.get().strip() or (PROJECT_ROOT / "vocal_separated"))
+        snap_same_dir = bool(self.same_dir_var.get())
+        snap_out_dir_str = self.out_dir_var.get().strip()
         local_only = bool(
             getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get()
         )
@@ -910,9 +1111,11 @@ class VocalSeparatorTab(ttk.Frame):
                         )
                         eff_track_idx = 0
 
+                item_out_dir = resolve_item_output_dir(it.path, snap_same_dir, snap_out_dir_str)
+                self._last_output_dir = item_out_dir
                 job = SeparationJob(
                     input_path=it.path,
-                    output_dir=out_dir,
+                    output_dir=item_out_dir,
                     preset_key=preset.key,
                     custom_model_filename=snap_custom_model,
                     output_format=snap_output_format,
