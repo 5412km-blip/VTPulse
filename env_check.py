@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from i18n import apply_i18n_to_widget_tree, t
+from i18n import UI_LANGUAGE_LABELS, apply_i18n_to_widget_tree, get_language, normalize_language_code, t
 from ui_theme import create_scrollable_frame
 
 STATUS_OK = "ok"
@@ -807,17 +807,32 @@ class EnvCheckDialog(tk.Toplevel):
         )
         self.close_btn.pack(side="right")
 
-        # 頂部狀態摘要列
+        # 頂部狀態摘要列（右側附精簡四語切換選單，讓首次啟動精靈可直接切換語言）
         header = ttk.Frame(self)
         header.pack(side="top", fill="x", padx=14, pady=(10, 4))
         self.header_status_var = tk.StringVar(value=t("env_check.scanning"))
+        lang_bar = ttk.Frame(header)
+        lang_bar.pack(side="right", anchor="ne", padx=(8, 0))
+        ttk.Label(lang_bar, text="🌐").pack(side="left", padx=(0, 2))
+        cur_lang = get_language()
+        self._lang_var = tk.StringVar(value=UI_LANGUAGE_LABELS.get(cur_lang, UI_LANGUAGE_LABELS["zh-TW"]))
+        self.lang_cb = ttk.Combobox(
+            lang_bar,
+            textvariable=self._lang_var,
+            values=list(UI_LANGUAGE_LABELS.values()),
+            state="readonly",
+            width=12,
+        )
+        self.lang_cb.pack(side="left")
+        self.lang_cb.bind("<<ComboboxSelected>>", self._on_lang_selected)
+
         ttk.Label(
             header,
             textvariable=self.header_status_var,
-            wraplength=680,
+            wraplength=540,
             justify="left",
             font=("Microsoft JhengHei UI", 9, "bold"),
-        ).pack(anchor="w", fill="x")
+        ).pack(side="left", anchor="w", fill="x", expand=True)
 
         # 中段可捲動內容區（沿用 ui_theme.create_scrollable_frame，含 Enter/Leave/Destroy 滾輪綁定）
         scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(self)
@@ -833,6 +848,39 @@ class EnvCheckDialog(tk.Toplevel):
             self._start_scan()
 
         self.app._fit_dialog_to_content(self, min_w=640, max_w=820, min_h=440, max_h=680)
+
+    def _on_lang_selected(self, _event: Any = None) -> None:
+        selected_label = self._lang_var.get().strip()
+        if not selected_label:
+            return
+        try:
+            if hasattr(self.app, "ui_language_var"):
+                self.app.ui_language_var.set(selected_label)
+            if hasattr(self.app, "_apply_ui_language"):
+                self.app._apply_ui_language(save=True)
+            else:
+                self.refresh_i18n()
+        except Exception:
+            pass
+
+    def refresh_i18n(self) -> None:
+        """語系切換時即時刷新環境健檢精靈標題、按鈕與已載入項目文字。"""
+        if not self.winfo_exists():
+            return
+        try:
+            cur_lang = normalize_language_code(get_language())
+            self._lang_var.set(UI_LANGUAGE_LABELS.get(cur_lang, UI_LANGUAGE_LABELS["zh-TW"]))
+            self.title(t("env_check.title"))
+            self.dismiss_chk.configure(text=t("env_check.dismiss_checkbox"))
+            self.rescan_btn.configure(text=t("env_check.rescan_btn"))
+            self.copy_btn.configure(text=t("env_check.copy_diag_btn"))
+            self.close_btn.configure(text=t("env_check.close_btn"))
+            if self._report is not None:
+                self._render_report(self._report)
+            else:
+                self.header_status_var.set(t("env_check.scanning"))
+        except Exception:
+            pass
 
     def _on_dismiss_changed(self) -> None:
         self.app.env_check_dismissed = bool(self._dismiss_var.get())

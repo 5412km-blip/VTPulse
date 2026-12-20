@@ -74,6 +74,67 @@ def normalize_language_code(lang_code: Optional[str]) -> str:
     return DEFAULT_LANGUAGE
 
 
+def detect_default_ui_language(
+    raw_locale: Optional[str] = None,
+    win_lang_id: Optional[int] = None,
+) -> str:
+    """首次啟動無 config.json 時自動偵測系統語系：繁中(TW/HK/MO)->zh-TW、日->ja、韓->ko、其餘一律 en。"""
+    import os
+
+    if raw_locale is None and win_lang_id is None and os.name == "nt":
+        try:
+            import ctypes
+            win_lang_id = int(ctypes.windll.kernel32.GetUserDefaultUILanguage() or 0)
+        except Exception:
+            win_lang_id = None
+
+    if win_lang_id is not None and int(win_lang_id) > 0:
+        lid = int(win_lang_id) & 0xFFFF
+        # 0x0404 zh-TW, 0x0C04 zh-HK, 0x1404 zh-MO, 0x7C04 zh-Hant
+        if lid in (0x0404, 0x0C04, 0x1404, 0x7C04):
+            return "zh-TW"
+        primary = lid & 0x03FF
+        if primary == 0x11:  # LANG_JAPANESE
+            return "ja"
+        if primary == 0x12:  # LANG_KOREAN
+            return "ko"
+        return "en"
+
+    loc_str = raw_locale
+    if loc_str is None:
+        try:
+            import locale as _locale
+            loc_str = (_locale.getdefaultlocale()[0] or "").strip()
+        except Exception:
+            loc_str = ""
+        if not loc_str:
+            for env_key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+                val = str(os.environ.get(env_key) or "").strip()
+                if val:
+                    loc_str = val
+                    break
+
+    cleaned = str(loc_str or "").strip().lower()
+    if "." in cleaned:
+        cleaned = cleaned.split(".", 1)[0]
+    if "@" in cleaned:
+        cleaned = cleaned.split("@", 1)[0]
+    cleaned = cleaned.replace("_", "-")
+    if not cleaned:
+        return "en"
+    if (
+        cleaned in ("zh-tw", "zh-hk", "zh-mo", "zh-hant")
+        or cleaned.startswith("zh-hant-")
+        or "traditional" in cleaned
+    ):
+        return "zh-TW"
+    if cleaned == "ja" or cleaned.startswith("ja-"):
+        return "ja"
+    if cleaned == "ko" or cleaned.startswith("ko-"):
+        return "ko"
+    return "en"
+
+
 def _load_catalog(lang_code: str) -> Dict[str, str]:
     code = normalize_language_code(lang_code)
     with _LOCK:

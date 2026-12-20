@@ -1,3 +1,5 @@
+🌐 **繁體中文** | [English](README.en.md) | [日本語](README.ja.md) | [한국어](README.ko.md)
+
 # VTPulse — VTuber 直播精華自動擷取與媒體工具
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)

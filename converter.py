@@ -534,6 +534,7 @@ from i18n import (
     UI_LANGUAGE_LABELS,
     UI_LANGUAGE_LABEL_TO_CODE,
     apply_i18n_to_widget_tree,
+    detect_default_ui_language,
     get_language,
     normalize_language_code,
     normalize_song_split_code,
@@ -732,15 +733,21 @@ class ClipperApp(tk.Tk):
     def __init__(self) -> None:
         global _ACTIVE_APP_REF
         _install_global_exception_hooks()
-        # 優先於建立任何 UI 與印出第一行啟動日誌前，先讀取 config.json 套用儲存的介面語系
+        # 優先於建立任何 UI 與印出第一行啟動日誌前，先讀取 config.json 套用儲存的介面語系；
+        # 若 config.json 不存在或未指定合法 ui_language，則自動偵測作業系統語系（海外預設英文）
+        _pre_lang_applied = False
         try:
             _cfg_p = Path(__file__).resolve().parent / "config.json"
             if _cfg_p.is_file():
                 _pre_cfg = json.loads(_cfg_p.read_text(encoding="utf-8"))
-                if isinstance(_pre_cfg, dict) and _pre_cfg.get("ui_language"):
-                    set_language(normalize_language_code(_pre_cfg.get("ui_language")))
+                _raw_lang = str(_pre_cfg.get("ui_language") or "").strip() if isinstance(_pre_cfg, dict) else ""
+                if _raw_lang:
+                    set_language(normalize_language_code(_raw_lang))
+                    _pre_lang_applied = True
         except Exception:
             pass
+        if not _pre_lang_applied:
+            set_language(detect_default_ui_language())
         set_windows_app_user_model_id("VTPulse.DesktopApp.1")
         super().__init__()
         install_toplevel_auto_prepare()
@@ -922,7 +929,9 @@ class ClipperApp(tk.Tk):
         self.srt_use_glossary_var = tk.BooleanVar(value=True)
         self.srt_hw_info_var = tk.StringVar(value="硬體偵測中...")
         self.ui_theme_var = tk.StringVar(value=DEFAULT_THEME_NAME)
-        self.ui_language_var = tk.StringVar(value=UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE])
+        self.ui_language_var = tk.StringVar(
+            value=UI_LANGUAGE_LABELS.get(get_language(), UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE])
+        )
         self._pending_ui_language: Optional[str] = None
         self._i18n_applied_once: bool = False
         self._draft_restore_generation: int = 0
@@ -6378,7 +6387,7 @@ class ClipperApp(tk.Tk):
                 os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = "1" if _loc_priv else "0"
             if "ui_theme" in data:
                 self.ui_theme_var.set(resolve_theme_name(str(data["ui_theme"])))
-            if "ui_language" in data:
+            if "ui_language" in data and str(data.get("ui_language") or "").strip():
                 _lang_c = normalize_language_code(str(data["ui_language"]))
                 set_language(_lang_c)
                 self.ui_language_var.set(UI_LANGUAGE_LABELS.get(_lang_c, UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE]))

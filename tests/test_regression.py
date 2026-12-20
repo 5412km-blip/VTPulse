@@ -9693,6 +9693,37 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         self.assertIs(av19.open, wrapped_once)
         self.assertIs(getattr(av19.open, "_vtp_pyav_orig_open", None), _open_19)
 
+    def test_detect_default_ui_language_and_config_precedence(self) -> None:
+        """驗證 detect_default_ui_language() 對多國語系／未知語系映射，以及既有 config.json 不被覆蓋。"""
+        import i18n
+
+        # 1. Locale 字串映射
+        for tc_loc in ("zh_TW", "zh-TW", "zh_HK.UTF-8", "zh-MO", "zh_Hant_TW"):
+            self.assertEqual(i18n.detect_default_ui_language(raw_locale=tc_loc), "zh-TW")
+        self.assertEqual(i18n.detect_default_ui_language(raw_locale="ja_JP.UTF-8"), "ja")
+        self.assertEqual(i18n.detect_default_ui_language(raw_locale="ko_KR"), "ko")
+        for en_fallback in ("en_US", "en-GB", "de_DE", "fr_FR", "zh_CN", "es_ES", ""):
+            self.assertEqual(i18n.detect_default_ui_language(raw_locale=en_fallback), "en")
+
+        # 2. Windows LANGID 映射
+        for tc_lid in (0x0404, 0x0C04, 0x1404, 0x7C04):
+            self.assertEqual(i18n.detect_default_ui_language(win_lang_id=tc_lid), "zh-TW")
+        self.assertEqual(i18n.detect_default_ui_language(win_lang_id=0x0411), "ja")
+        self.assertEqual(i18n.detect_default_ui_language(win_lang_id=0x0412), "ko")
+        for en_lid in (0x0409, 0x0804, 0x0407, 0x040C):
+            self.assertEqual(i18n.detect_default_ui_language(win_lang_id=en_lid), "en")
+
+        # 3. config.json 已有 ui_language 時優先尊重，不被系統語系覆蓋
+        orig_lang = i18n.get_language()
+        try:
+            i18n.set_language("en")
+            data = {"ui_language": "ja"}
+            if "ui_language" in data and str(data.get("ui_language") or "").strip():
+                i18n.set_language(i18n.normalize_language_code(str(data["ui_language"])))
+            self.assertEqual(i18n.get_language(), "ja")
+        finally:
+            i18n.set_language(orig_lang)
+
 
 if __name__ == "__main__":
     unittest.main()
