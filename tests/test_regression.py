@@ -8376,6 +8376,128 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             r_tab = sheet_sync.test_sheet_connection(webhook_url=wh_url, webhook_secret=secret_val, sheet_name="MissingTab")
         self.assertEqual(r_tab["category"], "sheet_not_found")
 
+    def test_phase1_refresh_windows_process_path_merges_registry_and_winget_without_duplicates(self) -> None:
+        """補強一：refresh_windows_process_path 合併註冊表與 WinGet Links 至 PATH，保留既有高優先前綴且不重複"""
+        import tempfile
+        import env_check
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            venv_scripts = root / ".venv" / "Scripts"
+            new_tool_dir = root / "NewToolBin"
+            local_appdata = root / "LocalAppData"
+            winget_links = local_appdata / "Microsoft" / "WinGet" / "Links"
+            for d in (venv_scripts, new_tool_dir, winget_links):
+                d.mkdir(parents=True, exist_ok=True)
+
+            orig_path = f"{venv_scripts}{os.pathsep}{new_tool_dir}"
+            reg_values = [
+                f"{new_tool_dir}{os.pathsep}%LOCALAPPDATA%\\CustomBin",
+                str(venv_scripts).upper(),  # 大小寫重複應自動去重
+            ]
+            with mock.patch.object(env_check.os, "name", "nt"), \
+                 mock.patch.dict(os.environ, {"PATH": orig_path, "LOCALAPPDATA": str(local_appdata)}, clear=False), \
+                 mock.patch.object(env_check, "_read_registry_path_values", return_value=reg_values):
+                merged = env_check.refresh_windows_process_path()
+                parts = merged.split(os.pathsep)
+                self.assertEqual(os.path.normcase(parts[0]), os.path.normcase(str(venv_scripts)))
+                norm_parts = [os.path.normcase(os.path.normpath(p)) for p in parts]
+                self.assertEqual(len(norm_parts), len(set(norm_parts)))
+                self.assertIn(os.path.normcase(os.path.normpath(str(winget_links))), norm_parts)
+                self.assertIn(os.path.normcase(os.path.normpath(str(local_appdata / "CustomBin"))), norm_parts)
+
+    def test_phase1_download_standalone_yt_dlp_sha256_pe_and_local_only(self) -> None:
+        """補強二：download_standalone_yt_dlp 嚴守僅本機模式、驗證 PE 標頭與官方 SHA2-256SUMS，並原子寫入不留 .tmp"""
+        import hashlib
+        import io
+        import tempfile
+        import env_check
+
+        # 1. 僅本機模式立即攔截且不呼叫網路
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}), \
+                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=AssertionError("不得連網")):
+                ok, msg = env_check.download_standalone_yt_dlp(target_dir=Path(td))
+            self.assertFalse(ok)
+            self.assertIn("僅本機模式", msg)
+
+        class _BytesResp:
+            def __init__(self, data: bytes) -> None:
+                self._bio = io.BytesIO(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+        # 2. 合法 PE + 正確 SHA2-256SUMS：原子寫入 yt-dlp.exe 且不留 .tmp
+        valid_pe = b"MZ" + (b"\x90" * (1024 * 1024))
+        valid_sha = hashlib.sha256(valid_pe).hexdigest()
+        sums_ok = f"{valid_sha}  yt-dlp.exe\n".encode("utf-8")
+
+        def _fake_open_ok(req, timeout=60.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("SHA2-256SUMS"):
+                return _BytesResp(sums_ok)
+            return _BytesResp(valid_pe)
+
+        with tempfile.TemporaryDirectory() as td:
+            dst_dir = Path(td) / "bin"
+            progress_events: list[str] = []
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=_fake_open_ok):
+                ok, _msg = env_check.download_standalone_yt_dlp(
+                    target_dir=dst_dir,
+                    progress_cb=progress_events.append,
+                )
+            self.assertTrue(ok)
+            self.assertTrue((dst_dir / "yt-dlp.exe").is_file())
+            self.assertEqual((dst_dir / "yt-dlp.exe").read_bytes()[:2], b"MZ")
+            self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
+            self.assertGreaterEqual(len(progress_events), 2)
+
+        # 3. SHA-256 雜湊不符：失敗、刪 .tmp、不寫入目標檔
+        bad_sums = ("0" * 64 + "  yt-dlp.exe\n").encode("utf-8")
+
+        def _fake_open_bad_sha(req, timeout=60.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("SHA2-256SUMS"):
+                return _BytesResp(bad_sums)
+            return _BytesResp(valid_pe)
+
+        with tempfile.TemporaryDirectory() as td:
+            dst_dir = Path(td) / "bin"
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=_fake_open_bad_sha):
+                ok, _msg = env_check.download_standalone_yt_dlp(target_dir=dst_dir)
+            self.assertFalse(ok)
+            self.assertFalse((dst_dir / "yt-dlp.exe").exists())
+            self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
+
+        # 4. 非 PE 標頭（即使 SHA-256 相符）：失敗、刪 .tmp、不寫入目標檔
+        non_pe = b"PK" + (b"\x00" * (1024 * 1024))
+        non_pe_sha = hashlib.sha256(non_pe).hexdigest()
+        sums_non_pe = f"{non_pe_sha}  yt-dlp.exe\n".encode("utf-8")
+
+        def _fake_open_non_pe(req, timeout=60.0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("SHA2-256SUMS"):
+                return _BytesResp(sums_non_pe)
+            return _BytesResp(non_pe)
+
+        with tempfile.TemporaryDirectory() as td:
+            dst_dir = Path(td) / "bin"
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=_fake_open_non_pe):
+                ok, _msg = env_check.download_standalone_yt_dlp(target_dir=dst_dir)
+            self.assertFalse(ok)
+            self.assertFalse((dst_dir / "yt-dlp.exe").exists())
+            self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

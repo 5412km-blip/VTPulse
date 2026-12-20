@@ -659,7 +659,7 @@ def run_gui_smoke() -> int:
                         mock_report = env_check.EnvCheckReport(
                             items=[
                                 env_check.EnvCheckItem("python", env_check.GROUP_REQUIRED, "env_check.item_python", env_check.STATUS_OK, i18n.t("env_check.python_ok", version="3.9.9"), i18n.t("env_check.python_detail"), "3.9.9"),
-                                env_check.EnvCheckItem("yt_dlp", env_check.GROUP_REQUIRED, "env_check.item_ytdlp", env_check.STATUS_OK, i18n.t("env_check.ytdlp_ok", version="2026.12"), i18n.t("env_check.ytdlp_ok_detail"), "2026.12"),
+                                env_check.EnvCheckItem("yt_dlp", env_check.GROUP_REQUIRED, "env_check.item_ytdlp", env_check.STATUS_WARN, i18n.t("env_check.ytdlp_venv_warn", version="2025.09"), i18n.t("env_check.ytdlp_venv_hint"), "2025.09", "download_ytdlp", "env_check.btn_download_ytdlp", "https://github.com/yt-dlp/yt-dlp/releases/latest"),
                                 env_check.EnvCheckItem("ffmpeg", env_check.GROUP_REQUIRED, "env_check.item_ffmpeg", env_check.STATUS_OK, i18n.t("env_check.ffmpeg_ok", version="7.1"), i18n.t("env_check.ffmpeg_ok_detail"), "7.1"),
                                 env_check.EnvCheckItem("js_runtime", env_check.GROUP_REQUIRED, "env_check.item_js_runtime", env_check.STATUS_WARN, i18n.t("env_check.js_missing"), i18n.t("env_check.js_missing_hint"), "", "open_url", "env_check.btn_open_download", "https://nodejs.org/"),
                                 env_check.EnvCheckItem("cuda_runtime", env_check.GROUP_OPTIONAL, "env_check.item_cuda", env_check.STATUS_WARN, i18n.t("env_check.cuda_missing_dll"), i18n.t("env_check.cuda_missing_dll_detail"), "", "install_cuda", "cuda_runtime.install_button"),

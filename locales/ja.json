@@ -844,5 +844,19 @@
   "sheet.test_sheet_not_found": "❌ 指定されたシート名（タブ）が見つかりません。スプレッドシート上のシート名を確認してください。",
   "sheet.test_network_error": "❌ 接続タイムアウトまたはネットワーク異常が発生しました（{detail}）。",
   "sheet.test_unknown_error": "❌ シート接続テストに失敗しました：{detail}",
-  "env_check.copy_fail_msg": "診断情報のコピーに失敗しました：{error}"
+  "env_check.copy_fail_msg": "診断情報のコピーに失敗しました：{error}",
+  "env_check.btn_download_ytdlp": "⬇️ yt-dlp.exe を取得",
+  "env_check.ytdlp_dl_local_only": "🔒 ローカル専用モードが有効なため、公式 yt-dlp.exe のダウンロードをローカルで遮断しました。",
+  "env_check.ytdlp_dl_fetching_sha": "公式 SHA2-256SUMS 検証リストを取得しています...",
+  "env_check.ytdlp_dl_sha_missing": "公式 SHA2-256SUMS に yt-dlp.exe のハッシュが見つからないため、安全のため中止しました。",
+  "env_check.ytdlp_dl_downloading": "公式 GitHub Releases から独立版 yt-dlp.exe をダウンロードしています...",
+  "env_check.ytdlp_dl_verifying": "yt-dlp.exe の形式と SHA-256 ハッシュを検証しています...",
+  "env_check.ytdlp_dl_invalid_pe": "ファイルサイズが不正か、有効な Windows 実行ファイル（PE）ではないため一時ファイルを削除しました。",
+  "env_check.ytdlp_dl_sha_mismatch": "SHA-256 ハッシュが一致しません。安全のため一時ファイルを削除し、既存ファイルは変更していません。",
+  "env_check.ytdlp_dl_replace_failed": "bin/yt-dlp.exe の置き換え時にファイルロックが発生しました：{error}",
+  "env_check.ytdlp_dl_success": "✅ 独立版 yt-dlp.exe の公式ダウンロードと SHA-256 検証が完了しました（bin/yt-dlp.exe）。",
+  "env_check.ytdlp_dl_failed": "yt-dlp.exe のダウンロードに失敗しました：{error}",
+  "env_check.ytdlp_dl_done_title": "yt-dlp.exe 導入完了",
+  "env_check.ytdlp_dl_fail_title": "yt-dlp.exe ダウンロード失敗",
+  "env_check.ytdlp_dl_fail_fallback_msg": "{error}\n\n公式 GitHub Releases ページを開いて手動で bin/ へ配置しますか？"
 }

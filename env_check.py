@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import os
 import platform
@@ -10,8 +11,11 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import messagebox, ttk
+import urllib.error
+import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -46,6 +50,8 @@ _SENSITIVE_ENV_NAMES = {
 }
 
 _URL_YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/latest"
+_URL_YTDLP_OFFICIAL_EXE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
+_URL_YTDLP_OFFICIAL_SHA256 = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
 _URL_FFMPEG_BUILDS = "https://www.gyan.dev/ffmpeg/builds/"
 _URL_NODEJS = "https://nodejs.org/"
 _URL_DENO = "https://deno.com/"
@@ -72,6 +78,187 @@ class EnvCheckReport:
     os_info: str = ""
     python_version: str = ""
     winget_available: bool = False
+
+
+def _read_registry_path_values() -> List[str]:
+    """透過標準庫 winreg 讀取 HKLM 與 HKCU 的 Path 設定值（僅於 Windows 執行）。"""
+    if os.name != "nt":
+        return []
+    import winreg
+
+    raw_values: List[str] = []
+    targets = (
+        (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        (winreg.HKEY_CURRENT_USER, r"Environment"),
+    )
+    for hive, subkey in targets:
+        try:
+            with winreg.OpenKey(hive, subkey, 0, winreg.KEY_READ) as key:
+                val, _vtype = winreg.QueryValueEx(key, "Path")
+                if isinstance(val, str) and val.strip():
+                    raw_values.append(val)
+        except OSError:
+            continue
+    return raw_values
+
+
+def refresh_windows_process_path() -> str:
+    """
+    即時重讀 Windows 註冊表（HKLM 與 HKCU）的 Path，並納入 WinGet Links 等常見工具路徑，
+    與目前行程 os.environ['PATH'] 合併去重（保留既有專案目錄與 .venv\\Scripts 的高優先順序）。
+    非 Windows 平台安全略過並回傳原 PATH。
+    """
+    current_path = os.environ.get("PATH", "")
+    if os.name != "nt":
+        return current_path
+
+    merged: List[str] = []
+    seen: set[str] = set()
+
+    def _add_entries(raw_str: str) -> None:
+        if not raw_str:
+            return
+        expanded = os.path.expandvars(raw_str)
+        for part in expanded.split(os.pathsep):
+            cleaned = part.strip().strip('"').strip()
+            if not cleaned:
+                continue
+            norm = os.path.normcase(os.path.normpath(cleaned))
+            if norm not in seen:
+                seen.add(norm)
+                merged.append(cleaned)
+
+    # 1. 優先保留現有行程 PATH（維持專案目錄與 .venv\Scripts 的高優先順序）
+    _add_entries(current_path)
+
+    # 2. 合併 Windows 註冊表 HKLM 與 HKCU 的最新 Path
+    for reg_val in _read_registry_path_values():
+        _add_entries(reg_val)
+
+    # 3. 納入常見 WinGet Links 與本機工具路徑（僅納入實際存在的目錄）
+    extra_dirs: List[str] = []
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        extra_dirs.append(str(Path(local_appdata) / "Microsoft" / "WinGet" / "Links"))
+    prog_files = os.environ.get("ProgramFiles", "").strip()
+    if prog_files:
+        extra_dirs.append(str(Path(prog_files) / "nodejs"))
+        extra_dirs.append(str(Path(prog_files) / "ffmpeg" / "bin"))
+    user_profile = os.environ.get("USERPROFILE", "").strip()
+    if user_profile:
+        extra_dirs.append(str(Path(user_profile) / ".deno" / "bin"))
+
+    for d in extra_dirs:
+        try:
+            if Path(d).is_dir():
+                _add_entries(d)
+        except OSError:
+            continue
+
+    new_path = os.pathsep.join(merged)
+    os.environ["PATH"] = new_path
+    return new_path
+
+
+def _parse_ytdlp_sha256_sums(sums_text: str, filename: str = "yt-dlp.exe") -> str:
+    """從官方 SHA2-256SUMS 文字中擷取指定檔名對應的 64 碼 SHA-256 雜湊值。"""
+    target_low = filename.strip().lower()
+    for raw_line in str(sums_text or "").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        m = re.match(r"^([0-9a-fA-F]{64})\s+\*?(.+?)$", line)
+        if m and m.group(2).strip().lower() == target_low:
+            return m.group(1).lower()
+    return ""
+
+
+def download_standalone_yt_dlp(
+    target_dir: Optional[Path] = None,
+    *,
+    progress_cb: Optional[Callable[[str], None]] = None,
+    local_only: Optional[bool] = None,
+    timeout_sec: float = 60.0,
+    min_size_bytes: int = 1024 * 1024,
+) -> Tuple[bool, str]:
+    """
+    從 yt-dlp 官方 GitHub Releases 單鍵下載獨立版 yt-dlp.exe 至 bin/yt-dlp.exe：
+    - 嚴格遵守僅本機模式（VTCLIP_LOCAL_ONLY_PRIVACY=1 時立即攔截）。
+    - 下載至 .tmp 暫存檔，驗證檔案大小、Windows PE 標頭（b'MZ'）與官方 SHA2-256SUMS 雜湊。
+    - 驗證通過後以 os.replace() 原子替換目標檔（含短暫鎖檔重試），不污染主 .venv。
+    """
+    eff_local_only = (
+        bool(local_only) if local_only is not None else False
+    ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+    if eff_local_only:
+        return False, t("env_check.ytdlp_dl_local_only")
+
+    dest_dir = Path(target_dir) if target_dir is not None else (Path(__file__).resolve().parent / "bin")
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    dest_exe = dest_dir / "yt-dlp.exe"
+    tmp_exe = dest_dir / "yt-dlp.exe.tmp"
+
+    headers = {"User-Agent": "VTPulse/2.0 (Windows; Python urllib)"}
+    try:
+        if progress_cb:
+            progress_cb(t("env_check.ytdlp_dl_fetching_sha"))
+        sha_req = urllib.request.Request(_URL_YTDLP_OFFICIAL_SHA256, headers=headers, method="GET")
+        with urllib.request.urlopen(sha_req, timeout=timeout_sec) as sha_resp:
+            sha_text = sha_resp.read(256 * 1024).decode("utf-8", errors="replace")
+        expected_sha = _parse_ytdlp_sha256_sums(sha_text, "yt-dlp.exe")
+        if not expected_sha:
+            return False, t("env_check.ytdlp_dl_sha_missing")
+
+        if progress_cb:
+            progress_cb(t("env_check.ytdlp_dl_downloading"))
+        exe_req = urllib.request.Request(_URL_YTDLP_OFFICIAL_EXE, headers=headers, method="GET")
+        hasher = hashlib.sha256()
+        total_written = 0
+        header_bytes = b""
+        with urllib.request.urlopen(exe_req, timeout=timeout_sec) as resp, tmp_exe.open("wb") as fp:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                if len(header_bytes) < 2:
+                    header_bytes += chunk[: 2 - len(header_bytes)]
+                fp.write(chunk)
+                hasher.update(chunk)
+                total_written += len(chunk)
+
+        if progress_cb:
+            progress_cb(t("env_check.ytdlp_dl_verifying"))
+
+        if total_written < int(min_size_bytes) or header_bytes != b"MZ":
+            tmp_exe.unlink(missing_ok=True)
+            return False, t("env_check.ytdlp_dl_invalid_pe")
+
+        actual_sha = hasher.hexdigest().lower()
+        if actual_sha != expected_sha:
+            tmp_exe.unlink(missing_ok=True)
+            return False, t("env_check.ytdlp_dl_sha_mismatch")
+
+        last_err: Optional[OSError] = None
+        for attempt in range(4):
+            try:
+                os.replace(str(tmp_exe), str(dest_exe))
+                last_err = None
+                break
+            except OSError as exc:
+                last_err = exc
+                if attempt < 3:
+                    time.sleep(0.08)
+        if last_err is not None:
+            tmp_exe.unlink(missing_ok=True)
+            return False, t("env_check.ytdlp_dl_replace_failed", error=str(last_err))
+
+        return True, t("env_check.ytdlp_dl_success")
+    except Exception as exc:
+        try:
+            tmp_exe.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return False, t("env_check.ytdlp_dl_failed", error=str(exc)[:180])
 
 
 def _sanitized_probe_env() -> Dict[str, str]:
@@ -200,6 +387,12 @@ def collect_env_health_report(
     import whisper_engine
 
     root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    # 掃描前先重讀 Windows 註冊表 PATH 並清除舊探測快取，確保 WinGet 新裝元件免重開即被偵測
+    refresh_windows_process_path()
+    try:
+        bot._YTDLP_SUPPORTS_JS_RT.clear()
+    except Exception:
+        pass
     winget_ok = bool(os.name == "nt" and shutil.which("winget"))
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
@@ -231,9 +424,9 @@ def collect_env_health_report(
                 status=STATUS_ERROR,
                 summary=t("env_check.ytdlp_missing"),
                 detail=t("env_check.ytdlp_missing_hint"),
-                action_kind="winget_ytdlp" if winget_ok else "open_url",
-                action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
-                action_target="yt-dlp.yt-dlp" if winget_ok else _URL_YTDLP_RELEASES,
+                action_kind="download_ytdlp",
+                action_label_key="env_check.btn_download_ytdlp",
+                action_target=_URL_YTDLP_RELEASES,
             )
         )
     else:
@@ -254,9 +447,9 @@ def collect_env_health_report(
                     summary=t("env_check.ytdlp_venv_warn", version=yt_ver or "unknown"),
                     detail=t("env_check.ytdlp_venv_hint"),
                     version=yt_ver,
-                    action_kind="winget_ytdlp" if winget_ok else "open_url",
-                    action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
-                    action_target="yt-dlp.yt-dlp" if winget_ok else _URL_YTDLP_RELEASES,
+                    action_kind="download_ytdlp",
+                    action_label_key="env_check.btn_download_ytdlp",
+                    action_target=_URL_YTDLP_RELEASES,
                 )
             )
         else:
@@ -345,7 +538,7 @@ def collect_env_health_report(
     # 5. FFmpeg 硬體編碼器
     if ff_found:
         try:
-            enc_name, _enc_args, _enc_label = bot.detect_best_h264_encoder()
+            enc_name, _enc_args, _enc_label = bot.detect_best_h264_encoder(force_refresh=True)
         except Exception:
             enc_name = "libx264"
         if enc_name and enc_name != "libx264":
@@ -571,6 +764,7 @@ class EnvCheckDialog(tk.Toplevel):
         self._auto_triggered = bool(auto_triggered)
         self._report: Optional[EnvCheckReport] = preloaded_report
         self._scanning = False
+        self._downloading_ytdlp = False
         self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
 
         self.title(t("env_check.title"))
@@ -816,6 +1010,56 @@ class EnvCheckDialog(tk.Toplevel):
         if item.action_kind == "install_cuda":
             self.app._start_cuda_runtime_installation()
             return
+        if item.action_kind == "download_ytdlp":
+            if self._downloading_ytdlp:
+                return
+            self._downloading_ytdlp = True
+            local_only_now = bool(getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get())
+            self.rescan_btn.configure(state="disabled")
+            self.header_status_var.set(t("env_check.ytdlp_dl_downloading"))
+
+            def _progress(msg: str) -> None:
+                def _ui_prog() -> None:
+                    if self.winfo_exists():
+                        self.header_status_var.set(msg)
+
+                try:
+                    self.after(0, _ui_prog)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            def _dl_worker() -> None:
+                ok, msg = download_standalone_yt_dlp(
+                    target_dir=Path(__file__).resolve().parent / "bin",
+                    progress_cb=_progress,
+                    local_only=local_only_now,
+                )
+
+                def _dl_done() -> None:
+                    self._downloading_ytdlp = False
+                    if not self.winfo_exists():
+                        return
+                    self.rescan_btn.configure(state="normal")
+                    if ok:
+                        refresh_windows_process_path()
+                        messagebox.showinfo(t("env_check.ytdlp_dl_done_title"), msg, parent=self)
+                        self._start_scan()
+                    else:
+                        self.header_status_var.set(msg)
+                        if item.action_target and messagebox.askyesno(
+                            t("env_check.ytdlp_dl_fail_title"),
+                            t("env_check.ytdlp_dl_fail_fallback_msg", error=msg),
+                            parent=self,
+                        ):
+                            webbrowser.open(item.action_target)
+
+                try:
+                    self.after(0, _dl_done)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            threading.Thread(target=_dl_worker, daemon=True, name="vtp-ytdlp-dl").start()
+            return
         if item.action_kind == "open_url" and item.action_target:
             webbrowser.open(item.action_target)
             return
@@ -866,6 +1110,7 @@ class EnvCheckDialog(tk.Toplevel):
                         return
                     self.rescan_btn.configure(state="normal")
                     if ok:
+                        refresh_windows_process_path()
                         messagebox.showinfo(
                             t("env_check.winget_done_title"),
                             t("env_check.winget_done_msg", pkg=pkg_id),

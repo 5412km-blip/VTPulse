@@ -844,5 +844,19 @@
   "sheet.test_sheet_not_found": "❌ 找不到指定的工作表名稱或頁籤，請確認試算表內是否存在該工作表名稱。",
   "sheet.test_network_error": "❌ 試算表連線逾時或網路異常，請檢查網路連線後重試（{detail}）。",
   "sheet.test_unknown_error": "❌ 試算表連線測試失敗：{detail}",
-  "env_check.copy_fail_msg": "複製診斷資訊失敗：{error}"
+  "env_check.copy_fail_msg": "複製診斷資訊失敗：{error}",
+  "env_check.btn_download_ytdlp": "⬇️ 一鍵下載 yt-dlp.exe",
+  "env_check.ytdlp_dl_local_only": "🔒 目前已開啟「僅本機模式」，已攔截下載官方 yt-dlp.exe（未發出任何外網請求）。",
+  "env_check.ytdlp_dl_fetching_sha": "正在讀取官方 SHA2-256SUMS 驗證清單...",
+  "env_check.ytdlp_dl_sha_missing": "官方 SHA2-256SUMS 清單中找不到 yt-dlp.exe 雜湊值，已取消安裝以確保安全。",
+  "env_check.ytdlp_dl_downloading": "正在從官方 GitHub Releases 下載獨立版 yt-dlp.exe...",
+  "env_check.ytdlp_dl_verifying": "正在驗證 yt-dlp.exe 檔案格式與 SHA-256 雜湊...",
+  "env_check.ytdlp_dl_invalid_pe": "下載的檔案大小異常或非有效的 Windows 執行檔（PE 標頭不符），已自動刪除暫存檔。",
+  "env_check.ytdlp_dl_sha_mismatch": "SHA-256 雜湊驗證不符！為確保安全已自動刪除暫存檔，未覆蓋目標檔。",
+  "env_check.ytdlp_dl_replace_failed": "寫入 bin/yt-dlp.exe 時遭系統鎖定：{error}（請確認目前無下載任務執行中）。",
+  "env_check.ytdlp_dl_success": "✅ 已完成獨立版 yt-dlp.exe 官方下載與 SHA-256 驗證（已安裝至 bin/yt-dlp.exe）。",
+  "env_check.ytdlp_dl_failed": "下載 yt-dlp.exe 失敗：{error}",
+  "env_check.ytdlp_dl_done_title": "yt-dlp.exe 安裝完成",
+  "env_check.ytdlp_dl_fail_title": "yt-dlp.exe 下載失敗",
+  "env_check.ytdlp_dl_fail_fallback_msg": "{error}\n\n要開啟官方 GitHub Releases 下載頁面手動下載並放入 bin/ 資料夾嗎？"
 }

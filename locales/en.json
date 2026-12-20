@@ -844,5 +844,19 @@
   "sheet.test_sheet_not_found": "❌ Target worksheet name or tab not found in the spreadsheet.",
   "sheet.test_network_error": "❌ Sheet connection timed out or network error ({detail}).",
   "sheet.test_unknown_error": "❌ Sheet connection test failed: {detail}",
-  "env_check.copy_fail_msg": "Failed to copy diagnostics: {error}"
+  "env_check.copy_fail_msg": "Failed to copy diagnostics: {error}",
+  "env_check.btn_download_ytdlp": "⬇️ Download yt-dlp.exe",
+  "env_check.ytdlp_dl_local_only": "🔒 Local-Only Mode is active. Official yt-dlp.exe download was blocked locally without sending any external request.",
+  "env_check.ytdlp_dl_fetching_sha": "Fetching official SHA2-256SUMS checksum list...",
+  "env_check.ytdlp_dl_sha_missing": "yt-dlp.exe checksum not found in official SHA2-256SUMS; installation aborted for safety.",
+  "env_check.ytdlp_dl_downloading": "Downloading standalone yt-dlp.exe from official GitHub Releases...",
+  "env_check.ytdlp_dl_verifying": "Verifying yt-dlp.exe PE header and SHA-256 checksum...",
+  "env_check.ytdlp_dl_invalid_pe": "Downloaded file size is invalid or not a valid Windows executable (PE header mismatch); temp file removed.",
+  "env_check.ytdlp_dl_sha_mismatch": "SHA-256 checksum mismatch! Temp file was deleted and target file was not modified.",
+  "env_check.ytdlp_dl_replace_failed": "Could not replace bin/yt-dlp.exe due to file lock: {error} (ensure no download task is running).",
+  "env_check.ytdlp_dl_success": "✅ Standalone yt-dlp.exe downloaded and verified via SHA-256 (saved to bin/yt-dlp.exe).",
+  "env_check.ytdlp_dl_failed": "Failed to download yt-dlp.exe: {error}",
+  "env_check.ytdlp_dl_done_title": "yt-dlp.exe Installed",
+  "env_check.ytdlp_dl_fail_title": "yt-dlp.exe Download Failed",
+  "env_check.ytdlp_dl_fail_fallback_msg": "{error}\n\nOpen the official GitHub Releases page to download manually into bin/?"
 }

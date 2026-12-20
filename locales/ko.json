@@ -844,5 +844,19 @@
   "sheet.test_sheet_not_found": "❌ 지정한 시트 이름(탭)을 찾을 수 없습니다. 스프레드시트의 시트 이름을 확인하세요.",
   "sheet.test_network_error": "❌ 시트 연결 시간 초과 또는 네트워크 오류입니다({detail}).",
   "sheet.test_unknown_error": "❌ 시트 연결 테스트 실패: {detail}",
-  "env_check.copy_fail_msg": "진단 정보 복사 실패: {error}"
+  "env_check.copy_fail_msg": "진단 정보 복사 실패: {error}",
+  "env_check.btn_download_ytdlp": "⬇️ yt-dlp.exe 다운로드",
+  "env_check.ytdlp_dl_local_only": "🔒 로컬 전용 모드가 활성화되어 공식 yt-dlp.exe 다운로드를 로컬에서 차단했습니다.",
+  "env_check.ytdlp_dl_fetching_sha": "공식 SHA2-256SUMS 검증 목록을 불러오는 중...",
+  "env_check.ytdlp_dl_sha_missing": "공식 SHA2-256SUMS에서 yt-dlp.exe 해시를 찾을 수 없어 안전을 위해 중단했습니다.",
+  "env_check.ytdlp_dl_downloading": "공식 GitHub Releases에서 독립판 yt-dlp.exe를 다운로드하는 중...",
+  "env_check.ytdlp_dl_verifying": "yt-dlp.exe 파일 형식과 SHA-256 해시를 검증하는 중...",
+  "env_check.ytdlp_dl_invalid_pe": "파일 크기가 비정상이거나 올바른 Windows 실행 파일(PE)이 아니어서 임시 파일을 삭제했습니다.",
+  "env_check.ytdlp_dl_sha_mismatch": "SHA-256 해시가 일치하지 않습니다. 안전을 위해 임시 파일을 삭제했으며 대상 파일은 변경하지 않았습니다.",
+  "env_check.ytdlp_dl_replace_failed": "bin/yt-dlp.exe 교체 중 파일 잠금 오류 발생: {error}",
+  "env_check.ytdlp_dl_success": "✅ 독립판 yt-dlp.exe 공식 다운로드 및 SHA-256 검증을 완료했습니다(bin/yt-dlp.exe).",
+  "env_check.ytdlp_dl_failed": "yt-dlp.exe 다운로드 실패: {error}",
+  "env_check.ytdlp_dl_done_title": "yt-dlp.exe 설치 완료",
+  "env_check.ytdlp_dl_fail_title": "yt-dlp.exe 다운로드 실패",
+  "env_check.ytdlp_dl_fail_fallback_msg": "{error}\n\n공식 GitHub Releases 페이지를 열어 수동으로 bin/ 폴더에 배치하시겠습니까?"
 }

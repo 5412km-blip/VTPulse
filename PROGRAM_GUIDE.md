@@ -297,7 +297,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 | `llm_client.py` | Gemini／OpenAI 相容 LLM 呼叫、精華批次分析、詞庫群組挑選、自動分類規則與安全降級 |
 | `song_detector.py` | 歌曲區段偵測、歌曲截圖取得、歌名批次辨識與歌詞補救 |
 | `ui_dialogs.py` | 系統設定、批次排程、主播記憶等 Tkinter 視窗 |
-| `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項核心與選配元件非阻塞掃描與去敏感化診斷報告 |
+| `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項核心與選配元件非阻塞掃描、Windows 註冊表 `PATH` 即時重整、`bin/yt-dlp.exe` 官方單鍵下載（含 SHA-256 驗證）與去敏感化診斷報告 |
 | `ui_vod_library.py` | 本機直播庫、分類、標籤、外部影片建檔／重新連結及刪除操作 |
 | `ui_sheet_batch.py`、`sheet_sync.py` | 試算表批次 UI、CSV／XLSX／Google Sheet 讀取、時間軸分類、CSV 匯出與 Webhook 回寫 |
 | `keyword_search.py` | 字幕／聊天室解析、SQLite 全文索引及跨直播搜尋 |
