@@ -731,5 +731,9 @@
   "cuda_runtime.wait_for_tasks": "A transcription or analysis task is running. Wait for it to finish before installing the GPU runtime.",
   "cohere.install_repair_title": "Cohere transcription setup needs installation or repair",
   "cohere.timestamp_runtime_ready": "Word timestamp dependency (torchaudio): Ready",
-  "cohere.timestamp_runtime_missing": "Word timestamp dependency (torchaudio): Missing. Select one-click installation to repair it."
+  "cohere.timestamp_runtime_missing": "Word timestamp dependency (torchaudio): Missing. Select one-click installation to repair it.",
+  "log.ffmpeg_hw_encode_fallback": "[Hardware Acceleration] {encoder} encoding failed ({err}); retrying automatically with CPU libx264.",
+  "log.ytdlp_venv_fallback_warn": "Currently using legacy yt-dlp inside .venv, which may fail on newer YouTube 1080p or member-only streams; install standalone yt-dlp.exe (winget install yt-dlp.yt-dlp) or place it in the app folder.",
+  "log.ytdlp_js_runtime_missing_warn": "Neither Deno nor Node.js (JS Runtime) was detected; some YouTube 1080p or member-only videos may fail to resolve. Consider installing Deno (winget install DenoLand.Deno) or Node.js.",
+  "whisper.vcpp_redist_hint": "Failed to load Whisper/CTranslate2 native library ({err}). On a clean Windows system, install Microsoft Visual C++ 2015–2022 Redistributable (x64) and retry."
 }

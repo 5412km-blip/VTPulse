@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import audioop
+import array
 from i18n import t, tr_log
 import concurrent.futures
 import hashlib
@@ -1916,6 +1916,18 @@ def _is_same_file_path(a: Path, b: Path) -> bool:
     return False
 
 
+def _extract_ffmpeg_error_line(stderr_text: str, max_len: int = 180) -> str:
+    """從 FFmpeg stderr 擷取最關鍵的精簡錯誤行，避免日誌被冗長橫幅洗版。"""
+    lines = [ln.strip() for ln in (stderr_text or "").splitlines() if ln.strip()]
+    if not lines:
+        return "unknown FFmpeg error"
+    for ln in reversed(lines):
+        low = ln.lower()
+        if any(tok in low for tok in ("error", "failed", "invalid", "cannot", "unable", "unsupported", "no capable")):
+            return ln[:max_len]
+    return lines[-1][:max_len]
+
+
 def cut_clip_lossless(
     video_path: Path,
     output_dir: Path,
@@ -1928,6 +1940,8 @@ def cut_clip_lossless(
     use_silence_snap: bool = True,
     accurate_reencode: bool = False,
     segment_tag: str = "",
+    log: Optional[Callable[[str], None]] = None,
+    encoder_state: Optional[dict[str, Any]] = None,
 ) -> Path:
     """
     使用 FFmpeg `-c copy` 進行無損切片（內建時間碼防呆檢查、句尾氣口對齊與 MP4 註解寫入）。
@@ -1967,46 +1981,109 @@ def cut_clip_lossless(
 
     comment_text = build_clip_comment(clip)
     duration = max(1.0, final_end - final_start)
+    cpu_x264_args = ["-c:v", "libx264", "-preset", "veryfast", "-crf", "20"]
+
+    def _build_cut_cmd(use_accurate: bool, v_enc_args: Sequence[str]) -> List[str]:
+        if use_accurate:
+            # 雙段 seek：先快速跳到目標前 10 秒，再精準定格，兼顧極速與 0.1 秒級幀精準
+            coarse_ss = max(0.0, final_start - 10.0)
+            fine_ss = max(0.0, final_start - coarse_ss)
+            c = [
+                get_ffmpeg_bin(), "-y",
+                "-threads", "0",
+                "-ss", f"{coarse_ss:.3f}",
+                "-i", str(video_path),
+                "-ss", f"{fine_ss:.3f}",
+                "-t", f"{duration:.3f}",
+                "-fps_mode", "cfr",
+                *v_enc_args,
+                "-af", "aresample=async=1:first_pts=0",
+                "-c:a", "aac", "-b:a", "192k",
+                "-movflags", "+faststart",
+                "-metadata", f"title={export_title}",
+            ]
+        else:
+            c = [
+                get_ffmpeg_bin(), "-y",
+                "-ss", f"{final_start:.2f}",
+                "-i", str(video_path),
+                "-t", f"{duration:.2f}",
+                "-c", "copy",
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                "-metadata", f"title={export_title}",
+            ]
+        if comment_text:
+            c.extend([
+                "-metadata", f"comment={comment_text}",
+                "-metadata", f"description={comment_text}",
+            ])
+        c.append(str(out_path))
+        return c
+
+    enc_name = "copy"
     if accurate_reencode:
         # 精準影格切片：以輸入後精準定格＋硬體加速 H.264 編碼（NVENC/AMF/QSV/VideoToolbox/libx264）消除 GOP 2~5s 偏移
-        from bot import detect_best_h264_encoder
+        if encoder_state is not None and encoder_state.get("force_cpu"):
+            enc_name = "libx264"
+            enc_args = list(cpu_x264_args)
+        else:
+            from bot import detect_best_h264_encoder
 
-        _enc_name, enc_args, _enc_lbl = detect_best_h264_encoder()
-        # 雙段 seek：先快速跳到目標前 10 秒，再精準定格，兼顧極速與 0.1 秒級幀精準
-        coarse_ss = max(0.0, final_start - 10.0)
-        fine_ss = max(0.0, final_start - coarse_ss)
-        cmd = [
-            get_ffmpeg_bin(), "-y",
-            "-threads", "0",
-            "-ss", f"{coarse_ss:.3f}",
-            "-i", str(video_path),
-            "-ss", f"{fine_ss:.3f}",
-            "-t", f"{duration:.3f}",
-            "-fps_mode", "cfr",
-            *enc_args,
-            "-af", "aresample=async=1:first_pts=0",
-            "-c:a", "aac", "-b:a", "192k",
-            "-movflags", "+faststart",
-            "-metadata", f"title={export_title}",
-        ]
+            enc_name, enc_args, _enc_lbl = detect_best_h264_encoder()
+        cmd = _build_cut_cmd(True, enc_args)
     else:
-        cmd = [
-            get_ffmpeg_bin(), "-y",
-            "-ss", f"{final_start:.2f}",
-            "-i", str(video_path),
-            "-t", f"{duration:.2f}",
-            "-c", "copy",
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
-            "-metadata", f"title={export_title}",
-        ]
-    if comment_text:
-        cmd.extend([
-            "-metadata", f"comment={comment_text}",
-            "-metadata", f"description={comment_text}",
-        ])
-    cmd.append(str(out_path))
-    subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=180, **_no_win_popen_kwargs())
+        cmd = _build_cut_cmd(False, [])
+
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+        **_no_win_popen_kwargs(),
+    )
+    if proc.returncode != 0:
+        if accurate_reencode and enc_name != "libx264":
+            err_tail = _extract_ffmpeg_error_line(proc.stderr or "")
+            if encoder_state is not None:
+                encoder_state["force_cpu"] = True
+            warn_msg = t("log.ffmpeg_hw_encode_fallback", encoder=enc_name, err=err_tail)
+            if log:
+                log(warn_msg)
+            else:
+                import logging
+
+                logging.getLogger("vtpulse").warning("%s", warn_msg)
+            try:
+                out_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            retry_cmd = _build_cut_cmd(True, cpu_x264_args)
+            retry_proc = subprocess.run(
+                retry_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                **_no_win_popen_kwargs(),
+            )
+            if retry_proc.returncode != 0:
+                raise subprocess.CalledProcessError(
+                    retry_proc.returncode,
+                    retry_cmd,
+                    output=retry_proc.stdout,
+                    stderr=retry_proc.stderr,
+                )
+        else:
+            raise subprocess.CalledProcessError(
+                proc.returncode,
+                cmd,
+                output=proc.stdout,
+                stderr=proc.stderr,
+            )
 
     # 若為「修改既有 Clip 並覆蓋」且新檔名（起訖時間或標題）與舊檔不同，自動移除舊檔避免重複殘留（嚴禁誤刪來源原片）
     old_path = clip.source_clip_path
@@ -2095,7 +2172,10 @@ def extract_waveform_peaks(
     try:
         proc = subprocess.run(cmd, capture_output=True, timeout=20, **_no_win_popen_kwargs())
         raw = proc.stdout or b""
-    except Exception:
+    except Exception as exc:
+        import logging
+
+        logging.getLogger("vtpulse").warning("[波形預覽] FFmpeg 抽取音訊波形失敗（%s）：%s", video_path.name, exc)
         return []
 
     total_samples = len(raw) // 2
@@ -2117,11 +2197,39 @@ def extract_waveform_peaks(
     max_rms = 1
     for i in range(num_bars):
         chunk = raw[i * bytes_per_bar : (i + 1) * bytes_per_bar]
-        rms = audioop.rms(chunk, 2) if len(chunk) >= 2 else 0
+        rms = compute_pcm16_rms(chunk) if len(chunk) >= 2 else 0
         peaks.append(float(rms))
         if rms > max_rms:
             max_rms = rms
     return [min(1.0, v / max_rms) for v in peaks]
+
+def compute_pcm16_rms(chunk: bytes, *, use_numpy: bool = True) -> int:
+    """計算 16-bit signed little-endian PCM 片段之 RMS 能量（與 audioop.rms(chunk, 2) 等價，相容 Python 3.13+）。"""
+    if not chunk:
+        return 0
+    usable = len(chunk) - (len(chunk) % 2)
+    if usable < 2:
+        return 0
+    view = memoryview(chunk)[:usable]
+    if use_numpy:
+        try:
+            import numpy as np
+
+            samples = np.frombuffer(view, dtype="<i2").astype(np.float64, copy=False)
+            if samples.size == 0:
+                return 0
+            return int(math.sqrt(float(np.mean(samples * samples))))
+        except Exception:
+            pass
+    arr = array.array("h")
+    arr.frombytes(view)
+    if sys.byteorder != "little":
+        arr.byteswap()
+    if not arr:
+        return 0
+    total_sq = sum(s * s for s in arr)
+    return int(math.sqrt(total_sq / len(arr)))
+
 
 def _no_win_popen_kwargs() -> dict[str, Any]:
     if os.name == "nt":

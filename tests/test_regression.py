@@ -7844,6 +7844,238 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         self.assertEqual(fresh_env.get("PYTHONUTF8"), "1")
         self.assertEqual(fresh_env.get("PYTHONIOENCODING"), "utf-8")
 
+    def test_h2_no_audioop_in_project_and_pcm16_rms_matches_audioop(self) -> None:
+        """H2: 全專案正式 .py 零 import audioop，且 compute_pcm16_rms 在 NumPy 與純標準庫路徑皆與 audioop.rms 一致"""
+        import array
+        import ast
+        import random
+        import media_ops
+
+        py_files = sorted(list(PROJECT_ROOT.glob("*.py")) + list((PROJECT_ROOT / "scripts").glob("*.py")))
+        for py_file in py_files:
+            tree = ast.parse(py_file.read_text(encoding="utf-8-sig"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        self.assertNotEqual(alias.name, "audioop", f"{py_file.name} 不得再 import audioop")
+                elif isinstance(node, ast.ImportFrom):
+                    self.assertNotEqual(node.module, "audioop", f"{py_file.name} 不得再 from audioop import")
+
+        rng = random.Random(20261220)
+        rand_samples = array.array("h", (rng.randint(-32768, 32767) for _ in range(257))).tobytes()
+        cases = [
+            b"",
+            b"\x7f",
+            b"\x00\x00" * 16,
+            array.array("h", [32767, -32768]).tobytes(),
+            array.array("h", [-32768, -32768, -32768]).tobytes(),
+            rand_samples,
+            rand_samples + b"\xab",  # 奇數位元組截斷測試
+        ]
+        try:
+            import audioop as _ref_audioop
+        except ImportError:
+            _ref_audioop = None
+
+        for buf in cases:
+            rms_np = media_ops.compute_pcm16_rms(buf, use_numpy=True)
+            rms_py = media_ops.compute_pcm16_rms(buf, use_numpy=False)
+            self.assertEqual(rms_np, rms_py)
+            if _ref_audioop is not None:
+                aligned = buf[: len(buf) - (len(buf) % 2)]
+                expected = _ref_audioop.rms(aligned, 2) if len(aligned) >= 2 else 0
+                self.assertEqual(rms_np, expected)
+
+    def test_h3_accurate_cut_hw_encoder_failure_falls_back_to_libx264(self) -> None:
+        """H3: FFmpeg 精準切片遇硬體編碼失敗應自動改用 libx264 重試並於同批次沿用 CPU 避免重撞"""
+        import tempfile
+        import types
+        import bot
+        import media_ops
+        from models import HighlightClip
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src = root / "src.mp4"
+            src.write_bytes(b"video")
+            out_dir = root / "clips"
+            clip1 = HighlightClip(is_highlight=True, peak_sec=15.0, title="Clip1", start_time=10.0, end_time=20.0, reason="r")
+            clip2 = HighlightClip(is_highlight=True, peak_sec=35.0, title="Clip2", start_time=30.0, end_time=40.0, reason="r")
+
+            calls: list[list[str]] = []
+            logs: list[str] = []
+
+            def _fake_run(cmd, **_kw):
+                calls.append(list(cmd))
+                if "h264_nvenc" in cmd:
+                    return types.SimpleNamespace(returncode=1, stdout="", stderr="Error: No capable NVENC devices found\n")
+                Path(cmd[-1]).write_bytes(b"ok_mp4")
+                return types.SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            batch_state: dict = {}
+            with mock.patch.object(bot, "detect_best_h264_encoder", return_value=("h264_nvenc", ["-c:v", "h264_nvenc"], "NVENC")), \
+                 mock.patch.object(media_ops, "get_ffmpeg_bin", return_value="ffmpeg.exe"), \
+                 mock.patch.object(media_ops.subprocess, "run", side_effect=_fake_run):
+                out1 = media_ops.cut_clip_lossless(
+                    src, out_dir, clip1, index=1, use_silence_snap=False,
+                    accurate_reencode=True, log=logs.append, encoder_state=batch_state,
+                )
+                out2 = media_ops.cut_clip_lossless(
+                    src, out_dir, clip2, index=2, use_silence_snap=False,
+                    accurate_reencode=True, log=logs.append, encoder_state=batch_state,
+                )
+
+            self.assertTrue(out1.is_file())
+            self.assertTrue(out2.is_file())
+            self.assertTrue(batch_state.get("force_cpu"))
+            self.assertEqual(len(calls), 3)
+            self.assertIn("h264_nvenc", calls[0])
+            self.assertIn("libx264", calls[1])
+            self.assertIn("libx264", calls[2])  # 第二段直接走 libx264，不再重複撞 NVENC
+            self.assertTrue(any("h264_nvenc" in m and "libx264" in m for m in logs))
+
+    def test_h4_h5_utf8_env_and_audio_separator_gpu_cpu_fallback(self) -> None:
+        """H4/H5: 全隔離模組子程序注入 UTF-8、probe 保留錯誤原因，且 audio_separator worker 遇 GPU 失敗自動切換 CPU"""
+        import types
+        import custom_asr
+        import vocal_separator
+        import whisper_engine
+
+        for mod in (whisper_engine, vocal_separator, custom_asr):
+            env = mod._sanitized_subprocess_env()
+            self.assertEqual(env.get("PYTHONUTF8"), "1")
+            self.assertEqual(env.get("PYTHONIOENCODING"), "utf-8")
+
+        # probe_separator_env 遇子行程失敗應寫入 probe_error 而非靜默吞掉
+        fail_res = types.SimpleNamespace(returncode=1, stdout="", stderr="DLL load failed while importing torch")
+        with mock.patch.object(vocal_separator, "is_separator_installed", return_value=True), \
+             mock.patch.object(vocal_separator, "detect_nvidia_gpu", return_value=(False, "")), \
+             mock.patch.object(vocal_separator.subprocess, "run", return_value=fail_res):
+            info = vocal_separator.probe_separator_env()
+        self.assertIn("DLL load failed", info.get("probe_error", ""))
+
+        # H5: 驗證 worker 內建 GPU 錯誤偵測與 CPU 回退重試邏輯
+        self.assertIn("def _is_gpu_runtime_error", vocal_separator._WORKER_SCRIPT_SOURCE)
+        self.assertIn("def _switch_to_cpu_mode", vocal_separator._WORKER_SCRIPT_SOURCE)
+        self.assertIn("CPUExecutionProvider", vocal_separator._WORKER_SCRIPT_SOURCE)
+        self.assertIn("自動切換 CPU 模式重試", vocal_separator._WORKER_SCRIPT_SOURCE)
+
+    def test_m1_m2_m3_custom_asr_ytdlp_warn_atomic_retry_and_vcpp_hint(self) -> None:
+        """M1/M2/M3: 自訂 ASR 硬體感知與 NeMo 同步、yt-dlp/JS 提醒、原子寫入鎖檔重試、VC++ 提示與四語對齊"""
+        import tempfile
+        import bot
+        import converter
+        import custom_asr
+        import whisper_engine
+
+        # M1: 無 N 卡時 HF 隔離安裝不應強塞 cu124；NeMo 執行前應自動同步最新 worker；缺套件時狀態明確回報
+        captured_cmds: list[list[str]] = []
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td) / "custom_asr"
+            uv_fake = base / "uv.exe"
+            base.mkdir(parents=True, exist_ok=True)
+            uv_fake.write_bytes(b"")
+
+            def _fake_stream(cmd, **_kw):
+                captured_cmds.append(list(cmd))
+                if len(cmd) >= 3 and cmd[1] == "venv":
+                    py_p = Path(cmd[2]) / "Scripts" / "python.exe"
+                    py_p.parent.mkdir(parents=True, exist_ok=True)
+                    py_p.write_bytes(b"")
+                return 0
+
+            m_hf = custom_asr.CustomAsrModel(
+                model_id="custom:test_hf_cpu",
+                name="TestHfCpu",
+                backend=custom_asr.BACKEND_HF_TRANSFORMERS,
+                source="",
+            )
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(custom_asr, "CUSTOM_ASR_BASE_DIR", base), \
+                 mock.patch.object(custom_asr, "_ensure_uv_exe", return_value=uv_fake), \
+                 mock.patch.object(custom_asr, "_get_shared_hf_venv_python", return_value=None), \
+                 mock.patch.object(custom_asr, "_has_visible_nvidia_hardware", return_value=False), \
+                 mock.patch.object(custom_asr, "_run_streamed_cmd", side_effect=_fake_stream), \
+                 mock.patch.object(custom_asr, "upsert_custom_asr_model"):
+                custom_asr.install_custom_asr_model(m_hf)
+            pip_cmds = [c for c in captured_cmds if "pip" in c]
+            self.assertEqual(len(pip_cmds), 1)
+            self.assertNotIn("https://download.pytorch.org/whl/cu124", pip_cmds[0])
+
+            # NeMo 狀態缺少套件應回報 False，且執行前自動同步最新 nemo_worker.py
+            m_nemo = custom_asr.CustomAsrModel(
+                model_id="custom:test_nemo_sync",
+                name="TestNemo",
+                backend=custom_asr.BACKEND_NEMO,
+                source="org/nemo-model",
+            )
+            nemo_dir = base / m_nemo.slug()
+            nemo_py = nemo_dir / ".venv" / "Scripts" / "python.exe"
+            nemo_py.parent.mkdir(parents=True, exist_ok=True)
+            nemo_py.write_bytes(b"")
+            nemo_worker = nemo_dir / "nemo_worker.py"
+            nemo_worker.write_text("# old nemo worker\n", encoding="utf-8")
+            with mock.patch.object(custom_asr, "CUSTOM_ASR_BASE_DIR", base):
+                ready_nemo, status_nemo = custom_asr.get_custom_model_install_status(m_nemo)
+            self.assertFalse(ready_nemo)
+            self.assertIn("缺少套件", status_nemo)
+
+            def _fake_nemo_run(cmd, **_kw):
+                out_p = Path(cmd[cmd.index("--output") + 1])
+                out_p.write_text('{"segments": []}', encoding="utf-8")
+                return 0
+
+            wav_p = Path(td) / "a.wav"
+            wav_p.write_bytes(b"RIFF" + b"\x00" * 32)
+            with mock.patch.object(custom_asr, "CUSTOM_ASR_BASE_DIR", base), \
+                 mock.patch.object(custom_asr, "_run_streamed_cmd", side_effect=_fake_nemo_run):
+                custom_asr.transcribe_wav_with_custom_model(m_nemo, wav_p)
+            self.assertEqual(nemo_worker.read_text(encoding="utf-8"), custom_asr._NEMO_GENERIC_WORKER_PY)
+
+            # M3: _atomic_write_text 遇暫時性 PermissionError 應重試成功
+            target_cfg = Path(td) / "config_test.json"
+            real_replace = os.replace
+            attempts = [0]
+
+            def _flaky_replace(src_p, dst_p):
+                attempts[0] += 1
+                if attempts[0] < 3:
+                    raise PermissionError("locked by antivirus")
+                return real_replace(src_p, dst_p)
+
+            with mock.patch.object(converter.os, "replace", side_effect=_flaky_replace), \
+                 mock.patch.object(converter.time, "sleep"):
+                converter._atomic_write_text(target_cfg, '{"ok": true}')
+            self.assertEqual(attempts[0], 3)
+            self.assertEqual(target_cfg.read_text(encoding="utf-8"), '{"ok": true}')
+
+        # M2: 退回 .venv yt-dlp 與缺少 JS Runtime 應回傳非阻斷提醒
+        with tempfile.TemporaryDirectory() as td:
+            fake_venv_yt = Path(td) / ".venv" / "Scripts" / "yt-dlp.exe"
+            fake_venv_yt.parent.mkdir(parents=True, exist_ok=True)
+            fake_venv_yt.write_bytes(b"")
+            fake_ff = Path(td) / "ffmpeg.exe"
+            fake_ff.write_bytes(b"")
+            with mock.patch.object(bot, "_get_yt_dlp_bin", return_value=str(fake_venv_yt)), \
+                 mock.patch.object(bot, "get_ffmpeg_bin", return_value=str(fake_ff)), \
+                 mock.patch.object(bot, "_get_js_runtime_args", return_value=[]):
+                tips = bot.check_runtime_dependencies()
+            self.assertTrue(any(".venv" in tip for tip in tips))
+            self.assertTrue(any("Deno" in tip or "Node.js" in tip for tip in tips))
+
+        # M3: 四語新增 Key 完整對齊且非空
+        new_keys = (
+            "log.ffmpeg_hw_encode_fallback",
+            "log.ytdlp_venv_fallback_warn",
+            "log.ytdlp_js_runtime_missing_warn",
+            "whisper.vcpp_redist_hint",
+        )
+        catalogs = [json.loads((PROJECT_ROOT / "locales" / f"{lang}.json").read_text(encoding="utf-8")) for lang in ("zh-TW", "en", "ja", "ko")]
+        for k in new_keys:
+            for cat in catalogs:
+                self.assertTrue(cat.get(k), f"語系缺少 Key: {k}")
+        self.assertEqual({len(cat) for cat in catalogs}, {len(catalogs[0])})
+
 
 if __name__ == "__main__":
     unittest.main()

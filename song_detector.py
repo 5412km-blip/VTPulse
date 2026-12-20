@@ -200,7 +200,13 @@ def extract_songs_from_info_json(
         data = json.loads(info_path.read_text(encoding="utf-8", errors="ignore"))
         if not isinstance(data, dict):
             return []
-    except Exception:
+    except Exception as exc:
+        if log:
+            log(tr_log(f"[歌回拆歌] 讀取 .info.json 章節資料失敗（{info_path.name}）：{exc}"))
+        else:
+            import logging
+
+            logging.getLogger("vtpulse").warning("[歌回拆歌] 讀取 .info.json 失敗（%s）：%s", info_path.name, exc)
         return []
 
     total_dur = float(video_duration or data.get("duration") or 0.0)

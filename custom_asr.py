@@ -111,12 +111,14 @@ def _terminate_process_tree(proc: subprocess.Popen[Any], wait_sec: float = 3.0) 
 
 
 def _sanitized_subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """第三方 ASR 子程序不繼承主程式的 API／模型存取金鑰；僅本機模式時強制注入離線旗標。"""
+    """第三方 ASR 子程序不繼承主程式的 API／模型存取金鑰；強制注入 UTF-8，僅本機模式時注入離線旗標。"""
     env = os.environ.copy()
     for key in list(env):
         upper = key.upper()
         if upper in _SENSITIVE_ENV_NAMES or "API_KEY" in upper or upper.endswith("_SECRET"):
             env.pop(key, None)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if _is_local_only_privacy_enabled():
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
@@ -124,6 +126,34 @@ def _sanitized_subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[st
     if extra:
         env.update(extra)
     return env
+
+
+def _has_visible_nvidia_hardware() -> bool:
+    """檢查本機是否有可見的 NVIDIA GPU（尊重 CUDA_VISIBLE_DEVICES，不要求主環境先裝 CUDA DLL）。"""
+    try:
+        from whisper_engine import _has_visible_nvidia_hardware as _we_has_nv
+
+        return bool(_we_has_nv())
+    except Exception:
+        return False
+
+
+def _venv_has_packages(py_exe: Path, package_names: Tuple[str, ...]) -> List[str]:
+    """快速檢查隔離 venv 的 site-packages 是否齊備指定套件目錄，回傳缺項清單。"""
+    venv_root = py_exe.parent.parent
+    site_candidates = [venv_root / "Lib" / "site-packages"]
+    if (venv_root / "lib").is_dir():
+        site_candidates.extend((venv_root / "lib").glob("python*/site-packages"))
+    missing: List[str] = []
+    for pkg in package_names:
+        found = any(
+            (site / pkg).is_dir() or (site / f"{pkg}.py").is_file()
+            for site in site_candidates
+            if site.is_dir()
+        )
+        if not found:
+            missing.append(pkg)
+    return missing
 
 
 @dataclass
@@ -351,15 +381,21 @@ def get_custom_model_install_status(model: CustomAsrModel) -> Tuple[bool, str]:
         py = _get_shared_hf_venv_python()
         if py is None:
             return False, "尚未安裝隔離環境"
+        missing_pkgs = _venv_has_packages(py, ("torch", "transformers", "soundfile"))
+        if missing_pkgs:
+            return False, f"隔離環境缺少套件：{', '.join(missing_pkgs)}"
         if model.local_path and Path(model.local_path).is_dir():
             return True, "已安裝（本機權重）"
         return True, "環境就緒（執行時載入）"
     if model.backend == BACKEND_NEMO:
         py = _get_nemo_venv_python(model)
         worker = CUSTOM_ASR_BASE_DIR / model.slug() / "nemo_worker.py"
-        if py.is_file() and worker.is_file():
-            return True, "已安裝隔離環境"
-        return False, "尚未安裝 NeMo 環境"
+        if not py.is_file() or not worker.is_file():
+            return False, "尚未安裝 NeMo 環境"
+        missing_pkgs = _venv_has_packages(py, ("torch", "nemo", "soundfile"))
+        if missing_pkgs:
+            return False, f"NeMo 環境缺少套件：{', '.join(missing_pkgs)}"
+        return True, "已安裝隔離環境"
     if model.backend == BACKEND_EXTERNAL_CMD:
         if model.custom_cmd.strip():
             return True, "已設定外部指令"
@@ -500,6 +536,7 @@ def main() -> int:
     else:
         txt = str((res or {}).get("text") if isinstance(res, dict) else res or "").strip()
         if txt:
+            print("[HF-ASR][警告] 模型未回傳詞／分段時間戳，已退回單段全時長字幕，請於輸出後微調時間軸。", flush=True)
             segs.append({"start": 0.0, "end": round(max(0.5, total_dur), 3), "text": txt})
 
     Path(args.output).write_text(json.dumps({"segments": segs}, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -697,14 +734,13 @@ def install_custom_asr_model(
             if rc != 0:
                 raise RuntimeError(tr_log(f"建立隔離環境失敗（代碼 {rc}）。"))
             py = venv_dir / "Scripts" / "python.exe"
+            has_nv_gpu = _has_visible_nvidia_hardware()
             if log:
-                log(tr_log("[自訂 HF 模型] 正在安裝 PyTorch CUDA + transformers + soundfile ..."))
-            pkgs = [
-                str(uv_exe), "pip", "install", "--python", str(py),
-                "--index-url", "https://download.pytorch.org/whl/cu124",
-                "--extra-index-url", "https://pypi.org/simple",
-                "torch", "transformers", "accelerate", "soundfile", "sentencepiece", "huggingface_hub",
-            ]
+                log(tr_log(f"[自訂 HF 模型] 正在安裝 PyTorch ({'CUDA 12.4 GPU' if has_nv_gpu else 'CPU'}) + transformers + soundfile ..."))
+            pkgs = [str(uv_exe), "pip", "install", "--python", str(py)]
+            if has_nv_gpu:
+                pkgs.extend(["--index-url", "https://download.pytorch.org/whl/cu124", "--extra-index-url", "https://pypi.org/simple"])
+            pkgs.extend(["torch", "transformers", "accelerate", "soundfile", "sentencepiece", "huggingface_hub"])
             rc = _run_streamed_cmd(pkgs, env=env, cancel_event=cancel_event, log=log)
             if rc != 0:
                 raise RuntimeError(tr_log(f"安裝 PyTorch / transformers 失敗（代碼 {rc}）。"))
@@ -768,14 +804,13 @@ def install_custom_asr_model(
             rc = _run_streamed_cmd([str(uv_exe), "venv", str(venv_dir), "--python", "3.11"], env=env, cancel_event=cancel_event, log=log)
             if rc != 0:
                 raise RuntimeError(tr_log(f"建立 NeMo 隔離環境失敗（代碼 {rc}）。"))
+        has_nv_gpu = _has_visible_nvidia_hardware()
         if log:
-            log(tr_log("[自訂 NeMo] 正在安裝 PyTorch CUDA + nemo_toolkit[asr]（首次需數分鐘）..."))
-        base_pkgs = [
-            str(uv_exe), "pip", "install", "--python", str(py),
-            "--index-url", "https://download.pytorch.org/whl/cu124",
-            "--extra-index-url", "https://pypi.org/simple",
-            "torch", "soundfile", "nemo_toolkit[asr]", "huggingface_hub",
-        ]
+            log(tr_log(f"[自訂 NeMo] 正在安裝 PyTorch ({'CUDA 12.4 GPU' if has_nv_gpu else 'CPU'}) + nemo_toolkit[asr]（首次需數分鐘）..."))
+        base_pkgs = [str(uv_exe), "pip", "install", "--python", str(py)]
+        if has_nv_gpu:
+            base_pkgs.extend(["--index-url", "https://download.pytorch.org/whl/cu124", "--extra-index-url", "https://pypi.org/simple"])
+        base_pkgs.extend(["torch", "soundfile", "nemo_toolkit[asr]", "huggingface_hub"])
         if model.extra_pip.strip():
             base_pkgs.extend(p for p in model.extra_pip.strip().split() if p)
         rc = _run_streamed_cmd(base_pkgs, env=env, cancel_event=cancel_event, log=log)
@@ -946,10 +981,13 @@ def transcribe_wav_with_custom_model(
         elif model.backend == BACKEND_NEMO:
             py = _get_nemo_venv_python(model)
             worker_p = CUSTOM_ASR_BASE_DIR / model.slug() / "nemo_worker.py"
-            if not py.is_file() or not worker_p.is_file():
+            if not py.is_file():
                 raise RuntimeError(
                     tr_log(f"自訂 NeMo 模型「{model.name}」尚未安裝隔離環境，請先在「🧩 自訂模型」點選「下載並安裝」。")
                 )
+            worker_p.parent.mkdir(parents=True, exist_ok=True)
+            if (not worker_p.is_file()) or (worker_p.read_text(encoding="utf-8") != _NEMO_GENERIC_WORKER_PY):
+                worker_p.write_text(_NEMO_GENERIC_WORKER_PY, encoding="utf-8")
             src = model.local_path or model.source
             cmd = [
                 str(py), "-u", str(worker_p),

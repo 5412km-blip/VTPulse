@@ -731,5 +731,9 @@
   "cuda_runtime.wait_for_tasks": "目前有轉錄或分析工作正在執行。請等待工作完成後再安裝 GPU 執行環境。",
   "cohere.install_repair_title": "Cohere 轉錄環境需要安裝或修復",
   "cohere.timestamp_runtime_ready": "詞級時間戳依賴（torchaudio）：已就緒",
-  "cohere.timestamp_runtime_missing": "詞級時間戳依賴（torchaudio）：缺少，請按一鍵安裝修復。"
+  "cohere.timestamp_runtime_missing": "詞級時間戳依賴（torchaudio）：缺少，請按一鍵安裝修復。",
+  "log.ffmpeg_hw_encode_fallback": "[硬體加速] {encoder} 編碼失敗（{err}），已自動改用 CPU libx264 重試。",
+  "log.ytdlp_venv_fallback_warn": "目前使用 .venv 內舊版 yt-dlp，可能無法解析新版 YouTube 1080p／會限影片；建議安裝獨立版 yt-dlp.exe（winget install yt-dlp.yt-dlp）或放進程式資料夾。",
+  "log.ytdlp_js_runtime_missing_warn": "未偵測到 Deno 或 Node.js（JS Runtime），部分 YouTube 1080p／會限影片可能解析受限；建議安裝 Deno（winget install DenoLand.Deno）或 Node.js。",
+  "whisper.vcpp_redist_hint": "載入 Whisper／CTranslate2 原生函式庫失敗（{err}）。若為乾淨 Windows 系統，請安裝 Microsoft Visual C++ 2015–2022 Redistributable (x64) 後重試。"
 }

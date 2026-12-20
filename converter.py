@@ -8,7 +8,6 @@ converter.py - VTuber 直播精華自動擷取系統主程式：
 
 from __future__ import annotations
 
-import audioop
 import concurrent.futures
 import copy
 import hashlib
@@ -173,7 +172,7 @@ from auth_cdp import find_chromium_executable
 
 
 def _atomic_write_text(target: Path, content: str) -> None:
-    """以同目錄暫存檔＋flush/fsync＋os.replace 原子寫入文字檔，異常時清理殘留 .tmp。"""
+    """以同目錄暫存檔＋flush/fsync＋os.replace 原子寫入文字檔，遇 Windows 暫時鎖檔自動短間隔重試，異常時清理殘留 .tmp。"""
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
@@ -181,7 +180,15 @@ def _atomic_write_text(target: Path, content: str) -> None:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp_path, target)
+        max_attempts = 4
+        for attempt in range(max_attempts):
+            try:
+                os.replace(tmp_path, target)
+                break
+            except (PermissionError, OSError):
+                if attempt >= max_attempts - 1:
+                    raise
+                time.sleep(0.05)
     except Exception:
         try:
             if tmp_path.exists():
@@ -7684,6 +7691,7 @@ class ClipperApp(tk.Tk):
                             video_duration=video_dur,
                             use_silence_snap=False,
                             accurate_reencode=use_acc,
+                            log=self.log,
                         )
                     tag = "已覆蓋更新既有 Clip" if is_overwrite else "已依手動剪裁範圍無損輸出"
                     self._learn_from_clip_kept(clip)
@@ -13994,6 +14002,7 @@ class ClipperApp(tk.Tk):
         cut_ok = 0
         done_cnt = 0
         workers = min(3, max(1, total))
+        batch_encoder_state: dict[str, Any] = {}
 
         def _cut_one(pos: int, clip: HighlightClip) -> tuple[int, Optional[Path], Optional[str]]:
             file_idx = start_idx + pos - 1
@@ -14049,6 +14058,8 @@ class ClipperApp(tk.Tk):
                         use_silence_snap=eff_snap,
                         accurate_reencode=accurate_cut,
                         segment_tag=segment_tag,
+                        log=self.log,
+                        encoder_state=batch_encoder_state,
                     )
                 return file_idx, out_file, clip, None
             except Exception as exc:

@@ -321,7 +321,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 ### 執行限制
 
-- **Python 3.9.9 鎖定策略與未來升級備註**：主環境固定使用專案 `.venv` 的 Python 3.9.9（已過官方安全支援期），程式碼嚴格維持 Python 3.9 相容語法。新增大型或要求較新 Python／PyTorch 的選配 AI 後端放在 `bin/` 獨立隔離環境中以子程序呼叫。未來規劃升級至 Python 3.12／3.13+ 時，需同步替換 3.13 移除的標準庫 `audioop`（改以 NumPy／FFmpeg 處理音訊能量分析）。
+- **Python 3.9.9 鎖定策略與 Python 3.13+ 相容性**：主環境固定使用專案 `.venv` 的 Python 3.9.9，程式碼嚴格維持 Python 3.9 相容語法，並已全面移除 Python 3.13 淘汰的標準庫 `audioop`（改以 NumPy／標準庫 `array('h')` 計算 PCM RMS）。新增大型或要求較新 Python／PyTorch 的選配 AI 後端放在 `bin/` 獨立隔離環境中以子程序呼叫。
 - **隔離環境版本與鎖定提醒**：`bin/audio_separator/.venv` 與 `bin/cohere_transcribe/.venv` 透過 `uv pip install` 按需建置（已對相容性關鍵套件如 `onnxruntime-gpu<1.24` 設上限，但未使用全域 lock 檔）；若上游套件釋出不相容更新，可能需手動調整版本限制。
 - **語音轉錄與歌詞對齊邊界**：
   - Cohere Transcribe 已依需求移除事前語言白名單阻擋，但若遇到模型本身不擅長的語系（如粵語或冷門方言），仍可能輸出品質下降而非拋出例外，建議依實際語種切換 Whisper。
@@ -421,3 +421,4 @@ VTPulse 建構於眾多開源專案與社群模型之上，核心感謝名單與
 - 2026-12-19 高 DPI 彈窗與 Whisper CUDA 降級修復後驗證：主程式四語各 711 個 Key 且完全對齊；全專案 Python 編譯 39 支、回歸 170 / 170、GUI 煙霧 80 / 80、`pre_release_check.py` PASS。`config.json` 未變更，`cache/ui_crash.log` SHA-256 驗證前後一致；未安裝 CUDA DLL 套件或其他新套件。
 - 2026-12-19 CTranslate2 DLL 規則更正：本機 `.venv` 4.9.1 的 `ctranslate2.dll` 參照 `cublas64_12.dll`，隨套件的 `cudnn64_9.dll` shim 參照 cuDNN 9 元件，因此動態對應 CUDA 12／cuDNN 9；已補 4.4／4.5 邊界及嵌入 DLL 名稱優先判定的離線回歸測試。完整驗證：Python 編譯 39 支、回歸 180 / 180、GUI 煙霧 92 / 92、瀏覽器插件 12 / 12、`pre_release_check.py` PASS。未下載 NVIDIA wheel，`config.json` 未變更。首次受限權限執行 GUI smoke 因 loopback socket 權限被拒，新增例外至 `cache/ui_crash.log`；一般權限重跑已通過。
 - 2026-12-20 Cohere 單段字幕與 CUDA 補裝保護修復：內建隔離 worker 依賴 Transformers 的 `align_word_timestamps()`，但舊安裝流程漏裝它所需的 `torchaudio`，且 worker 靜默吞掉對齊例外，才會以全音檔長度輸出單一字幕段。現改為在 `bin/cohere_transcribe/.venv` 安裝／檢查匹配 Torch 的 `torchaudio`，補裝前會探測既有 `torch` 版本（例如 `2.6.0+cu124`）並鎖定對應 CUDA wheel index 避免洗成 CPU 版，全新安裝亦依本機 NVIDIA 硬體判定（不再要求主環境先裝 `cublas64_12.dll`），並為子程序補齊 `PYTHONUTF8=1`／`PYTHONIOENCODING=utf-8`。Cohere 選項會提示修復缺失依賴，且 worker 每次執行前會同步為目前版本；對齊失敗或沒有詞時間戳則交由既有 Whisper 降級，不再產出假成功的一段長字幕。完整驗證：Python 編譯 39 支、四語 733 鍵對齊、回歸 182 / 182、GUI 煙霧 92 / 92、瀏覽器插件 12 / 12、`pre_release_check.py` PASS，`config.json` 與 `cache/ui_crash.log` 皆無變動。
+- 2026-12-20 第二波跨環境防呆加固（H2～H5＋M1～M3）：全面移除 `audioop` 改用 `media_ops.compute_pcm16_rms()` 支援 Python 3.13+，並於啟動批次檔補齊缺工具提醒；FFmpeg 精準切片硬體編碼（NVENC／AMF／QSV）實戰失敗時自動記錄四語警告並以 CPU `libx264` 重試且於同批次沿用；`custom_asr.py`、`vocal_separator.py`、`whisper_engine.py` 統一注入 UTF-8 子程序環境變數；`audio_separator` worker 遇 GPU／ONNX 異常自動切換 CPU 重試；補齊 NeMo worker 執行前同步、自訂 ASR 硬體感知安裝、`.venv` 舊 `yt-dlp` 與缺 Deno／Node.js 非阻斷提醒、設定檔原子寫入鎖檔重試、章節／波形例外日誌與 CTranslate2 VC++ 2015–2022 提示。完整驗證：Python 編譯 39 支、四語 737 鍵對齊、回歸 186 / 186、GUI 煙霧 92 / 92、瀏覽器插件 12 / 12、`pre_release_check.py` PASS，`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。

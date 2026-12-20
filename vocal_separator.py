@@ -80,12 +80,14 @@ def _terminate_process_tree(proc: subprocess.Popen[Any], wait_sec: float = 3.0) 
 
 
 def _sanitized_subprocess_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    """分離引擎與安裝子程序不繼承主程式的 API／模型存取金鑰；僅本機模式時強制注入離線旗標。"""
+    """分離引擎與安裝子程序不繼承主程式的 API／模型存取金鑰；強制注入 UTF-8，僅本機模式時注入離線旗標。"""
     env = os.environ.copy()
     for key in list(env):
         upper = key.upper()
         if upper in _SENSITIVE_ENV_NAMES or "API_KEY" in upper or upper.endswith("_SECRET"):
             env.pop(key, None)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if _is_local_only_privacy_enabled():
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
@@ -250,12 +252,12 @@ def is_separator_installed() -> bool:
     py = get_sep_venv_python()
     if not py.is_file():
         return False
-    # 快速確認核心套件資料夾存在，避免每次開 UI 啟動子行程拖慢畫面
+    # 快速確認核心套件資料夾（audio_separator 與 torch）皆存在，避免每次開 UI 啟動子行程拖慢畫面
     if os.name == "nt":
-        site_pkg = SEP_VENV_DIR / "Lib" / "site-packages" / "audio_separator"
-        return site_pkg.is_dir()
-    for p in (SEP_VENV_DIR / "lib").glob("python*/site-packages/audio_separator"):
-        if p.is_dir():
+        site_root = SEP_VENV_DIR / "Lib" / "site-packages"
+        return (site_root / "audio_separator").is_dir() and (site_root / "torch").is_dir()
+    for p in (SEP_VENV_DIR / "lib").glob("python*/site-packages"):
+        if (p / "audio_separator").is_dir() and (p / "torch").is_dir():
             return True
     return False
 
@@ -282,7 +284,7 @@ def detect_nvidia_gpu() -> Tuple[bool, str]:
 
 
 def probe_separator_env() -> Dict[str, Any]:
-    """探測隔離分離引擎的詳細狀態（版本、CUDA 是否可用、已快取模型數量）"""
+    """探測隔離分離引擎的詳細狀態（版本、CUDA 是否可用、已快取模型數量與探測錯誤原因）"""
     info: Dict[str, Any] = {
         "installed": is_separator_installed(),
         "python_path": str(get_sep_venv_python()),
@@ -291,6 +293,7 @@ def probe_separator_env() -> Dict[str, Any]:
         "torch_version": "",
         "audio_separator_version": "",
         "cached_models": list_cached_models(),
+        "probe_error": "",
     }
     has_gpu, gpu_str = detect_nvidia_gpu()
     info["gpu_name"] = gpu_str
@@ -311,6 +314,9 @@ def probe_separator_env() -> Dict[str, Any]:
             [str(get_sep_venv_python()), "-c", code],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_sanitized_subprocess_env(),
             timeout=60,
             **_no_win_popen_kwargs(),
         )
@@ -325,8 +331,11 @@ def probe_separator_env() -> Dict[str, Any]:
                         info["gpu_name"] = data["gpu"]
                     info["audio_separator_version"] = data.get("ver", "")
                     break
-    except Exception:
-        pass
+        else:
+            err_tail = (res.stderr or res.stdout or "").strip().splitlines()
+            info["probe_error"] = err_tail[-1][:200] if err_tail else f"exit={res.returncode}"
+    except Exception as exc:
+        info["probe_error"] = str(exc)[:200]
     return info
 
 
@@ -653,10 +662,42 @@ def main():
         ffmpeg_bin = "ffmpeg"
 
     single_stem = args.single_stem.strip() or None
-    use_autocast = bool(args.use_autocast and torch.cuda.is_available())
+    force_cpu = [False]
     fmt = args.output_format.upper()
 
-    def _run_one(model_name, in_audio, dst_dir, out_fmt, s_stem):
+    def _is_gpu_runtime_error(exc):
+        if isinstance(exc, (FileNotFoundError, PermissionError, KeyboardInterrupt)):
+            return False
+        if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
+            return False
+        low = str(exc or "").lower()
+        markers = (
+            "cuda", "cudnn", "cublas", "cufft", "cusolver", "cusparse", "nvrtc",
+            "onnxruntime", "cudaexecutionprovider", "tensorrtexecutionprovider",
+            "dml", "directml", "gpu", "out of memory", "driver version",
+            "error loading", "dll load failed", "cannot be loaded",
+        )
+        return any(m in low for m in markers)
+
+    def _switch_to_cpu_mode(reason):
+        nonlocal device_desc
+        force_cpu[0] = True
+        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        try:
+            torch.cuda.is_available = lambda: False
+        except Exception:
+            pass
+        try:
+            import onnxruntime as _ort
+            _ort.get_available_providers = lambda: ["CPUExecutionProvider"]
+        except Exception:
+            pass
+        device_desc = "CPU (GPU fallback)"
+        short_reason = str(reason or "").strip().splitlines()[0][:160]
+        print(f"[WORKER_STATUS] 偵測到 GPU 執行期異常（{short_reason}），自動切換 CPU 模式重試...", flush=True)
+
+    def _exec_separate(model_name, in_audio, dst_dir, out_fmt, s_stem):
+        use_autocast = bool(args.use_autocast and (not force_cpu[0]) and torch.cuda.is_available())
         print(f"[WORKER_STATUS] 載入模型：{model_name}", flush=True)
         sep = _build_separator(
             Separator,
@@ -677,6 +718,15 @@ def main():
             if p.is_file():
                 resolved.append(str(p))
         return resolved
+
+    def _run_one(model_name, in_audio, dst_dir, out_fmt, s_stem):
+        try:
+            return _exec_separate(model_name, in_audio, dst_dir, out_fmt, s_stem)
+        except Exception as exc:
+            if (not force_cpu[0]) and _is_gpu_runtime_error(exc):
+                _switch_to_cpu_mode(exc)
+                return _exec_separate(model_name, in_audio, dst_dir, out_fmt, s_stem)
+            raise
 
     output_files = []
     vocals_path = None

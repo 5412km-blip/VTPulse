@@ -6,14 +6,14 @@ if exist "%~dp0.venv\Scripts\python.exe" goto :check_tools_and_launch
 
 echo ========================================================
 echo  VTPulse - First-time Environment Auto Setup
-echo  Recommended Python: 3.11 (compatible with 3.9 - 3.12)
+echo  Recommended Python: 3.11 (compatible with 3.9 - 3.13)
 echo ========================================================
 echo.
 
 set "SYS_PY="
 where py >nul 2>nul
 if not errorlevel 1 (
-    for %%V in (3.11 3.12 3.10 3.9 3) do (
+    for %%V in (3.11 3.12 3.10 3.9 3.13 3) do (
         if not defined SYS_PY (
             py -%%V --version >nul 2>nul
             if not errorlevel 1 set "SYS_PY=py -%%V"
@@ -86,6 +86,8 @@ if "%NEED_FF%"=="1" (
     if not errorlevel 1 (
         echo [Setup] FFmpeg not found. Installing via winget...
         winget install -e --id Gyan.FFmpeg --accept-package-agreements --accept-source-agreements
+    ) else (
+        echo [WARN] FFmpeg not found and winget is unavailable. Please install FFmpeg or place ffmpeg.exe into this folder.
     )
 )
 if "%NEED_YT%"=="1" (
@@ -93,6 +95,8 @@ if "%NEED_YT%"=="1" (
     if not errorlevel 1 (
         echo [Setup] Standalone yt-dlp.exe not found. Installing via winget...
         winget install -e --id yt-dlp.yt-dlp --accept-package-agreements --accept-source-agreements
+    ) else (
+        echo [WARN] Standalone yt-dlp.exe not found and winget is unavailable. Please install yt-dlp.exe or place it into this folder.
     )
 )
 

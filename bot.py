@@ -8,7 +8,6 @@ from __future__ import annotations
 import argparse
 import atexit
 from i18n import t, tr_log
-import audioop
 import base64
 import concurrent.futures
 import contextlib
@@ -1569,11 +1568,21 @@ def detect_best_h264_encoder(
 
 
 def check_runtime_dependencies() -> List[str]:
-    """啟動時檢查 yt-dlp 與 ffmpeg 是否可用，若在新電腦缺少則回傳友善安裝指引"""
+    """啟動時檢查 yt-dlp、ffmpeg 與 JS Runtime 是否可用，若在新電腦缺少或退回舊版則回傳友善提醒"""
     missing: List[str] = []
     yt = _get_yt_dlp_bin()
-    if not (Path(yt).is_file() or shutil.which(yt)):
+    yt_found = Path(yt).is_file() or bool(shutil.which(yt))
+    if not yt_found:
         missing.append("找不到 yt-dlp（影片下載引擎），請執行：winget install yt-dlp.yt-dlp 或將 yt-dlp.exe 放進程式資料夾。")
+    else:
+        try:
+            yt_resolved = Path(shutil.which(yt) or yt).resolve()
+            if any(part.lower() == ".venv" for part in yt_resolved.parts):
+                missing.append(t("log.ytdlp_venv_fallback_warn"))
+        except OSError:
+            pass
+        if not _get_js_runtime_args():
+            missing.append(t("log.ytdlp_js_runtime_missing_warn"))
     ff = get_ffmpeg_bin()
     if not (Path(ff).is_file() or shutil.which(ff)):
         missing.append("找不到 FFmpeg（影音合併／轉檔引擎），請執行：winget install Gyan.FFmpeg 或將 ffmpeg.exe 放進程式資料夾。")
@@ -5151,6 +5160,8 @@ def scan_audio_hotspots(
     )
     assert proc.stdout is not None
 
+    from media_ops import compute_pcm16_rms
+
     bucket_dbs: List[float] = []
     aborted = False
     try:
@@ -5164,7 +5175,7 @@ def scan_audio_hotspots(
             if len(chunk) < sample_rate * bytes_per_sample:
                 # 忽略尾端不足 1 秒的殘片
                 continue
-            rms = audioop.rms(chunk, bytes_per_sample)
+            rms = compute_pcm16_rms(chunk)
             db = 20.0 * math.log10(rms / 32768.0) if rms > 0 else -96.0
             bucket_dbs.append(db)
     except Exception:

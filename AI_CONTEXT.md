@@ -27,9 +27,9 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **733 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **737 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **182 / 182 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **186 / 186 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **92 / 92 通過**，含 CUDA 安裝引導四語 footer 與兩處按鈕可視檢查）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -62,7 +62,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **733 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **737 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -136,7 +136,7 @@
 - **敏感檔案（分享專案時務必排除）**：`config.json`、`custom_asr_models.json`（含 `hf_token`）、`sheet_profiles.json`（含 Webhook 網址與密鑰）、`sheet_batch_state.json`、`browser_extension/bridge_config.json`、`.gemini_api_key`、`.env`、`cookies.txt`、`streamer_memory.json`、`search_index.db`、專屬瀏覽器登入設定檔、`cache/`、`downloads/`、`clips/`、`video_downloads/`、`image_downloads/`、`vocal_separated/`。
 - **長期維護備註**：
   - Python 3.9 已達官方支援終點（EOL），且 **`yt-dlp` 自 2025.10.22 起最低需要 Python 3.10**；部署時務必使用獨立封裝版 `yt-dlp.exe`（內嵌新版 Python，不受 `.venv` Python 3.9 限制，本機路徑為 `D:\yt-dlp\yt-dlp.EXE`），不可依賴 `.venv` 內的 pip 版 `yt-dlp`。
-  - 未來若將主環境升級至 Python 3.13+，須替換標準庫 `audioop`。
+  - 已全面移除標準庫 `audioop` 依賴（改由 `media_ops.compute_pcm16_rms()` 以 NumPy／標準庫 `array('h')` 計算），原生相容 Python 3.13+。
 
 ### 8. 拖曳連選與素材畫面重置（2026-12-17）
 - `ui_theme.enable_drag_multi_select()` 提供 Treeview／Listbox 共用左鍵拖曳範圍選取，門檻 5 px，Ctrl 拖曳採加選；單擊、雙擊與表頭操作仍交由 Tk 原生事件。
@@ -223,3 +223,11 @@
 - 內建 worker 每次執行前會同步為主程式目前版本；不再吞掉時間戳對齊例外。若辨識有文字但沒有任何詞級時間戳，就回報失敗並讓既有主程式自動退回 Whisper，避免錯誤地宣告成功並輸出整段單 cue。錯誤訊息、修復標題及依賴狀態已同步四語。
 - **CUDA 版本對齊與補裝保護（H1）**：補裝前先探測 `bin/cohere_transcribe/.venv` 既有 `torch` 版本（如 `2.6.0+cu124`），若已有 `+cuXXX` 則鎖定原版本並優先使用 `--index-url https://download.pytorch.org/whl/<cuXXX>` 搭配 `--extra-index-url https://pypi.org/simple` 補裝同版 `torchaudio`，絕不洗成 CPU 版；全新安裝改依 `_has_visible_nvidia_hardware()` 判定（與主環境 `cublas64_12.dll` 脫鉤），並為 `whisper_engine.py` 子程序統一注入 `PYTHONUTF8=1` 與 `PYTHONIOENCODING=utf-8`。
 - 2026-12-20 驗證：主程式四語各 **733 個 Key** 100% 對齊；全專案 Python 編譯 **39 支**、插件語法／JSON 與 **12 / 12** 測試通過、回歸 **182 / 182**、GUI 煙霧 **92 / 92**（四語像素防裁切全通過）、`pre_release_check.py` PASS；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致，未修改本機 `bin/cohere_transcribe/.venv`。
+
+### 20. 第二波跨環境防呆加固（H2～H5＋M1～M3，2026-12-20）
+- **H2 移除 `audioop`**：全專案正式 `.py` 零 `import audioop`，由 `media_ops.compute_pcm16_rms()`（優先 NumPy、無 NumPy 退回標準庫 `array('h')`）提供與 `audioop.rms(chunk, 2)` 等價計算，支援 Python 3.13+；`Windows Launch Tool.bat` 補上無 `winget` 且缺 FFmpeg／yt-dlp 時的非阻斷警告。
+- **H3 FFmpeg 硬體編碼失敗自動回退**：`media_ops.cut_clip_lossless()` 改擷取 FFmpeg stderr（UTF-8），當 `h264_nvenc`／`h264_amf`／`h264_qsv` 失敗時記錄四語警告並自動改用 CPU `libx264` 重試，同批次切片透過 `encoder_state` 避免後續段落重複撞牆。
+- **H4 全子程序 UTF-8 保護**：`whisper_engine.py`、`vocal_separator.py`、`custom_asr.py` 統一注入 `PYTHONUTF8=1` 與 `PYTHONIOENCODING=utf-8`，`probe_separator_env()` 改保留 `probe_error`。
+- **H5 `audio_separator` GPU 異常自動回退 CPU**：內建 worker 在 `load_model()`／`separate()` 遇 CUDA／ONNX GPU 載入或執行期異常時自動停用 GPU provider 並切換 CPU 重試。
+- **M1～M3 加固**：`custom_asr.py` 執行 NeMo 前自動同步 `nemo_worker.py`、HF／NeMo 安裝改依可見 NVIDIA 硬體挑選 CUDA 或 CPU PyTorch、補強套件存在檢查與無時間戳降級警告；`bot.check_runtime_dependencies()` 針對 `.venv` 舊 `yt-dlp` 與缺少 Deno／Node.js 發出四語非阻斷提醒；`converter._atomic_write_text()` 新增 4 次 × 50ms 鎖檔重試；`song_detector.py`／`media_ops.py` 補上例外警告日誌；`whisper_engine.py` 遇非 CUDA Windows DLL 載入失敗附帶 VC++ 2015–2022 Redistributable 提示。
+- 2026-12-20 第二波驗證：主程式四語各 **737 個 Key** 100% 對齊；全專案 Python 編譯 **39 支**、插件 **12 / 12**、回歸 **186 / 186**、GUI 煙霧 **92 / 92**、`pre_release_check.py` PASS；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。

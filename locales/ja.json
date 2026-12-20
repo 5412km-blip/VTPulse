@@ -731,5 +731,9 @@
   "cuda_runtime.wait_for_tasks": "文字起こしまたは解析を実行中です。完了してから GPU 実行環境をインストールしてください。",
   "cohere.install_repair_title": "Cohere 文字起こし環境のインストールまたは修復が必要です",
   "cohere.timestamp_runtime_ready": "単語タイムスタンプ依存関係（torchaudio）：準備完了",
-  "cohere.timestamp_runtime_missing": "単語タイムスタンプ依存関係（torchaudio）：未インストールです。一括インストールで修復してください。"
+  "cohere.timestamp_runtime_missing": "単語タイムスタンプ依存関係（torchaudio）：未インストールです。一括インストールで修復してください。",
+  "log.ffmpeg_hw_encode_fallback": "[ハードウェア加速] {encoder} のエンコードに失敗しました（{err}）。CPU libx264 に切り替えて再試行します。",
+  "log.ytdlp_venv_fallback_warn": "現在 .venv 内の旧版 yt-dlp を使用しているため、最新の YouTube 1080p やメンバー限定配信の解析に失敗する可能性があります。独立版 yt-dlp.exe（winget install yt-dlp.yt-dlp）の導入またはアプリフォルダへの配置を推奨します。",
+  "log.ytdlp_js_runtime_missing_warn": "Deno または Node.js（JS ランタイム）が検出されませんでした。一部の YouTube 1080p やメンバー限定動画の解析が制限される可能性があります。Deno（winget install DenoLand.Deno）または Node.js の導入を推奨します。",
+  "whisper.vcpp_redist_hint": "Whisper／CTranslate2 ネイティブライブラリの読み込みに失敗しました（{err}）。クリーンな Windows 環境では Microsoft Visual C++ 2015–2022 Redistributable (x64) をインストールしてから再試行してください。"
 }

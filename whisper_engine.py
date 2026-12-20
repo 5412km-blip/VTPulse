@@ -1500,6 +1500,11 @@ def main() -> int:
                     "Cohere returned transcription text but no word timestamps; refusing to emit one full-length subtitle."
                 )
         else:
+            print(
+                "[Cohere][WARNING] Processor does not expose apply_transcription_request; "
+                "word-level timestamps are unavailable, falling back to single-segment output.",
+                flush=True,
+            )
             inputs = processor(audio, sampling_rate=int(sr), return_tensors="pt")
             inputs = {k: (v.to(device=device, dtype=dtype) if hasattr(v, "is_floating_point") and v.is_floating_point() else v.to(device)) for k, v in inputs.items()}
             with torch.inference_mode():
@@ -2098,7 +2103,17 @@ def _get_cached_faster_whisper(
     with _MODEL_LOCK:
         model = _MODEL_CACHE.get(key)
         if model is None:
-            from faster_whisper import WhisperModel  # type: ignore
+            try:
+                from faster_whisper import WhisperModel  # type: ignore
+            except (ImportError, OSError) as imp_exc:
+                err_low = str(imp_exc).lower()
+                if (
+                    os.name == "nt"
+                    and not is_cuda_runtime_load_error(imp_exc)
+                    and any(m in err_low for m in ("dll load failed", "specified module", "vcruntime", "msvcp", "ctranslate2"))
+                ):
+                    raise RuntimeError(t("whisper.vcpp_redist_hint", err=str(imp_exc))) from imp_exc
+                raise
 
             # 避免低記憶體／低顯存電腦連續切換多個模型造成 RAM/VRAM 爆滿：僅駐留最新 1 個模型
             if _MODEL_CACHE:
