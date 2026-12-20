@@ -7766,21 +7766,37 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         import types
         import whisper_engine
 
-        # 1. 純函式單元驗證：既有 2.6.0+cu124、全新有 N 卡、全新無 N 卡
+        # 1. 純函式單元驗證：既有 2.6.0+cu124、既有 2.6.0+cpu、全新有 N 卡、全新無 N 卡
         args_repair, _ = whisper_engine._build_cohere_torch_install_args("2.6.0+cu124", has_nvidia_hardware=False)
-        self.assertIn("--index-url", args_repair)
-        self.assertEqual(args_repair[args_repair.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertNotIn("--index-url", args_repair)
+        self.assertNotIn("https://pypi.org/simple", args_repair)
         self.assertIn("--extra-index-url", args_repair)
+        self.assertEqual(args_repair[args_repair.index("--extra-index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertIn("--index-strategy", args_repair)
+        self.assertEqual(args_repair[args_repair.index("--index-strategy") + 1], "unsafe-best-match")
         self.assertIn("torch==2.6.0+cu124", args_repair)
         self.assertIn("torchaudio==2.6.0+cu124", args_repair)
 
+        args_repair_cpu, _ = whisper_engine._build_cohere_torch_install_args("2.6.0+cpu", has_nvidia_hardware=False)
+        self.assertNotIn("--index-url", args_repair_cpu)
+        self.assertNotIn("https://pypi.org/simple", args_repair_cpu)
+        self.assertEqual(args_repair_cpu[args_repair_cpu.index("--extra-index-url") + 1], "https://download.pytorch.org/whl/cpu")
+        self.assertEqual(args_repair_cpu[args_repair_cpu.index("--index-strategy") + 1], "unsafe-best-match")
+        self.assertIn("torch==2.6.0+cpu", args_repair_cpu)
+        self.assertIn("torchaudio==2.6.0+cpu", args_repair_cpu)
+
         args_fresh_gpu, _ = whisper_engine._build_cohere_torch_install_args("", has_nvidia_hardware=True)
-        self.assertEqual(args_fresh_gpu[args_fresh_gpu.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertNotIn("--index-url", args_fresh_gpu)
+        self.assertNotIn("https://pypi.org/simple", args_fresh_gpu)
+        self.assertEqual(args_fresh_gpu[args_fresh_gpu.index("--extra-index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertNotIn("--index-strategy", args_fresh_gpu)
+        self.assertNotIn("unsafe-best-match", args_fresh_gpu)
         self.assertIn("torch", args_fresh_gpu)
         self.assertIn("torchaudio", args_fresh_gpu)
 
         args_fresh_cpu, _ = whisper_engine._build_cohere_torch_install_args("", has_nvidia_hardware=False)
         self.assertNotIn("--index-url", args_fresh_cpu)
+        self.assertNotIn("--extra-index-url", args_fresh_cpu)
         self.assertEqual(args_fresh_cpu, ["torch", "torchaudio"])
 
         # 2. 端對端離線驗證 install_cohere_isolated_backend（全 mock，不連網不動本機 .venv）
@@ -7827,18 +7843,30 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         repair_cmds = _run_mock_install("2.6.0+cu124", has_nvidia_hw=False)
         self.assertGreaterEqual(len(repair_cmds), 2)
         torch_cmd, torch_env = repair_cmds[0]
-        self.assertIn("--index-url", torch_cmd)
-        self.assertEqual(torch_cmd[torch_cmd.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertNotIn("--index-url", torch_cmd)
+        self.assertNotIn("https://pypi.org/simple", torch_cmd)
+        self.assertIn("--extra-index-url", torch_cmd)
+        self.assertEqual(torch_cmd[torch_cmd.index("--extra-index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertIn("--index-strategy", torch_cmd)
+        self.assertEqual(torch_cmd[torch_cmd.index("--index-strategy") + 1], "unsafe-best-match")
         self.assertIn("torch==2.6.0+cu124", torch_cmd)
         self.assertIn("torchaudio==2.6.0+cu124", torch_cmd)
         self.assertEqual(torch_env.get("PYTHONUTF8"), "1")
         self.assertEqual(torch_env.get("PYTHONIOENCODING"), "utf-8")
+        # 後續安裝 transformers/accelerate 等步驟不得帶 --upgrade/-U/--reinstall 或重新指定 torch/torchaudio
+        hf_cmd, _hf_env = repair_cmds[1]
+        for forbidden in ("--upgrade", "-U", "--reinstall", "torch", "torchaudio"):
+            self.assertNotIn(forbidden, hf_cmd)
 
         # 情境 B：全新安裝（無既有 torch）、乾淨 N 卡電腦（_has_visible_nvidia_hardware=True 但主環境 _has_nvidia_cuda=False）
         fresh_cmds = _run_mock_install("", has_nvidia_hw=True)
         fresh_torch_cmd, fresh_env = fresh_cmds[0]
-        self.assertIn("--index-url", fresh_torch_cmd)
-        self.assertEqual(fresh_torch_cmd[fresh_torch_cmd.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertNotIn("--index-url", fresh_torch_cmd)
+        self.assertNotIn("https://pypi.org/simple", fresh_torch_cmd)
+        self.assertIn("--extra-index-url", fresh_torch_cmd)
+        self.assertEqual(fresh_torch_cmd[fresh_torch_cmd.index("--extra-index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertNotIn("--index-strategy", fresh_torch_cmd)
+        self.assertNotIn("unsafe-best-match", fresh_torch_cmd)
         self.assertIn("torch", fresh_torch_cmd)
         self.assertIn("torchaudio", fresh_torch_cmd)
         self.assertEqual(fresh_env.get("PYTHONUTF8"), "1")
@@ -8001,6 +8029,46 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             pip_cmds = [c for c in captured_cmds if "pip" in c]
             self.assertEqual(len(pip_cmds), 1)
             self.assertNotIn("https://download.pytorch.org/whl/cu124", pip_cmds[0])
+
+            # 有 N 卡時 HF 與 NeMo 安裝須以 --extra-index-url 指向 cu124，不得以 --extra-index-url https://pypi.org/simple 反轉索引優先順序
+            captured_gpu_cmds: list[list[str]] = []
+
+            def _fake_stream_gpu(cmd, **_kw):
+                captured_gpu_cmds.append(list(cmd))
+                if len(cmd) >= 3 and cmd[1] == "venv":
+                    py_p = Path(cmd[2]) / "Scripts" / "python.exe"
+                    py_p.parent.mkdir(parents=True, exist_ok=True)
+                    py_p.write_bytes(b"")
+                return 0
+
+            m_hf_gpu = custom_asr.CustomAsrModel(
+                model_id="custom:test_hf_gpu",
+                name="TestHfGpu",
+                backend=custom_asr.BACKEND_HF_TRANSFORMERS,
+                source="",
+            )
+            m_nemo_gpu = custom_asr.CustomAsrModel(
+                model_id="custom:test_nemo_gpu",
+                name="TestNemoGpu",
+                backend=custom_asr.BACKEND_NEMO,
+                source="",
+            )
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(custom_asr, "CUSTOM_ASR_BASE_DIR", base), \
+                 mock.patch.object(custom_asr, "_ensure_uv_exe", return_value=uv_fake), \
+                 mock.patch.object(custom_asr, "_get_shared_hf_venv_python", return_value=None), \
+                 mock.patch.object(custom_asr, "_has_visible_nvidia_hardware", return_value=True), \
+                 mock.patch.object(custom_asr, "_run_streamed_cmd", side_effect=_fake_stream_gpu), \
+                 mock.patch.object(custom_asr, "upsert_custom_asr_model"):
+                custom_asr.install_custom_asr_model(m_hf_gpu)
+                custom_asr.install_custom_asr_model(m_nemo_gpu)
+            gpu_pip_cmds = [c for c in captured_gpu_cmds if "pip" in c]
+            self.assertEqual(len(gpu_pip_cmds), 2)
+            for cmd in gpu_pip_cmds:
+                self.assertNotIn("--index-url", cmd)
+                self.assertNotIn("https://pypi.org/simple", cmd)
+                self.assertIn("--extra-index-url", cmd)
+                self.assertEqual(cmd[cmd.index("--extra-index-url") + 1], "https://download.pytorch.org/whl/cu124")
 
             # NeMo 狀態缺少套件應回報 False，且執行前自動同步最新 nemo_worker.py
             m_nemo = custom_asr.CustomAsrModel(

@@ -739,7 +739,7 @@ def install_custom_asr_model(
                 log(tr_log(f"[自訂 HF 模型] 正在安裝 PyTorch ({'CUDA 12.4 GPU' if has_nv_gpu else 'CPU'}) + transformers + soundfile ..."))
             pkgs = [str(uv_exe), "pip", "install", "--python", str(py)]
             if has_nv_gpu:
-                pkgs.extend(["--index-url", "https://download.pytorch.org/whl/cu124", "--extra-index-url", "https://pypi.org/simple"])
+                pkgs.extend(["--extra-index-url", "https://download.pytorch.org/whl/cu124"])
             pkgs.extend(["torch", "transformers", "accelerate", "soundfile", "sentencepiece", "huggingface_hub"])
             rc = _run_streamed_cmd(pkgs, env=env, cancel_event=cancel_event, log=log)
             if rc != 0:
@@ -809,7 +809,7 @@ def install_custom_asr_model(
             log(tr_log(f"[自訂 NeMo] 正在安裝 PyTorch ({'CUDA 12.4 GPU' if has_nv_gpu else 'CPU'}) + nemo_toolkit[asr]（首次需數分鐘）..."))
         base_pkgs = [str(uv_exe), "pip", "install", "--python", str(py)]
         if has_nv_gpu:
-            base_pkgs.extend(["--index-url", "https://download.pytorch.org/whl/cu124", "--extra-index-url", "https://pypi.org/simple"])
+            base_pkgs.extend(["--extra-index-url", "https://download.pytorch.org/whl/cu124"])
         base_pkgs.extend(["torch", "soundfile", "nemo_toolkit[asr]", "huggingface_hub"])
         if model.extra_pip.strip():
             base_pkgs.extend(p for p in model.extra_pip.strip().split() if p)

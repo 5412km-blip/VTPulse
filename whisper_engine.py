@@ -1570,10 +1570,10 @@ def _build_cohere_torch_install_args(
         cuda_tag = m_cu.group(2).lower()
         return (
             [
-                "--index-url",
-                f"https://download.pytorch.org/whl/{cuda_tag}",
                 "--extra-index-url",
-                "https://pypi.org/simple",
+                f"https://download.pytorch.org/whl/{cuda_tag}",
+                "--index-strategy",
+                "unsafe-best-match",
                 f"torch=={ver}",
                 f"torchaudio=={ver}",
             ],
@@ -1583,10 +1583,10 @@ def _build_cohere_torch_install_args(
     if m_cpu and not has_nvidia_hardware:
         return (
             [
-                "--index-url",
-                "https://download.pytorch.org/whl/cpu",
                 "--extra-index-url",
-                "https://pypi.org/simple",
+                "https://download.pytorch.org/whl/cpu",
+                "--index-strategy",
+                "unsafe-best-match",
                 f"torch=={ver}",
                 f"torchaudio=={ver}",
             ],
@@ -1595,10 +1595,8 @@ def _build_cohere_torch_install_args(
     if has_nvidia_hardware:
         return (
             [
-                "--index-url",
-                "https://download.pytorch.org/whl/cu124",
                 "--extra-index-url",
-                "https://pypi.org/simple",
+                "https://download.pytorch.org/whl/cu124",
                 "torch",
                 "torchaudio",
             ],
