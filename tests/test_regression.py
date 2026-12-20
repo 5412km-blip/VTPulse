@@ -8144,6 +8144,238 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                 self.assertTrue(cat.get(k), f"語系缺少 Key: {k}")
         self.assertEqual({len(cat) for cat in catalogs}, {len(catalogs[0])})
 
+    def test_phase1_env_check_report_and_sanitized_diagnostics(self) -> None:
+        """階段一：環境健檢必備／選配狀態判定，以及診斷報告嚴格去敏感化（不含金鑰、Webhook 或個人路徑）"""
+        import bot
+        import env_check
+        import llm_client
+        import vocal_separator
+        import whisper_engine
+
+        # 1. 必備項缺失（yt-dlp 與 ffmpeg 缺失）應判定 has_required_missing=True
+        with mock.patch.object(bot, "_get_yt_dlp_bin", return_value="nonexistent_ytdlp_bin"), \
+             mock.patch.object(bot, "get_ffmpeg_bin", return_value="nonexistent_ffmpeg_bin"), \
+             mock.patch.object(bot, "get_ffprobe_bin", return_value="nonexistent_ffprobe_bin"), \
+             mock.patch.object(env_check.shutil, "which", return_value=None), \
+             mock.patch.object(env_check, "_detect_js_runtime_info", return_value=(False, "", "")), \
+             mock.patch.object(whisper_engine, "get_nvidia_cuda_runtime_status", return_value={"has_nvidia": True, "runtime_ready": False}), \
+             mock.patch.object(whisper_engine, "detect_cohere_capabilities", return_value={"available": False, "timestamp_runtime": False}), \
+             mock.patch.object(vocal_separator, "is_separator_installed", return_value=False), \
+             mock.patch.object(llm_client, "get_gemini_api_key", return_value="AIzaSyFakeSecretKey1234567890"), \
+             mock.patch.object(env_check.importlib.util, "find_spec", return_value=None):
+            rep_missing = env_check.collect_env_health_report(
+                project_root=PROJECT_ROOT,
+                llm_provider="gemini",
+                sheet_profiles_count=2,
+                sheet_has_webhook=True,
+            )
+        self.assertTrue(rep_missing.has_required_missing)
+        by_key = {it.key: it for it in rep_missing.items}
+        self.assertEqual(by_key["yt_dlp"].status, env_check.STATUS_ERROR)
+        self.assertEqual(by_key["ffmpeg"].status, env_check.STATUS_ERROR)
+        self.assertEqual(by_key["js_runtime"].status, env_check.STATUS_WARN)
+        self.assertEqual(by_key["cuda_runtime"].status, env_check.STATUS_WARN)
+        self.assertEqual(by_key["cuda_runtime"].action_kind, "install_cuda")
+        self.assertEqual(by_key["pyside6"].status, env_check.STATUS_WARN)
+        self.assertEqual(by_key["rust_core"].status, env_check.STATUS_WARN)
+
+        # 2. 必備項完整但選配缺失時，has_required_missing=False
+        with mock.patch.object(bot, "_get_yt_dlp_bin", return_value=str(PROJECT_ROOT / "README.md")), \
+             mock.patch.object(bot, "get_ffmpeg_bin", return_value=str(PROJECT_ROOT / "README.md")), \
+             mock.patch.object(bot, "get_ffprobe_bin", return_value=str(PROJECT_ROOT / "README.md")), \
+             mock.patch.object(bot, "detect_best_h264_encoder", return_value=("libx264", ["-c:v", "libx264"], "CPU")), \
+             mock.patch.object(env_check, "_probe_cmd_first_line", return_value="2026.12.01"), \
+             mock.patch.object(env_check, "_detect_js_runtime_info", return_value=(True, "Node.js", "22.1.0")), \
+             mock.patch.object(whisper_engine, "get_nvidia_cuda_runtime_status", return_value={"has_nvidia": False, "runtime_ready": False}), \
+             mock.patch.object(whisper_engine, "detect_cohere_capabilities", return_value={"available": False, "timestamp_runtime": False}), \
+             mock.patch.object(vocal_separator, "is_separator_installed", return_value=False), \
+             mock.patch.object(llm_client, "get_gemini_api_key", return_value=""), \
+             mock.patch.object(env_check.importlib.util, "find_spec", return_value=None):
+            rep_ok = env_check.collect_env_health_report(project_root=PROJECT_ROOT)
+        self.assertFalse(rep_ok.has_required_missing)
+        by_key_ok = {it.key: it for it in rep_ok.items}
+        self.assertEqual(by_key_ok["yt_dlp"].status, env_check.STATUS_OK)
+        self.assertEqual(by_key_ok["ffmpeg"].status, env_check.STATUS_OK)
+        self.assertEqual(by_key_ok["hw_encoder"].status, env_check.STATUS_WARN)
+
+        # 3. 診斷報告嚴格去敏感化（遮罩金鑰、Webhook、密鑰與使用者個人路徑）
+        diag = env_check.format_diagnostic_report(rep_missing)
+        self.assertNotIn("AIzaSyFakeSecretKey1234567890", diag)
+        raw_leaky = (
+            r"Path=C:\Users\AlicePrivate\AppData\Local "
+            "key=" + "AIzaSy" + "TopSecretValue123456 "
+            + "sk-proj-" + "999999999999 "
+            + "hf_" + "abcdefghijklmno "
+            + "https://script.google.com/macros/s/" + "AKfycbxTestDeployID" + "/exec?" + "secret=MySheetPass123"
+        )
+        sanitized = env_check.sanitize_diagnostic_text(raw_leaky)
+        for forbidden in ("AlicePrivate", "TopSecretValue123456", "999999999999", "abcdefghijklmno", "AKfycbxTestDeployID", "MySheetPass123"):
+            self.assertNotIn(forbidden, sanitized)
+
+    def test_phase1_llm_connection_test_classifications_and_no_config_save(self) -> None:
+        """階段一：AI 連線測試覆蓋成功、僅本機攔截、401/403、429、404、Ollama 連線被拒、逾時，且不洩漏金鑰或寫入 config"""
+        import io
+        import urllib.error
+        import llm_client
+
+        # 1. 僅本機模式攔截雲端 Gemini / 遠端 OpenAI / Ollama :cloud（絕不送出外網請求）
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=AssertionError("不得連網")):
+            r_gem = llm_client.test_llm_connection("gemini", api_key="AIzaSyFake123456789012")
+            r_oai = llm_client.test_llm_connection("openai_compat", api_key="sk-fake1234567890", base_url="https://api.openai.com/v1")
+            r_cld = llm_client.test_llm_connection("openai_compat", base_url="http://localhost:11434/v1", model_name="qwen:cloud")
+        self.assertEqual(r_gem["category"], "local_only_blocked")
+        self.assertEqual(r_oai["category"], "local_only_blocked")
+        self.assertEqual(r_cld["category"], "local_only_blocked")
+
+        # 2. 未填金鑰
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}):
+            r_empty = llm_client.test_llm_connection("gemini", api_key="")
+        self.assertEqual(r_empty["category"], "missing_key")
+
+        # 3. OpenAI 相容連線成功（mock HTTP 200）
+        class _FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, _n=-1):
+                return b'{"data":[{"id":"qwen2.5:14b"}]}'
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", return_value=_FakeResp()):
+            r_ok = llm_client.test_llm_connection(
+                "openai_compat",
+                base_url="http://localhost:11434/v1",
+                model_name="qwen2.5:14b",
+            )
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(r_ok["category"], "ok")
+
+        # 4. 401 金鑰無效（同時驗證明文金鑰不會洩漏於回傳訊息）
+        secret_key = "sk-my-super-secret-token-987654"
+        err_401 = urllib.error.HTTPError(
+            "https://api.openai.com/v1/models",
+            401,
+            f"Unauthorized key={secret_key}",
+            {},
+            io.BytesIO(f"Invalid API key: {secret_key}".encode("utf-8")),
+        )
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=err_401):
+            r_401 = llm_client.test_llm_connection("openai_compat", api_key=secret_key, base_url="https://api.openai.com/v1")
+        self.assertFalse(r_401["ok"])
+        self.assertEqual(r_401["category"], "auth_error")
+        self.assertNotIn(secret_key, r_401["message"])
+        self.assertNotIn(secret_key, r_401["detail"])
+
+        # 5. 429 額度不足
+        err_429 = urllib.error.HTTPError("https://api.openai.com/v1/models", 429, "Too Many Requests", {}, io.BytesIO(b"quota exceeded"))
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=err_429):
+            r_429 = llm_client.test_llm_connection("openai_compat", api_key=secret_key, base_url="https://api.openai.com/v1")
+        self.assertEqual(r_429["category"], "quota_exceeded")
+
+        # 6. 404 端點或模型不存在
+        err_404 = urllib.error.HTTPError("https://api.openai.com/v1/models", 404, "Not Found", {}, io.BytesIO(b"not found"))
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=err_404):
+            r_404 = llm_client.test_llm_connection("openai_compat", api_key=secret_key, base_url="https://api.openai.com/v1")
+        self.assertEqual(r_404["category"], "not_found")
+
+        # 7. 本機 Ollama 連線被拒
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=urllib.error.URLError(ConnectionRefusedError(10061, "Connection refused"))):
+            r_refused = llm_client.test_llm_connection("openai_compat", base_url="http://localhost:11434/v1")
+        self.assertEqual(r_refused["category"], "ollama_refused")
+
+        # 8. 網路逾時
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(llm_client.urllib.request, "urlopen", side_effect=TimeoutError("timed out")):
+            r_to = llm_client.test_llm_connection("openai_compat", api_key=secret_key, base_url="https://api.openai.com/v1")
+        self.assertEqual(r_to["category"], "network_error")
+
+    def test_phase1_sheet_connection_test_classifications_and_secret_masking(self) -> None:
+        """階段一：試算表唯讀白話連線測試覆蓋成功、僅本機攔截、403、密鑰錯、找不到工作表、網址無效與密鑰遮罩"""
+        import io
+        import urllib.error
+        import sheet_sync
+
+        wh_url = "https://script.google.com/macros/s/AKfycbxDummyDeployId123456/exec"
+        secret_val = "MyUltraSecretSheetPass99"
+
+        # 1. 僅本機模式攔截（不發送任何請求）
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}), \
+             mock.patch.object(sheet_sync.urllib.request, "urlopen", side_effect=AssertionError("不得連網")):
+            r_loc = sheet_sync.test_sheet_connection(webhook_url=wh_url, webhook_secret=secret_val)
+        self.assertFalse(r_loc["ok"])
+        self.assertEqual(r_loc["category"], "local_only_blocked")
+
+        # 2. 無效網址
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}):
+            r_bad = sheet_sync.test_sheet_connection(webhook_url="https://evil.example.com/hook")
+        self.assertEqual(r_bad["category"], "invalid_url")
+
+        # 3. 唯讀 doGet 連線成功（驗證為 GET 且回報可讀取列數）
+        seen_methods: list[str] = []
+
+        class _FakeJsonResp:
+            def __init__(self, payload: bytes) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._payload
+
+        def _fake_ok_open(req, timeout=12.0):
+            seen_methods.append(req.get_method())
+            body = json.dumps({
+                "ok": True,
+                "rows": [
+                    ["網址", "時間軸", "標題"],
+                    ["https://www.youtube.com/watch?v=dQw4w9WgXcQ", "00:10-00:30", "Test1"],
+                ],
+            }).encode("utf-8")
+            return _FakeJsonResp(body)
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(sheet_sync.urllib.request, "urlopen", side_effect=_fake_ok_open):
+            r_ok = sheet_sync.test_sheet_connection(webhook_url=wh_url, webhook_secret=secret_val)
+        self.assertTrue(r_ok["ok"])
+        self.assertEqual(r_ok["category"], "ok")
+        self.assertEqual(r_ok["row_count"], 1)
+        self.assertEqual(seen_methods, ["GET"])
+
+        # 4. 權限拒絕（HTTP 403）
+        err_403 = urllib.error.HTTPError(f"{wh_url}?secret={secret_val}", 403, "Forbidden", {}, io.BytesIO(b"forbidden"))
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(sheet_sync.urllib.request, "urlopen", side_effect=err_403):
+            r_403 = sheet_sync.test_sheet_connection(webhook_url=wh_url, webhook_secret=secret_val)
+        self.assertEqual(r_403["category"], "auth_error")
+        self.assertNotIn(secret_val, r_403["message"])
+
+        # 5. 共享密鑰錯誤（且不外洩密鑰）
+        err_sec_body = json.dumps({"ok": False, "error": f"密鑰錯誤 ({secret_val})"}).encode("utf-8")
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(sheet_sync.urllib.request, "urlopen", return_value=_FakeJsonResp(err_sec_body)):
+            r_sec = sheet_sync.test_sheet_connection(webhook_url=wh_url, webhook_secret=secret_val)
+        self.assertEqual(r_sec["category"], "secret_error")
+        self.assertNotIn(secret_val, r_sec["message"])
+
+        # 6. 找不到工作表名稱
+        err_tab_body = json.dumps({"ok": False, "error": "找不到工作表 MissingTab"}).encode("utf-8")
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(sheet_sync.urllib.request, "urlopen", return_value=_FakeJsonResp(err_tab_body)):
+            r_tab = sheet_sync.test_sheet_connection(webhook_url=wh_url, webhook_secret=secret_val, sheet_name="MissingTab")
+        self.assertEqual(r_tab["category"], "sheet_not_found")
+
 
 if __name__ == "__main__":
     unittest.main()

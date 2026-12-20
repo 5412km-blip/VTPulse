@@ -50,6 +50,7 @@ from sheet_sync import (
     push_rows_to_webhook,
     save_sheet_profiles,
     save_sheet_state,
+    test_sheet_connection,
 )
 from tkinter import (
     colorchooser,
@@ -310,7 +311,13 @@ class SheetBatchWindow(tk.Toplevel):
         wh_sec_entry = ttk.Entry(r3, textvariable=self.webhook_secret_var, width=12, show="*")
         wh_sec_entry.pack(side="left", padx=(2, 6))
         wh_sec_entry.bind("<FocusOut>", lambda _e: self._on_profile_option_changed())
-        ttk.Button(r3, text="📋 複製回寫腳本", command=self._copy_apps_script).pack(side="left")
+        ttk.Button(r3, text="📋 複製回寫腳本", command=self._copy_apps_script).pack(side="left", padx=(0, 6))
+        self.test_conn_btn = ttk.Button(
+            r3,
+            text=t("sheet.test_connection_btn"),
+            command=self._test_sheet_connection_now,
+        )
+        self.test_conn_btn.pack(side="left")
 
         status_bar = ttk.Frame(self)
         status_bar.pack(fill="x", padx=12, pady=(2, 2))
@@ -1353,6 +1360,48 @@ class SheetBatchWindow(tk.Toplevel):
             "4. 將產生的 /exec 網址同時貼到「來源網址」（免公開試算表即可讀取）與「線上回寫 Webhook」即可！"),
             parent=self,
         )
+
+    def _test_sheet_connection_now(self) -> None:
+        """背景唯讀測試目前欄位中的試算表／Webhook 連線（不覆寫設定檔、不修改試算表資料）。"""
+        if getattr(self, "_testing_sheet_conn", False):
+            return
+        self._testing_sheet_conn = True
+        s_url = self.gsheet_url_var.get().strip()
+        w_url = self.webhook_url_var.get().strip()
+        sec = self.webhook_secret_var.get().strip()
+        local_only_now = bool(self.app.local_only_privacy_var.get())
+        self.test_conn_btn.configure(state="disabled", text=t("sheet.test_connection_running"))
+        self.status_var.set(t("sheet.test_connection_running"))
+
+        def _worker() -> None:
+            res = test_sheet_connection(
+                sheet_url=s_url,
+                webhook_url=w_url,
+                webhook_secret=sec,
+                local_only=local_only_now,
+                timeout_sec=12.0,
+            )
+
+            def _done() -> None:
+                self._testing_sheet_conn = False
+                if not self.winfo_exists():
+                    return
+                self.test_conn_btn.configure(state="normal", text=t("sheet.test_connection_btn"))
+                msg = str(res.get("message") or "")
+                self.status_var.set(msg)
+                if res.get("ok"):
+                    self.app.log(tr_log(f"[表格批次] 連線測試成功：{msg}"))
+                    messagebox.showinfo(t("sheet.test_connection_ok_title"), msg, parent=self)
+                else:
+                    self.app.log(tr_log(f"[表格批次] 連線測試失敗（{res.get('category', '')}）：{msg}"))
+                    messagebox.showwarning(t("sheet.test_connection_fail_title"), msg, parent=self)
+
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="vtp-sheet-test").start()
 
     def _import_local_file(self) -> None:
         p = filedialog.askopenfilename(

@@ -98,6 +98,7 @@ from keyword_search import (
     SearchHit,
     search_vod_source,
 )
+from env_check import EnvCheckDialog, collect_env_health_report
 from mcp_client import test_mcp_connection
 from sheet_sync import (
     SAMPLE_APPS_SCRIPT_WEBHOOK,
@@ -383,6 +384,7 @@ from llm_client import (  # noqa: F401,E402
     _pick_diverse_by_peak,
     _score_cluster_for_fallback,
     analyze_batch_with_gemini,
+    test_llm_connection,
     apply_graceful_fallback,
     fetch_gemini_models,
     fetch_openai_compat_models,
@@ -783,6 +785,10 @@ class ClipperApp(tk.Tk):
         self.cuda_runtime_prompt_dismissed = False
         self._cuda_startup_prompt_checked = False
         self._cuda_runtime_prompt_shown = False
+        self.env_check_dismissed = False
+        self._env_check_startup_checked = False
+        self._env_check_prompt_shown = False
+        self._env_check_window: Optional[EnvCheckDialog] = None
         self._cuda_install_in_progress = False
         self._cuda_runtime_status: Optional[dict[str, Any]] = None
         self._cuda_install_buttons: List[ttk.Button] = []
@@ -884,6 +890,7 @@ class ClipperApp(tk.Tk):
         self.after(20, self._deferred_startup_loads)
         self.after(250, self._run_startup_housekeeping)
         self.after_idle(self._schedule_cuda_runtime_startup_prompt)
+        self.after_idle(self._schedule_env_check_startup_prompt)
         self._last_clip_prune_ts: float = 0.0
         self.bind("<FocusIn>", self._on_main_focus_in)
         self.bind("<Control-z>", self._undo_clips)
@@ -4724,6 +4731,78 @@ class ClipperApp(tk.Tk):
 
         self._run_in_thread(_bg)
 
+    def open_env_check_dialog(
+        self,
+        *,
+        preloaded_report: Optional[Any] = None,
+        auto_triggered: bool = False,
+    ) -> None:
+        """開啟視覺化環境健檢／首次啟動精靈。"""
+        if self._env_check_window is not None and self._env_check_window.winfo_exists():
+            try:
+                apply_i18n_to_widget_tree(self._env_check_window)
+                self._env_check_window.lift()
+                self._env_check_window.focus_force()
+            except Exception:
+                pass
+            return
+        self._env_check_window = EnvCheckDialog(
+            self,
+            preloaded_report=preloaded_report,
+            auto_triggered=auto_triggered,
+        )
+
+    def _schedule_env_check_startup_prompt(self) -> None:
+        """首次啟動非阻塞背景健檢：僅在未關閉提醒且任一必備核心元件缺失（❌）時自動彈出一次精靈。"""
+        if self._env_check_startup_checked:
+            return
+        self._env_check_startup_checked = True
+        app_name = Path(sys.argv[0] or "").name.lower()
+        if (
+            os.environ.get("VTPULSE_SKIP_ENV_CHECK_PROMPT") == "1"
+            or os.environ.get("VTPULSE_TEST_MODE") == "1"
+            or "test_gui_smoke" in app_name
+            or "unittest" in sys.modules
+            or "pytest" in sys.modules
+        ):
+            return
+        if bool(self.env_check_dismissed):
+            return
+        whisper_dev = str(self.whisper_device_var.get() or "auto").strip()
+        llm_prov = str(self.llm_provider_var.get() or LLM_PROVIDER_GEMINI).strip()
+        llm_url = str(self.llm_base_url_var.get() or "").strip()
+        has_wh = bool(str(self.sheet_webhook_url_var.get() or "").strip())
+
+        def _bg() -> None:
+            try:
+                report = collect_env_health_report(
+                    project_root=Path(__file__).resolve().parent,
+                    whisper_device=whisper_dev,
+                    llm_provider=llm_prov,
+                    llm_base_url=llm_url,
+                    sheet_has_webhook=has_wh,
+                )
+            except Exception:
+                return
+            if not report.has_required_missing:
+                return
+
+            def _ui() -> None:
+                if (
+                    self.winfo_exists()
+                    and not bool(self.env_check_dismissed)
+                    and not self._env_check_prompt_shown
+                ):
+                    self._env_check_prompt_shown = True
+                    self.open_env_check_dialog(preloaded_report=report, auto_triggered=True)
+
+            try:
+                self.after(0, _ui)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        self._run_in_thread(_bg)
+
     def _show_cuda_runtime_welcome(self) -> None:
         """Show a centered, delayed Toplevel with a fixed three-choice footer."""
         win = tk.Toplevel(self)
@@ -5923,6 +6002,7 @@ class ClipperApp(tk.Tk):
 
         bad_fields: List[str] = []
         self.cuda_runtime_prompt_dismissed = data.get("cuda_runtime_prompt_dismissed") is True
+        self.env_check_dismissed = data.get("env_check_dismissed") is True
 
         def _load_field(field_name: str, fn: Callable[[], None]) -> None:
             try:
@@ -6344,6 +6424,7 @@ class ClipperApp(tk.Tk):
                     else "auto"
                 ),
                 "cuda_runtime_prompt_dismissed": bool(getattr(self, "cuda_runtime_prompt_dismissed", False)),
+                "env_check_dismissed": bool(getattr(self, "env_check_dismissed", False)),
                 "srt_model": self.srt_model_var.get().strip(),
                 "srt_lang": LANGUAGE_LABEL_TO_CODE.get(to_canonical_zh(self.srt_lang_lbl_var.get()), ""),
                 "srt_output_langs": [c for c, v in self.srt_out_lang_vars.items() if bool(v.get())],
@@ -11153,8 +11234,70 @@ class ClipperApp(tk.Tk):
             font=("Microsoft JhengHei UI", 8),
         ).pack(anchor="w", padx=14, pady=(2, 4))
 
+        test_status_var = tk.StringVar(value="")
+        ttk.Label(
+            content,
+            textvariable=test_status_var,
+            wraplength=560,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=14, pady=(0, 4))
+
         btn_row = ttk.Frame(win)
         btn_row.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
+
+        testing_conn = [False]
+        test_conn_btn = ttk.Button(btn_row, text=t("ai.test_connection_btn"))
+        test_conn_btn.pack(side="left")
+
+        def _test_connection() -> None:
+            if testing_conn[0]:
+                return
+            testing_conn[0] = True
+            cur_prov = prov_var.get().strip() or LLM_PROVIDER_GEMINI
+            cur_url = base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL
+            cur_key = (
+                oai_key_var.get().strip()
+                if cur_prov == LLM_PROVIDER_OPENAI
+                else gem_key_var.get().strip()
+            )
+            cur_model = model_var.get().strip()
+            local_only_now = bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled()
+            test_conn_btn.configure(state="disabled", text=t("ai.test_connection_running"))
+            test_status_var.set(t("ai.test_connection_running"))
+
+            def _worker() -> None:
+                res = test_llm_connection(
+                    cur_prov,
+                    api_key=cur_key,
+                    base_url=cur_url,
+                    model_name=cur_model,
+                    local_only=local_only_now,
+                    timeout_sec=10.0,
+                )
+
+                def _done() -> None:
+                    testing_conn[0] = False
+                    if not win.winfo_exists():
+                        return
+                    test_conn_btn.configure(state="normal", text=t("ai.test_connection_btn"))
+                    msg = str(res.get("message") or "")
+                    test_status_var.set(msg)
+                    if res.get("ok"):
+                        self.log(tr_log(f"[AI 設定] 連線測試成功：{msg}"))
+                        messagebox.showinfo(t("ai.test_connection_ok_title"), msg, parent=win)
+                    else:
+                        self.log(tr_log(f"[AI 設定] 連線測試失敗（{res.get('category', '')}）：{msg}"))
+                        messagebox.showwarning(t("ai.test_connection_fail_title"), msg, parent=win)
+
+                try:
+                    self.after(0, _done)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            self._run_in_thread(_worker)
+
+        test_conn_btn.configure(command=_test_connection)
 
         def _close() -> None:
             if win.winfo_exists():

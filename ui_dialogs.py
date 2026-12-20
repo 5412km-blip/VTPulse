@@ -1986,6 +1986,7 @@ class AppSettingsDialog(tk.Toplevel):
         btn_bar.pack(fill="x", padx=12, pady=(4, 10))
 
         ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close).pack(side="left")
+        ttk.Button(btn_bar, text=t("env_check.open_btn"), command=self.app.open_env_check_dialog).pack(side="left", padx=(8, 0))
 
         ttk.Button(btn_bar, text="取消", command=self._on_close).pack(side="right")
 

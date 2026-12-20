@@ -25,12 +25,12 @@
    - 新增介面文字、狀態欄、模式欄與進度列必須同步補齊 `locales/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 四份語系檔，狀態與模式一律採**整詞精確語系 Key**（禁止靠子字串拆字拼接），確保 `en`/`ko` 零殘留中文、`ja` 零偽日文、四語零疊字且 `tr_log()`／`tr_text()` 100% 冪等。
    - 4 個 VTuber 特殊舉例 Key（`VTUBER_PRESERVE_ORIGINAL_KEYS`）維持原文白名單。
 4. **每次修改後必跑驗證**：
-   - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
+   - 全專案 `.py`（目前 40 支：根目錄 35 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **737 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **846 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **186 / 186 通過**）。
-   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **92 / 92 通過**，含 CUDA 安裝引導四語 footer 與兩處按鈕可視檢查）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **189 / 189 通過**）。
+   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **104 / 104 通過**，含環境健檢精靈、CUDA 安裝引導四語 footer 與按鈕可視檢查）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
 ---
@@ -62,7 +62,8 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **737 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **846 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `env_check.py` | 視覺化環境健檢／首次啟動精靈（固定底部 footer＋可捲動內容區、背景非阻塞掃描、10 項必備與選配元件偵測、去敏感化診斷報告複製與安全輔助操作） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -231,3 +232,9 @@
 - **H5 `audio_separator` GPU 異常自動回退 CPU**：內建 worker 在 `load_model()`／`separate()` 遇 CUDA／ONNX GPU 載入或執行期異常時自動停用 GPU provider 並切換 CPU 重試。
 - **M1～M3 加固**：`custom_asr.py` 執行 NeMo 前自動同步 `nemo_worker.py`、HF／NeMo 安裝改依可見 NVIDIA 硬體挑選 CUDA 或 CPU PyTorch、補強套件存在檢查與無時間戳降級警告；`bot.check_runtime_dependencies()` 針對 `.venv` 舊 `yt-dlp` 與缺少 Deno／Node.js 發出四語非阻斷提醒；`converter._atomic_write_text()` 新增 4 次 × 50ms 鎖檔重試；`song_detector.py`／`media_ops.py` 補上例外警告日誌；`whisper_engine.py` 遇非 CUDA Windows DLL 載入失敗附帶 VC++ 2015–2022 Redistributable 提示。
 - 2026-12-20 第二波驗證：主程式四語各 **737 個 Key** 100% 對齊；全專案 Python 編譯 **39 支**、插件 **12 / 12**、回歸 **186 / 186**、GUI 煙霧 **92 / 92**、`pre_release_check.py` PASS；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。
+
+### 21. 階段一：環境健檢／首次啟動精靈 ＋ API Key 與試算表白話測試（2026-12-20）
+- **視覺化環境健檢／首次啟動精靈（`env_check.py`）**：沿用 `_fit_dialog_to_content()` 與 `create_scrollable_frame()`（固定底部 footer＋中段可捲動內容區＋`<Enter>`／`<Leave>`／`<Destroy>` 滾輪綁定），開啟後於背景執行緒非阻塞掃描 10 項必備與選配元件（Python、`yt-dlp` 獨立版／`.venv` 舊版／缺失、`FFmpeg`/`FFprobe`、JS Runtime、FFmpeg 硬體編碼器、NVIDIA GPU／Whisper CUDA、`PySide6`、`rust_core`、隔離 AI 後端、AI 與試算表設定摘要），並提供去敏感化診斷報告複製（嚴格遮罩金鑰、Token、Webhook ID 與本機帳號路徑）與安全輔助操作。於 `config.json` 新增向後相容欄位 `env_check_dismissed`，首次啟動僅在任一必備項缺失（❌）時自動彈出一次；系統設定底部亦提供「🩺 環境健檢」入口。
+- **API Key 白話連線測試（`llm_client.test_llm_connection()`＋`converter.py`）**：於「AI 模型後端與 API Key 設定」新增「🔌 測試連線」按鈕，直接讀取當下表單欄位發送零 token 成本探測（絕不提前呼叫 `_save_config()`），嚴格遵守「🔒 僅本機模式」攔截，輸出四語白話分類（成功耗時、僅本機攔截、未填金鑰、401/403 權限錯、429 額度不足、404 端點／模型不存在、Ollama 連線被拒、網路逾時／DNS／SSL），並全程遮罩金鑰。
+- **試算表唯讀白話連線測試（`sheet_sync.test_sheet_connection()`＋`ui_sheet_batch.py`）**：於表單批次設定列新增「🔌 測試連線」按鈕，純唯讀（`doGet`／公開匯出）探測目前欄位設定且不覆寫設定檔或試算表，嚴格遵守「🔒 僅本機模式」攔截與密鑰遮罩，白話分類涵蓋成功（含可讀取列數）、網址格式錯、401/403 權限拒、密鑰錯、找不到工作表頁籤與網路逾時。
+- 2026-12-20 階段一驗證：主程式四語各 **846 個 Key** 100% 對齊；全專案 Python 編譯 **40 支**、回歸 **189 / 189**、GUI 煙霧 **104 / 104**（四語像素防裁切全通過）、`pre_release_check.py` PASS、`git diff --check` 通過；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。

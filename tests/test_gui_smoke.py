@@ -653,8 +653,28 @@ def run_gui_smoke() -> int:
                         "; ".join(main_issues[:5]),
                     )
 
+                    def _open_env_check_mocked() -> None:
+                        import env_check
+
+                        mock_report = env_check.EnvCheckReport(
+                            items=[
+                                env_check.EnvCheckItem("python", env_check.GROUP_REQUIRED, "env_check.item_python", env_check.STATUS_OK, i18n.t("env_check.python_ok", version="3.9.9"), i18n.t("env_check.python_detail"), "3.9.9"),
+                                env_check.EnvCheckItem("yt_dlp", env_check.GROUP_REQUIRED, "env_check.item_ytdlp", env_check.STATUS_OK, i18n.t("env_check.ytdlp_ok", version="2026.12"), i18n.t("env_check.ytdlp_ok_detail"), "2026.12"),
+                                env_check.EnvCheckItem("ffmpeg", env_check.GROUP_REQUIRED, "env_check.item_ffmpeg", env_check.STATUS_OK, i18n.t("env_check.ffmpeg_ok", version="7.1"), i18n.t("env_check.ffmpeg_ok_detail"), "7.1"),
+                                env_check.EnvCheckItem("js_runtime", env_check.GROUP_REQUIRED, "env_check.item_js_runtime", env_check.STATUS_WARN, i18n.t("env_check.js_missing"), i18n.t("env_check.js_missing_hint"), "", "open_url", "env_check.btn_open_download", "https://nodejs.org/"),
+                                env_check.EnvCheckItem("cuda_runtime", env_check.GROUP_OPTIONAL, "env_check.item_cuda", env_check.STATUS_WARN, i18n.t("env_check.cuda_missing_dll"), i18n.t("env_check.cuda_missing_dll_detail"), "", "install_cuda", "cuda_runtime.install_button"),
+                                env_check.EnvCheckItem("config_summary", env_check.GROUP_OPTIONAL, "env_check.item_config_summary", env_check.STATUS_WARN, i18n.t("env_check.config_summary_line", ai=i18n.t("env_check.ai_not_configured"), sheet=i18n.t("env_check.sheet_not_configured")), i18n.t("env_check.config_summary_detail"), "", "open_ai_and_sheet"),
+                            ],
+                            has_required_missing=False,
+                            os_info="Windows 11",
+                            python_version="3.9.9",
+                            winget_available=False,
+                        )
+                        app.open_env_check_dialog(preloaded_report=mock_report)
+
                     for dlg_label, opener in (
                         ("系統設定", app.open_settings_dialog),
+                        ("環境健檢精靈", _open_env_check_mocked),
                         ("AI 模型後端與 API Key 設定", app.open_api_key_dialog),
                         ("表格批次", app.open_sheet_batch_window),
                         ("本機直播庫", app.open_vod_library_window),
@@ -699,9 +719,10 @@ def run_gui_smoke() -> int:
                                 save_btn = next((b for b in buttons if str(b.cget("text")) == i18n.t("ai.settings_save_apply_btn")), None)
                                 if save_btn is None:
                                     save_btn = next((b for b in buttons if "Save and Apply" in str(b.cget("text")) or "保存して適用" in str(b.cget("text")) or "저장 후 적용" in str(b.cget("text"))), None)
+                                test_conn_btn = next((b for b in buttons if str(b.cget("text")) == i18n.t("ai.test_connection_btn")), None)
                                 _check(
                                     "AI 設定儲存按鈕位於視窗可視高度內",
-                                    save_btn is not None and save_btn.winfo_rooty() + save_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
+                                    save_btn is not None and test_conn_btn is not None and save_btn.winfo_rooty() + save_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2 and test_conn_btn.winfo_rooty() + test_conn_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
                                     f"找不到按鈕或 footer 超出視窗底邊；window={top.winfo_geometry()} req={top.winfo_reqwidth()}x{top.winfo_reqheight()} children={len(top.winfo_children())}",
                                 )
                                 if save_btn is not None:
@@ -713,6 +734,21 @@ def run_gui_smoke() -> int:
                                         top.winfo_height() <= 510 and save_btn.winfo_rooty() + save_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
                                         f"window={top.winfo_geometry()} req={top.winfo_reqwidth()}x{top.winfo_reqheight()} button={save_btn.winfo_rooty()}+{save_btn.winfo_height()}",
                                     )
+                            if dlg_label == "環境健檢精靈":
+                                footer_btns = [getattr(top, name, None) for name in ("rescan_btn", "copy_btn", "close_btn")]
+                                _check(
+                                    f"環境健檢精靈底部按鈕列四語可視（{code}）",
+                                    all(b is not None and b.winfo_rooty() + b.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2 for b in footer_btns),
+                                    f"window={top.winfo_geometry()}",
+                                )
+                                with mock.patch.object(converter, "get_screen_work_area", return_value=(0, 0, 800, 600)):
+                                    app._fit_dialog_to_content(top, min_w=640, max_w=820, min_h=440, max_h=680)
+                                top.update_idletasks()
+                                _check(
+                                    f"環境健檢精靈低解析度工作區夾限（{code}）",
+                                    top.winfo_height() <= 510 and all(b is not None and b.winfo_rooty() + b.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2 for b in footer_btns),
+                                    f"window={top.winfo_geometry()}",
+                                )
                             if dlg_label == "系統設定":
                                 cuda_btn = next(
                                     (w for w in top.winfo_children() if isinstance(w, ttk.Button)

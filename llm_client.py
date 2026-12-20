@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import concurrent.futures
-from i18n import get_language, tr_log
+from i18n import get_language, t, tr_log
 import json
 import logging
 import os
 import re
+import socket
+import ssl
 import subprocess
 import sys
 import threading
@@ -295,7 +297,262 @@ def _sanitize_error_text(text: str) -> str:
         r"\1***",
         s,
     )
+    s = re.sub(r"\bAIza[0-9A-Za-z\-_]{12,}\b", "***", s)
+    s = re.sub(r"\bsk-[0-9A-Za-z\-_]{10,}\b", "***", s)
+    s = re.sub(r"(?i)(Bearer\s+)([0-9A-Za-z\-_\.]{6,})", r"\1***", s)
     return s
+
+
+def _mask_secret_in_text(text: str, secret: str = "") -> str:
+    """額外遮罩傳入的明確金鑰字串，確保錯誤訊息與日誌絕不原樣印出 API Key。"""
+    s = _sanitize_error_text(text)
+    sec = str(secret or "").strip()
+    if sec and len(sec) >= 4:
+        s = s.replace(sec, "***")
+    return s
+
+
+def _classify_llm_test_error(
+    exc: BaseException,
+    *,
+    provider: str,
+    base_url: str,
+    api_key: str,
+) -> tuple[str, str]:
+    """將探測例外分類為白話錯誤類別與已遮罩的摘要訊息。"""
+    raw_msg = _mask_secret_in_text(str(exc), api_key)
+    low = raw_msg.lower()
+    http_code: Optional[int] = None
+    if isinstance(exc, urllib.error.HTTPError):
+        http_code = int(exc.code)
+        try:
+            body_txt = _mask_secret_in_text(exc.read().decode("utf-8", errors="replace")[:260], api_key)
+            if body_txt:
+                raw_msg = f"HTTP {http_code}: {body_txt}"
+                low = raw_msg.lower()
+        except Exception:
+            pass
+    else:
+        status_attr = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+        if isinstance(status_attr, int):
+            http_code = status_attr
+
+    if http_code in (401, 403) or any(
+        m in low
+        for m in (
+            "api_key_invalid",
+            "invalid api key",
+            "incorrect api key",
+            "unauthenticated",
+            "permission_denied",
+            "unauthorized",
+            "forbidden",
+            "401",
+            "403",
+        )
+    ):
+        return "auth_error", t("ai.test_auth_error")
+
+    if http_code == 429 or any(
+        m in low
+        for m in (
+            "resource_exhausted",
+            "rate limit",
+            "too many requests",
+            "quota",
+            "429",
+        )
+    ):
+        return "quota_exceeded", t("ai.test_quota_exceeded")
+
+    if http_code == 404 or any(
+        m in low
+        for m in (
+            "not_found",
+            "not found",
+            "does not exist",
+            "404",
+        )
+    ):
+        return "not_found", t("ai.test_not_found")
+
+    reason_obj = getattr(exc, "reason", None)
+    if (
+        isinstance(exc, ConnectionRefusedError)
+        or isinstance(reason_obj, ConnectionRefusedError)
+        or "connection refused" in low
+        or "10061" in low
+    ):
+        if provider != LLM_PROVIDER_GEMINI and is_strict_loopback_url(base_url or DEFAULT_OPENAI_BASE_URL):
+            return "ollama_refused", t("ai.test_ollama_refused")
+        return "network_error", t("ai.test_network_error", detail=raw_msg[:180])
+
+    if (
+        isinstance(exc, (TimeoutError, socket.timeout, ssl.SSLError, urllib.error.URLError))
+        or isinstance(reason_obj, (TimeoutError, socket.timeout, ssl.SSLError, socket.gaierror))
+        or any(
+            m in low
+            for m in (
+                "timed out",
+                "timeout",
+                "getaddrinfo",
+                "name or service not known",
+                "nodename nor servname",
+                "ssl",
+                "certificate",
+            )
+        )
+    ):
+        return "network_error", t("ai.test_network_error", detail=raw_msg[:180])
+
+    return "unknown_error", t("ai.test_unknown_error", detail=raw_msg[:180])
+
+
+def test_llm_connection(
+    provider: str,
+    *,
+    api_key: str = "",
+    base_url: str = "",
+    model_name: str = "",
+    local_only: Optional[bool] = None,
+    timeout_sec: float = 10.0,
+) -> dict[str, Any]:
+    """
+    對當下設定的 AI 後端發送最小成本探測請求（不寫入 config.json、嚴格遵守僅本機模式並遮罩金鑰），
+    回傳 {"ok", "category", "provider", "elapsed_ms", "message", "detail"}。
+    """
+    prov = (provider or LLM_PROVIDER_GEMINI).strip().lower()
+    is_oai = prov in (LLM_PROVIDER_OPENAI, "openai", "openai_compat", "ollama")
+    eff_prov = LLM_PROVIDER_OPENAI if is_oai else LLM_PROVIDER_GEMINI
+    eff_url = (base_url or DEFAULT_OPENAI_BASE_URL).strip() if is_oai else ""
+    eff_key = str(api_key or "").strip()
+    eff_model = str(model_name or "").strip()
+
+    # 1. 嚴格檢查「僅本機模式」（在送出任何請求前攔截）
+    try:
+        assert_local_only_allowed(
+            eff_prov,
+            base_url=eff_url,
+            model_name=eff_model,
+            local_only_override=local_only,
+        )
+    except RuntimeError as exc:
+        return {
+            "ok": False,
+            "category": "local_only_blocked",
+            "provider": eff_prov,
+            "elapsed_ms": 0,
+            "message": t("ai.test_local_only_blocked"),
+            "detail": _mask_secret_in_text(str(exc), eff_key),
+        }
+
+    # 2. 金鑰必填檢查（本機 Ollama / LM Studio 免填）
+    if eff_prov == LLM_PROVIDER_GEMINI:
+        if not eff_key:
+            return {
+                "ok": False,
+                "category": "missing_key",
+                "provider": eff_prov,
+                "elapsed_ms": 0,
+                "message": t("ai.test_missing_key"),
+                "detail": "",
+            }
+    else:
+        if not is_strict_loopback_url(eff_url) and not eff_key:
+            return {
+                "ok": False,
+                "category": "missing_key",
+                "provider": eff_prov,
+                "elapsed_ms": 0,
+                "message": t("ai.test_missing_key"),
+                "detail": "",
+            }
+
+    t0 = time.monotonic()
+    try:
+        if eff_prov == LLM_PROVIDER_GEMINI:
+            try:
+                from google import genai
+            except ImportError as exc:
+                raise RuntimeError("google-genai SDK not installed") from exc
+            client = _build_genai_client_with_timeout(genai, eff_key, timeout_sec)
+            if eff_model:
+                model_ref = eff_model if eff_model.startswith("models/") else f"models/{eff_model}"
+                _run_with_daemon_timeout(
+                    lambda: client.models.get(model=model_ref),
+                    timeout_sec,
+                    "Connection timed out",
+                )
+            else:
+                _run_with_daemon_timeout(
+                    lambda: next(iter(client.models.list()), None),
+                    timeout_sec,
+                    "Connection timed out",
+                )
+            elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+            backend_label = "Gemini API"
+            return {
+                "ok": True,
+                "category": "ok",
+                "provider": eff_prov,
+                "elapsed_ms": elapsed_ms,
+                "message": t("ai.test_ok", backend=backend_label, ms=elapsed_ms),
+                "detail": eff_model,
+            }
+
+        # OpenAI 相容端點 / 本機 Ollama（零 token 消耗：查詢 /models，Ollama 必要時備援 /api/tags）
+        base = eff_url.rstrip("/")
+        if base.endswith("/chat/completions"):
+            base = base[: -len("/chat/completions")].rstrip("/")
+        models_url = base if base.endswith("/models") else f"{base}/models"
+        headers = {"Accept": "application/json"}
+        if eff_key:
+            headers["Authorization"] = f"Bearer {eff_key}"
+
+        req = urllib.request.Request(models_url, headers=headers, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                _ = resp.read(65536)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404 and ("11434" in base or "ollama" in base.lower()):
+                parsed = urllib.parse.urlsplit(base)
+                tags_url = f"{parsed.scheme}://{parsed.netloc}/api/tags"
+                req2 = urllib.request.Request(tags_url, headers=headers, method="GET")
+                with urllib.request.urlopen(req2, timeout=timeout_sec) as resp2:
+                    _ = resp2.read(65536)
+            else:
+                raise
+
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        backend_label = (
+            "Ollama / Local OpenAI"
+            if is_strict_loopback_url(eff_url)
+            else f"OpenAI Compatible ({_sanitize_url_for_log(base)})"
+        )
+        return {
+            "ok": True,
+            "category": "ok",
+            "provider": eff_prov,
+            "elapsed_ms": elapsed_ms,
+            "message": t("ai.test_ok", backend=backend_label, ms=elapsed_ms),
+            "detail": eff_model,
+        }
+    except Exception as exc:
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        category, msg = _classify_llm_test_error(
+            exc,
+            provider=eff_prov,
+            base_url=eff_url,
+            api_key=eff_key,
+        )
+        return {
+            "ok": False,
+            "category": category,
+            "provider": eff_prov,
+            "elapsed_ms": elapsed_ms,
+            "message": msg,
+            "detail": _mask_secret_in_text(str(exc), eff_key)[:180],
+        }
 
 
 def _build_genai_client_with_timeout(genai_module: Any, api_key: str, timeout_sec: float) -> Any:

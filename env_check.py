@@ -1,0 +1,907 @@
+"""env_check.py - 環境健檢／首次啟動精靈與去敏感化診斷報告產生器"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import tkinter as tk
+from tkinter import messagebox, ttk
+import webbrowser
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from i18n import apply_i18n_to_widget_tree, t
+from ui_theme import create_scrollable_frame
+
+STATUS_OK = "ok"
+STATUS_WARN = "warn"
+STATUS_ERROR = "error"
+
+GROUP_REQUIRED = "required"
+GROUP_OPTIONAL = "optional"
+
+_STATUS_ICON = {
+    STATUS_OK: "✅",
+    STATUS_WARN: "⚠️",
+    STATUS_ERROR: "❌",
+}
+
+_SENSITIVE_ENV_NAMES = {
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENAI_API_KEY",
+    "CLIPPER_OPENAI_API_KEY",
+    "COHERE_API_KEY",
+    "ANTHROPIC_API_KEY",
+    "HF_TOKEN",
+    "HUGGING_FACE_HUB_TOKEN",
+    "HUGGINGFACEHUB_API_TOKEN",
+}
+
+_URL_YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/latest"
+_URL_FFMPEG_BUILDS = "https://www.gyan.dev/ffmpeg/builds/"
+_URL_NODEJS = "https://nodejs.org/"
+_URL_DENO = "https://deno.com/"
+
+
+@dataclass
+class EnvCheckItem:
+    key: str
+    group: str
+    title_key: str
+    status: str
+    summary: str
+    detail: str = ""
+    version: str = ""
+    action_kind: str = ""
+    action_label_key: str = ""
+    action_target: str = ""
+
+
+@dataclass
+class EnvCheckReport:
+    items: List[EnvCheckItem] = field(default_factory=list)
+    has_required_missing: bool = False
+    os_info: str = ""
+    python_version: str = ""
+    winget_available: bool = False
+
+
+def _sanitized_probe_env() -> Dict[str, str]:
+    env = os.environ.copy()
+    for key in list(env):
+        upper = key.upper()
+        if upper in _SENSITIVE_ENV_NAMES or "API_KEY" in upper or upper.endswith("_SECRET"):
+            env.pop(key, None)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def _probe_cmd_first_line(cmd: List[str], timeout_sec: float = 4.0) -> str:
+    c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            env=_sanitized_probe_env(),
+            creationflags=c_flags,
+        )
+        if proc.returncode == 0:
+            for line in (proc.stdout or "").splitlines():
+                s = line.strip()
+                if s:
+                    return s
+    except Exception:
+        pass
+    return ""
+
+
+def sanitize_diagnostic_text(text: str) -> str:
+    """移除或遮罩診斷文字中的 API Key、Token、Webhook 網址、密鑰與使用者本機帳號路徑。"""
+    s = str(text or "")
+    if not s:
+        return ""
+
+    # 遮罩使用者家目錄與常見帳號路徑
+    home_variants: List[str] = []
+    for raw_home in (
+        str(Path.home()),
+        os.environ.get("USERPROFILE", ""),
+        os.environ.get("HOME", ""),
+    ):
+        cleaned = raw_home.strip()
+        if cleaned and len(cleaned) >= 4 and cleaned not in home_variants:
+            home_variants.append(cleaned)
+    for home_dir in sorted(home_variants, key=len, reverse=True):
+        s = re.sub(re.escape(home_dir), "<USER_HOME>", s, flags=re.IGNORECASE)
+        slash_home = home_dir.replace("\\", "/")
+        if slash_home != home_dir:
+            s = re.sub(re.escape(slash_home), "<USER_HOME>", s, flags=re.IGNORECASE)
+
+    s = re.sub(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\s\"'<>]+)", r"\1<USER>", s)
+    s = re.sub(r"(?i)(/(?:Users|home)/)([^/\s\"'<>]+)", r"\1<USER>", s)
+
+    # 遮罩 Apps Script / Webhook ID 與敏感查詢參數
+    s = re.sub(
+        r"(https?://script\.google(?:usercontent)?\.com/(?:a/)?macros/s/)([^/\s\"'<>]+)",
+        r"\1<REDACTED>",
+        s,
+        flags=re.IGNORECASE,
+    )
+    s = re.sub(
+        r"(?i)([?&](?:secret|key|api_key|apikey|token|access_token|auth|password)=)([^&\s\"'<>]+)",
+        r"\1***",
+        s,
+    )
+    s = re.sub(r"://[^/@\s]+@", "://***@", s)
+
+    # 遮罩常見金鑰格式與鍵值對
+    s = re.sub(r"\bAIza[0-9A-Za-z\-_]{12,}\b", "<REDACTED_KEY>", s)
+    s = re.sub(r"\bsk-[0-9A-Za-z\-_]{10,}\b", "<REDACTED_KEY>", s)
+    s = re.sub(r"\bhf_[0-9A-Za-z]{10,}\b", "<REDACTED_KEY>", s)
+    s = re.sub(r"(?i)(Bearer\s+)([0-9A-Za-z\-_\.]{6,})", r"\1***", s)
+    s = re.sub(
+        r"(?i)(\b(?:api_key|apikey|token|secret|webhook_secret|password)\s*[=:]\s*)([^\s&'\",;]+)",
+        r"\1***",
+        s,
+    )
+    return s
+
+
+def _detect_js_runtime_info() -> Tuple[bool, str, str]:
+    """回傳 (是否找到, 執行環境名稱, 版本字串)。"""
+    deno_path = shutil.which("deno")
+    if deno_path:
+        ver_line = _probe_cmd_first_line([deno_path, "--version"])
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", ver_line)
+        return True, "Deno", (m.group(1) if m else "")
+    node_path = shutil.which("node")
+    if not node_path:
+        prog_files = os.environ.get("ProgramFiles", "")
+        cands: List[Path] = []
+        if prog_files:
+            cands.append(Path(prog_files) / "nodejs" / "node.exe")
+        cands.append(Path(r"D:\node.js\node.exe"))
+        for c in cands:
+            if c.is_file():
+                node_path = str(c)
+                break
+    if node_path:
+        ver_line = _probe_cmd_first_line([node_path, "--version"])
+        return True, "Node.js", ver_line.lstrip("v")
+    return False, "", ""
+
+
+def collect_env_health_report(
+    *,
+    project_root: Optional[Path] = None,
+    whisper_device: str = "auto",
+    llm_provider: str = "gemini",
+    llm_base_url: str = "",
+    sheet_profiles_count: int = 0,
+    sheet_has_webhook: bool = False,
+) -> EnvCheckReport:
+    """彙整所有必備核心與硬體／選配元件的健康狀態（純資料，可在背景執行緒安全呼叫）。"""
+    import bot
+    import llm_client
+    import vocal_separator
+    import whisper_engine
+
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    winget_ok = bool(os.name == "nt" and shutil.which("winget"))
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+    os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
+
+    items: List[EnvCheckItem] = []
+
+    # 1. Python 執行環境
+    items.append(
+        EnvCheckItem(
+            key="python",
+            group=GROUP_REQUIRED,
+            title_key="env_check.item_python",
+            status=STATUS_OK,
+            summary=t("env_check.python_ok", version=py_ver),
+            detail=t("env_check.python_detail"),
+            version=py_ver,
+        )
+    )
+
+    # 2. yt-dlp（區分獨立版 / .venv 舊版 / 完全缺失）
+    yt_bin = bot._get_yt_dlp_bin()
+    yt_resolved_raw = shutil.which(yt_bin) or (yt_bin if Path(yt_bin).is_file() else "")
+    if not yt_resolved_raw:
+        items.append(
+            EnvCheckItem(
+                key="yt_dlp",
+                group=GROUP_REQUIRED,
+                title_key="env_check.item_ytdlp",
+                status=STATUS_ERROR,
+                summary=t("env_check.ytdlp_missing"),
+                detail=t("env_check.ytdlp_missing_hint"),
+                action_kind="winget_ytdlp" if winget_ok else "open_url",
+                action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
+                action_target="yt-dlp.yt-dlp" if winget_ok else _URL_YTDLP_RELEASES,
+            )
+        )
+    else:
+        yt_ver = _probe_cmd_first_line([yt_resolved_raw, "--version"])
+        is_venv_ytdlp = False
+        try:
+            resolved_p = Path(yt_resolved_raw).resolve()
+            is_venv_ytdlp = any(part.lower() == ".venv" for part in resolved_p.parts)
+        except OSError:
+            pass
+        if is_venv_ytdlp:
+            items.append(
+                EnvCheckItem(
+                    key="yt_dlp",
+                    group=GROUP_REQUIRED,
+                    title_key="env_check.item_ytdlp",
+                    status=STATUS_WARN,
+                    summary=t("env_check.ytdlp_venv_warn", version=yt_ver or "unknown"),
+                    detail=t("env_check.ytdlp_venv_hint"),
+                    version=yt_ver,
+                    action_kind="winget_ytdlp" if winget_ok else "open_url",
+                    action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
+                    action_target="yt-dlp.yt-dlp" if winget_ok else _URL_YTDLP_RELEASES,
+                )
+            )
+        else:
+            items.append(
+                EnvCheckItem(
+                    key="yt_dlp",
+                    group=GROUP_REQUIRED,
+                    title_key="env_check.item_ytdlp",
+                    status=STATUS_OK,
+                    summary=t("env_check.ytdlp_ok", version=yt_ver or "OK"),
+                    detail=t("env_check.ytdlp_ok_detail"),
+                    version=yt_ver,
+                )
+            )
+
+    # 3. FFmpeg 與 FFprobe
+    ff_bin = bot.get_ffmpeg_bin()
+    fp_bin = bot.get_ffprobe_bin()
+    ff_found = Path(ff_bin).is_file() or bool(shutil.which(ff_bin))
+    fp_found = Path(fp_bin).is_file() or bool(shutil.which(fp_bin))
+    if ff_found and fp_found:
+        ff_line = _probe_cmd_first_line([ff_bin, "-version"])
+        m_ff = re.search(r"ffmpeg\s+version\s+([^\s]+)", ff_line, re.IGNORECASE)
+        ff_ver = m_ff.group(1) if m_ff else ""
+        items.append(
+            EnvCheckItem(
+                key="ffmpeg",
+                group=GROUP_REQUIRED,
+                title_key="env_check.item_ffmpeg",
+                status=STATUS_OK,
+                summary=t("env_check.ffmpeg_ok", version=ff_ver or "OK"),
+                detail=t("env_check.ffmpeg_ok_detail"),
+                version=ff_ver,
+            )
+        )
+    else:
+        missing_names = []
+        if not ff_found:
+            missing_names.append("ffmpeg")
+        if not fp_found:
+            missing_names.append("ffprobe")
+        items.append(
+            EnvCheckItem(
+                key="ffmpeg",
+                group=GROUP_REQUIRED,
+                title_key="env_check.item_ffmpeg",
+                status=STATUS_ERROR,
+                summary=t("env_check.ffmpeg_missing", missing=", ".join(missing_names)),
+                detail=t("env_check.ffmpeg_missing_hint"),
+                action_kind="winget_ffmpeg" if winget_ok else "open_url",
+                action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
+                action_target="Gyan.FFmpeg" if winget_ok else _URL_FFMPEG_BUILDS,
+            )
+        )
+
+    # 4. JS Runtime（Deno / Node.js）
+    js_found, js_name, js_ver = _detect_js_runtime_info()
+    if js_found:
+        ver_disp = f"{js_name} {js_ver}".strip()
+        items.append(
+            EnvCheckItem(
+                key="js_runtime",
+                group=GROUP_REQUIRED,
+                title_key="env_check.item_js_runtime",
+                status=STATUS_OK,
+                summary=t("env_check.js_ok", runtime=ver_disp),
+                detail=t("env_check.js_ok_detail"),
+                version=ver_disp,
+            )
+        )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="js_runtime",
+                group=GROUP_REQUIRED,
+                title_key="env_check.item_js_runtime",
+                status=STATUS_WARN,
+                summary=t("env_check.js_missing"),
+                detail=t("env_check.js_missing_hint"),
+                action_kind="winget_deno" if winget_ok else "open_url",
+                action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
+                action_target="DenoLand.Deno" if winget_ok else _URL_NODEJS,
+            )
+        )
+
+    # 5. FFmpeg 硬體編碼器
+    if ff_found:
+        try:
+            enc_name, _enc_args, _enc_label = bot.detect_best_h264_encoder()
+        except Exception:
+            enc_name = "libx264"
+        if enc_name and enc_name != "libx264":
+            items.append(
+                EnvCheckItem(
+                    key="hw_encoder",
+                    group=GROUP_OPTIONAL,
+                    title_key="env_check.item_hw_encoder",
+                    status=STATUS_OK,
+                    summary=t("env_check.hw_enc_ok", encoder=enc_name),
+                    detail=t("env_check.hw_enc_ok_detail"),
+                    version=enc_name,
+                )
+            )
+        else:
+            items.append(
+                EnvCheckItem(
+                    key="hw_encoder",
+                    group=GROUP_OPTIONAL,
+                    title_key="env_check.item_hw_encoder",
+                    status=STATUS_WARN,
+                    summary=t("env_check.hw_enc_cpu"),
+                    detail=t("env_check.hw_enc_cpu_detail"),
+                    version="libx264",
+                )
+            )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="hw_encoder",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_hw_encoder",
+                status=STATUS_WARN,
+                summary=t("env_check.hw_enc_unavailable"),
+                detail=t("env_check.hw_enc_cpu_detail"),
+            )
+        )
+
+    # 6. NVIDIA GPU 與 Whisper CUDA 狀態
+    dev_mode = str(whisper_device or "auto").strip().lower()
+    try:
+        cuda_status = whisper_engine.get_nvidia_cuda_runtime_status(root)
+    except Exception:
+        cuda_status = {"has_nvidia": False, "runtime_ready": False}
+    has_nv = bool(cuda_status.get("has_nvidia"))
+    rt_ready = bool(cuda_status.get("runtime_ready"))
+    if dev_mode == "cpu":
+        items.append(
+            EnvCheckItem(
+                key="cuda_runtime",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cuda",
+                status=STATUS_WARN,
+                summary=t("env_check.cuda_forced_cpu"),
+                detail=t("env_check.cuda_forced_cpu_detail"),
+                version="cpu",
+            )
+        )
+    elif has_nv and rt_ready:
+        ct2_ver = str(cuda_status.get("ctranslate2_version") or "")
+        items.append(
+            EnvCheckItem(
+                key="cuda_runtime",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cuda",
+                status=STATUS_OK,
+                summary=t("env_check.cuda_ready"),
+                detail=t("env_check.cuda_ready_detail"),
+                version=f"CUDA ready (CT2 {ct2_ver})".strip() if ct2_ver else "CUDA ready",
+            )
+        )
+    elif has_nv:
+        items.append(
+            EnvCheckItem(
+                key="cuda_runtime",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cuda",
+                status=STATUS_WARN,
+                summary=t("env_check.cuda_missing_dll"),
+                detail=t("env_check.cuda_missing_dll_detail"),
+                version="NVIDIA GPU (DLL missing)",
+                action_kind="install_cuda",
+                action_label_key="cuda_runtime.install_button",
+            )
+        )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="cuda_runtime",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cuda",
+                status=STATUS_WARN,
+                summary=t("env_check.cuda_no_nvidia"),
+                detail=t("env_check.cuda_no_nvidia_detail"),
+                version="No NVIDIA GPU",
+            )
+        )
+
+    # 7. PySide6（Qt6 大畫面剪裁器）
+    has_pyside6 = importlib.util.find_spec("PySide6") is not None
+    items.append(
+        EnvCheckItem(
+            key="pyside6",
+            group=GROUP_OPTIONAL,
+            title_key="env_check.item_pyside6",
+            status=STATUS_OK if has_pyside6 else STATUS_WARN,
+            summary=t("env_check.pyside6_ok") if has_pyside6 else t("env_check.pyside6_missing"),
+            detail=t("env_check.pyside6_detail"),
+            version="installed" if has_pyside6 else "not installed",
+        )
+    )
+
+    # 8. rust_core
+    has_rust = importlib.util.find_spec("rust_core") is not None
+    items.append(
+        EnvCheckItem(
+            key="rust_core",
+            group=GROUP_OPTIONAL,
+            title_key="env_check.item_rust_core",
+            status=STATUS_OK if has_rust else STATUS_WARN,
+            summary=t("env_check.rust_ok") if has_rust else t("env_check.rust_missing"),
+            detail=t("env_check.rust_detail"),
+            version="installed" if has_rust else "not installed",
+        )
+    )
+
+    # 9. 隔離 AI 後端（bin/audio_separator/ 與 bin/cohere_transcribe/）
+    try:
+        sep_ok = bool(vocal_separator.is_separator_installed())
+    except Exception:
+        sep_ok = False
+    try:
+        cohere_caps = whisper_engine.detect_cohere_capabilities()
+        cohere_ok = bool(cohere_caps.get("available") and cohere_caps.get("timestamp_runtime", True))
+    except Exception:
+        cohere_ok = False
+    sep_tag = t("env_check.state_ready") if sep_ok else t("env_check.state_not_installed")
+    cohere_tag = t("env_check.state_ready") if cohere_ok else t("env_check.state_not_installed")
+    items.append(
+        EnvCheckItem(
+            key="isolated_ai",
+            group=GROUP_OPTIONAL,
+            title_key="env_check.item_isolated_ai",
+            status=STATUS_OK if (sep_ok and cohere_ok) else STATUS_WARN,
+            summary=t("env_check.isolated_summary", sep=sep_tag, cohere=cohere_tag),
+            detail=t("env_check.isolated_detail"),
+            version=f"audio_separator={'ready' if sep_ok else 'absent'}, cohere={'ready' if cohere_ok else 'absent'}",
+        )
+    )
+
+    # 10. 設定就緒摘要（AI 模型後端與 Google 試算表同步狀態，不含任何金鑰或網址）
+    prov = (llm_provider or "gemini").strip().lower()
+    if prov in ("openai_compat", "openai", "ollama"):
+        has_oai_key = bool(llm_client.get_openai_api_key())
+        is_local_oai = llm_client.is_strict_loopback_url(llm_base_url or llm_client.DEFAULT_OPENAI_BASE_URL)
+        ai_ready = has_oai_key or is_local_oai
+        ai_desc = (
+            t("env_check.ai_local_ready")
+            if is_local_oai
+            else (t("env_check.ai_openai_ready") if has_oai_key else t("env_check.ai_not_configured"))
+        )
+    else:
+        ai_ready = bool(llm_client.get_gemini_api_key())
+        ai_desc = t("env_check.ai_gemini_ready") if ai_ready else t("env_check.ai_not_configured")
+
+    sheet_desc = (
+        t("env_check.sheet_configured", count=int(sheet_profiles_count))
+        if (sheet_profiles_count > 0 or sheet_has_webhook)
+        else t("env_check.sheet_not_configured")
+    )
+    items.append(
+        EnvCheckItem(
+            key="config_summary",
+            group=GROUP_OPTIONAL,
+            title_key="env_check.item_config_summary",
+            status=STATUS_OK if ai_ready else STATUS_WARN,
+            summary=t("env_check.config_summary_line", ai=ai_desc, sheet=sheet_desc),
+            detail=t("env_check.config_summary_detail"),
+            version=f"provider={prov}, ai_ready={ai_ready}, sheet_profiles={int(sheet_profiles_count)}",
+            action_kind="open_ai_and_sheet",
+        )
+    )
+
+    has_req_missing = any(it.group == GROUP_REQUIRED and it.status == STATUS_ERROR for it in items)
+    return EnvCheckReport(
+        items=items,
+        has_required_missing=has_req_missing,
+        os_info=os_info,
+        python_version=py_ver,
+        winget_available=winget_ok,
+    )
+
+
+def format_diagnostic_report(report: EnvCheckReport) -> str:
+    """產出已去敏感化的純文字環境診斷報告（不含 API Key、Token、Webhook 網址或本機帳號路徑）。"""
+    lines = [
+        "=== VTPulse Environment Diagnostic Report ===",
+        f"OS: {report.os_info}",
+        f"Python: {report.python_version}",
+        f"Required Missing: {'Yes' if report.has_required_missing else 'No'}",
+        f"WinGet Available: {'Yes' if report.winget_available else 'No'}",
+        "--- Checks ---",
+    ]
+    for it in report.items:
+        icon = _STATUS_ICON.get(it.status, "•")
+        ver_part = f" [{it.version}]" if it.version else ""
+        lines.append(f"{icon} [{it.group}] {it.key}{ver_part}: {it.summary}")
+    return sanitize_diagnostic_text("\n".join(lines))
+
+
+class EnvCheckDialog(tk.Toplevel):
+    """視覺化環境健檢／首次啟動精靈（固定底部 footer ＋ 可捲動內容區 ＋ 非阻塞背景掃描）。"""
+
+    def __init__(
+        self,
+        app: Any,
+        *,
+        preloaded_report: Optional[EnvCheckReport] = None,
+        auto_triggered: bool = False,
+    ) -> None:
+        super().__init__(app)
+        self.app = app
+        self._auto_triggered = bool(auto_triggered)
+        self._report: Optional[EnvCheckReport] = preloaded_report
+        self._scanning = False
+        self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
+
+        self.title(t("env_check.title"))
+        self.transient(app)
+
+        # 底部固定 footer（先 pack，確保任何高 DPI 或低解析度下按鈕永遠可見）
+        footer = ttk.Frame(self)
+        footer.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
+        self._footer = footer
+
+        footer_top = ttk.Frame(footer)
+        footer_top.pack(fill="x", pady=(0, 6))
+        self.dismiss_chk = ttk.Checkbutton(
+            footer_top,
+            text=t("env_check.dismiss_checkbox"),
+            variable=self._dismiss_var,
+            command=self._on_dismiss_changed,
+        )
+        self.dismiss_chk.pack(anchor="w")
+
+        footer_btns = ttk.Frame(footer)
+        footer_btns.pack(fill="x")
+        self.rescan_btn = ttk.Button(
+            footer_btns,
+            text=t("env_check.rescan_btn"),
+            command=self._start_scan,
+        )
+        self.rescan_btn.pack(side="left")
+        self.copy_btn = ttk.Button(
+            footer_btns,
+            text=t("env_check.copy_diag_btn"),
+            command=self._copy_diagnostics,
+        )
+        self.copy_btn.pack(side="left", padx=(6, 0))
+        self.close_btn = ttk.Button(
+            footer_btns,
+            text=t("env_check.close_btn"),
+            command=self._on_close,
+            style="Primary.TButton",
+        )
+        self.close_btn.pack(side="right")
+
+        # 頂部狀態摘要列
+        header = ttk.Frame(self)
+        header.pack(side="top", fill="x", padx=14, pady=(10, 4))
+        self.header_status_var = tk.StringVar(value=t("env_check.scanning"))
+        ttk.Label(
+            header,
+            textvariable=self.header_status_var,
+            wraplength=680,
+            justify="left",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        ).pack(anchor="w", fill="x")
+
+        # 中段可捲動內容區（沿用 ui_theme.create_scrollable_frame，含 Enter/Leave/Destroy 滾輪綁定）
+        scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(self)
+        self._content = content
+        scroll_outer.pack(fill="both", expand=True, padx=10, pady=(4, 4))
+
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        if preloaded_report is not None:
+            self._render_report(preloaded_report)
+        else:
+            ttk.Label(self._content, text=t("env_check.scanning"), padding=16).pack(anchor="w")
+            self._start_scan()
+
+        self.app._fit_dialog_to_content(self, min_w=640, max_w=820, min_h=440, max_h=680)
+
+    def _on_dismiss_changed(self) -> None:
+        self.app.env_check_dismissed = bool(self._dismiss_var.get())
+        try:
+            self.app._save_config()
+        except Exception:
+            pass
+
+    def _on_close(self) -> None:
+        if self.winfo_exists():
+            self.destroy()
+
+    def _snapshot_app_inputs(self) -> Dict[str, Any]:
+        """於主執行緒擷取純 Python 設定快照，避免背景執行緒直讀 Tk 變數。"""
+        whisper_dev = "auto"
+        llm_prov = "gemini"
+        llm_url = ""
+        sheet_profiles_cnt = 0
+        sheet_has_wh = False
+        try:
+            whisper_dev = str(self.app.whisper_device_var.get() or "auto").strip()
+        except Exception:
+            pass
+        try:
+            llm_prov = str(self.app.llm_provider_var.get() or "gemini").strip()
+        except Exception:
+            pass
+        try:
+            llm_url = str(self.app.llm_base_url_var.get() or "").strip()
+        except Exception:
+            pass
+        try:
+            sheet_has_wh = bool(str(self.app.sheet_webhook_url_var.get() or "").strip())
+        except Exception:
+            pass
+        try:
+            sp_file = Path(__file__).resolve().parent / "sheet_profiles.json"
+            if sp_file.is_file():
+                import json
+
+                raw = json.loads(sp_file.read_text(encoding="utf-8"))
+                profs = raw.get("profiles") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                if isinstance(profs, list):
+                    sheet_profiles_cnt = len(profs)
+                    if any(isinstance(p, dict) and str(p.get("webhook_url") or "").strip() for p in profs):
+                        sheet_has_wh = True
+        except Exception:
+            pass
+        return {
+            "whisper_device": whisper_dev,
+            "llm_provider": llm_prov,
+            "llm_base_url": llm_url,
+            "sheet_profiles_count": sheet_profiles_cnt,
+            "sheet_has_webhook": sheet_has_wh,
+        }
+
+    def _start_scan(self) -> None:
+        if self._scanning:
+            return
+        self._scanning = True
+        self.header_status_var.set(t("env_check.scanning"))
+        self.rescan_btn.configure(state="disabled")
+        snap = self._snapshot_app_inputs()
+
+        def _worker() -> None:
+            try:
+                report = collect_env_health_report(
+                    project_root=Path(__file__).resolve().parent,
+                    **snap,
+                )
+            except Exception as exc:
+                err_txt = str(exc)
+
+                def _on_err() -> None:
+                    self._scanning = False
+                    if self.winfo_exists():
+                        self.rescan_btn.configure(state="normal")
+                        self.header_status_var.set(t("env_check.scan_failed", error=err_txt))
+
+                try:
+                    self.after(0, _on_err)
+                except (tk.TclError, RuntimeError):
+                    pass
+                return
+
+            def _on_done() -> None:
+                self._scanning = False
+                if not self.winfo_exists():
+                    return
+                self.rescan_btn.configure(state="normal")
+                self._render_report(report)
+
+            try:
+                self.after(0, _on_done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="vtp-env-check").start()
+
+    def _render_report(self, report: EnvCheckReport) -> None:
+        self._report = report
+        for child in list(self._content.winfo_children()):
+            child.destroy()
+
+        err_cnt = sum(1 for it in report.items if it.status == STATUS_ERROR)
+        warn_cnt = sum(1 for it in report.items if it.status == STATUS_WARN)
+        ok_cnt = sum(1 for it in report.items if it.status == STATUS_OK)
+        if err_cnt > 0:
+            self.header_status_var.set(t("env_check.summary_has_error", errors=err_cnt, warns=warn_cnt, oks=ok_cnt))
+        elif warn_cnt > 0:
+            self.header_status_var.set(t("env_check.summary_has_warn", warns=warn_cnt, oks=ok_cnt))
+        else:
+            self.header_status_var.set(t("env_check.summary_all_ok", oks=ok_cnt))
+
+        req_items = [it for it in report.items if it.group == GROUP_REQUIRED]
+        opt_items = [it for it in report.items if it.group == GROUP_OPTIONAL]
+
+        self._build_group_section(t("env_check.group_required"), req_items)
+        self._build_group_section(t("env_check.group_optional"), opt_items)
+        try:
+            apply_i18n_to_widget_tree(self._content)
+        except Exception:
+            pass
+
+    def _build_group_section(self, title: str, items: List[EnvCheckItem]) -> None:
+        frame = ttk.LabelFrame(self._content, text=title)
+        frame.pack(fill="x", padx=6, pady=(4, 6))
+        for it in items:
+            row = ttk.Frame(frame)
+            row.pack(fill="x", padx=8, pady=4)
+            icon = _STATUS_ICON.get(it.status, "•")
+            # 先 pack 右側操作按鈕，避免窄視窗或長語系文字壓縮右側按鈕導致裁切
+            if it.action_kind == "open_ai_and_sheet":
+                right = ttk.Frame(row)
+                right.pack(side="right", anchor="n", padx=(8, 0))
+                ttk.Button(
+                    right,
+                    text=t("env_check.btn_open_ai"),
+                    command=self.app.open_api_key_dialog,
+                ).pack(side="left", padx=(0, 4))
+                ttk.Button(
+                    right,
+                    text=t("env_check.btn_open_sheet"),
+                    command=self.app.open_sheet_batch_window,
+                ).pack(side="left")
+            elif it.action_kind and it.action_label_key:
+                right = ttk.Frame(row)
+                right.pack(side="right", anchor="n", padx=(8, 0))
+                ttk.Button(
+                    right,
+                    text=t(it.action_label_key),
+                    command=lambda item=it: self._run_item_action(item),
+                ).pack(side="right")
+
+            left = ttk.Frame(row)
+            left.pack(side="left", fill="x", expand=True)
+            ttk.Label(
+                left,
+                text=f"{icon} {t(it.title_key)}：{it.summary}",
+                wraplength=380,
+                justify="left",
+                font=("Microsoft JhengHei UI", 9, "bold"),
+            ).pack(anchor="w")
+            if it.detail:
+                ttk.Label(
+                    left,
+                    text=it.detail,
+                    wraplength=380,
+                    justify="left",
+                    style="Muted.TLabel",
+                    font=("Microsoft JhengHei UI", 8),
+                ).pack(anchor="w", padx=(18, 0))
+
+    def _run_item_action(self, item: EnvCheckItem) -> None:
+        if item.action_kind == "install_cuda":
+            self.app._start_cuda_runtime_installation()
+            return
+        if item.action_kind == "open_url" and item.action_target:
+            webbrowser.open(item.action_target)
+            return
+        if item.action_kind.startswith("winget_") and item.action_target:
+            pkg_id = item.action_target
+            cmd_preview = f"winget install --id {pkg_id} -e --accept-source-agreements --accept-package-agreements"
+            if not messagebox.askyesno(
+                t("env_check.winget_confirm_title"),
+                t("env_check.winget_confirm_msg", command=cmd_preview),
+                parent=self,
+            ):
+                return
+            self.header_status_var.set(t("env_check.winget_running", pkg=pkg_id))
+            self.rescan_btn.configure(state="disabled")
+
+            def _run_winget() -> None:
+                c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                ok = False
+                err_line = ""
+                try:
+                    proc = subprocess.run(
+                        [
+                            "winget",
+                            "install",
+                            "--id",
+                            pkg_id,
+                            "-e",
+                            "--accept-source-agreements",
+                            "--accept-package-agreements",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=600,
+                        env=_sanitized_probe_env(),
+                        creationflags=c_flags,
+                    )
+                    ok = proc.returncode == 0
+                    if not ok:
+                        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+                        err_line = tail[-1][:180] if tail else f"exit={proc.returncode}"
+                except Exception as exc:
+                    err_line = str(exc)[:180]
+
+                def _finish() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self.rescan_btn.configure(state="normal")
+                    if ok:
+                        messagebox.showinfo(
+                            t("env_check.winget_done_title"),
+                            t("env_check.winget_done_msg", pkg=pkg_id),
+                            parent=self,
+                        )
+                        self._start_scan()
+                    else:
+                        messagebox.showwarning(
+                            t("env_check.winget_fail_title"),
+                            t("env_check.winget_fail_msg", pkg=pkg_id, error=err_line),
+                            parent=self,
+                        )
+
+                try:
+                    self.after(0, _finish)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            threading.Thread(target=_run_winget, daemon=True, name="vtp-winget").start()
+
+    def _copy_diagnostics(self) -> None:
+        if self._report is None:
+            return
+        text = format_diagnostic_report(self._report)
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(text)
+            self.update_idletasks()
+            messagebox.showinfo(
+                t("env_check.copy_done_title"),
+                t("env_check.copy_done_msg"),
+                parent=self,
+            )
+        except Exception as exc:
+            messagebox.showwarning(
+                t("env_check.title"),
+                t("env_check.copy_fail_msg", error=str(exc)),
+                parent=self,
+            )

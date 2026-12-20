@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import csv
-from i18n import to_canonical_zh, tr_log
+from i18n import t, to_canonical_zh, tr_log
 import io
 import json
 import os
 import re
+import socket
+import ssl
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1069,7 +1072,178 @@ def _mask_url_secret(text: str) -> str:
     s = str(text or "")
     if not s:
         return ""
-    return re.sub(r"(?i)([?&]secret=)([^&\s'\"<>]+)", r"\1***", s)
+    s = re.sub(r"(?i)([?&](?:secret|key|api_key|token|auth|password)=)([^&\s'\"<>]+)", r"\1***", s)
+    s = re.sub(
+        r"(https?://script\.google(?:usercontent)?\.com/(?:a/)?macros/s/)([^/\s\"'<>]+)",
+        r"\1***",
+        s,
+        flags=re.IGNORECASE,
+    )
+    return s
+
+
+def _mask_sheet_secret(text: str, secret: str = "") -> str:
+    """額外遮罩傳入的共享密鑰字串與敏感查詢參數。"""
+    s = _mask_url_secret(text)
+    sec = str(secret or "").strip()
+    if sec and len(sec) >= 3:
+        s = s.replace(sec, "***")
+    return s
+
+
+def test_sheet_connection(
+    *,
+    sheet_url: str = "",
+    webhook_url: str = "",
+    webhook_secret: str = "",
+    sheet_name: str = "",
+    local_only: Optional[bool] = None,
+    timeout_sec: float = 12.0,
+) -> Dict[str, Any]:
+    """
+    純唯讀輕量測試 Google 試算表／Apps Script Webhook 連線（僅走 doGet 或公開匯出，絕不修改試算表資料），
+    嚴格遵守僅本機模式並遮罩共享密鑰與敏感查詢參數。
+    回傳 {"ok", "category", "row_count", "elapsed_ms", "message"}。
+    """
+    eff_local_only = (
+        bool(local_only)
+        if local_only is not None
+        else False
+    ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+    if eff_local_only:
+        return {
+            "ok": False,
+            "category": "local_only_blocked",
+            "row_count": 0,
+            "elapsed_ms": 0,
+            "message": t("sheet.test_local_only_blocked"),
+        }
+
+    s_url = str(sheet_url or "").strip()
+    w_url = str(webhook_url or "").strip()
+    sec = str(webhook_secret or "").strip()
+    s_name = str(sheet_name or "").strip()
+
+    if not w_url and not s_url:
+        return {
+            "ok": False,
+            "category": "invalid_url",
+            "row_count": 0,
+            "elapsed_ms": 0,
+            "message": t("sheet.test_invalid_url"),
+        }
+
+    t0 = time.monotonic()
+    try:
+        if w_url:
+            if not is_apps_script_webhook_url(w_url):
+                return {
+                    "ok": False,
+                    "category": "invalid_url",
+                    "row_count": 0,
+                    "elapsed_ms": 0,
+                    "message": t("sheet.test_invalid_url"),
+                }
+            gid = ""
+            if s_url:
+                parsed_gid = parse_google_sheet_id_gid(s_url)
+                if parsed_gid:
+                    gid = parsed_gid[1]
+            rows = load_rows_from_apps_script_webhook(
+                w_url,
+                webhook_secret=sec,
+                sheet_name=s_name,
+                gid=gid,
+                timeout_sec=timeout_sec,
+            )
+        elif is_apps_script_webhook_url(s_url):
+            rows = load_rows_from_apps_script_webhook(
+                s_url,
+                webhook_secret=sec,
+                sheet_name=s_name,
+                timeout_sec=timeout_sec,
+            )
+        elif parse_google_sheet_id_gid(s_url):
+            rows = load_rows_from_google_sheet(
+                s_url,
+                timeout_sec=timeout_sec,
+                webhook_secret=sec,
+            )
+        else:
+            return {
+                "ok": False,
+                "category": "invalid_url",
+                "row_count": 0,
+                "elapsed_ms": 0,
+                "message": t("sheet.test_invalid_url"),
+            }
+
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        return {
+            "ok": True,
+            "category": "ok",
+            "row_count": len(rows),
+            "elapsed_ms": elapsed_ms,
+            "message": t("sheet.test_ok", rows=len(rows), ms=elapsed_ms),
+        }
+    except Exception as exc:
+        elapsed_ms = int(round((time.monotonic() - t0) * 1000))
+        safe_msg = _mask_sheet_secret(str(exc), sec)
+        low = safe_msg.lower()
+
+        if any(m in low for m in ("密鑰", "secret", "invalid secret", "wrong secret", "unauthorized")):
+            cat = "secret_error"
+            msg = t("sheet.test_secret_error")
+        elif any(
+            m in low
+            for m in (
+                "找不到工作表",
+                "找不到目標工作表",
+                "找不到頁籤",
+                "sheet not found",
+                "worksheet not found",
+                "no sheet named",
+                "tab not found",
+            )
+        ):
+            cat = "sheet_not_found"
+            msg = t("sheet.test_sheet_not_found")
+        elif isinstance(exc, _PublicSheetAuthError) or any(
+            m in low
+            for m in (
+                "http 401",
+                "http 403",
+                "權限不足",
+                "登入頁",
+                "accounts.google.com",
+                "誰可以存取",
+                "401",
+                "403",
+            )
+        ):
+            cat = "auth_error"
+            msg = t("sheet.test_auth_error")
+        elif isinstance(exc, ValueError) or any(
+            m in low for m in ("無效的 apps script", "無法解析試算表網址")
+        ):
+            cat = "invalid_url"
+            msg = t("sheet.test_invalid_url")
+        elif isinstance(exc, (TimeoutError, socket.timeout, ssl.SSLError, urllib.error.URLError)) or any(
+            m in low for m in ("timed out", "timeout", "無法連線", "getaddrinfo", "ssl", "connection")
+        ):
+            cat = "network_error"
+            msg = t("sheet.test_network_error", detail=safe_msg[:160])
+        else:
+            cat = "unknown_error"
+            msg = t("sheet.test_unknown_error", detail=safe_msg[:160])
+
+        return {
+            "ok": False,
+            "category": cat,
+            "row_count": 0,
+            "elapsed_ms": elapsed_ms,
+            "message": _mask_sheet_secret(msg, sec),
+        }
 
 
 def is_apps_script_webhook_url(url: str) -> bool:
