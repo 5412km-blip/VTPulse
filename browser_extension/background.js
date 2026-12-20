@@ -48,7 +48,11 @@ async function readPairingFile() {
     throw new Error(_t("pairing_invalid"));
   }
   if (typeof pairing.ui_language === "string" && pairing.ui_language.trim()) {
-    broadcastUiLanguage(pairing.ui_language.trim()).catch(() => {});
+    chrome.storage.local.get({ uiLang: "", uiLangManual: false }).then((st) => {
+      if (!st.uiLangManual && !st.uiLang) {
+        broadcastUiLanguage(pairing.ui_language.trim()).catch(() => {});
+      }
+    }).catch(() => {});
   }
   return { port, token: pairing.token, ui_language: pairing.ui_language || "", manualOverride: false };
 }
@@ -155,9 +159,25 @@ async function setAppLanguage(uiLang) {
     body = {};
   }
   if (response.ok && body.ok !== false && body.ui_language) {
+    await chrome.storage.local.set({ uiLangManual: false }).catch(() => {});
     await broadcastUiLanguage(body.ui_language);
   }
   return body;
+}
+
+async function syncPluginLangToAppOnLaunch() {
+  try {
+    const st = await chrome.storage.local.get({ uiLang: "" });
+    const rawLang = typeof st.uiLang === "string" ? st.uiLang.trim() : "";
+    if (!rawLang) return;
+    const normLang = _bgI18n ? _bgI18n.normalizeLang(rawLang) : rawLang;
+    const res = await setAppLanguage(normLang);
+    if (res && res.ok !== false && !res.locked) {
+      await chrome.storage.local.set({ uiLang: normLang, uiLangManual: false }).catch(() => {});
+    }
+  } catch (_e) {
+    // 語系同步失敗不阻斷主程式啟動或後續任務
+  }
 }
 
 async function launchMainAppAndWait(timeoutMs = 20000, alreadyTriggered = false) {
@@ -179,6 +199,7 @@ async function launchMainAppAndWait(timeoutMs = 20000, alreadyTriggered = false)
         if (helperTabId !== null) {
           chrome.tabs.remove(helperTabId).catch(() => {});
         }
+        await syncPluginLangToAppOnLaunch();
         return { ok: true, connected: true, state: ping };
       }
     } catch (_error) {

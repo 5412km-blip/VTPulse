@@ -11,6 +11,10 @@ async function initPopupLanguage() {
   const sel = $("langSelect");
   if (sel) sel.value = code;
   if (_i18n) _i18n.applyPopupDom(document);
+  applyLiveRangeLockUI();
+  updateRangeSummary();
+  setStatus(false);
+  renderActiveTasks(null, false);
 }
 
 function applyPopupLanguage(code, manual = false) {
@@ -24,12 +28,16 @@ function applyPopupLanguage(code, manual = false) {
   if (lastDetailedStatus) {
     setStatus(true, Boolean(lastDetailedStatus.busy));
     renderActiveTasks(lastDetailedStatus, true);
+  } else {
+    setStatus(false);
+    renderActiveTasks(null, false);
   }
   if (manual) {
     uiLangManual = true;
     chrome.storage.local.set({ uiLang: norm, uiLangManual: true });
   } else {
-    chrome.storage.local.set({ uiLang: norm });
+    uiLangManual = false;
+    chrome.storage.local.set({ uiLang: norm, uiLangManual: false });
   }
 }
 
@@ -366,11 +374,32 @@ async function refreshStatus() {
       lastDetailedStatus = detail;
       if (detail.ui_language && _i18n) {
         const syncedLang = _i18n.normalizeLang(detail.ui_language);
-        if (_i18n.getLang() !== syncedLang) {
-          applyPopupLanguage(syncedLang, false);
+        const curLang = _i18n.getLang();
+        if (uiLangManual && curLang !== syncedLang && !detail.language_locked) {
+          try {
+            const pushRes = await chrome.runtime.sendMessage({ type: "bridge.set_language", uiLang: curLang });
+            if (pushRes && pushRes.ok !== false && !pushRes.locked) {
+              uiLangManual = false;
+              detail.ui_language = curLang;
+              chrome.storage.local.set({ uiLang: curLang, uiLangManual: false }).catch(() => {});
+              chrome.runtime.sendMessage({ type: "bridge.broadcast_lang", uiLang: curLang }).catch(() => {});
+            } else {
+              applyPopupLanguage(syncedLang, false);
+              chrome.runtime.sendMessage({ type: "bridge.broadcast_lang", uiLang: syncedLang }).catch(() => {});
+            }
+          } catch (_pushErr) {
+            // 推送失敗時保留使用者手動語系，待下次輪詢重試
+          }
+        } else {
+          if (curLang !== syncedLang) {
+            applyPopupLanguage(syncedLang, false);
+          } else if (uiLangManual) {
+            uiLangManual = false;
+            chrome.storage.local.set({ uiLangManual: false }).catch(() => {});
+          }
+          chrome.storage.local.set({ uiLang: syncedLang }).catch(() => {});
+          chrome.runtime.sendMessage({ type: "bridge.broadcast_lang", uiLang: syncedLang }).catch(() => {});
         }
-        chrome.storage.local.set({ uiLang: syncedLang }).catch(() => {});
-        chrome.runtime.sendMessage({ type: "bridge.broadcast_lang", uiLang: syncedLang }).catch(() => {});
       }
       if ($("langSelect")) {
         const locked = Boolean(detail.language_locked);
@@ -1378,7 +1407,8 @@ if ($("langSelect")) {
       showMessage(res.error || _t("err_send_fail"), true);
       return;
     }
-    applyPopupLanguage(nextLang, true);
+    const isOffline = !res || Boolean(res.offline);
+    applyPopupLanguage(nextLang, isOffline);
     chrome.runtime.sendMessage({ type: "bridge.broadcast_lang", uiLang: nextLang }).catch(() => {});
   });
 }

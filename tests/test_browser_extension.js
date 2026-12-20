@@ -27,6 +27,15 @@ class FakeElement {
       toggle: () => {},
     };
     this.id = "";
+    this.attributes = {};
+  }
+
+  set innerHTML(val) {
+    if (val === "") this.children = [];
+  }
+
+  setAttribute(name, value) {
+    this.attributes[name] = String(value);
   }
 
   attachShadow() {
@@ -591,9 +600,277 @@ async function run() {
     await new Promise((r) => setTimeout(r, 20));
     assert.strictEqual(inInput.value, "01:", "External storage.onChanged must preserve focused IN input");
     assert.strictEqual(getEl("rangeListBox").children.length, 1, "External storage.onChanged must still sync range list");
+
+    // 17. 離線狀態下切換語言為 en，所有狀態列與任務區文字必須同步重繪為英文（零殘留中文）
+    const i18nSource = fs.readFileSync(
+      path.join(__dirname, "..", "browser_extension", "i18n.js"),
+      "utf8"
+    );
+    const offlineEls = new Map();
+    const getOfflineEl = (id) => {
+      if (!offlineEls.has(id)) {
+        const el = new FakeElement("div");
+        el.id = id;
+        offlineEls.set(id, el);
+      }
+      return offlineEls.get(id);
+    };
+    const offlineStorage = { uiLang: "zh-TW", uiLangManual: false, clipperRangesByUrl: {} };
+    const offlineDoc = {
+      activeElement: null,
+      getElementById: (id) => getOfflineEl(id),
+      createElement: (tag) => new FakeElement(tag),
+      addEventListener() {},
+    };
+    const offlineWindow = { document: offlineDoc };
+    const offlineCtx = {
+      window: offlineWindow,
+      globalThis: offlineWindow,
+      document: offlineDoc,
+      chrome: {
+        tabs: { query: async () => [{ id: 1, url: tabUrl, title: "VOD" }] },
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          sendMessage: async (msg) => {
+            if (msg.type === "bridge.set_language") return { ok: false, offline: true, ui_language: msg.uiLang };
+            return { ok: false };
+          },
+          onMessage: { addListener() {} },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}, offlineStorage); },
+            async set(values) { Object.assign(offlineStorage, values); },
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      fetch: async () => ({ ok: false }),
+      URL,
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval() {},
+    };
+    vm.runInNewContext(i18nSource, offlineCtx);
+    vm.runInNewContext(popupSource, offlineCtx);
+    await new Promise((r) => setTimeout(r, 25));
+
+    const langSelect = getOfflineEl("langSelect");
+    langSelect.value = "en";
+    await langSelect.listeners.change({ target: langSelect });
+    await new Promise((r) => setTimeout(r, 25));
+    const cjkRe = /[\u4e00-\u9fff]/;
+    assert.strictEqual(getOfflineEl("connection").textContent, "Disconnected", "Offline language switch must update connection label");
+    assert.strictEqual(cjkRe.test(getOfflineEl("streamInfo").textContent), false, "Offline streamInfo must not retain Chinese");
+    assert.strictEqual(getOfflineEl("stopAllTasksBtn").textContent, "⏹ Stop All", "Offline stopAllTasksBtn must update to English");
+    assert.strictEqual(getOfflineEl("activeTasksList").children[0].textContent, "No active tasks", "Offline activeTasksList empty state must update to English");
+    assert.strictEqual(offlineStorage.uiLang, "en", "Offline manual switch must persist en");
+    assert.strictEqual(offlineStorage.uiLangManual, true, "Offline manual switch must set uiLangManual=true");
+
+    // 18. background.js 讀取含 zh-TW 的 bridge_config.json 時，不得覆寫使用者已手動切換的 en 語系
+    const bgSource = fs.readFileSync(
+      path.join(__dirname, "..", "browser_extension", "background.js"),
+      "utf8"
+    );
+    const bgStorage = { uiLang: "en", uiLangManual: true };
+    const bgCtx = {
+      globalThis: {},
+      importScripts() {},
+      chrome: {
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} },
+        },
+        contextMenus: {
+          removeAll(cb) { if (cb) cb(); },
+          create() {},
+          onClicked: { addListener() {} },
+        },
+        tabs: {
+          query: async () => [],
+          onActivated: { addListener() {} },
+          onUpdated: { addListener() {} },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}, bgStorage); },
+            async set(values) { Object.assign(bgStorage, values); },
+          },
+        },
+      },
+      fetch: async () => ({
+        ok: true,
+        async json() { return { port: 17865, token: "tok", ui_language: "zh-TW" }; },
+      }),
+      URL,
+      console,
+      Number,
+      String,
+      Object,
+      Array,
+      Promise,
+      setTimeout,
+      clearTimeout,
+    };
+    bgCtx.globalThis = bgCtx;
+    vm.runInNewContext(i18nSource, bgCtx);
+    vm.runInNewContext(bgSource, bgCtx);
+    await bgCtx.readPairingFile();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(bgStorage.uiLang, "en", "readPairingFile must not overwrite manual en language with zh-TW from bridge_config.json");
+
+    // 19. 離線從插件啟動主程式（launchMainAppAndWait）連上後，必須以插件語言主動同步給主程式
+    const launchRequests = [];
+    const bgLaunchStorage = { uiLang: "en", uiLangManual: true };
+    const bgLaunchCtx = {
+      globalThis: {},
+      importScripts() {},
+      chrome: {
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} },
+        },
+        contextMenus: {
+          removeAll(cb) { if (cb) cb(); },
+          create() {},
+          onClicked: { addListener() {} },
+        },
+        tabs: {
+          query: async () => [],
+          create: async () => ({ id: 99 }),
+          remove: async () => {},
+          onActivated: { addListener() {} },
+          onUpdated: { addListener() {} },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}, bgLaunchStorage); },
+            async set(values) { Object.assign(bgLaunchStorage, values); },
+          },
+        },
+      },
+      fetch: async (url, opts) => {
+        const u = String(url);
+        if (u.endsWith("bridge_config.json")) {
+          return { ok: true, async json() { return { port: 17865, token: "tok", ui_language: "zh-TW" }; } };
+        }
+        if (u.endsWith("/api/ping")) {
+          return { ok: true, async json() { return { ok: true, busy: false }; } };
+        }
+        if (u.endsWith("/api/set_language")) {
+          const parsed = JSON.parse(opts.body);
+          launchRequests.push(parsed);
+          return { ok: true, async json() { return { ok: true, ui_language: parsed.ui_language, locked: false }; } };
+        }
+        return { ok: false, status: 404, async json() { return { ok: false }; } };
+      },
+      URL,
+      console,
+      Number,
+      String,
+      Object,
+      Array,
+      Promise,
+      Date,
+      setTimeout: (fn) => { fn(); return 1; },
+      clearTimeout() {},
+    };
+    bgLaunchCtx.globalThis = bgLaunchCtx;
+    vm.runInNewContext(i18nSource, bgLaunchCtx);
+    vm.runInNewContext(bgSource, bgLaunchCtx);
+    const launchRes = await bgLaunchCtx.launchMainAppAndWait(5000, true);
+    assert.strictEqual(launchRes.ok, true, "launchMainAppAndWait should succeed");
+    assert.strictEqual(launchRequests.length, 1, "launchMainAppAndWait must push plugin language to /api/set_language");
+    assert.strictEqual(launchRequests[0].ui_language, "en", "launchMainAppAndWait must sync plugin language (en) to main app");
+    assert.strictEqual(bgLaunchStorage.uiLangManual, false, "uiLangManual should reset to false after syncing with app");
+
+    // 20. 離線手動切換 en 後，主程式首次上線回傳 zh-TW，refreshStatus 須優先將 en 推給主程式且不覆寫插件回中文
+    const pushedLangs = [];
+    const syncEls = new Map();
+    const getSyncEl = (id) => {
+      if (!syncEls.has(id)) {
+        const el = new FakeElement("div");
+        el.id = id;
+        syncEls.set(id, el);
+      }
+      return syncEls.get(id);
+    };
+    const syncStorage = { uiLang: "en", uiLangManual: true, clipperRangesByUrl: {} };
+    const syncDoc = {
+      activeElement: null,
+      getElementById: (id) => getSyncEl(id),
+      createElement: (tag) => new FakeElement(tag),
+      addEventListener() {},
+    };
+    const syncWindow = { document: syncDoc };
+    const syncCtx = {
+      window: syncWindow,
+      globalThis: syncWindow,
+      document: syncDoc,
+      chrome: {
+        tabs: { query: async () => [{ id: 1, url: tabUrl, title: "VOD" }] },
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          sendMessage: async (msg) => {
+            if (msg.type === "bridge.status") {
+              return { ok: true, busy: false, ui_language: "zh-TW", language_locked: false, active_lives: [], active_vod: null, queued_count: 0 };
+            }
+            if (msg.type === "bridge.set_language") {
+              pushedLangs.push(msg.uiLang);
+              return { ok: true, ui_language: msg.uiLang, locked: false };
+            }
+            return { ok: true };
+          },
+          onMessage: { addListener() {} },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}, syncStorage); },
+            async set(values) { Object.assign(syncStorage, values); },
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      fetch: async () => ({ ok: false }),
+      URL,
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval() {},
+    };
+    vm.runInNewContext(i18nSource, syncCtx);
+    vm.runInNewContext(popupSource, syncCtx);
+    await new Promise((r) => setTimeout(r, 30));
+    assert.deepStrictEqual(pushedLangs, ["en"], "refreshStatus must push manual offline plugin language (en) to newly connected app");
+    assert.strictEqual(getSyncEl("connection").textContent, "Connected", "Popup must remain in English after pushing language");
+    assert.strictEqual(syncStorage.uiLang, "en", "Storage language must remain en");
+    assert.strictEqual(syncStorage.uiLangManual, false, "uiLangManual must clear once synced with main app");
   }
 
-  process.stdout.write("browser extension offline regression tests: 16 passed\n");
+  process.stdout.write("browser extension offline regression tests: 20 passed\n");
 }
 
 run().catch((error) => {
