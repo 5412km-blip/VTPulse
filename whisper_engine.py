@@ -207,6 +207,22 @@ _MODEL_CACHE: Dict[Tuple[str, ...], Any] = {}
 _MODEL_LOCK = threading.Lock()
 _CUDA_DLL_DIRECTORY_HANDLES: List[Any] = []
 _CUDA_DLL_DIRECTORY_PATHS: set[str] = set()
+_CT2_DLL_SCAN_CACHE: Dict[Tuple[Any, ...], Dict[str, List[str]]] = {}
+_CT2_DLL_SCAN_LOCK = threading.Lock()
+_CT2_ASCII_PATTERNS = {
+    "cublas": re.compile(rb"(?i)cublas64_(\d+)\.dll"),
+    "cudnn": re.compile(rb"(?i)cudnn(?:_[a-z0-9_]+)?64_(\d+)\.dll"),
+}
+_CT2_WIDE_PATTERNS = {
+    kind: re.compile(
+        b"\\x00".join(
+            bytes((byte,))
+            for byte in (pat.pattern[4:] if pat.pattern.startswith(b"(?i)") else pat.pattern)
+        ),
+        re.IGNORECASE,
+    )
+    for kind, pat in _CT2_ASCII_PATTERNS.items()
+}
 
 
 def _scan_ctranslate2_runtime_dll_references(binary_dir: Optional[Path] = None) -> Dict[str, List[str]]:
@@ -221,32 +237,60 @@ def _scan_ctranslate2_runtime_dll_references(binary_dir: Optional[Path] = None) 
             binary_dir = None
     if binary_dir is None or not Path(binary_dir).is_dir():
         return {"cublas": [], "cudnn": []}
-    patterns = {
-        "cublas": re.compile(rb"(?i)cublas64_(\d+)\.dll"),
-        "cudnn": re.compile(rb"(?i)cudnn(?:_[a-z0-9_]+)?64_(\d+)\.dll"),
-    }
-    found: Dict[str, set[str]] = {"cublas": set(), "cudnn": set()}
+    resolved_dir = Path(binary_dir).resolve()
     try:
-        binaries = [path for path in Path(binary_dir).iterdir() if path.suffix.lower() in (".dll", ".pyd")]
+        binaries = sorted(
+            (path for path in resolved_dir.iterdir() if path.suffix.lower() in (".dll", ".pyd")),
+            key=lambda p: p.name.lower(),
+        )
     except OSError:
         binaries = []
+    sig_items: List[Tuple[str, int, int]] = []
     for path in binaries:
         try:
-            data = path.read_bytes()
+            st = path.stat()
+            sig_items.append((path.name, int(st.st_size), int(st.st_mtime_ns)))
         except OSError:
             continue
-        # The runtime load names are ASCII strings in CT2's DLL. Also inspect UTF-16LE
-        # because some Windows toolchains store import names in wide strings.
-        for kind, pattern in patterns.items():
-            for match in pattern.finditer(data):
-                found[kind].add(match.group(1).decode("ascii"))
-            wide_source = pattern.pattern[4:] if pattern.pattern.startswith(b"(?i)") else pattern.pattern
-            wide_pattern = re.compile(b"\\x00".join(bytes((byte,)) for byte in wide_source), re.IGNORECASE)
-            for match in wide_pattern.finditer(data):
-                start, end = match.span()
-                if end < len(data) and data[end:end + 1] == b"\x00":
-                    found[kind].add(match.group(1).decode("ascii"))
-    return {key: sorted(values, key=int) for key, values in found.items()}
+    cache_key: Tuple[Any, ...] = (str(resolved_dir), tuple(sig_items))
+    with _CT2_DLL_SCAN_LOCK:
+        cached = _CT2_DLL_SCAN_CACHE.get(cache_key)
+        if cached is not None:
+            return {"cublas": list(cached["cublas"]), "cudnn": list(cached["cudnn"])}
+
+        found: Dict[str, set[str]] = {"cublas": set(), "cudnn": set()}
+        chunk_size = 2 * 1024 * 1024
+        overlap = 128
+        for path in binaries:
+            try:
+                with path.open("rb") as fh:
+                    tail = b""
+                    while True:
+                        raw = fh.read(chunk_size)
+                        if not raw:
+                            break
+                        data = tail + raw
+                        data_lower = data.lower()
+                        has_ascii = (b"cublas64_" in data_lower) or (b"cudnn" in data_lower)
+                        has_wide = (b"c\x00u\x00b\x00l\x00a\x00s\x00" in data_lower) or (b"c\x00u\x00d\x00n\x00n\x00" in data_lower)
+                        if has_ascii:
+                            for kind, pattern in _CT2_ASCII_PATTERNS.items():
+                                for match in pattern.finditer(data):
+                                    found[kind].add(match.group(1).decode("ascii"))
+                        if has_wide:
+                            for kind, wide_pattern in _CT2_WIDE_PATTERNS.items():
+                                for match in wide_pattern.finditer(data):
+                                    _start, end = match.span()
+                                    if end < len(data) and data[end:end + 1] == b"\x00":
+                                        found[kind].add(match.group(1).decode("ascii"))
+                        tail = data[-overlap:] if len(data) > overlap else data
+                        # 讓出 GIL，避免背景掃描大型 DLL 時阻塞主執行緒 UI
+                        time.sleep(0)
+            except OSError:
+                continue
+        result = {key: sorted(values, key=int) for key, values in found.items()}
+        _CT2_DLL_SCAN_CACHE[cache_key] = result
+        return {"cublas": list(result["cublas"]), "cudnn": list(result["cudnn"])}
 
 
 def resolve_required_cuda_runtime_spec(

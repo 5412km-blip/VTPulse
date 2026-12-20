@@ -1314,6 +1314,7 @@ class LocalBridgeServer:
         on_set_language: Optional[Callable[[dict[str, Any]], Any]] = None,
         check_live_url: Optional[Callable[[str], bool]] = None,
         on_cloud_trim_point: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        get_highlights: Optional[Callable[[], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.token = str(token)
@@ -1327,6 +1328,7 @@ class LocalBridgeServer:
         self.on_set_language = on_set_language
         self.check_live_url = check_live_url
         self.on_cloud_trim_point = on_cloud_trim_point
+        self.get_highlights = get_highlights
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -1590,6 +1592,12 @@ class LocalBridgeServer:
                         cur_ui_lang = str(detail.get("ui_language") or get_language())
                     except Exception:
                         cur_ui_lang = str(detail.get("ui_language") or "zh-TW")
+                    queued_urls = detail.get("queued_urls")
+                    if not isinstance(queued_urls, list):
+                        queued_urls = []
+                    active_analysis = detail.get("active_analysis")
+                    if active_analysis is not None and not isinstance(active_analysis, dict):
+                        active_analysis = None
                     self._send_json(
                         200,
                         {
@@ -1600,7 +1608,35 @@ class LocalBridgeServer:
                             "active_lives": active_lives,
                             "active_vod": active_vod,
                             "queued_count": queued_count,
+                            "queued_urls": queued_urls[:10],
+                            "active_analysis": active_analysis,
                             "ui_language": cur_ui_lang,
+                        },
+                    )
+                    return
+
+                if path == "/api/highlights":
+                    if not self._authorized():
+                        return
+                    if bridge.get_highlights is None:
+                        self._send_json(200, {"ok": True, "url": "", "title": "", "count": 0, "highlights": []})
+                        return
+                    try:
+                        snap = dict(bridge.get_highlights())
+                    except Exception as exc:
+                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("status_read_failed")})
+                        return
+                    items = snap.get("highlights")
+                    if not isinstance(items, list):
+                        items = []
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "url": str(snap.get("url") or ""),
+                            "title": str(snap.get("title") or ""),
+                            "count": len(items),
+                            "highlights": items,
                         },
                     )
                     return
@@ -1774,11 +1810,12 @@ class LocalBridgeServer:
 
                 if path in ("/api/send_url", "/api/send_range"):
                     action = str(body.get("action") or ("download_video" if path == "/api/send_range" else "")).strip()
-                    if action not in ("load_stream", "download_video", "download_media"):
+                    if action not in ("load_stream", "analyze_no_download", "download_video", "download_media"):
                         self._send_json(400, {"ok": False, "error": _bt("unsupported_action")})
                         return
                     body["action"] = action
-                    mode = str(body.get("mode") or ("direct" if path == "/api/send_range" else "configure")).strip().lower()
+                    default_mode = "direct" if (path == "/api/send_range" or action == "analyze_no_download") else "configure"
+                    mode = str(body.get("mode") or default_mode).strip().lower()
                     if mode not in ("direct", "configure"):
                         self._send_json(400, {"ok": False, "error": _bt("unsupported_mode")})
                         return

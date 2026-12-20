@@ -9427,6 +9427,111 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                 )
             )
 
+    def test_mcp_analyze_no_download_status_queue_and_highlights_readonly(self) -> None:
+        """MCP 補強：analyze_no_download 免載分析＋null 欄位容錯、/api/status 排隊與分析摘要、vtpulse_get_highlights 唯讀查詢"""
+        import socket
+        import tempfile
+        import converter
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        port = _free_port()
+        tok = "vtp_mcp_hi_tok_5566"
+        seen_payloads: list[dict] = []
+
+        def _on_send(body: dict) -> str:
+            seen_payloads.append(dict(body))
+            return "已立即開始免下載原片＋Step 1 AI 精華分析（不下載完整影片原片、不自動切片）。"
+
+        bridge = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True, "busy": True},
+            get_detailed_status=lambda: {
+                "connected": True,
+                "busy": True,
+                "language_locked": False,
+                "active_lives": [],
+                "active_vod": {"title": "Live A", "status": "一條龍／分析處理中", "url": "https://www.youtube.com/watch?v=liveA"},
+                "queued_count": 1,
+                "queued_urls": [{"url": "https://www.youtube.com/watch?v=liveB", "action": "analyze_no_download", "status": "排隊中"}],
+                "active_analysis": {"running": True, "url": "https://www.youtube.com/watch?v=liveA", "status": "分析中", "clips_count": 2},
+                "ui_language": "zh-TW",
+            },
+            on_send_url=_on_send,
+            on_add_marker=lambda _b: None,
+            get_highlights=lambda: {
+                "url": "https://www.youtube.com/watch?v=liveA",
+                "title": "Live A",
+                "highlights": [
+                    {"index": 1, "start_sec": 60.0, "end_sec": 120.0, "start_time": "00:01:00", "end_time": "00:02:00", "title": "爆笑開場", "reason": "彈幕刷屏", "selected": True},
+                ],
+            },
+        )
+        self.assertTrue(bridge.start())
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = Path(td) / "bridge_config.json"
+                cfg.write_text(json.dumps({"port": port, "token": tok}), encoding="utf-8")
+                srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=cfg, timeout_sec=5.0))
+
+                # 1. analyze_no_download + null 選填欄位容錯
+                r_send = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_send_url",
+                        "arguments": {
+                            "url": "https://www.youtube.com/watch?v=liveB",
+                            "action": "analyze_no_download",
+                            "mode": None,
+                            "title": None,
+                        },
+                    },
+                })
+                self.assertFalse(r_send["result"]["isError"])
+                self.assertEqual(seen_payloads[-1]["action"], "analyze_no_download")
+                self.assertEqual(seen_payloads[-1]["mode"], "direct")
+
+                # 2. vtpulse_status 回傳 queued_urls 與 active_analysis
+                r_st = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "vtpulse_status", "arguments": {}},
+                })
+                self.assertFalse(r_st["result"]["isError"])
+                st_data = json.loads(r_st["result"]["content"][0]["text"])
+                self.assertEqual(st_data["queued_urls"][0]["action"], "analyze_no_download")
+                self.assertTrue(st_data["active_analysis"]["running"])
+                self.assertEqual(st_data["active_analysis"]["clips_count"], 2)
+
+                # 3. vtpulse_get_highlights 唯讀查詢候選精華清單
+                r_hi = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_highlights", "arguments": {}},
+                })
+                self.assertFalse(r_hi["result"]["isError"])
+                hi_data = json.loads(r_hi["result"]["content"][0]["text"])
+                self.assertEqual(hi_data["count"], 1)
+                self.assertEqual(hi_data["highlights"][0]["title"], "爆笑開場")
+                self.assertNotIn(tok, r_hi["result"]["content"][0]["text"])
+        finally:
+            bridge.stop()
+
+        # 4. 驗證 converter._handle_bridge_url 收到 analyze_no_download 時強制走 assets_analyze（不下載整片）
+        dummy_app = converter.ClipperApp.__new__(converter.ClipperApp)
+        called_modes: list[Optional[str]] = []
+        dummy_app._enqueue_bridge_stream = lambda payload, force_stream_mode=None: (called_modes.append(force_stream_mode) or "ok")
+        res_msg = converter.ClipperApp._handle_bridge_url(
+            dummy_app,
+            {"url": "https://www.youtube.com/watch?v=liveC", "action": "analyze_no_download", "mode": "direct"},
+        )
+        self.assertEqual(res_msg, "ok")
+        self.assertEqual(called_modes, ["assets_analyze"])
+
 
 if __name__ == "__main__":
     unittest.main()

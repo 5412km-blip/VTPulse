@@ -924,6 +924,8 @@ class ClipperApp(tk.Tk):
         self.ui_theme_var = tk.StringVar(value=DEFAULT_THEME_NAME)
         self.ui_language_var = tk.StringVar(value=UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE])
         self._pending_ui_language: Optional[str] = None
+        self._i18n_applied_once: bool = False
+        self._draft_restore_generation: int = 0
         self._styled_toplevels: set[int] = set()
 
         self._config_load_failed_io: bool = False
@@ -941,10 +943,6 @@ class ClipperApp(tk.Tk):
         self._refresh_model_choices()
         self._update_cdp_login_btn_state()
         self._update_batch_button_label()
-        self._restore_last_clips_draft()
-        restored_bridge_url = self._current_vod_url.strip() or self.url_var.get().strip()
-        if restored_bridge_url:
-            self.after_idle(lambda url=restored_bridge_url: self._maybe_offer_bridge_markers(url))
         self._sync_ui_button_states()
         self._refresh_bridge_snapshot(schedule_next=False)
         if self.bridge_enabled_var.get():
@@ -956,7 +954,8 @@ class ClipperApp(tk.Tk):
             apply_window_icon(self, Path(__file__).resolve().parent)
         except Exception:
             pass
-        # 將磁碟快取與下載歷史載入延後至視窗顯示後 20ms，讓啟動速度秒開見主畫面
+        # 將草稿還原、磁碟快取與下載歷史載入延後至視窗顯示後於背景執行，讓啟動速度秒開見主畫面
+        self.after(0, self._restore_last_clips_draft_async)
         self.after(20, self._deferred_startup_loads)
         self.after(250, self._run_startup_housekeeping)
         self.after_idle(self._schedule_cuda_runtime_startup_prompt)
@@ -970,15 +969,53 @@ class ClipperApp(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _deferred_startup_loads(self) -> None:
-        """視窗顯示後立即載入逐字稿快取與下載歷史，縮短主視窗首屏顯示延遲。"""
+        """視窗顯示後於背景載入逐字稿快取與下載歷史，避免磁碟 I/O 阻塞主執行緒。"""
         if getattr(self, "_shutdown_started", False):
             return
-        try:
-            self._load_transcript_cache()
-        except Exception:
-            pass
+
+        def _safe_after0(fn: Any) -> None:
+            if getattr(self, "_shutdown_started", False):
+                return
+            try:
+                self.after(0, fn)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        def _bg_load_cache() -> None:
+            if getattr(self, "_shutdown_started", False):
+                return
+            if not TRANSCRIPT_CACHE_PATH.is_file():
+                return
+            try:
+                data = json.loads(TRANSCRIPT_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    def _apply_cache(loaded: dict[str, Any] = data) -> None:
+                        if getattr(self, "_shutdown_started", False):
+                            return
+                        if self.transcript_cache:
+                            merged = dict(loaded)
+                            merged.update(self.transcript_cache)
+                            self.transcript_cache = merged
+                        else:
+                            self.transcript_cache = loaded
+                        self.log(tr_log(f"[快取] 已載入 {len(self.transcript_cache)} 筆本機 Whisper 逐字稿快取。"))
+                    _safe_after0(_apply_cache)
+            except Exception as exc:
+                _safe_after0(lambda e=exc: self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{e}")))
+
+        self._run_in_thread(_bg_load_cache)
         try:
             self._load_download_history()
+        except Exception:
+            pass
+
+    def _on_notebook_tab_changed(self, _event: Any = None) -> None:
+        """切換至非首屏分頁時，按需觸發該分頁的延遲初始化（如人聲分離隔離環境探測）。"""
+        try:
+            sel = str(self.notebook.select() or "")
+            if sel == str(getattr(self, "vocal_sep_tab", "")):
+                if hasattr(self, "vocal_sep_tab") and hasattr(self.vocal_sep_tab, "ensure_env_status_loaded"):
+                    self.vocal_sep_tab.ensure_env_status_loaded()
         except Exception:
             pass
 
@@ -1127,6 +1164,7 @@ class ClipperApp(tk.Tk):
         self.notebook.add(srt_tab, text=tr_text("  📝 影片轉 SRT 字幕  "))
         self.notebook.add(dl_tab, text=tr_text("  📥 全平台純下載影片  "))
         self.notebook.add(media_tab, text=tr_text("  🖼️ 圖片 / GIF 下載  "))
+        self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed, add="+")
         self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._auto_refresh_histories())
         self.bind("<FocusIn>", lambda e: self._auto_refresh_histories() if e.widget is self else None)
 
@@ -2319,15 +2357,23 @@ class ClipperApp(tk.Tk):
         self._pending_ui_language = None
         set_language(lang_code)
         self.ui_language_var.set(UI_LANGUAGE_LABELS.get(lang_code, UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE]))
-        apply_i18n_to_widget_tree(self)
-        for child in self.winfo_children():
-            if isinstance(child, tk.Toplevel):
-                apply_i18n_to_widget_tree(child)
-                if hasattr(child, "refresh_i18n") and callable(getattr(child, "refresh_i18n")):
-                    try:
-                        child.refresh_i18n()
-                    except Exception:
-                        pass
+        skip_initial_zh_walk = (
+            lang_code == DEFAULT_LANGUAGE
+            and not getattr(self, "_i18n_applied_once", False)
+            and not save
+            and not force
+        )
+        if not skip_initial_zh_walk:
+            self._i18n_applied_once = True
+            apply_i18n_to_widget_tree(self)
+            for child in self.winfo_children():
+                if isinstance(child, tk.Toplevel):
+                    apply_i18n_to_widget_tree(child)
+                    if hasattr(child, "refresh_i18n") and callable(getattr(child, "refresh_i18n")):
+                        try:
+                            child.refresh_i18n()
+                        except Exception:
+                            pass
         # 同步刷新所有動態狀態切換按鈕（不重置目前開關／解鎖狀態）
         try:
             self._update_auto_group_badge()
@@ -2359,10 +2405,11 @@ class ClipperApp(tk.Tk):
                 write_bridge_pairing_config(bridge_cfg_path, port_v, tok_v, ui_language=lang_code)
         except Exception:
             pass
-        try:
-            self.update_idletasks()
-        except Exception:
-            pass
+        if not skip_initial_zh_walk:
+            try:
+                self.update_idletasks()
+            except Exception:
+                pass
         if save:
             self._save_config()
 
@@ -7107,6 +7154,134 @@ class ClipperApp(tk.Tk):
                 out.append(c)
         return out
 
+    def _restore_last_clips_draft_async(self) -> None:
+        """背景讀取上次未切片草稿並檢查本機檔案存在性，完成後透過 after(0, ...) 安全回填。"""
+        if getattr(self, "_shutdown_started", False):
+            return
+        gen = int(getattr(self, "_draft_restore_generation", 0))
+        cur_lang = get_language()
+
+        def _bg() -> None:
+            if getattr(self, "_shutdown_started", False):
+                return
+            store = self._load_clips_drafts_store()
+            last_key = str(store.get("last_vod_key") or "").strip()
+            if not last_key:
+                return
+            item = (store.get("drafts") or {}).get(last_key)
+            if not isinstance(item, dict):
+                return
+            v_str = str(item.get("video_path") or "").strip()
+            if v_str and not Path(v_str).exists():
+                store["last_vod_key"] = ""
+                try:
+                    self._save_clips_drafts_store(store)
+                except Exception as exc:
+                    self.after(0, lambda e=exc: self.log(tr_log(f"[警告] 更新候選精華草稿失敗：{e}")))
+                return
+            missing_companion = False
+            for field_name in ("chat_path", "sub_path"):
+                companion = str(item.get(field_name) or "").strip()
+                if companion and not Path(companion).is_file():
+                    item[field_name] = ""
+                    missing_companion = True
+            if missing_companion:
+                try:
+                    self._save_clips_drafts_store(store)
+                except Exception as exc:
+                    self.after(0, lambda e=exc: self.log(tr_log(f"[警告] 更新候選精華草稿失敗：{e}")))
+            draft_lang = str(item.get("ui_language") or DEFAULT_LANGUAGE).strip()
+            if draft_lang and draft_lang != cur_lang:
+                return
+            restored: List[HighlightClip] = []
+            pruned_deleted = 0
+            for raw_c in item.get("clips") or []:
+                raw_src = str(raw_c.get("source_clip_path") or "").strip() if isinstance(raw_c, dict) else ""
+                if raw_src and not Path(raw_src).is_file():
+                    pruned_deleted += 1
+                    continue
+                c = clip_from_draft_dict(raw_c)
+                if c is None:
+                    continue
+                if c.source_clip_path is not None and not c.source_clip_path.is_file():
+                    pruned_deleted += 1
+                    continue
+                restored.append(c)
+            if not restored:
+                if pruned_deleted > 0:
+                    store.get("drafts", {}).pop(last_key, None)
+                    if store.get("last_vod_key") == last_key:
+                        store["last_vod_key"] = ""
+                    try:
+                        self._save_clips_drafts_store(store)
+                    except Exception as exc:
+                        self.after(0, lambda e=exc: self.log(tr_log(f"[警告] 更新候選精華草稿失敗：{e}")))
+                return
+            c_str = str(item.get("chat_path") or "").strip()
+            s_str = str(item.get("sub_path") or "").strip()
+            vod_url = str(item.get("vod_url") or "").strip()
+            has_v = bool(v_str and Path(v_str).is_file())
+            has_c = bool(c_str and Path(c_str).is_file())
+            has_s = bool(s_str and Path(s_str).is_file())
+            if not (has_v or has_c or has_s or vod_url):
+                return
+            payload = {
+                "last_key": last_key,
+                "item": dict(item),
+                "restored": restored,
+                "v_str": v_str,
+                "c_str": c_str,
+                "s_str": s_str,
+                "vod_url": vod_url,
+                "has_v": has_v,
+                "has_c": has_c,
+                "has_s": has_s,
+            }
+
+            def _apply_restored(pl: dict[str, Any] = payload) -> None:
+                if getattr(self, "_shutdown_started", False):
+                    return
+                # 防競態保護：若使用者已清空素材、切換場次或已有新影片／候選，捨棄舊還原結果
+                if int(getattr(self, "_draft_restore_generation", 0)) != gen:
+                    return
+                if self.clips or self.video_var.get().strip() or self._current_vod_url.strip():
+                    return
+                self._restoring_draft = True
+                try:
+                    if pl["has_v"]:
+                        self.video_var.set(pl["v_str"])
+                        self._auto_fill_companion_assets(Path(pl["v_str"]))
+                    else:
+                        self.video_var.set("")
+                        self.chat_var.set(pl["c_str"] if pl["has_c"] else "")
+                        self.sub_var.set(pl["s_str"] if pl["has_s"] else "")
+                        self.vod_title_var.set(str(pl["item"].get("vod_title") or pl["last_key"]))
+                        self._update_asset_status_label()
+                    self._current_vod_folder = str(pl["item"].get("vod_folder") or pl["last_key"])
+                    if pl["vod_url"]:
+                        self._current_vod_url = pl["vod_url"]
+                        self.url_var.set(pl["vod_url"])
+                    self.clips = pl["restored"]
+                    self._selected_clip_idx = 0
+                    self._refresh_clip_tree(sync_sheet=False)
+                    if self.clip_tree.exists("0"):
+                        self.clip_tree.selection_set("0")
+                        self._on_clip_select()
+                    title_disp = (self.vod_title_var.get().strip() or pl["last_key"])[:40]
+                    self.log(tr_log(f"[草稿還原] 已自動還原上次未切片的 {len(pl['restored'])} 支候選精華（「{title_disp}」），無需重跑 AI！"))
+                    restored_bridge_url = self._current_vod_url.strip() or self.url_var.get().strip()
+                    if restored_bridge_url:
+                        self.after_idle(lambda url=restored_bridge_url: self._maybe_offer_bridge_markers(url))
+                finally:
+                    self._restoring_draft = False
+
+            try:
+                self.after(0, _apply_restored)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        self._run_in_thread(_bg)
+
     def _restore_last_clips_draft(self) -> None:
         """啟動程式時，若上次離開前有尚未清空的候選精華草稿，自動還原至主畫面（免重跑 AI）"""
         store = self._load_clips_drafts_store()
@@ -7409,6 +7584,7 @@ class ClipperApp(tk.Tk):
             messagebox.showwarning(tr_log("提示"), t("ui.clear_loaded_media_busy"))
             return False
         # 解除目前草稿綁定後才清空畫面，避免把空清單存回舊影片的草稿。
+        self._draft_restore_generation = int(getattr(self, "_draft_restore_generation", 0)) + 1
         self._current_vod_url = ""
         self._current_vod_folder = ""
         self._current_vod_mmdd = ""
@@ -8602,6 +8778,39 @@ class ClipperApp(tk.Tk):
                 "url": str(paused_task.url or ""),
             }
 
+        with self._bridge_stream_lock:
+            stream_q_snap = list(self._bridge_stream_queue)
+            stream_cur_url = str(self._bridge_stream_current_url or "")
+
+        queued_urls: List[dict[str, str]] = []
+        for item in stream_q_snap:
+            queued_urls.append(
+                {
+                    "url": str(item.get("url") or ""),
+                    "action": "analyze_no_download" if item.get("mode") == "assets_analyze" else "load_stream",
+                    "status": "排隊中",
+                }
+            )
+        for t_item in tasks_snap:
+            if t_item.status in ("探測中", "排隊中", "已暫停"):
+                queued_urls.append(
+                    {
+                        "url": str(t_item.url or ""),
+                        "action": "download_video",
+                        "status": str(t_item.status or "排隊中"),
+                    }
+                )
+
+        clips_cnt = len(self.clips) if isinstance(getattr(self, "clips", None), list) else 0
+        analysis_running = bool(self._step1_running or self._bridge_stream_running)
+        analysis_url = stream_cur_url or str(self._current_vod_url or "")
+        active_analysis: dict[str, Any] = {
+            "running": analysis_running,
+            "url": analysis_url,
+            "status": "分析中" if analysis_running else ("已有候選精華" if clips_cnt > 0 else "閒置"),
+            "clips_count": clips_cnt,
+        }
+
         busy = bool(active_lives or active_vod or self._bridge_snapshot.get("busy"))
         lang_locked = bool(self._has_any_active_background_task())
         return {
@@ -8611,7 +8820,34 @@ class ClipperApp(tk.Tk):
             "active_lives": active_lives,
             "active_vod": active_vod,
             "queued_count": queued_count,
+            "queued_urls": queued_urls[:10],
+            "active_analysis": active_analysis,
             "ui_language": get_language(),
+        }
+
+    def _get_bridge_highlights_snapshot(self) -> dict[str, Any]:
+        """純唯讀執行緒安全快照：供 GET /api/highlights 與 MCP vtpulse_get_highlights 讀取目前候選精華時間軸。"""
+        clips_snap = list(self.clips) if isinstance(getattr(self, "clips", None), list) else []
+        highlights: List[dict[str, Any]] = []
+        for idx, clip in enumerate(clips_snap, start=1):
+            start_sec = float(getattr(clip, "start_sec", 0.0) or 0.0)
+            end_sec = float(getattr(clip, "end_sec", 0.0) or 0.0)
+            highlights.append(
+                {
+                    "index": idx,
+                    "start_sec": round(start_sec, 2),
+                    "end_sec": round(end_sec, 2),
+                    "start_time": format_seconds(int(max(0.0, start_sec))),
+                    "end_time": format_seconds(int(max(0.0, end_sec))),
+                    "title": str(getattr(clip, "title", "") or ""),
+                    "reason": str(getattr(clip, "reason", "") or getattr(clip, "summary", "") or ""),
+                    "selected": bool(getattr(clip, "selected", True)),
+                }
+            )
+        return {
+            "url": str(self._current_vod_url or ""),
+            "title": str(self._bridge_snapshot.get("title") or ""),
+            "highlights": highlights,
         }
 
     def _queue_bridge_set_language(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -8752,11 +8988,20 @@ class ClipperApp(tk.Tk):
             on_set_language=self._queue_bridge_set_language,
             check_live_url=self._bridge_check_live_url,
             on_cloud_trim_point=self._bridge_cloud_trim_point,
+            get_highlights=self._get_bridge_highlights_snapshot,
         )
         project_root = Path(__file__).resolve().parent
-        register_vtpulse_url_protocol(project_root, log=self.log)
-        if os.environ.get("VTPULSE_TEST_MODE") != "1":
-            ensure_desktop_shortcut_once(project_root, log=self.log)
+        def _bg_launcher_setup() -> None:
+            try:
+                register_vtpulse_url_protocol(project_root, log=self.log)
+            except Exception:
+                pass
+            if os.environ.get("VTPULSE_TEST_MODE") != "1":
+                try:
+                    ensure_desktop_shortcut_once(project_root, log=self.log)
+                except Exception:
+                    pass
+        threading.Thread(target=_bg_launcher_setup, daemon=True, name="vtp-launcher-setup").start()
         if not server.start():
             self._bridge_server = None
             self._bridge_snapshot["connected"] = False
@@ -9310,6 +9555,8 @@ class ClipperApp(tk.Tk):
         url = str(payload.get("url") or "").strip()
         action = str(payload.get("action") or "").strip()
         mode = str(payload.get("mode") or "configure").strip().lower()
+        if action == "analyze_no_download":
+            return self._enqueue_bridge_stream(payload, force_stream_mode="assets_analyze")
         if mode == "direct":
             if action == "download_video":
                 return self._enqueue_direct_bridge_download(payload)
@@ -9548,11 +9795,11 @@ class ClipperApp(tk.Tk):
             return "尚未設定 OpenAI 相容端點 API Key；請先於主程式的 AI 設定中完成設定。"
         return ""
 
-    def _enqueue_bridge_stream(self, payload: Mapping[str, Any]) -> str:
+    def _enqueue_bridge_stream(self, payload: Mapping[str, Any], *, force_stream_mode: Optional[str] = None) -> str:
         url = str(payload.get("url") or "").strip()
         if not url:
             raise ValueError(tr_log("請提供有效的直播網址。"))
-        mode = self.bridge_stream_mode_var.get().strip() or "full_analyze"
+        mode = force_stream_mode or (self.bridge_stream_mode_var.get().strip() or "full_analyze")
         if mode not in BRIDGE_STREAM_MODE_LABELS:
             raise ValueError(tr_log("插件直播一條龍預設下載程度無效，請至設定頁重新選擇。"))
         analyze = mode in ("assets_analyze", "full_analyze")
@@ -9592,7 +9839,13 @@ class ClipperApp(tk.Tk):
         self._save_config()
         if should_start:
             self._run_in_thread(self._run_bridge_stream_queue)
-        return "直播一條龍已於背景啟動。" if should_start else f"直播一條龍已加入背景佇列（目前排隊第 {queue_pos} 順位）。"
+        if mode == "assets_analyze":
+            return (
+                "已立即開始免下載原片＋Step 1 AI 精華分析（不下載完整影片原片、不自動切片）。"
+                if should_start
+                else f"因前方有任務正在進行，已將免下載原片＋Step 1 分析排入佇列第 {queue_pos} 位。"
+            )
+        return "已立即開始直播一條龍背景處理。" if should_start else f"因前方有任務正在進行，已排入佇列第 {queue_pos} 位。"
 
     def _run_bridge_stream_queue(self) -> None:
         try:

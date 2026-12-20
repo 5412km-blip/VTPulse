@@ -472,17 +472,71 @@ def set_windows_app_user_model_id(app_id: str = "VTPulse.DesktopApp.1") -> None:
         pass
 
 
+_WIN32_ICON_CACHE: Dict[str, Tuple[int, int]] = {}
+
+
+def _apply_win32_multires_icon(win: tk.Misc, ico_path: Path) -> bool:
+    """透過 Win32 LoadImageW + WM_SETICON 依目前 DPI 載入多圖層 .ico（ICON_BIG 給工作列、ICON_SMALL 給標題列）。"""
+    if os.name != "nt" or not ico_path.is_file():
+        return False
+    try:
+        user32 = ctypes.windll.user32
+        key = str(ico_path.resolve())
+        cached = _WIN32_ICON_CACHE.get(key)
+        if cached is None:
+            sm_cxicon = int(user32.GetSystemMetrics(11)) or 32
+            sm_cyicon = int(user32.GetSystemMetrics(12)) or 32
+            sm_cxsmicon = int(user32.GetSystemMetrics(49)) or 16
+            sm_cysmicon = int(user32.GetSystemMetrics(50)) or 16
+            user32.LoadImageW.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_wchar_p,
+                ctypes.c_uint,
+                ctypes.c_int,
+                ctypes.c_int,
+                ctypes.c_uint,
+            ]
+            user32.LoadImageW.restype = ctypes.c_void_p
+            # IMAGE_ICON=1, LR_LOADFROMFILE=0x0010
+            h_big = int(user32.LoadImageW(None, key, 1, sm_cxicon, sm_cyicon, 0x0010) or 0)
+            h_small = int(user32.LoadImageW(None, key, 1, sm_cxsmicon, sm_cysmicon, 0x0010) or 0)
+            if not h_big and not h_small:
+                return False
+            cached = (h_big, h_small)
+            _WIN32_ICON_CACHE[key] = cached
+        h_big, h_small = cached
+        hwnd = int(win.winfo_id())
+        parent_hwnd = int(user32.GetParent(hwnd) or 0)
+        target_hwnd = parent_hwnd or hwnd
+        if not target_hwnd:
+            return False
+        WM_SETICON = 0x0080
+        if h_big:
+            user32.SendMessageW(target_hwnd, WM_SETICON, 1, ctypes.c_void_p(h_big))
+        if h_small:
+            user32.SendMessageW(target_hwnd, WM_SETICON, 0, ctypes.c_void_p(h_small))
+        return True
+    except Exception:
+        return False
+
+
 def apply_window_icon(win: tk.Misc, project_root: Optional[Path] = None) -> None:
-    """為主視窗或子視窗套用 VTPulse 程式圖示（.ico + .png 雙重支援）。"""
+    """為主視窗或子視窗套用 VTPulse 高 DPI 多圖層程式圖示（Windows 優先原生 .ico，非 Windows 用 .png）。"""
     global _ICON_PHOTO_CACHE
     root_dir = Path(project_root) if project_root else Path(__file__).resolve().parent
     ico_path = root_dir / "assets" / "vtpulse.ico"
     png_path = root_dir / "assets" / "vtpulse.png"
+    win_ico_applied = False
     try:
         if os.name == "nt" and ico_path.is_file() and hasattr(win, "iconbitmap"):
             win.iconbitmap(default=str(ico_path))
+            win_ico_applied = True
+            _apply_win32_multires_icon(win, ico_path)
     except Exception:
         pass
+    if win_ico_applied:
+        # Windows 已套用多解析度 .ico，避免再以單張 PNG iconphoto 覆蓋造成工作列拉糊
+        return
     try:
         if png_path.is_file() and hasattr(win, "iconphoto"):
             if _ICON_PHOTO_CACHE is None:

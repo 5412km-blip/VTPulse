@@ -89,12 +89,19 @@ class VocalSeparatorTab(ttk.Frame):
         self.remix_inst_db_var = tk.StringVar(value="-12.0")
         self.remix_remux_var = tk.BooleanVar(value=False)
 
-        self.env_status_var = tk.StringVar(value="正在偵測隔離分離引擎狀態...")
+        self.env_status_var = tk.StringVar(value="切換至此分頁時自動偵測隔離分離引擎狀態...")
         self.preset_hint_var = tk.StringVar(value="")
         self.progress_text_var = tk.StringVar(value="就緒")
+        self._env_status_loaded = False
 
         self._build_ui()
         self._on_preset_changed()
+
+    def ensure_env_status_loaded(self) -> None:
+        """首次切換至人聲分離分頁時再背景探測隔離引擎狀態，避免拖慢主程式冷啟動。"""
+        if self._env_status_loaded:
+            return
+        self._env_status_loaded = True
         self._refresh_env_status_async()
 
     # ==========================================================

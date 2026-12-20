@@ -138,8 +138,11 @@ class WindowsTrayIcon:
             try:
                 ico_p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "vtpulse.ico")
                 if os.path.isfile(ico_p):
-                    # IMAGE_ICON=1, LR_LOADFROMFILE=0x0010, LR_DEFAULTSIZE=0x0040
-                    custom_icon = user32.LoadImageW(None, ico_p, 1, 0, 0, 0x0010 | 0x0040)
+                    # 依目前 DPI 取得系統匣原生小圖示尺寸（SM_CXSMICON=49, SM_CYSMICON=50）避免大圖縮糊
+                    sm_w = int(user32.GetSystemMetrics(49)) or 16
+                    sm_h = int(user32.GetSystemMetrics(50)) or 16
+                    # IMAGE_ICON=1, LR_LOADFROMFILE=0x0010
+                    custom_icon = user32.LoadImageW(None, ico_p, 1, sm_w, sm_h, 0x0010)
             except Exception:
                 custom_icon = None
             data.hIcon = custom_icon if custom_icon else user32.LoadIconW(None, ctypes.c_void_p(32512))

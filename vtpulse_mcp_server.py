@@ -244,7 +244,16 @@ class VTPulseMCPServer:
         tools: List[Dict[str, Any]] = [
             {
                 "name": "vtpulse_status",
-                "description": "查詢 VTPulse 主程式連線狀態、介面語系、進行中直播側錄與下載佇列狀態（唯讀）。",
+                "description": "查詢 VTPulse 主程式連線狀態、介面語系、進行中直播側錄、Step 1 分析狀態與下載／分析排隊摘要（唯讀）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "vtpulse_get_highlights",
+                "description": "唯讀查詢 VTPulse 目前分頁 1 已分析出的候選精華時間軸清單（含起訖時間、標題與摘要，不含金鑰或本機敏感路徑）。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -253,7 +262,7 @@ class VTPulseMCPServer:
             },
             {
                 "name": "vtpulse_send_url",
-                "description": "將單一公開影片或直播網址（僅允許 http/https）排入 VTPulse 下載或載入流程。",
+                "description": "將單一公開影片或直播網址（僅允許 http/https）排入 VTPulse。支援 analyze_no_download（免下載完整影片原片，僅抓取彈幕／字幕／必要音訊並執行 Step 1 AI 精華時間分析，不自動切片）。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -262,20 +271,20 @@ class VTPulseMCPServer:
                             "description": "公開影片或直播網址（僅支援 http:// 或 https://）。",
                         },
                         "action": {
-                            "type": "string",
-                            "enum": ["download_video", "load_stream", "download_media"],
+                            "type": ["string", "null"],
+                            "enum": ["download_video", "load_stream", "analyze_no_download", "download_media", None],
                             "default": "download_video",
-                            "description": "處理動作：download_video（直接下載影片／側錄）、load_stream（直播精華一條龍載入）、download_media（下載圖片／GIF）。",
+                            "description": "處理動作：analyze_no_download（免下載完整影片原片，僅抓取彈幕／字幕／必要音訊並執行 Step 1 AI 精華時間分析，不自動切片）、download_video（直接下載影片／側錄）、load_stream（直播精華一條龍載入）、download_media（下載圖片／GIF）。",
                         },
                         "mode": {
-                            "type": "string",
-                            "enum": ["direct", "configure"],
+                            "type": ["string", "null"],
+                            "enum": ["direct", "configure", None],
                             "default": "direct",
                             "description": "執行模式：direct（背景直接排入）或 configure（開啟主畫面設定）。",
                         },
                         "title": {
-                            "type": "string",
-                            "description": "選填標題提示（最多 200 字元）。",
+                            "type": ["string", "null"],
+                            "description": "選填標題提示（最多 200 字元，可省略或傳 null）。",
                         },
                     },
                     "required": ["url"],
@@ -440,14 +449,25 @@ class VTPulseMCPServer:
                 return self._tool_err(str(data.get("error") or f"查詢狀態失敗（HTTP {status}）。"))
             return self._tool_ok(data)
 
+        if name == "vtpulse_get_highlights":
+            try:
+                status, data = self.bridge.request_json("GET", "/api/highlights")
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"查詢候選精華失敗（HTTP {status}）。"))
+            return self._tool_ok(data)
+
         if name == "vtpulse_send_url":
             ok_url, url_or_err = _validate_public_http_url(arguments.get("url"))
             if not ok_url:
                 return self._tool_err(url_or_err)
-            action = str(arguments.get("action") or "download_video").strip()
-            if action not in ("download_video", "load_stream", "download_media"):
-                return self._tool_err("不支援的 action 參數（僅允許 download_video、load_stream、download_media）。")
-            mode = str(arguments.get("mode") or "direct").strip().lower()
+            raw_action = arguments.get("action")
+            action = str(raw_action).strip() if raw_action is not None and str(raw_action).strip() else "download_video"
+            if action not in ("download_video", "load_stream", "analyze_no_download", "download_media"):
+                return self._tool_err("不支援的 action 參數（僅允許 download_video、load_stream、analyze_no_download、download_media）。")
+            raw_mode = arguments.get("mode")
+            mode = str(raw_mode).strip().lower() if raw_mode is not None and str(raw_mode).strip() else "direct"
             if mode not in ("direct", "configure"):
                 return self._tool_err("不支援的 mode 參數（僅允許 direct 或 configure）。")
             payload: Dict[str, Any] = {
@@ -455,7 +475,8 @@ class VTPulseMCPServer:
                 "action": action,
                 "mode": mode,
             }
-            title = _clean_text_field(arguments.get("title"), MAX_TITLE_LEN)
+            raw_title = arguments.get("title")
+            title = _clean_text_field(raw_title, MAX_TITLE_LEN) if raw_title is not None else ""
             if title:
                 payload["title"] = title
             try:
