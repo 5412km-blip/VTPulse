@@ -753,9 +753,9 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
                 )
 
     def test_three_os_launchers(self) -> None:
-        win_bat = PROJECT_ROOT / "Windows Launch Tool.bat"
-        mac_cmd = PROJECT_ROOT / "macOS Launch Tool.command"
-        lin_sh = PROJECT_ROOT / "Linux Launch Tool.sh"
+        win_bat = PROJECT_ROOT / "00_Windows Launch Tool.bat"
+        mac_cmd = PROJECT_ROOT / "00_macOS Launch Tool.command"
+        lin_sh = PROJECT_ROOT / "00_Linux Launch Tool.sh"
         self.assertTrue(win_bat.is_file())
         self.assertTrue(mac_cmd.is_file())
         self.assertTrue(lin_sh.is_file())
@@ -1381,7 +1381,7 @@ class TestSongDetectorAndPrivacy(unittest.TestCase):
             ["python", "my script.py", "--in", r"C:\My Videos\a b.wav", "--out", r"C:\Temp\out 1.json", "--lang", "ja"],
         )
         # macOS 啟動檔在 brew install 前必須有互動確認提示
-        mac_txt = (PROJECT_ROOT / "macOS Launch Tool.command").read_text(encoding="utf-8")
+        mac_txt = (PROJECT_ROOT / "00_macOS Launch Tool.command").read_text(encoding="utf-8")
         self.assertIn("confirm_brew_install", mac_txt)
         self.assertIn("read -r -p", mac_txt)
 
@@ -9109,7 +9109,7 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                 self.assertEqual(res_rm2["removed"], [])
 
     def test_windows_launcher_guardrails_version_rebuild_and_top_bat(self) -> None:
-        """Windows 啟動器防呆：C# MessageBoxW 提示、版本標記自動重編、csc 錯誤日誌與 00_START_VTPulse.bat 釋出放行"""
+        """Windows 啟動器防呆：C# MessageBoxW 提示、版本標記自動重編、csc 錯誤日誌與 00_ 三平台啟動檔釋出放行"""
         import subprocess
         import sys
         import tempfile
@@ -9121,16 +9121,19 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         self.assertIn("MessageBoxW", cs)
         self.assertIn("建立捷徑", cs)
         self.assertIn("catch (Exception ex)", cs)
+        self.assertIn("00_Windows Launch Tool.bat", cs)
         self.assertIn("File.Exists(converterPy) && File.Exists(batPath)", cs)
         self.assertIn("JoinArgs(args)", cs)
 
-        # 2. 頂端薄入口檔 00_START_VTPulse.bat 存在且釋出檢查放行（VTPulse.exe / config.json 維持排除）
-        top_bat = PROJECT_ROOT / "00_START_VTPulse.bat"
-        self.assertTrue(top_bat.is_file())
-        bat_txt = top_bat.read_text(encoding="utf-8")
-        self.assertIn("Windows Launch Tool.bat", bat_txt)
-        self.assertIn("%*", bat_txt)
-        self.assertFalse(pre_release_check.is_excluded_from_release("00_START_VTPulse.bat"))
+        # 2. 三平台 00_ 啟動檔存在且釋出檢查放行（舊 00_START_VTPulse.bat 已移除；VTPulse.exe / config.json 維持排除）
+        self.assertFalse((PROJECT_ROOT / "00_START_VTPulse.bat").exists())
+        for launcher_name in (
+            "00_Windows Launch Tool.bat",
+            "00_macOS Launch Tool.command",
+            "00_Linux Launch Tool.sh",
+        ):
+            self.assertTrue((PROJECT_ROOT / launcher_name).is_file(), launcher_name)
+            self.assertFalse(pre_release_check.is_excluded_from_release(launcher_name), launcher_name)
         self.assertTrue(pre_release_check.is_excluded_from_release("VTPulse.exe"))
         self.assertTrue(pre_release_check.is_excluded_from_release("config.json"))
 
@@ -9178,6 +9181,35 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                 with mock.patch.object(local_bridge.subprocess, "run", side_effect=AssertionError("版本最新不應重編")):
                     reused = local_bridge.build_vtpulse_launcher_exe(tmp_root, log=build_logs.append)
                 self.assertEqual(reused, built)
+
+    def test_scrollable_frame_wheel_unbind_prevents_tclerror_after_destroy(self) -> None:
+        """可捲動框架銷毀後發送滑鼠滾輪事件應徹底解綁，不殘留 all binding 也不拋出 TclError"""
+        import tkinter as tk
+        import ui_theme
+
+        root = tk.Tk()
+        root.withdraw()
+        caught: list[BaseException] = []
+        root.report_callback_exception = lambda exc, val, tb: caught.append(val)
+        try:
+            dlg = tk.Toplevel(root)
+            dlg.withdraw()
+            outer, _content, _canvas, _sb = ui_theme.create_scrollable_frame(dlg)
+            outer.pack(fill="both", expand=True)
+            root.update_idletasks()
+            outer.event_generate("<Enter>")
+            root.update_idletasks()
+            dlg.destroy()
+            root.update_idletasks()
+            # 銷毀後觸發全區 MouseWheel 不應拋出 TclError
+            root.event_generate("<MouseWheel>", delta=-120)
+            root.update_idletasks()
+            self.assertEqual(caught, [])
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

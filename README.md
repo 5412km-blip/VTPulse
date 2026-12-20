@@ -49,9 +49,9 @@ cd ..
 
 ### 3. 啟動程式與設定 AI API Key
 1. 依作業系統執行對應的一鍵啟動腳本（Python 套件皆統一自 `requirements.txt` 隔離安裝於 `.venv`；系統級依賴如 macOS Homebrew 僅在確認後安裝）：
-   - **Windows（已實機驗證）**：雙擊 `Windows Launch Tool.bat`（或執行 `.\.venv\Scripts\python.exe converter.py`）
-   - **macOS（實驗性・未實機測試）**：首次先於終端機執行 `chmod +x "macOS Launch Tool.command"`，之後雙擊 `macOS Launch Tool.command`
-   - **Linux（實驗性・未實機測試）**：執行 `chmod +x "Linux Launch Tool.sh" && "./Linux Launch Tool.sh"`
+   - **Windows（已實機驗證）**：雙擊 `00_Windows Launch Tool.bat`（或執行 `.\.venv\Scripts\python.exe converter.py`）
+   - **macOS（實驗性・未實機測試）**：首次先於終端機執行 `chmod +x "00_macOS Launch Tool.command"`，之後雙擊 `00_macOS Launch Tool.command`
+   - **Linux（實驗性・未實機測試）**：執行 `chmod +x "00_Linux Launch Tool.sh" && "./00_Linux Launch Tool.sh"`
 2. 點擊主畫面 AI 模型旁的 **「AI 設定」** 按鈕，貼上自己的 Gemini API Key（或設定 OpenAI 相容／本機 Ollama 端點）並按下儲存。
    - Windows 會直接安全寫入使用者環境變數（`GEMINI_API_KEY`）並立即生效，專案資料夾內**不會產生任何明文金鑰檔案**。
 

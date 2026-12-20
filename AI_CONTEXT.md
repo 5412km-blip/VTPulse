@@ -29,7 +29,7 @@
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
    - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **925 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **197 / 197 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **199 / 199 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **116 / 116 通過**，含環境健檢精靈、進階 MCP 子視窗、CUDA 安裝引導四語 footer 與按鈕可視檢查）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -227,7 +227,7 @@
 - 2026-12-20 驗證：主程式四語各 **733 個 Key** 100% 對齊；全專案 Python 編譯 **39 支**、插件語法／JSON 與 **12 / 12** 測試通過、回歸 **182 / 182**、GUI 煙霧 **92 / 92**（四語像素防裁切全通過）、`pre_release_check.py` PASS；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致，未修改本機 `bin/cohere_transcribe/.venv`。
 
 ### 20. 第二波跨環境防呆加固（H2～H5＋M1～M3，2026-12-20）
-- **H2 移除 `audioop`**：全專案正式 `.py` 零 `import audioop`，由 `media_ops.compute_pcm16_rms()`（優先 NumPy、無 NumPy 退回標準庫 `array('h')`）提供與 `audioop.rms(chunk, 2)` 等價計算，支援 Python 3.13+；`Windows Launch Tool.bat` 補上無 `winget` 且缺 FFmpeg／yt-dlp 時的非阻斷警告。
+- **H2 移除 `audioop`**：全專案正式 `.py` 零 `import audioop`，由 `media_ops.compute_pcm16_rms()`（優先 NumPy、無 NumPy 退回標準庫 `array('h')`）提供與 `audioop.rms(chunk, 2)` 等價計算，支援 Python 3.13+；`00_Windows Launch Tool.bat` 補上無 `winget` 且缺 FFmpeg／yt-dlp 時的非阻斷警告。
 - **H3 FFmpeg 硬體編碼失敗自動回退**：`media_ops.cut_clip_lossless()` 改擷取 FFmpeg stderr（UTF-8），當 `h264_nvenc`／`h264_amf`／`h264_qsv` 失敗時記錄四語警告並自動改用 CPU `libx264` 重試，同批次切片透過 `encoder_state` 避免後續段落重複撞牆。
 - **H4 全子程序 UTF-8 保護**：`whisper_engine.py`、`vocal_separator.py`、`custom_asr.py` 統一注入 `PYTHONUTF8=1` 與 `PYTHONIOENCODING=utf-8`，`probe_separator_env()` 改保留 `probe_error`。
 - **H5 `audio_separator` GPU 異常自動回退 CPU**：內建 worker 在 `load_model()`／`separate()` 遇 CUDA／ONNX GPU 載入或執行期異常時自動停用 GPU provider 並切換 CPU 重試。

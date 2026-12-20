@@ -33,7 +33,7 @@ VTPulse（原專案代號 `vtuber_clipper`）是一套以本機素材管理與�
 
 ## 啟動與必要元件
 
-- Windows 一般使用者可執行 `Windows Launch Tool.bat`；開發者可用 `.venv` 的 Python 執行 `converter.py`。專案目前以 Python 3.9.9 為主環境基準。
+- Windows 一般使用者可執行 `00_Windows Launch Tool.bat`（macOS 為 `00_macOS Launch Tool.command`、Linux 為 `00_Linux Launch Tool.sh`）；開發者可用 `.venv` 的 Python 執行 `converter.py`。專案目前以 Python 3.9.9 為主環境基準。
 - 下載與媒體處理依賴 yt-dlp、FFmpeg／FFprobe；YouTube 某些高畫質或受限內容可能還需要可用的 JavaScript runtime、有效登入狀態及網站端允許的存取權限。
 - AI 雲端功能需設定 Gemini 或 OpenAI 相容服務的端點與 API Key；本機 Ollama／LM Studio 需另外啟動本機服務及模型。
 - Rust Core 只有在要從原始碼編譯時需要 Rust／Cargo 工具鏈。沒有 Rust 擴充模組時，支援的工作會退回 Python 實作。

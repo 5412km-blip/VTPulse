@@ -1086,7 +1086,14 @@ def create_scrollable_frame(parent: tk.Misc) -> Tuple[ttk.Frame, ttk.Frame, tk.C
     canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width), add="+")
     bindings = []
 
-    def _scroll(event: tk.Event) -> str:
+    def _scroll(event: tk.Event) -> Optional[str]:
+        try:
+            if not canvas.winfo_exists():
+                _unbind_wheel()
+                return None
+        except tk.TclError:
+            _unbind_wheel()
+            return None
         if getattr(event, "num", None) == 4:
             units = -3
         elif getattr(event, "num", None) == 5:
@@ -1094,28 +1101,48 @@ def create_scrollable_frame(parent: tk.Misc) -> Tuple[ttk.Frame, ttk.Frame, tk.C
         else:
             units = int(-getattr(event, "delta", 0) / 120)
         if units:
-            canvas.yview_scroll(units, "units")
+            try:
+                canvas.yview_scroll(units, "units")
+            except tk.TclError:
+                _unbind_wheel()
+                return None
         return "break"
 
     def _bind_wheel(_event: Optional[tk.Event] = None) -> None:
         if bindings:
             return
-        root = outer._root()
+        try:
+            if not outer.winfo_exists() or not canvas.winfo_exists():
+                return
+            root = outer._root()
+        except Exception:
+            return
         for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
-            func_id = root.bind_all(sequence, _scroll, add="+")
-            bindings.append((root, sequence, func_id))
+            try:
+                func_id = root.bind_all(sequence, _scroll, add="+")
+                bindings.append((root, sequence, func_id))
+            except tk.TclError:
+                pass
 
     def _unbind_wheel(_event: Optional[tk.Event] = None) -> None:
         while bindings:
             root, sequence, func_id = bindings.pop()
             try:
-                root._unbind(("bind", "all", sequence), func_id)
+                existing = root.tk.call("bind", "all", sequence)
+                if existing and func_id in existing:
+                    kept = [ln for ln in existing.splitlines() if func_id not in ln]
+                    root.tk.call("bind", "all", sequence, "\n".join(kept))
+                try:
+                    root.deletecommand(func_id)
+                except tk.TclError:
+                    pass
             except Exception:
                 pass
 
     outer.bind("<Enter>", _bind_wheel, add="+")
     outer.bind("<Leave>", _unbind_wheel, add="+")
     outer.bind("<Destroy>", lambda event: _unbind_wheel() if event.widget is outer else None, add="+")
+    canvas.bind("<Destroy>", lambda _event: _unbind_wheel(), add="+")
     return outer, content, canvas, scrollbar
 
 

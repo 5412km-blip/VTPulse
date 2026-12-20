@@ -393,7 +393,7 @@ def focus_browser_window(tab_title: str = "") -> bool:
         return False
 
 
-_VTPULSE_LAUNCHER_VERSION = "1.1.0.0"
+_VTPULSE_LAUNCHER_VERSION = "1.2.0.0"
 
 _VTPULSE_LAUNCHER_CS = r'''using System;
 using System.Diagnostics;
@@ -536,14 +536,14 @@ internal static class Program
             }
 
             // 僅當主程式 converter.py 仍在同目錄（例如尚未建立 .venv 的首次安裝情境）時，才退回啟動批次安裝腳本，避免與 .bat 互叫形成無窮迴圈。
-            string batPath = Path.Combine(baseDir, "Windows Launch Tool.bat");
+            string batPath = Path.Combine(baseDir, "00_Windows Launch Tool.bat");
             if (File.Exists(converterPy) && File.Exists(batPath))
             {
                 string forwardedArgs = JoinArgs(args);
                 if (!string.IsNullOrEmpty(forwardedArgs))
                 {
                     ShowMessage(
-                        "尚未偵測到 .venv 執行環境，將先開啟「Windows Launch Tool.bat」進行初始化並嘗試轉傳啟動參數。\n\n"
+                        "尚未偵測到 .venv 執行環境，將先開啟「00_Windows Launch Tool.bat」進行初始化並嘗試轉傳啟動參數。\n\n"
                         + "若首次安裝過程中需要重新啟動視窗，原本的命令列／vtpulse:// 協定參數可能會在重開後遺失，請於安裝完成後再操作一次。",
                         MB_ICONWARNING
                     );
@@ -561,7 +561,7 @@ internal static class Program
             }
 
             ShowMessage(
-                "無法啟動 VTPulse：在目前資料夾找不到主程式（converter.py）或啟動環境（.venv／Windows Launch Tool.bat）。\n\n"
+                "無法啟動 VTPulse：在目前資料夾找不到主程式（converter.py）或啟動環境（.venv／00_Windows Launch Tool.bat）。\n\n"
                 + "目前位置：\n" + baseDir + "\n\n"
                 + "請勿將 VTPulse.exe 單獨移動或複製到桌面！\n"
                 + "請將 VTPulse.exe 放回原本解壓縮的完整 VTPulse 資料夾，再對它按右鍵選擇「建立捷徑」（或「傳送到 → 桌面（建立捷徑）」）。",
@@ -574,7 +574,7 @@ internal static class Program
             ShowMessage(
                 "啟動 VTPulse 時發生未預期的錯誤：\n" + ex.Message + "\n\n"
                 + "目前位置：\n" + baseDir + "\n\n"
-                + "請確認 VTPulse.exe 位於原本的專案資料夾內，或改點擊資料夾內的「00_START_VTPulse.bat」／「Windows Launch Tool.bat」檢視詳細訊息。",
+                + "請確認 VTPulse.exe 位於原本的專案資料夾內，或改點擊資料夾內的「00_Windows Launch Tool.bat」檢視詳細訊息。",
                 MB_ICONERROR
             );
             return 1;
@@ -777,7 +777,7 @@ def register_vtpulse_url_protocol(
         converter_py = root / "converter.py"
         venv_pythonw = root / ".venv" / "Scripts" / "pythonw.exe"
         venv_python = root / ".venv" / "Scripts" / "python.exe"
-        bat_launcher = root / "Windows Launch Tool.bat"
+        bat_launcher = root / "00_Windows Launch Tool.bat"
 
         launcher_exe = build_vtpulse_launcher_exe(root, log=log)
         if launcher_exe is not None and launcher_exe.is_file():
