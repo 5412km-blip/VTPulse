@@ -923,5 +923,12 @@
   "mcp_adv.batch_uninstall_none": "No AI clients currently have vtpulse registered; nothing to remove.",
   "mcp_adv.batch_uninstall_done_line": "✅ Removed from: {names}",
   "mcp_adv.install_corrupt_toml": "❌ Target config is not a valid UTF-8 TOML text file. Aborted without overwriting your file:\n{path}",
-  "mcp_adv.install_ok_codex": "✅ VTPulse MCP written to Codex config:\n{path}\n\nRestart ChatGPT Desktop / Codex to start controlling VTPulse via chat!"
+  "mcp_adv.install_ok_codex": "✅ VTPulse MCP written to Codex config:\n{path}\n\nRestart ChatGPT Desktop / Codex to start controlling VTPulse via chat!",
+  "ai.gem_frame_title": "Gemini API Key (saved securely on this PC automatically)",
+  "ai.oai_frame_title": "OpenAI-Compatible / Ollama Settings (optional for local models)",
+  "ai.get_gemini_key_btn": "🔑 Get Free Key",
+  "ai.get_key_local_only_title": "🔒 Local-Only Mode Blocked External Link",
+  "ai.get_key_local_only_msg": "Local-Only Mode is currently enabled, so opening external web pages (Google AI Studio) is blocked.\nDisable Local-Only Mode first, or open aistudio.google.com/apikey manually in your browser.",
+  "ai.oai_inactive_hint": "(Not needed when using Gemini)",
+  "ai.gem_inactive_hint": "(Not needed when using OpenAI-compatible / local models)"
 }

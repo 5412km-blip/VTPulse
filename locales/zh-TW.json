@@ -923,5 +923,12 @@
   "mcp_adv.batch_uninstall_none": "目前沒有任何已登錄 vtpulse 的 AI 用戶端，無須移除。",
   "mcp_adv.batch_uninstall_done_line": "✅ 已乾淨移除：{names}",
   "mcp_adv.install_corrupt_toml": "❌ 目標設定檔非有效的 UTF-8 TOML 文字檔，已中止寫入以避免覆蓋您原有的設定：\n{path}",
-  "mcp_adv.install_ok_codex": "✅ 已將 VTPulse MCP 寫入 Codex 設定檔：\n{path}\n\n請重新啟動 ChatGPT Desktop / Codex，之後即可直接對話操作 VTPulse！"
+  "mcp_adv.install_ok_codex": "✅ 已將 VTPulse MCP 寫入 Codex 設定檔：\n{path}\n\n請重新啟動 ChatGPT Desktop / Codex，之後即可直接對話操作 VTPulse！",
+  "ai.gem_frame_title": "Gemini API Key（貼上後自動安全保存於本機，不需手動設定）",
+  "ai.oai_frame_title": "OpenAI 相容 / Ollama 設定（本機模型可留空，金鑰自動安全保存）",
+  "ai.get_gemini_key_btn": "🔑 免費申請 Key",
+  "ai.get_key_local_only_title": "🔒 僅本機模式已攔截外網開啟",
+  "ai.get_key_local_only_msg": "目前已開啟「🔒 僅本機模式」，已攔截自動開啟外部網頁（Google AI Studio）。\n若需申請 Gemini API Key，請先取消勾選「🔒 僅本機模式」，或於瀏覽器手動前往 aistudio.google.com/apikey。",
+  "ai.oai_inactive_hint": "（使用 Gemini 時免填）",
+  "ai.gem_inactive_hint": "（使用 OpenAI 相容／本機模型時免填）"
 }

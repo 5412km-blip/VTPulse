@@ -923,5 +923,12 @@
   "mcp_adv.batch_uninstall_none": "현재 vtpulse가 등록된 AI 클라이언트가 없습니다.",
   "mcp_adv.batch_uninstall_done_line": "✅ 제거 완료: {names}",
   "mcp_adv.install_corrupt_toml": "❌ 대상 파일이 유효한 UTF-8 TOML 텍스트가 아니므로 기존 설정 보호를 위해 쓰기를 중단했습니다:\n{path}",
-  "mcp_adv.install_ok_codex": "✅ VTPulse MCP를 Codex 설정 파일에 기록했습니다:\n{path}\n\nChatGPT Desktop / Codex를 다시 시작하면 채팅으로 VTPulse를 제어할 수 있습니다!"
+  "mcp_adv.install_ok_codex": "✅ VTPulse MCP를 Codex 설정 파일에 기록했습니다:\n{path}\n\nChatGPT Desktop / Codex를 다시 시작하면 채팅으로 VTPulse를 제어할 수 있습니다!",
+  "ai.gem_frame_title": "Gemini API Key (붙여넣으면 로컬에 자동으로 안전하게 저장)",
+  "ai.oai_frame_title": "OpenAI 호환 / Ollama 설정 (로컬 모델은 비워도 되며 자동 저장)",
+  "ai.get_gemini_key_btn": "🔑 무료 Key 발급",
+  "ai.get_key_local_only_title": "🔒 로컬 전용 모드로 외부 링크 차단됨",
+  "ai.get_key_local_only_msg": "로컬 전용 모드가 켜져 있어 외부 웹페이지(Google AI Studio) 열기가 차단되었습니다.\n로컬 전용 모드를 해제하거나 브라우저에서 직접 aistudio.google.com/apikey로 이동해 주세요.",
+  "ai.oai_inactive_hint": "(Gemini 사용 시 입력 불필요)",
+  "ai.gem_inactive_hint": "(OpenAI 호환 / 로컬 모델 사용 시 입력 불필요)"
 }

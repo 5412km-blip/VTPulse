@@ -11095,11 +11095,39 @@ class ClipperApp(tk.Tk):
         ).pack(anchor="w", padx=10, pady=(2, 6))
 
         # Gemini 設定區
-        gem_frame = ttk.LabelFrame(content, text="Gemini API Key（存入 Windows 環境變數 GEMINI_API_KEY）")
+        gem_frame = ttk.LabelFrame(content, text=t("ai.gem_frame_title"))
         gem_frame.pack(fill="x", padx=14, pady=4)
+        gem_inactive_var = tk.StringVar(value="")
+        gem_inactive_lbl = ttk.Label(
+            gem_frame,
+            textvariable=gem_inactive_var,
+            style="Muted.TLabel",
+            wraplength=560,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8),
+        )
+        setattr(gem_inactive_lbl, "_vtp_i18n_skip", True)
         gem_row = ttk.Frame(gem_frame)
         gem_row.pack(fill="x", padx=10, pady=6)
-        ttk.Entry(gem_row, textvariable=gem_key_var, show="*", width=44).pack(side="left", fill="x", expand=True)
+        gem_key_entry = ttk.Entry(gem_row, textvariable=gem_key_var, show="*", width=26)
+        gem_key_entry.pack(side="left", fill="x", expand=True)
+
+        def _open_gemini_apikey_page() -> None:
+            if bool(self.local_only_privacy_var.get()):
+                messagebox.showwarning(
+                    t("ai.get_key_local_only_title"),
+                    t("ai.get_key_local_only_msg"),
+                    parent=win,
+                )
+                return
+            webbrowser.open("https://aistudio.google.com/apikey")
+
+        gem_get_key_btn = ttk.Button(
+            gem_row,
+            text=t("ai.get_gemini_key_btn"),
+            command=_open_gemini_apikey_page,
+        )
+        gem_get_key_btn.pack(side="left", padx=(6, 0))
         gem_detect_btn = ttk.Button(gem_row, text="偵測可用模型")
         gem_detect_btn.pack(side="left", padx=(6, 0))
         gem_model_row = ttk.Frame(gem_frame)
@@ -11161,24 +11189,61 @@ class ClipperApp(tk.Tk):
         gem_detect_btn.configure(command=_detect_gemini_models)
 
         # OpenAI 相容設定區
-        oai_frame = ttk.LabelFrame(content, text="OpenAI 相容 / Ollama 設定（金鑰存入 CLIPPER_OPENAI_API_KEY，本機模型可留空）")
+        oai_frame = ttk.LabelFrame(content, text=t("ai.oai_frame_title"))
         oai_frame.pack(fill="x", padx=14, pady=4)
+        oai_inactive_var = tk.StringVar(value="")
+        oai_inactive_lbl = ttk.Label(
+            oai_frame,
+            textvariable=oai_inactive_var,
+            style="Muted.TLabel",
+            wraplength=560,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8),
+        )
+        setattr(oai_inactive_lbl, "_vtp_i18n_skip", True)
         url_row = ttk.Frame(oai_frame)
         url_row.pack(fill="x", padx=10, pady=(6, 3))
         ttk.Label(url_row, text="Base URL：", width=10).pack(side="left")
-        ttk.Entry(url_row, textvariable=base_url_var, width=36).pack(side="left", fill="x", expand=True)
+        oai_url_entry = ttk.Entry(url_row, textvariable=base_url_var, width=36)
+        oai_url_entry.pack(side="left", fill="x", expand=True)
         detect_btn = ttk.Button(url_row, text="偵測可用模型")
         detect_btn.pack(side="left", padx=(6, 0))
         key_row = ttk.Frame(oai_frame)
         key_row.pack(fill="x", padx=10, pady=(2, 6))
         ttk.Label(key_row, text="API Key：", width=10).pack(side="left")
-        ttk.Entry(key_row, textvariable=oai_key_var, show="*", width=48).pack(side="left", fill="x", expand=True)
+        oai_key_entry = ttk.Entry(key_row, textvariable=oai_key_var, show="*", width=48)
+        oai_key_entry.pack(side="left", fill="x", expand=True)
         oai_model_row = ttk.Frame(oai_frame)
         oai_model_row.pack(fill="x", padx=10, pady=(0, 6))
         ttk.Label(oai_model_row, text=t("ai.settings_model")).pack(side="left")
         oai_model_cb = ttk.Combobox(oai_model_row, textvariable=model_var, state="readonly", width=38)
         oai_model_cb.pack(side="left", fill="x", expand=True, padx=(6, 0))
         model_cbs.append(oai_model_cb)
+
+        def _sync_provider_section_states(*_args: Any) -> None:
+            is_gemini = (prov_var.get().strip() or LLM_PROVIDER_GEMINI) != LLM_PROVIDER_OPENAI
+            gem_state = "normal" if is_gemini else "disabled"
+            gem_cb_state = "readonly" if is_gemini else "disabled"
+            oai_state = "disabled" if is_gemini else "normal"
+            oai_cb_state = "disabled" if is_gemini else "readonly"
+            for w in (gem_key_entry, gem_detect_btn, gem_get_key_btn):
+                w.configure(state=gem_state)
+            gem_model_cb.configure(state=gem_cb_state)
+            for w in (oai_url_entry, detect_btn, oai_key_entry):
+                w.configure(state=oai_state)
+            oai_model_cb.configure(state=oai_cb_state)
+            if is_gemini:
+                gem_inactive_var.set("")
+                gem_inactive_lbl.pack_forget()
+                oai_inactive_var.set(t("ai.oai_inactive_hint"))
+                if not oai_inactive_lbl.winfo_ismapped():
+                    oai_inactive_lbl.pack(before=url_row, anchor="w", padx=10, pady=(4, 0))
+            else:
+                oai_inactive_var.set("")
+                oai_inactive_lbl.pack_forget()
+                gem_inactive_var.set(t("ai.gem_inactive_hint"))
+                if not gem_inactive_lbl.winfo_ismapped():
+                    gem_inactive_lbl.pack(before=gem_row, anchor="w", padx=10, pady=(4, 0))
 
         def _detect_models() -> None:
             url_now = base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL
@@ -11372,9 +11437,11 @@ class ClipperApp(tk.Tk):
         for combo in model_cbs:
             combo.configure(values=_models_for(prov_var.get()))
         prov_var.trace_add("write", _refresh_candidate_models)
+        prov_var.trace_add("write", _sync_provider_section_states)
+        _sync_provider_section_states()
         win.protocol("WM_DELETE_WINDOW", _request_close)
         win.update_idletasks()
-        _canvas.configure(width=690, height=min(620, max(280, content.winfo_reqheight() + 8)))
+        _canvas.configure(width=690, height=min(420, max(260, content.winfo_reqheight() + 8)))
         self._fit_dialog_to_content(win, min_w=500, max_w=720, min_h=300, max_h=760)
 
     def _get_selected_browser(self, params_override: Optional[dict[str, Any]] = None) -> str:

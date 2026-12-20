@@ -923,5 +923,12 @@
   "mcp_adv.batch_uninstall_none": "現在 vtpulse が連携されている AI クライアントはありません。",
   "mcp_adv.batch_uninstall_done_line": "✅ 解除完了：{names}",
   "mcp_adv.install_corrupt_toml": "❌ 対象ファイルが有効な UTF-8 TOML ではないため、上書きを中止しました：\n{path}",
-  "mcp_adv.install_ok_codex": "✅ VTPulse MCP を Codex 設定ファイルに書き込みました：\n{path}\n\nChatGPT Desktop / Codex を再起動すると、チャットから VTPulse を操作できます！"
+  "mcp_adv.install_ok_codex": "✅ VTPulse MCP を Codex 設定ファイルに書き込みました：\n{path}\n\nChatGPT Desktop / Codex を再起動すると、チャットから VTPulse を操作できます！",
+  "ai.gem_frame_title": "Gemini API Key（貼り付けると自動で安全に保存されます）",
+  "ai.oai_frame_title": "OpenAI 互換 / Ollama 設定（ローカルモデル時は空欄可・自動保存）",
+  "ai.get_gemini_key_btn": "🔑 無料で Key 取得",
+  "ai.get_key_local_only_title": "🔒 ローカル専用モードにより外部リンクをブロック",
+  "ai.get_key_local_only_msg": "「🔒 ローカル専用モード」が有効なため、外部ページ（Google AI Studio）の起動をブロックしました。\n解除するか、ブラウザで直接 aistudio.google.com/apikey を開いてください。",
+  "ai.oai_inactive_hint": "（Gemini 使用時は入力不要）",
+  "ai.gem_inactive_hint": "（OpenAI 互換／ローカルモデル使用時は入力不要）"
 }
