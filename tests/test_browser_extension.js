@@ -87,6 +87,7 @@ function makeEnvironment(url, videoTime, seed, live, bridgeConnected, trimRespon
   };
   const chrome = {
     runtime: {
+      id: "test-vtpulse-ext",
       lastError: null,
       onMessage: { addListener(listener) { runtimeListeners.push(listener); } },
       sendMessage(message, callback) {
@@ -398,7 +399,16 @@ async function run() {
     assert.ok(!env.translations.some((entry) => entry.key === "toast_out_added"));
   }
 
-  process.stdout.write("browser extension offline regression tests: 12 passed\n");
+  {
+    const contentSource = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "content.js"), "utf8");
+    assert.ok(contentSource.includes("function isExtensionContextAlive()"), "content.js must define isExtensionContextAlive");
+    assert.ok(contentSource.includes("let seekPollTimer = null;"), "content.js must store seekPollTimer handle");
+    assert.ok(contentSource.includes("clearInterval(seekPollTimer)"), "content.js must clearInterval(seekPollTimer) when context is invalidated");
+    assert.ok(contentSource.includes("async function safeStorageGet("), "content.js must guard chrome.storage.local.get");
+    assert.ok(contentSource.includes("async function safeStorageSet("), "content.js must guard chrome.storage.local.set");
+  }
+
+  process.stdout.write("browser extension offline regression tests: 13 passed\n");
 }
 
 run().catch((error) => {

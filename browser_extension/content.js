@@ -67,12 +67,54 @@
 
   const _tC = (key, vars) => (window.VTPulseI18n ? window.VTPulseI18n.t(key, vars) : key);
 
+  function isExtensionContextAlive() {
+    try {
+      return typeof chrome !== "undefined" && Boolean(chrome.runtime && chrome.runtime.id);
+    } catch (_err) {
+      return false;
+    }
+  }
+
+  async function safeStorageGet(defaults) {
+    if (!isExtensionContextAlive() || !chrome.storage || !chrome.storage.local) {
+      return { ...(defaults || {}) };
+    }
+    try {
+      return await chrome.storage.local.get(defaults);
+    } catch (_err) {
+      return { ...(defaults || {}) };
+    }
+  }
+
+  async function safeStorageSet(items) {
+    if (!isExtensionContextAlive() || !chrome.storage || !chrome.storage.local) {
+      return false;
+    }
+    try {
+      await chrome.storage.local.set(items);
+      return true;
+    } catch (_err) {
+      return false;
+    }
+  }
+
   function send(type, payload) {
+    if (!isExtensionContextAlive()) {
+      return Promise.resolve({ ok: false, error: _tC("no_app_reply") });
+    }
     return new Promise((resolve) => {
-      chrome.runtime.sendMessage({ type, payload }, (response) => {
-        const error = chrome.runtime.lastError;
-        resolve(error ? { ok: false, error: error.message } : (response || { ok: false, error: _tC("no_app_reply") }));
-      });
+      try {
+        chrome.runtime.sendMessage({ type, payload }, (response) => {
+          try {
+            const error = chrome.runtime && chrome.runtime.lastError;
+            resolve(error ? { ok: false, error: error.message } : (response || { ok: false, error: _tC("no_app_reply") }));
+          } catch (_cbErr) {
+            resolve({ ok: false, error: _tC("no_app_reply") });
+          }
+        });
+      } catch (_err) {
+        resolve({ ok: false, error: _tC("no_app_reply") });
+      }
     });
   }
 
@@ -131,7 +173,8 @@
   async function commitCurrentRangeToList(urlStr) {
     const key = normalizeUrlKey(urlStr);
     if (!key) return { ok: false, error: _tC("toast_invalid_url") };
-    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    if (!isExtensionContextAlive()) return { ok: false, error: _tC("no_app_reply") };
+    const stored = await safeStorageGet({ clipperRangesByUrl: {} });
     const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
       ? { ...stored.clipperRangesByUrl }
       : {};
@@ -156,14 +199,14 @@
       updated_at: Date.now()
     };
     const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
-    await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    await safeStorageSet({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
     return { ok: true, count: merged.length, mergedOverlap: merged.length <= beforeCnt, start_sec: s, end_sec: e };
   }
 
   async function saveRangePointForUrl(urlStr, field, secValue, createdAt) {
     const key = normalizeUrlKey(urlStr);
-    if (!key) return;
-    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    if (!key || !isExtensionContextAlive()) return;
+    const stored = await safeStorageGet({ clipperRangesByUrl: {} });
     const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
       ? { ...stored.clipperRangesByUrl }
       : {};
@@ -175,7 +218,7 @@
     // 僅保留最近 50 筆網址紀錄，避免 storage 膨脹
     const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
     const trimmed = Object.fromEntries(entries.slice(0, 50));
-    await chrome.storage.local.set({ clipperRangesByUrl: trimmed });
+    await safeStorageSet({ clipperRangesByUrl: trimmed });
   }
 
   function showToast(text, isError = false) {
@@ -312,14 +355,14 @@
       if (detectPageIsLive()) {
         const outCreatedAt = Date.now() / 1000;
         const key = normalizeUrlKey(location.href);
-        const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+        const stored = await safeStorageGet({ clipperRangesByUrl: {} });
         const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object" ? { ...stored.clipperRangesByUrl } : {};
         const prev = map[key] && typeof map[key] === "object" ? { ...map[key] } : { ranges: [] };
         const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: rangeStart, end_sec: end, note }]);
         const next = { ...prev, in_sec: null, out_sec: null, ranges: merged, updated_at: Date.now() };
         delete next.in_created_at;
         map[key] = next;
-        await chrome.storage.local.set({ clipperRangesByUrl: map });
+        await safeStorageSet({ clipperRangesByUrl: map });
         const response = await send("bridge.add_marker", {
           url: location.href,
           title: document.title || "",
@@ -464,6 +507,7 @@
   });
 
   async function cycleAltMMark(urlStr) {
+    if (!isExtensionContextAlive()) return;
     const t = currentTime();
     if (t === null) {
       showQuickToast(_tC("toast_no_video"), true);
@@ -475,7 +519,7 @@
       return;
     }
     const nowSec = Math.floor(Math.max(0, Number(t)));
-    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const stored = await safeStorageGet({ clipperRangesByUrl: {} });
     const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
       ? { ...stored.clipperRangesByUrl }
       : {};
@@ -493,9 +537,9 @@
         updated_at: Date.now()
       };
       const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
-      await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+      await safeStorageSet({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
       const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
-      const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+      const langState = await safeStorageGet({ uiLang: "zh-TW" });
       if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
       showQuickToast(_tC("toast_in_set", { time: clock(nowSec) }));
       return;
@@ -505,7 +549,7 @@
     // 情況 3：已有 IN 點，但當前時間 <= inTime -> 攔截並提示
     if (nowSec <= inSec) {
       const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
-      const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+      const langState = await safeStorageGet({ uiLang: "zh-TW" });
       if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
       showQuickToast(_tC("toast_out_invalid", { inTime: clock(inSec) }), true);
       return;
@@ -521,18 +565,19 @@
       updated_at: Date.now()
     };
     const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
-    await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    await safeStorageSet({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
     const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
-    const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+    const langState = await safeStorageGet({ uiLang: "zh-TW" });
     if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
     showQuickToast(_tC("toast_out_added", { time: clock(nowSec), count: merged.length }));
   }
 
   async function applyAltIOToEditingOrDraft(urlStr, whichField, secValue) {
+    if (!isExtensionContextAlive()) return;
     const key = normalizeUrlKey(urlStr);
     if (!key) return;
     const nowSec = Math.floor(Math.max(0, Number(secValue)));
-    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const stored = await safeStorageGet({ clipperRangesByUrl: {} });
     const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
       ? { ...stored.clipperRangesByUrl }
       : {};
@@ -565,7 +610,7 @@
       prev.updated_at = Date.now();
       map[key] = prev;
       const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
-      await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+      await safeStorageSet({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
       const lbl = whichField === "in_sec" ? "IN" : "OUT";
       showQuickToast(_tC("toast_seg_updated", { idx: (prev.editing_idx === null ? editIdx : prev.editing_idx) + 1, which: lbl, time: clock(nowSec) }));
       return;
@@ -579,9 +624,9 @@
     prev.updated_at = Date.now();
     map[key] = prev;
     const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
-    await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    await safeStorageSet({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
     const _tC = (k, v) => (window.VTPulseI18n ? window.VTPulseI18n.t(k, v) : k);
-    const langState = await chrome.storage.local.get({ uiLang: "zh-TW" });
+    const langState = await safeStorageGet({ uiLang: "zh-TW" });
     if (window.VTPulseI18n) window.VTPulseI18n.setLang(langState.uiLang || "zh-TW");
     if (whichField === "in_sec" && host && host.isConnected && host.shadowRoot) {
       const label = host.shadowRoot.querySelector(".range-label");
@@ -696,37 +741,66 @@
   }
 
   // 載入時主動讀取目前語系並向 background.js 拉取一次主程式最新語系
-  chrome.storage.local.get({ uiLang: "zh-TW" }).then((st) => {
-    syncContentLanguage(st.uiLang || "zh-TW");
-  }).catch(() => {});
-  chrome.runtime.sendMessage({ type: "bridge.status" }).then((detail) => {
-    if (detail && detail.ui_language) {
-      syncContentLanguage(detail.ui_language);
-    }
-  }).catch(() => {});
+  if (isExtensionContextAlive()) {
+    safeStorageGet({ uiLang: "zh-TW" }).then((st) => {
+      syncContentLanguage(st.uiLang || "zh-TW");
+    }).catch(() => {});
+    try {
+      chrome.runtime.sendMessage({ type: "bridge.status" }).then((detail) => {
+        if (detail && detail.ui_language) {
+          syncContentLanguage(detail.ui_language);
+        }
+      }).catch(() => {});
+    } catch (_err) {}
+  }
 
   // 監聽主程式或彈窗觸發的語系變更，免重整網頁即刻重繪所有注入元件
-  chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName === "local" && changes.uiLang && changes.uiLang.newValue) {
-      syncContentLanguage(changes.uiLang.newValue);
-    }
-  });
-  chrome.runtime.onMessage.addListener((message) => {
-    if (message && message.type === "vtpulse.langChanged" && message.uiLang) {
-      syncContentLanguage(message.uiLang);
-    }
-  });
+  if (isExtensionContextAlive() && chrome.storage && chrome.storage.onChanged) {
+    try {
+      chrome.storage.onChanged.addListener((changes, areaName) => {
+        if (areaName === "local" && changes.uiLang && changes.uiLang.newValue) {
+          syncContentLanguage(changes.uiLang.newValue);
+        }
+      });
+    } catch (_err) {}
+  }
+  if (isExtensionContextAlive()) {
+    try {
+      chrome.runtime.onMessage.addListener((message) => {
+        if (message && message.type === "vtpulse.langChanged" && message.uiLang) {
+          syncContentLanguage(message.uiLang);
+        }
+      });
+    } catch (_err) {}
+  }
 
   // 已開啟的 YouTube 播放頁以短輪詢接收主程式的單頁跳轉；每頁同時只保留一個請求。
   let seekPollPending = false;
+  let seekPollTimer = null;
   if (/youtube\.com$/.test(location.hostname) && location.pathname === "/watch" ||
       /(?:twitch\.tv|bilibili\.com|x\.com|twitter\.com)$/.test(location.hostname)) {
-    setInterval(() => {
+    seekPollTimer = setInterval(() => {
+      if (!isExtensionContextAlive()) {
+        if (seekPollTimer !== null) {
+          clearInterval(seekPollTimer);
+          seekPollTimer = null;
+        }
+        seekPollPending = false;
+        return;
+      }
       if (seekPollPending || document.visibilityState === "prerender") return;
       seekPollPending = true;
-      chrome.runtime.sendMessage({ type: "bridge.poll_seek" })
-        .catch(() => {})
-        .finally(() => { seekPollPending = false; });
+      try {
+        chrome.runtime.sendMessage({ type: "bridge.poll_seek" })
+          .catch(() => {})
+          .finally(() => { seekPollPending = false; });
+      } catch (_err) {
+        if (seekPollTimer !== null) {
+          clearInterval(seekPollTimer);
+          seekPollTimer = null;
+        }
+        seekPollPending = false;
+      }
     }, 250);
   }
 })();

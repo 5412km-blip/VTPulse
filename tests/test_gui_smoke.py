@@ -735,6 +735,15 @@ def run_gui_smoke() -> int:
                                         top.winfo_height() <= 510 and save_btn.winfo_rooty() + save_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
                                         f"window={top.winfo_geometry()} req={top.winfo_reqwidth()}x{top.winfo_reqheight()} button={save_btn.winfo_rooty()}+{save_btn.winfo_height()}",
                                     )
+                                    if hasattr(top, "_ai_dialog_refs"):
+                                        refs = top._ai_dialog_refs
+                                        refs["prov_var"].set(converter.LLM_PROVIDER_OPENAI)
+                                        top.update()
+                                        top.update_idletasks()
+                                        dlg_issues.extend(_audit_real_pixels(top, f"{dlg_label}[OpenAI]"))
+                                        refs["prov_var"].set(converter.LLM_PROVIDER_GEMINI)
+                                        top.update()
+                                        top.update_idletasks()
                             if dlg_label == "環境健檢精靈":
                                 footer_btns = [getattr(top, name, None) for name in ("rescan_btn", "copy_btn", "close_btn")]
                                 _check(

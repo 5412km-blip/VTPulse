@@ -86,6 +86,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_compile_failed": "[啟動器] 編譯 VTPulse.exe 失敗（結束碼：{code}）：{detail}",
         "launcher_replace_locked": "[啟動器] VTPulse.exe 目前正在使用中，無法立即覆蓋更新（{error}），將於下次關閉後重試。",
         "launcher_build_exception": "[啟動器] 編譯 VTPulse.exe 時發生例外：{error}",
+        "shortcut_created": "[啟動器] 已自動於桌面建立 VTPulse 捷徑：{path}",
+        "shortcut_failed": "[啟動器] 略過自動建立桌面捷徑（不影響主程式使用）：{error}",
     },
     "en": {
         "live_range_blocked": (
@@ -142,6 +144,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_compile_failed": "[Launcher] Failed to compile VTPulse.exe (exit code: {code}): {detail}",
         "launcher_replace_locked": "[Launcher] VTPulse.exe is currently in use and could not be replaced ({error}); will retry on next launch.",
         "launcher_build_exception": "[Launcher] Exception while building VTPulse.exe: {error}",
+        "shortcut_created": "[Launcher] Created VTPulse desktop shortcut: {path}",
+        "shortcut_failed": "[Launcher] Skipped desktop shortcut creation (app continues normally): {error}",
     },
     "ja": {
         "live_range_blocked": (
@@ -198,6 +202,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_compile_failed": "[ランチャー] VTPulse.exe のコンパイルに失敗しました（終了コード：{code}）：{detail}",
         "launcher_replace_locked": "[ランチャー] VTPulse.exe が使用中のため上書きできませんでした（{error}）。次回起動時に再試行します。",
         "launcher_build_exception": "[ランチャー] VTPulse.exe のビルド中に例外が発生しました：{error}",
+        "shortcut_created": "[ランチャー] デスクトップに VTPulse のショートカットを作成しました：{path}",
+        "shortcut_failed": "[ランチャー] デスクトップショートカットの作成をスキップしました（起動には影響しません）：{error}",
     },
     "ko": {
         "live_range_blocked": (
@@ -254,6 +260,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_compile_failed": "[런처] VTPulse.exe 컴파일 실패(종료 코드: {code}): {detail}",
         "launcher_replace_locked": "[런처] VTPulse.exe가 사용 중이어서 덮어쓸 수 없습니다({error}). 다음 실행 시 다시 시도합니다.",
         "launcher_build_exception": "[런처] VTPulse.exe 빌드 중 예외 발생: {error}",
+        "shortcut_created": "[런처] 바탕화면에 VTPulse 바로가기를 생성했습니다: {path}",
+        "shortcut_failed": "[런처] 바탕화면 바로가기 생성을 건너뛰었습니다(앱 사용에는 영향 없음): {error}",
     },
 }
 
@@ -814,6 +822,246 @@ def register_vtpulse_url_protocol(
         if log:
             log(tr_log(f"[警告] 註冊 vtpulse:// 通訊協定失敗（可能受防毒軟體或系統原則阻擋）：{exc}"))
         return False
+
+
+def _resolve_windows_desktop_dir() -> Optional[Path]:
+    """透過 Windows Shell API（SHGetFolderPathW，支援 OneDrive 重導向桌面）取得真實桌面路徑。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+        shell32.SHGetFolderPathW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_wchar_p,
+        ]
+        shell32.SHGetFolderPathW.restype = ctypes.c_long
+        buf = ctypes.create_unicode_buffer(1024)
+        # CSIDL_DESKTOPDIRECTORY = 0x0010, SHGFP_TYPE_CURRENT = 0
+        hr = shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf)
+        if hr == 0 and buf.value.strip():
+            return Path(buf.value.strip())
+    except Exception:
+        pass
+    try:
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        res = subprocess.run(
+            [
+                "powershell.exe",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Environment]::GetFolderPath('Desktop')",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=10,
+            creationflags=creationflags,
+        )
+        out = (res.stdout or "").strip()
+        if res.returncode == 0 and out:
+            return Path(out)
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_linux_desktop_dir(home: Path) -> Path:
+    """解析 ~/.config/user-dirs.dirs 中的 XDG_DESKTOP_DIR，無設定則退回 ~/Desktop。"""
+    user_dirs = home / ".config" / "user-dirs.dirs"
+    if user_dirs.is_file():
+        try:
+            for raw_line in user_dirs.read_text(encoding="utf-8", errors="replace").splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#") or not line.startswith("XDG_DESKTOP_DIR="):
+                    continue
+                val = line.split("=", 1)[1].strip()
+                if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+                    val = val[1:-1]
+                val = val.replace("$HOME", str(home)).replace("${HOME}", str(home))
+                if val:
+                    return Path(val)
+        except OSError:
+            pass
+    return home / "Desktop"
+
+
+def _ps_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+def _posix_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "'\\''") + "'"
+
+
+def _desktop_exec_quote(value: str) -> str:
+    escaped = (
+        value.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("$", "\\$")
+        .replace("`", "\\`")
+    )
+    return f'"{escaped}"'
+
+
+def _write_shortcut_marker(marker: Path) -> None:
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("1\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def ensure_desktop_shortcut_once(
+    project_root: Path,
+    log: Optional[Callable[[str], None]] = None,
+    *,
+    desktop_dir: Optional[Path] = None,
+    marker_path: Optional[Path] = None,
+    platform_override: Optional[str] = None,
+    home_dir: Optional[Path] = None,
+) -> bool:
+    """
+    跨平台（Windows／macOS／Linux）首次啟動自動建立桌面捷徑，僅執行一次並尊重使用者刪除。
+    任何權限不足或無桌面目錄情境皆安全略過並記錄一行日誌，絕不阻斷主程式啟動。
+    """
+    root = Path(project_root).resolve()
+    plat = (platform_override or sys.platform).lower()
+    marker = Path(marker_path) if marker_path is not None else (root / "cache" / ".desktop_shortcut_created")
+    if marker.is_file():
+        return False
+
+    home = Path(home_dir) if home_dir is not None else Path.home()
+    try:
+        if desktop_dir is not None:
+            desk: Optional[Path] = Path(desktop_dir)
+        elif plat.startswith("win"):
+            desk = _resolve_windows_desktop_dir()
+        elif plat == "darwin":
+            desk = home / "Desktop"
+        elif plat.startswith("linux"):
+            desk = _resolve_linux_desktop_dir(home)
+        else:
+            return False
+
+        if desk is None or not desk.is_dir():
+            return False
+
+        if plat.startswith("win"):
+            shortcut_path = desk / "VTPulse.lnk"
+            if shortcut_path.exists():
+                _write_shortcut_marker(marker)
+                return False
+            exe_target = root / "VTPulse.exe"
+            bat_target = root / "00_Windows Launch Tool.bat"
+            target_path = exe_target if exe_target.is_file() else bat_target
+            if not target_path.is_file():
+                return False
+            ico_path = root / "assets" / "vtpulse.ico"
+            icon_loc = str(ico_path) if ico_path.is_file() else (f"{exe_target},0" if exe_target.is_file() else "")
+            ps_lines = [
+                "$ws = New-Object -ComObject WScript.Shell",
+                f"$sc = $ws.CreateShortcut({_ps_quote(str(shortcut_path))})",
+                f"$sc.TargetPath = {_ps_quote(str(target_path))}",
+                f"$sc.WorkingDirectory = {_ps_quote(str(root))}",
+            ]
+            if icon_loc:
+                ps_lines.append(f"$sc.IconLocation = {_ps_quote(icon_loc)}")
+            ps_lines.append("$sc.Save()")
+            ps_script = "; ".join(ps_lines)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            env = os.environ.copy()
+            env["PYTHONUTF8"] = "1"
+            env["PYTHONIOENCODING"] = "utf-8"
+            res = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                    ps_script,
+                ],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                env=env,
+                creationflags=creationflags,
+            )
+            if res.returncode != 0 or not shortcut_path.is_file():
+                err = (res.stderr or res.stdout or f"exit={res.returncode}").strip()
+                _emit_launcher_log(log, _bt("shortcut_failed", error=err[:240]))
+                return False
+            _write_shortcut_marker(marker)
+            _emit_launcher_log(log, _bt("shortcut_created", path=str(shortcut_path)))
+            return True
+
+        if plat == "darwin":
+            shortcut_path = desk / "VTPulse.command"
+            if shortcut_path.exists():
+                _write_shortcut_marker(marker)
+                return False
+            mac_target = root / "00_macOS Launch Tool.command"
+            if mac_target.is_file():
+                try:
+                    os.chmod(mac_target, 0o755)
+                except OSError:
+                    pass
+            content = (
+                "#!/bin/bash\n"
+                f"exec {_posix_single_quote(str(mac_target))} \"$@\"\n"
+            )
+            shortcut_path.write_bytes(content.encode("utf-8"))
+            try:
+                os.chmod(shortcut_path, 0o755)
+            except OSError:
+                pass
+            _write_shortcut_marker(marker)
+            _emit_launcher_log(log, _bt("shortcut_created", path=str(shortcut_path)))
+            return True
+
+        if plat.startswith("linux"):
+            shortcut_path = desk / "VTPulse.desktop"
+            if shortcut_path.exists():
+                _write_shortcut_marker(marker)
+                return False
+            linux_target = root / "00_Linux Launch Tool.sh"
+            if linux_target.is_file():
+                try:
+                    os.chmod(linux_target, 0o755)
+                except OSError:
+                    pass
+            icon_file = root / "assets" / "vtpulse.png"
+            if not icon_file.is_file():
+                icon_file = root / "assets" / "vtpulse.ico"
+            lines = [
+                "[Desktop Entry]",
+                "Type=Application",
+                "Name=VTPulse",
+                f"Path={root}",
+                f"Exec={_desktop_exec_quote(str(linux_target))}",
+                "Terminal=true",
+            ]
+            if icon_file.is_file():
+                lines.append(f"Icon={icon_file}")
+            shortcut_path.write_bytes(("\n".join(lines) + "\n").encode("utf-8"))
+            try:
+                os.chmod(shortcut_path, 0o755)
+            except OSError:
+                pass
+            _write_shortcut_marker(marker)
+            _emit_launcher_log(log, _bt("shortcut_created", path=str(shortcut_path)))
+            return True
+    except Exception as exc:
+        _emit_launcher_log(log, _bt("shortcut_failed", error=str(exc)))
+    return False
 
 
 def generate_bridge_token() -> str:

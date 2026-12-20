@@ -521,6 +521,7 @@ from local_bridge import (
     allow_any_process_foreground_window,
     focus_browser_window,
     generate_bridge_token,
+    ensure_desktop_shortcut_once,
     register_vtpulse_url_protocol,
     write_bridge_pairing_config,
     acquire_single_instance_mutex,
@@ -651,6 +652,73 @@ def should_prompt_nvidia_cuda_install(
         and not local_only
         and not dismissed
     )
+
+
+OPENAI_COMPAT_PRESETS: tuple[dict[str, Any], ...] = (
+    {
+        "id": "ollama",
+        "label_key": "ai.preset_ollama",
+        "url": "http://localhost:11434/v1",
+        "btn_key": "ai.preset_btn_ollama",
+        "hint_key": "ai.preset_hint_ollama",
+        "action_url": "https://ollama.com/download",
+    },
+    {
+        "id": "lmstudio",
+        "label_key": "ai.preset_lmstudio",
+        "url": "http://localhost:1234/v1",
+        "btn_key": "ai.preset_btn_lmstudio",
+        "hint_key": "ai.preset_hint_lmstudio",
+        "action_url": "https://lmstudio.ai/",
+    },
+    {
+        "id": "openai",
+        "label_key": "ai.preset_openai",
+        "url": "https://api.openai.com/v1",
+        "btn_key": "ai.preset_btn_openai",
+        "hint_key": "ai.preset_hint_openai",
+        "action_url": "https://platform.openai.com/api-keys",
+    },
+    {
+        "id": "deepseek",
+        "label_key": "ai.preset_deepseek",
+        "url": "https://api.deepseek.com/v1",
+        "btn_key": "ai.preset_btn_deepseek",
+        "hint_key": "ai.preset_hint_deepseek",
+        "action_url": "https://platform.deepseek.com/api-keys",
+    },
+)
+
+
+def detect_openai_preset_id(base_url: str) -> str:
+    """依 Base URL 對應常用 OpenAI 相容／本機服務預設，無符合則回傳 'custom'。"""
+    norm = (base_url or "").strip().rstrip("/").lower()
+    if norm in ("http://localhost:11434/v1", "http://127.0.0.1:11434/v1"):
+        return "ollama"
+    if norm in ("http://localhost:1234/v1", "http://127.0.0.1:1234/v1"):
+        return "lmstudio"
+    for item in OPENAI_COMPAT_PRESETS:
+        if norm == item["url"].rstrip("/").lower():
+            return str(item["id"])
+    return "custom"
+
+
+def is_ollama_installed_locally() -> bool:
+    """純標準庫檢查本機是否已安裝 Ollama。"""
+    if shutil.which("ollama"):
+        return True
+    if os.name == "nt":
+        candidates = [
+            Path(os.environ.get("LOCALAPPDATA") or "") / "Programs" / "Ollama" / "ollama.exe",
+            Path(os.environ.get("ProgramFiles") or r"C:\Program Files") / "Ollama" / "ollama.exe",
+        ]
+        for cand in candidates:
+            try:
+                if cand.is_file():
+                    return True
+            except OSError:
+                pass
+    return False
 
 
 class ClipperApp(tk.Tk):
@@ -8685,7 +8753,10 @@ class ClipperApp(tk.Tk):
             check_live_url=self._bridge_check_live_url,
             on_cloud_trim_point=self._bridge_cloud_trim_point,
         )
-        register_vtpulse_url_protocol(Path(__file__).resolve().parent, log=self.log)
+        project_root = Path(__file__).resolve().parent
+        register_vtpulse_url_protocol(project_root, log=self.log)
+        if os.environ.get("VTPULSE_TEST_MODE") != "1":
+            ensure_desktop_shortcut_once(project_root, log=self.log)
         if not server.start():
             self._bridge_server = None
             self._bridge_snapshot["connected"] = False
@@ -11094,26 +11165,15 @@ class ClipperApp(tk.Tk):
             value=LLM_PROVIDER_OPENAI,
         ).pack(anchor="w", padx=10, pady=(2, 6))
 
-        # Gemini 設定區
+        # Gemini 設定區（依上方所選引擎動態單一顯示）
         gem_frame = ttk.LabelFrame(content, text=t("ai.gem_frame_title"))
-        gem_frame.pack(fill="x", padx=14, pady=4)
-        gem_inactive_var = tk.StringVar(value="")
-        gem_inactive_lbl = ttk.Label(
-            gem_frame,
-            textvariable=gem_inactive_var,
-            style="Muted.TLabel",
-            wraplength=560,
-            justify="left",
-            font=("Microsoft JhengHei UI", 8),
-        )
-        setattr(gem_inactive_lbl, "_vtp_i18n_skip", True)
         gem_row = ttk.Frame(gem_frame)
         gem_row.pack(fill="x", padx=10, pady=6)
         gem_key_entry = ttk.Entry(gem_row, textvariable=gem_key_var, show="*", width=26)
         gem_key_entry.pack(side="left", fill="x", expand=True)
 
         def _open_gemini_apikey_page() -> None:
-            if bool(self.local_only_privacy_var.get()):
+            if bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled():
                 messagebox.showwarning(
                     t("ai.get_key_local_only_title"),
                     t("ai.get_key_local_only_msg"),
@@ -11188,21 +11248,145 @@ class ClipperApp(tk.Tk):
 
         gem_detect_btn.configure(command=_detect_gemini_models)
 
-        # OpenAI 相容設定區
+        # OpenAI 相容設定區（依上方所選引擎動態單一顯示）
         oai_frame = ttk.LabelFrame(content, text=t("ai.oai_frame_title"))
-        oai_frame.pack(fill="x", padx=14, pady=4)
-        oai_inactive_var = tk.StringVar(value="")
-        oai_inactive_lbl = ttk.Label(
+
+        preset_id_to_meta = {p["id"]: p for p in OPENAI_COMPAT_PRESETS}
+        preset_id_to_label = {p["id"]: t(p["label_key"]) for p in OPENAI_COMPAT_PRESETS}
+        preset_id_to_label["custom"] = t("ai.preset_custom")
+        preset_label_to_id = {v: k for k, v in preset_id_to_label.items()}
+        preset_labels = [preset_id_to_label[p["id"]] for p in OPENAI_COMPAT_PRESETS] + [preset_id_to_label["custom"]]
+
+        init_preset_id = detect_openai_preset_id(base_url_var.get())
+        preset_var = tk.StringVar(value=preset_id_to_label.get(init_preset_id, preset_id_to_label["custom"]))
+        preset_hint_var = tk.StringVar(value="")
+        syncing_preset = [False]
+
+        preset_row = ttk.Frame(oai_frame)
+        preset_row.pack(fill="x", padx=10, pady=(6, 2))
+        ttk.Label(preset_row, text=t("ai.preset_service_label")).pack(side="left")
+        preset_cb = ttk.Combobox(
+            preset_row,
+            textvariable=preset_var,
+            values=preset_labels,
+            state="readonly",
+            width=26,
+        )
+        setattr(preset_cb, "_vtp_i18n_skip", True)
+        preset_cb.pack(side="left", fill="x", expand=True, padx=(6, 6))
+        preset_action_btn = ttk.Button(preset_row, text=t("ai.preset_btn_ollama"))
+        setattr(preset_action_btn, "_vtp_i18n_skip", True)
+        preset_action_btn.pack(side="left")
+
+        preset_hint_lbl = ttk.Label(
             oai_frame,
-            textvariable=oai_inactive_var,
+            textvariable=preset_hint_var,
             style="Muted.TLabel",
             wraplength=560,
             justify="left",
             font=("Microsoft JhengHei UI", 8),
         )
-        setattr(oai_inactive_lbl, "_vtp_i18n_skip", True)
+        setattr(preset_hint_lbl, "_vtp_i18n_skip", True)
+        preset_hint_lbl.pack(anchor="w", padx=10, pady=(0, 4))
+
+        def _update_preset_ui(pid: str) -> None:
+            meta = preset_id_to_meta.get(pid)
+            if meta is None:
+                preset_hint_var.set(t("ai.preset_hint_custom"))
+                preset_action_btn.configure(text=t("ai.preset_btn_custom"), state="disabled")
+            else:
+                preset_hint_var.set(t(meta["hint_key"]))
+                preset_action_btn.configure(text=t(meta["btn_key"]), state="normal")
+
+        def _apply_preset_by_id(pid: str) -> None:
+            syncing_preset[0] = True
+            try:
+                preset_var.set(preset_id_to_label.get(pid, preset_id_to_label["custom"]))
+                meta = preset_id_to_meta.get(pid)
+                if meta is not None:
+                    base_url_var.set(meta["url"])
+                _update_preset_ui(pid)
+            finally:
+                syncing_preset[0] = False
+
+        def _on_preset_selected(_event: Any = None) -> None:
+            pid = preset_label_to_id.get(preset_var.get().strip(), "custom")
+            _apply_preset_by_id(pid)
+
+        def _on_base_url_changed(*_args: Any) -> None:
+            if syncing_preset[0]:
+                return
+            pid = detect_openai_preset_id(base_url_var.get())
+            syncing_preset[0] = True
+            try:
+                preset_var.set(preset_id_to_label.get(pid, preset_id_to_label["custom"]))
+                _update_preset_ui(pid)
+            finally:
+                syncing_preset[0] = False
+
+        def _trigger_preset_action() -> None:
+            pid = preset_label_to_id.get(preset_var.get().strip(), "custom")
+            meta = preset_id_to_meta.get(pid)
+            if meta is None:
+                return
+            local_only_now = bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled()
+            if pid == "ollama":
+                if is_ollama_installed_locally():
+                    messagebox.showinfo(
+                        t("ai.ollama_installed_title"),
+                        t("ai.ollama_installed_msg"),
+                        parent=win,
+                    )
+                    return
+                if local_only_now:
+                    messagebox.showwarning(
+                        t("ai.get_key_local_only_title"),
+                        t("ai.preset_local_only_msg"),
+                        parent=win,
+                    )
+                    return
+                if os.name == "nt" and shutil.which("winget"):
+                    ans = messagebox.askyesnocancel(
+                        t("ai.ollama_winget_title"),
+                        t("ai.ollama_winget_msg"),
+                        parent=win,
+                    )
+                    if ans is True:
+                        cmd = [
+                            "winget", "install", "--id", "Ollama.Ollama", "-e",
+                            "--accept-package-agreements", "--accept-source-agreements",
+                        ]
+                        c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        try:
+                            subprocess.Popen(cmd, creationflags=c_flags)
+                            messagebox.showinfo(
+                                t("ai.ollama_winget_started_title"),
+                                t("ai.ollama_winget_started_msg"),
+                                parent=win,
+                            )
+                        except Exception:
+                            webbrowser.open(meta["action_url"])
+                    elif ans is False:
+                        webbrowser.open(meta["action_url"])
+                    return
+                webbrowser.open(meta["action_url"])
+                return
+
+            if local_only_now:
+                messagebox.showwarning(
+                    t("ai.get_key_local_only_title"),
+                    t("ai.preset_local_only_msg"),
+                    parent=win,
+                )
+                return
+            webbrowser.open(meta["action_url"])
+
+        preset_cb.bind("<<ComboboxSelected>>", _on_preset_selected)
+        preset_action_btn.configure(command=_trigger_preset_action)
+        _update_preset_ui(init_preset_id)
+
         url_row = ttk.Frame(oai_frame)
-        url_row.pack(fill="x", padx=10, pady=(6, 3))
+        url_row.pack(fill="x", padx=10, pady=(2, 3))
         ttk.Label(url_row, text="Base URL：", width=10).pack(side="left")
         oai_url_entry = ttk.Entry(url_row, textvariable=base_url_var, width=36)
         oai_url_entry.pack(side="left", fill="x", expand=True)
@@ -11219,31 +11403,6 @@ class ClipperApp(tk.Tk):
         oai_model_cb = ttk.Combobox(oai_model_row, textvariable=model_var, state="readonly", width=38)
         oai_model_cb.pack(side="left", fill="x", expand=True, padx=(6, 0))
         model_cbs.append(oai_model_cb)
-
-        def _sync_provider_section_states(*_args: Any) -> None:
-            is_gemini = (prov_var.get().strip() or LLM_PROVIDER_GEMINI) != LLM_PROVIDER_OPENAI
-            gem_state = "normal" if is_gemini else "disabled"
-            gem_cb_state = "readonly" if is_gemini else "disabled"
-            oai_state = "disabled" if is_gemini else "normal"
-            oai_cb_state = "disabled" if is_gemini else "readonly"
-            for w in (gem_key_entry, gem_detect_btn, gem_get_key_btn):
-                w.configure(state=gem_state)
-            gem_model_cb.configure(state=gem_cb_state)
-            for w in (oai_url_entry, detect_btn, oai_key_entry):
-                w.configure(state=oai_state)
-            oai_model_cb.configure(state=oai_cb_state)
-            if is_gemini:
-                gem_inactive_var.set("")
-                gem_inactive_lbl.pack_forget()
-                oai_inactive_var.set(t("ai.oai_inactive_hint"))
-                if not oai_inactive_lbl.winfo_ismapped():
-                    oai_inactive_lbl.pack(before=url_row, anchor="w", padx=10, pady=(4, 0))
-            else:
-                oai_inactive_var.set("")
-                oai_inactive_lbl.pack_forget()
-                gem_inactive_var.set(t("ai.gem_inactive_hint"))
-                if not gem_inactive_lbl.winfo_ismapped():
-                    gem_inactive_lbl.pack(before=gem_row, anchor="w", padx=10, pady=(4, 0))
 
         def _detect_models() -> None:
             url_now = base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL
@@ -11303,12 +11462,29 @@ class ClipperApp(tk.Tk):
 
         detect_btn.configure(command=_detect_models)
 
-        ttk.Label(
+        note_lbl = ttk.Label(
             content,
             text="註：所有 API Key 皆安全存於 Windows 使用者環境變數，專案資料夾與 config.json 絕不留存明文金鑰。",
             foreground="#555",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=14, pady=(2, 4))
+        )
+        note_lbl.pack(anchor="w", padx=14, pady=(2, 4))
+
+        def _sync_provider_section_states(*_args: Any) -> None:
+            is_gemini = (prov_var.get().strip() or LLM_PROVIDER_GEMINI) != LLM_PROVIDER_OPENAI
+            if is_gemini:
+                oai_frame.pack_forget()
+                if not gem_frame.winfo_ismapped():
+                    gem_frame.pack(before=note_lbl, fill="x", padx=14, pady=4)
+            else:
+                gem_frame.pack_forget()
+                if not oai_frame.winfo_ismapped():
+                    oai_frame.pack(before=note_lbl, fill="x", padx=14, pady=4)
+            try:
+                win.update_idletasks()
+                _canvas.configure(scrollregion=_canvas.bbox("all"))
+            except tk.TclError:
+                pass
 
         test_status_var = tk.StringVar(value="")
         ttk.Label(
@@ -11438,7 +11614,21 @@ class ClipperApp(tk.Tk):
             combo.configure(values=_models_for(prov_var.get()))
         prov_var.trace_add("write", _refresh_candidate_models)
         prov_var.trace_add("write", _sync_provider_section_states)
+        base_url_var.trace_add("write", _on_base_url_changed)
         _sync_provider_section_states()
+        win._ai_dialog_refs = {
+            "prov_var": prov_var,
+            "base_url_var": base_url_var,
+            "gem_key_var": gem_key_var,
+            "oai_key_var": oai_key_var,
+            "gem_frame": gem_frame,
+            "oai_frame": oai_frame,
+            "preset_var": preset_var,
+            "preset_action_btn": preset_action_btn,
+            "apply_preset": _apply_preset_by_id,
+            "trigger_preset_action": _trigger_preset_action,
+            "dirty": dirty,
+        }
         win.protocol("WM_DELETE_WINDOW", _request_close)
         win.update_idletasks()
         _canvas.configure(width=690, height=min(420, max(260, content.winfo_reqheight() + 8)))

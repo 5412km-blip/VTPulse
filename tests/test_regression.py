@@ -9211,6 +9211,222 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             except Exception:
                 pass
 
+    def test_ai_settings_single_panel_presets_and_local_only_guard(self) -> None:
+        """AI 設定彈窗：動態單一顯示、4 預設自動填 Base URL 不提前存檔、僅本機模式攔截外網與安裝"""
+        import tkinter as tk
+        import converter
+
+        # 1. detect_openai_preset_id 正確對應 4 預設與自訂端點
+        self.assertEqual(converter.detect_openai_preset_id("http://localhost:11434/v1"), "ollama")
+        self.assertEqual(converter.detect_openai_preset_id("http://127.0.0.1:11434/v1/"), "ollama")
+        self.assertEqual(converter.detect_openai_preset_id("http://localhost:1234/v1"), "lmstudio")
+        self.assertEqual(converter.detect_openai_preset_id("https://api.openai.com/v1"), "openai")
+        self.assertEqual(converter.detect_openai_preset_id("https://api.deepseek.com/v1"), "deepseek")
+        self.assertEqual(converter.detect_openai_preset_id("https://my.custom.ai/v1"), "custom")
+
+        # 2. 實體開啟 AI 設定視窗驗證動態隱藏、保留未儲存值、切換 4 預設與僅本機攔截
+        import tempfile
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(converter, "CONFIG_PATH", Path(td) / "config.json"):
+            os.environ["VTPULSE_TEST_MODE"] = "1"
+            app = converter.ClipperApp()
+            app.withdraw()
+            try:
+                with mock.patch.object(app, "_save_config", side_effect=AssertionError("切換預設不可提前存檔")), \
+                     mock.patch.object(converter.webbrowser, "open", side_effect=AssertionError("僅本機模式不得開外網")), \
+                     mock.patch.object(converter.subprocess, "Popen", side_effect=AssertionError("僅本機模式不得啟動線上安裝")), \
+                     mock.patch.object(converter, "is_ollama_installed_locally", return_value=False), \
+                     mock.patch.object(converter.messagebox, "showwarning") as mock_warn:
+                    app.local_only_privacy_var.set(True)
+                    app.llm_provider_var.set(converter.LLM_PROVIDER_GEMINI)
+                    app.open_api_key_dialog()
+                    app.update()
+                    tops = [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_ai_dialog_refs")]
+                    self.assertEqual(len(tops), 1)
+                    dlg = tops[0]
+                    refs = dlg._ai_dialog_refs
+
+                    # 初始 Gemini 模式：僅顯示 gem_frame，隱藏 oai_frame
+                    self.assertTrue(refs["gem_frame"].winfo_ismapped())
+                    self.assertFalse(refs["oai_frame"].winfo_ismapped())
+                    refs["gem_key_var"].set("unsaved-gemini-key")
+
+                    # 切換至 OpenAI 相容模式：隱藏 gem_frame，顯示 oai_frame
+                    refs["prov_var"].set(converter.LLM_PROVIDER_OPENAI)
+                    dlg.update()
+                    self.assertFalse(refs["gem_frame"].winfo_ismapped())
+                    self.assertTrue(refs["oai_frame"].winfo_ismapped())
+
+                    # 切換 4 種預設皆自動帶入正確 Base URL 且標記 dirty=True
+                    expected_urls = {
+                        "ollama": "http://localhost:11434/v1",
+                        "lmstudio": "http://localhost:1234/v1",
+                        "openai": "https://api.openai.com/v1",
+                        "deepseek": "https://api.deepseek.com/v1",
+                    }
+                    for pid, exp_url in expected_urls.items():
+                        refs["apply_preset"](pid)
+                        dlg.update()
+                        self.assertEqual(refs["base_url_var"].get(), exp_url)
+                        self.assertTrue(refs["dirty"][0])
+                        # 僅本機模式下點擊右側按鈕應攔截並彈出警告
+                        refs["trigger_preset_action"]()
+                    self.assertGreaterEqual(mock_warn.call_count, 4)
+
+                    # 切回 Gemini 時，原本未儲存的 Gemini Key 仍完整保留
+                    refs["oai_key_var"].set("unsaved-oai-key")
+                    refs["prov_var"].set(converter.LLM_PROVIDER_GEMINI)
+                    dlg.update()
+                    self.assertTrue(refs["gem_frame"].winfo_ismapped())
+                    self.assertFalse(refs["oai_frame"].winfo_ismapped())
+                    self.assertEqual(refs["gem_key_var"].get(), "unsaved-gemini-key")
+                    self.assertEqual(refs["oai_key_var"].get(), "unsaved-oai-key")
+                    dlg.destroy()
+            finally:
+                try:
+                    app.destroy()
+                except Exception:
+                    pass
+
+    def test_cross_platform_desktop_shortcut_once_windows_macos_linux(self) -> None:
+        """跨平台（Windows／macOS／Linux）首次啟動自動建立桌面捷徑，僅執行一次並尊重使用者刪除（全程暫存目錄）"""
+        import subprocess
+        import tempfile
+        import local_bridge
+
+        # 1. Windows：優先指 VTPulse.exe；缺 .exe 退回 00_Windows Launch Tool.bat；標記生效後刪 .lnk 不重複建
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "VTPulse 中文資料夾"
+            desk = Path(td) / "FakeDesktop"
+            marker = Path(td) / "cache" / ".desktop_shortcut_created"
+            root.mkdir(parents=True, exist_ok=True)
+            desk.mkdir(parents=True, exist_ok=True)
+            (root / "00_Windows Launch Tool.bat").write_text("@echo off\r\n", encoding="utf-8")
+            (root / "VTPulse.exe").write_bytes(b"MZ" + b"\x00" * 64)
+
+            captured_cmds: list[str] = []
+
+            def _fake_ps(cmd, **_kw):
+                ps_text = cmd[-1]
+                captured_cmds.append(ps_text)
+                (desk / "VTPulse.lnk").write_bytes(b"LNK")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with mock.patch.object(local_bridge.subprocess, "run", side_effect=_fake_ps):
+                ok1 = local_bridge.ensure_desktop_shortcut_once(
+                    root,
+                    desktop_dir=desk,
+                    marker_path=marker,
+                    platform_override="win32",
+                )
+            self.assertTrue(ok1)
+            self.assertTrue((desk / "VTPulse.lnk").is_file())
+            self.assertTrue(marker.is_file())
+            self.assertIn("VTPulse.exe", captured_cmds[-1])
+
+            # 使用者刪除桌面捷徑後，因標記檔已存在，絕不重複建立
+            (desk / "VTPulse.lnk").unlink()
+            with mock.patch.object(local_bridge.subprocess, "run", side_effect=AssertionError("不可重複建捷徑")):
+                ok2 = local_bridge.ensure_desktop_shortcut_once(
+                    root,
+                    desktop_dir=desk,
+                    marker_path=marker,
+                    platform_override="win32",
+                )
+            self.assertFalse(ok2)
+            self.assertFalse((desk / "VTPulse.lnk").exists())
+
+            # 缺 VTPulse.exe 時退回 00_Windows Launch Tool.bat
+            (root / "VTPulse.exe").unlink()
+            marker.unlink()
+            with mock.patch.object(local_bridge.subprocess, "run", side_effect=_fake_ps):
+                ok3 = local_bridge.ensure_desktop_shortcut_once(
+                    root,
+                    desktop_dir=desk,
+                    marker_path=marker,
+                    platform_override="win32",
+                )
+            self.assertTrue(ok3)
+            self.assertIn("00_Windows Launch Tool.bat", captured_cmds[-1])
+
+        # 2. macOS：產出 LF 換行 VTPulse.command、正確跳脫空白與單引號、標記檔生效不重複建立
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "VT's Clipper Folder"
+            home = Path(td) / "FakeHome"
+            desk = home / "Desktop"
+            marker = Path(td) / "cache" / ".desktop_shortcut_created"
+            root.mkdir(parents=True, exist_ok=True)
+            desk.mkdir(parents=True, exist_ok=True)
+            (root / "00_macOS Launch Tool.command").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+
+            ok_mac = local_bridge.ensure_desktop_shortcut_once(
+                root,
+                marker_path=marker,
+                platform_override="darwin",
+                home_dir=home,
+            )
+            self.assertTrue(ok_mac)
+            mac_sc = desk / "VTPulse.command"
+            self.assertTrue(mac_sc.is_file())
+            raw_mac = mac_sc.read_bytes()
+            self.assertNotIn(b"\r", raw_mac)
+            txt_mac = raw_mac.decode("utf-8")
+            self.assertTrue(txt_mac.startswith("#!/bin/bash\n"))
+            self.assertIn("00_macOS Launch Tool.command", txt_mac)
+            self.assertIn("VT'\\''s Clipper Folder", txt_mac)
+            mac_sc.unlink()
+            self.assertFalse(
+                local_bridge.ensure_desktop_shortcut_once(
+                    root,
+                    marker_path=marker,
+                    platform_override="darwin",
+                    home_dir=home,
+                )
+            )
+
+        # 3. Linux：解析 user-dirs.dirs 的 XDG_DESKTOP_DIR 並產出 VTPulse.desktop；無桌面目錄安全略過
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "VTPulse Linux"
+            home = Path(td) / "FakeLinuxHome"
+            xdg_desk = home / "MyCustomDesktop"
+            marker = Path(td) / "cache" / ".desktop_shortcut_created"
+            root.mkdir(parents=True, exist_ok=True)
+            xdg_desk.mkdir(parents=True, exist_ok=True)
+            (root / "00_Linux Launch Tool.sh").write_text("#!/usr/bin/env bash\n", encoding="utf-8")
+            cfg_dir = home / ".config"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "user-dirs.dirs").write_text('XDG_DESKTOP_DIR="$HOME/MyCustomDesktop"\n', encoding="utf-8")
+
+            ok_lin = local_bridge.ensure_desktop_shortcut_once(
+                root,
+                marker_path=marker,
+                platform_override="linux",
+                home_dir=home,
+            )
+            self.assertTrue(ok_lin)
+            lin_sc = xdg_desk / "VTPulse.desktop"
+            self.assertTrue(lin_sc.is_file())
+            raw_lin = lin_sc.read_bytes()
+            self.assertNotIn(b"\r", raw_lin)
+            txt_lin = raw_lin.decode("utf-8")
+            self.assertIn("[Desktop Entry]", txt_lin)
+            self.assertIn("Type=Application", txt_lin)
+            self.assertIn("Terminal=true", txt_lin)
+            self.assertIn("00_Linux Launch Tool.sh", txt_lin)
+            self.assertIn(f"Path={root.resolve()}", txt_lin)
+
+            # 無桌面目錄（如 WSL / headless）應安全略過不拋例外
+            missing_home = Path(td) / "NoDesktopHome"
+            missing_home.mkdir(parents=True, exist_ok=True)
+            self.assertFalse(
+                local_bridge.ensure_desktop_shortcut_once(
+                    root,
+                    marker_path=Path(td) / "cache" / ".m2",
+                    platform_override="linux",
+                    home_dir=missing_home,
+                )
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
