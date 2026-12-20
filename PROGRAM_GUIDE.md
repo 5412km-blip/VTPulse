@@ -257,6 +257,29 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 - 插件背景操作會透過 Tkinter 主執行緒排入工作；直接下載預設不喚醒主視窗。需要調整細節時才開啟主程式設定或主畫面。
 - 連線的前提是主程式仍在執行，或已啟用背景運行。完全結束程式後，本機橋接服務會關閉。
 
+### VTPulse 本機 MCP 伺服器（`vtpulse_mcp_server.py`）
+
+若希望讓 Claude Desktop、Cursor 等支援 MCP（Model Context Protocol）的外部 AI 用戶端協助排程下載或建立看台標記，可直接啟用獨立零依賴的 `vtpulse_mcp_server.py`：
+
+- **白名單工具**：預設僅開放 `vtpulse_status`、`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（單次上限 50 筆）與 `vtpulse_add_marker`，嚴格驗證僅接受公開 `http(s)://` 網址，絕不開放讀寫本機檔案、執行任意指令或讀取設定檔／金鑰。
+- **防提示詞注入護欄**：`vtpulse_stop` 預設停用，避免不受信任網頁內容誘使 AI 誤停正在錄製的直播；若確實需要，須於啟動參數顯式加上 `--allow-stop`（或設定 `VTPULSE_MCP_ALLOW_STOP=1`），且僅允許停止單一明確 `stream_key`（拒絕 `all` 與萬用字元）。
+- **誠實隱私邊界**：`vtpulse_mcp_server.py` 強制只連線至 `127.0.0.1` 本機橋接並全程遮罩 Token，絕不對外部 AI 傳送金鑰；但回傳給雲端 AI 用戶端的任務狀態或標題資訊，會隨對話送往該 AI 供應商，請依自身隱私需求斟酌使用。
+
+`claude_desktop_config.json` 精簡設定範例（若需啟用單場停止功能，可於 `args` 末尾選配加上 `"--allow-stop"`）：
+
+```json
+{
+  "mcpServers": {
+    "vtpulse": {
+      "command": "D:\\vtuber_clipper\\.venv\\Scripts\\python.exe",
+      "args": [
+        "D:\\vtuber_clipper\\vtpulse_mcp_server.py"
+      ]
+    }
+  }
+}
+```
+
 ## 資料夾、設定與產出
 
 | 路徑／檔案 | 用途 |
@@ -312,6 +335,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 | `public_extractors.py`、`duplicate_guard.py` | 公開社群影片／媒體擷取輔助及媒體重複判斷 |
 | `windows_tray.py` | Windows 系統匣背景運行與視窗還原／程式退出入口 |
 | `mcp_client.py` | 可選 MCP HTTP／SSE 或 Stdio 連線測試 |
+| `vtpulse_mcp_server.py` | 獨立零依賴 VTPulse MCP stdio 伺服器（僅連 `127.0.0.1` 本機橋接，暴露白名單工具給外部 AI 用戶端） |
 
 ## 隱私、安全與操作限制
 

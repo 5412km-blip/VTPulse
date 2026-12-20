@@ -8498,6 +8498,229 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             self.assertFalse((dst_dir / "yt-dlp.exe").exists())
             self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
 
+    def test_phase2_mcp_server_protocol_guardrails_and_real_stdio_subprocess(self) -> None:
+        """階段二：vtpulse_mcp_server.py JSON-RPC 協定、白名單工具、防注入護欄、Token 遮罩與真實子程序 stdio 驗證"""
+        import socket
+        import subprocess
+        import sys
+        import tempfile
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        port = _free_port()
+        secret_tok = "vtp_test_bridge_tok_99887766"
+        received_urls: list[dict] = []
+        received_markers: list[dict] = []
+        received_stops: list[dict] = []
+
+        def _on_send_url(body: dict) -> str:
+            received_urls.append(dict(body))
+            if "trigger_token_leak" in str(body.get("url") or ""):
+                raise RuntimeError(f"backend error with token={secret_tok}")
+            return "已排入測試任務"
+
+        def _on_add_marker(body: dict) -> None:
+            received_markers.append(dict(body))
+
+        def _on_stop(body: dict) -> dict:
+            received_stops.append(dict(body))
+            return {"message": f"stopped {body.get('target')}"}
+
+        bridge = local_bridge.LocalBridgeServer(
+            port=port,
+            token=secret_tok,
+            get_status=lambda: {"connected": True, "version": "test", "busy": False},
+            get_detailed_status=lambda: {
+                "connected": True,
+                "busy": False,
+                "language_locked": False,
+                "active_lives": [],
+                "active_vod": None,
+                "queued_count": 2,
+                "ui_language": "zh-TW",
+            },
+            on_send_url=_on_send_url,
+            on_add_marker=_on_add_marker,
+            on_stop_task=_on_stop,
+        )
+        self.assertTrue(bridge.start())
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_path = Path(td) / "bridge_config.json"
+                cfg_path.write_text(
+                    json.dumps({"port": port, "token": secret_tok, "ui_language": "zh-TW"}),
+                    encoding="utf-8",
+                )
+
+                client = mcp.BridgeClient(config_path=cfg_path, timeout_sec=5.0)
+                srv = mcp.VTPulseMCPServer(client, allow_stop=False)
+
+                # 1. JSON-RPC 2.0 協定生命週期
+                r_init = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}})
+                self.assertEqual(r_init["result"]["serverInfo"]["name"], "vtpulse")
+                self.assertIn("tools", r_init["result"]["capabilities"])
+                # 通知類訊息（無 id）必須回傳 None（零 stdout）
+                self.assertIsNone(srv.handle_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+                r_ping = srv.handle_message({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+                self.assertEqual(r_ping["result"], {})
+                r_unknown = srv.handle_message({"jsonrpc": "2.0", "id": 3, "method": "unknown/foo"})
+                self.assertEqual(r_unknown["error"]["code"], -32601)
+                r_bad_json = srv.handle_raw_line("{invalid json")
+                self.assertEqual(r_bad_json["error"]["code"], -32700)
+
+                # 2. 預設停用 vtpulse_stop（不在 tools/list，且直接呼叫被拒）
+                r_list = srv.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
+                tool_names = [t_def["name"] for t_def in r_list["result"]["tools"]]
+                self.assertIn("vtpulse_status", tool_names)
+                self.assertNotIn("vtpulse_stop", tool_names)
+                r_stop_denied = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "vtpulse_stop", "arguments": {"stream_key": "yt:abc"}},
+                })
+                self.assertTrue(r_stop_denied["result"]["isError"])
+
+                # 3. 白名單工具正反向驗證
+                r_st = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "vtpulse_status", "arguments": {}},
+                })
+                self.assertFalse(r_st["result"]["isError"])
+                self.assertIn('"queued_count": 2', r_st["result"]["content"][0]["text"])
+
+                # vtpulse_send_url：拒絕 file:// 與內網 IP，放行公開 https
+                r_file = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_url", "arguments": {"url": "file:///C:/Windows/win.ini"}},
+                })
+                self.assertTrue(r_file["result"]["isError"])
+                r_priv = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_url", "arguments": {"url": "http://127.0.0.1:9999/x"}},
+                })
+                self.assertTrue(r_priv["result"]["isError"])
+                r_url_ok = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_url", "arguments": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"}},
+                })
+                self.assertFalse(r_url_ok["result"]["isError"])
+
+                # Token 遮罩：即使後端例外夾帶 Token，回傳內容絕不外洩
+                r_leak = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_url", "arguments": {"url": "https://example.com/trigger_token_leak"}},
+                })
+                self.assertTrue(r_leak["result"]["isError"])
+                self.assertNotIn(secret_tok, r_leak["result"]["content"][0]["text"])
+
+                # vtpulse_send_range：拒絕 end_sec <= start_sec 與負數，放行合法區間
+                r_rng_bad = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_range", "arguments": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "start_sec": 30, "end_sec": 20}},
+                })
+                self.assertTrue(r_rng_bad["result"]["isError"])
+                r_rng_neg = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_range", "arguments": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "start_sec": -1, "end_sec": 20}},
+                })
+                self.assertTrue(r_rng_neg["result"]["isError"])
+                r_rng_ok = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_range", "arguments": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "start_sec": 10, "end_sec": 45, "note": "爆笑段落"}},
+                })
+                self.assertFalse(r_rng_ok["result"]["isError"])
+
+                # vtpulse_send_urls_batch：超過 50 筆或含非法網址皆攔截
+                r_batch_over = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_urls_batch", "arguments": {"urls": [f"https://example.com/v{i}" for i in range(51)]}},
+                })
+                self.assertTrue(r_batch_over["result"]["isError"])
+                r_batch_bad = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_urls_batch", "arguments": {"urls": ["https://example.com/v1", "file:///etc/passwd"]}},
+                })
+                self.assertTrue(r_batch_bad["result"]["isError"])
+                r_batch_ok = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                    "params": {"name": "vtpulse_send_urls_batch", "arguments": {"urls": ["https://example.com/v1", "https://example.com/v2"]}},
+                })
+                self.assertFalse(r_batch_ok["result"]["isError"])
+
+                # 4. 顯式啟用 allow_stop=True：允許單一 stream_key，拒絕 all 與萬用字元
+                srv_stop = mcp.VTPulseMCPServer(client, allow_stop=True)
+                stop_tools = [t_def["name"] for t_def in srv_stop.get_tool_definitions()]
+                self.assertIn("vtpulse_stop", stop_tools)
+                for bad_key in ("", "   ", "all", "ALL", "*", "yt:*"):
+                    r_bad_stop = srv_stop.handle_message({
+                        "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                        "params": {"name": "vtpulse_stop", "arguments": {"stream_key": bad_key}},
+                    })
+                    self.assertTrue(r_bad_stop["result"]["isError"], f"應拒絕 stream_key={bad_key!r}")
+                r_good_stop = srv_stop.handle_message({
+                    "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                    "params": {"name": "vtpulse_stop", "arguments": {"stream_key": "youtube:dQw4w9WgXcQ"}},
+                })
+                self.assertFalse(r_good_stop["result"]["isError"])
+                self.assertEqual(received_stops[-1]["target"], "youtube:dQw4w9WgXcQ")
+
+                # 5. 真實子程序 stdio 測試（含繁體中文備註，驗證 stdout 每行皆合法 JSON 且通知零輸出）
+                stdio_requests = [
+                    json.dumps({"jsonrpc": "2.0", "id": 101, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}}, ensure_ascii=False),
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}, ensure_ascii=False),
+                    json.dumps({"jsonrpc": "2.0", "id": 102, "method": "ping"}, ensure_ascii=False),
+                    json.dumps({
+                        "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_add_marker",
+                            "arguments": {
+                                "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                                "timestamp_sec": 125.5,
+                                "note": "直播神回爆笑瞬間",
+                            },
+                        },
+                    }, ensure_ascii=False),
+                ]
+                sub_env = os.environ.copy()
+                sub_env["PYTHONUTF8"] = "1"
+                sub_env["PYTHONIOENCODING"] = "utf-8"
+                sub_env.pop("VTPULSE_MCP_ALLOW_STOP", None)
+                c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                proc = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "vtpulse_mcp_server.py"), "--config", str(cfg_path)],
+                    input=("\n".join(stdio_requests) + "\n").encode("utf-8"),
+                    capture_output=True,
+                    timeout=15,
+                    env=sub_env,
+                    creationflags=c_flags,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", errors="replace"))
+                out_lines = [ln for ln in proc.stdout.decode("utf-8").splitlines() if ln.strip()]
+                # 送出 4 行含 1 筆通知，stdout 應精準輸出 3 行合法 JSON
+                self.assertEqual(len(out_lines), 3)
+                parsed_out = [json.loads(ln) for ln in out_lines]
+                self.assertEqual([o["id"] for o in parsed_out], [101, 102, 103])
+                self.assertFalse(parsed_out[2]["result"]["isError"])
+                self.assertEqual(received_markers[-1]["note"], "直播神回爆笑瞬間")
+        finally:
+            bridge.stop()
+
+        # 6. 主程式未啟動（埠號關閉）時優雅回傳 isError=True 而不崩潰
+        with tempfile.TemporaryDirectory() as td:
+            dead_cfg = Path(td) / "bridge_config.json"
+            dead_cfg.write_text(json.dumps({"port": port, "token": secret_tok}), encoding="utf-8")
+            dead_srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=dead_cfg, timeout_sec=1.5))
+            r_dead = dead_srv.handle_message({
+                "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+                "params": {"name": "vtpulse_status", "arguments": {}},
+            })
+            self.assertTrue(r_dead["result"]["isError"])
+            self.assertNotIn(secret_tok, r_dead["result"]["content"][0]["text"])
+
 
 if __name__ == "__main__":
     unittest.main()

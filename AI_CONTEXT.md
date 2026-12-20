@@ -25,11 +25,11 @@
    - 新增介面文字、狀態欄、模式欄與進度列必須同步補齊 `locales/zh-TW.json`、`en.json`、`ja.json`、`ko.json` 四份語系檔，狀態與模式一律採**整詞精確語系 Key**（禁止靠子字串拆字拼接），確保 `en`/`ko` 零殘留中文、`ja` 零偽日文、四語零疊字且 `tr_log()`／`tr_text()` 100% 冪等。
    - 4 個 VTuber 特殊舉例 Key（`VTUBER_PRESERVE_ORIGINAL_KEYS`）維持原文白名單。
 4. **每次修改後必跑驗證**：
-   - 全專案 `.py`（目前 40 支：根目錄 35 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
+   - 全專案 `.py`（目前 41 支：根目錄 36 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
    - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **860 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **191 / 191 通過**）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **192 / 192 通過**）。
    - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **104 / 104 通過**，含環境健檢精靈、CUDA 安裝引導四語 footer 與按鈕可視檢查）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
@@ -64,6 +64,7 @@
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
 | `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **860 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `env_check.py` | 視覺化環境健檢／首次啟動精靈（固定底部 footer＋可捲動內容區、背景非阻塞掃描、10 項必備與選配元件偵測、Windows 註冊表 `PATH` 即時重讀、`bin/yt-dlp.exe` 官方單鍵下載與 SHA-256 驗證、去敏感化診斷報告複製） |
+| `vtpulse_mcp_server.py` | 獨立零依賴 MCP stdio JSON-RPC 2.0 伺服器（強制僅連 `127.0.0.1` 本機橋接、動態重讀 `bridge_config.json`、Token 遮罩、嚴格白名單工具與預設停用 `vtpulse_stop` 之防提示詞注入護欄） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
@@ -241,3 +242,10 @@
 - **API Key 白話連線測試（`llm_client.test_llm_connection()`＋`converter.py`）**：於「AI 模型後端與 API Key 設定」新增「🔌 測試連線」按鈕，直接讀取當下表單欄位發送零 token 成本探測（絕不提前呼叫 `_save_config()`），嚴格遵守「🔒 僅本機模式」攔截，輸出四語白話分類（成功耗時、僅本機攔截、未填金鑰、401/403 權限錯、429 額度不足、404 端點／模型不存在、Ollama 連線被拒、網路逾時／DNS／SSL），並全程遮罩金鑰。
 - **試算表唯讀白話連線測試（`sheet_sync.test_sheet_connection()`＋`ui_sheet_batch.py`）**：於表單批次設定列新增「🔌 測試連線」按鈕，純唯讀（`doGet`／公開匯出）探測目前欄位設定且不覆寫設定檔或試算表，嚴格遵守「🔒 僅本機模式」攔截與密鑰遮罩，白話分類涵蓋成功（含可讀取列數）、網址格式錯、401/403 權限拒、密鑰錯、找不到工作表頁籤與網路逾時。
 - 2026-12-20 階段一＋補強驗證：主程式四語各 **860 個 Key** 100% 對齊；全專案 Python 編譯 **40 支**、回歸 **191 / 191**、GUI 煙霧 **104 / 104**（四語像素防裁切全通過）、`pre_release_check.py` PASS、`git diff --check` 通過；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。
+
+### 22. 階段二：獨立零依賴 VTPulse MCP 伺服器（`vtpulse_mcp_server.py`，2026-12-20）
+- **零依賴 stdio JSON-RPC 2.0 伺服器**：僅用 Python 3.9+ 標準庫實作，強制 UTF-8 stdio（`stdout` 僅輸出單行 JSON-RPC，診斷日誌全導向 `stderr`），支援 `initialize`、`notifications/initialized`（靜默零輸出）、`ping`、`tools/list`、`tools/call` 與標準 JSON-RPC 錯誤碼（`-32700`／`-32600`／`-32601`／`-32602`）。
+- **本機橋接安全對接**：主機強制寫死 `127.0.0.1`，動態重讀 `browser_extension/bridge_config.json`（支援 `--config`／`VTPULSE_BRIDGE_CONFIG` 覆寫供測試注入），夾帶 `X-Clipper-Token` 並於所有回應與錯誤輸出嚴格遮罩 Token；未改動 `local_bridge.py`、主程式 GUI 與語系檔。
+- **白名單工具與防提示詞注入護欄**：對接 `vtpulse_status`、`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（上限 50 筆）、`vtpulse_add_marker`（全部嚴格驗證公開 `http(s)://`，拒絕 `file://`／內網 IP／控制字元），以及**預設停用**的 `vtpulse_stop`（僅顯式指定 `--allow-stop` 或 `VTPULSE_MCP_ALLOW_STOP=1` 時開放，且強制單一明確 `stream_key`、拒絕 `all` 與萬用字元）。
+- **誠實隱私邊界**：MCP 伺服器只連線至本機 `127.0.0.1` 且絕不傳送金鑰／Token 給外部 AI；但工具回傳給雲端 AI 用戶端（如 Claude Desktop）的直播狀態與標題資訊，仍會由該用戶端送往對應 AI 供應商處理。
+- 2026-12-20 階段二驗證：全專案 Python 編譯 **41 支**、回歸 **192 / 192**（含真實子程序 UTF-8 stdio 測試）、GUI 煙霧 **104 / 104**、`pre_release_check.py` PASS、`git diff --check` 通過；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。
