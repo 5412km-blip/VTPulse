@@ -3,3 +3,5 @@
 #   pip install -r requirements-whisper.txt
 
 faster-whisper>=1.0.0,<2.0.0
+# 鎖定 PyAV 低於 19.x，避免新裝環境拉到 PyAV 19.x 導致 faster-whisper 呼叫 av.open(..., metadata_errors="ignore") 失敗
+av<19

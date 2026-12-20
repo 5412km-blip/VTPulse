@@ -27,6 +27,8 @@ websocket-client>=1.6.0,<2.0.0
 
 # --- 本機語音轉錄（CUDA / CPU 高速 ASR）---
 faster-whisper>=1.0.0,<2.0.0
+# 鎖定 PyAV 低於 19.x，避免新裝環境拉到 PyAV 19.x 導致 faster-whisper 呼叫 av.open(..., metadata_errors="ignore") 失敗
+av<19
 
 # --- 選配依賴（未安裝時自動優雅降級）---
 # 60fps 硬體加速預覽與剪裁微調視窗（未安裝時自動退回內建 Tkinter 剪裁視窗）

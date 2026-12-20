@@ -1,19 +1,21 @@
 @echo off
 setlocal enabledelayedexpansion
 cd /d "%~dp0"
+set "PYTHONUTF8=1"
+set "PYTHONIOENCODING=utf-8"
 
 if exist "%~dp0.venv\Scripts\python.exe" goto :check_tools_and_launch
 
 echo ========================================================
 echo  VTPulse - First-time Environment Auto Setup
-echo  Recommended Python: 3.11 (compatible with 3.9 - 3.13)
+echo  Recommended Python: 3.11 (supported: 3.9 - 3.12)
 echo ========================================================
 echo.
 
 set "SYS_PY="
 where py >nul 2>nul
 if not errorlevel 1 (
-    for %%V in (3.11 3.12 3.10 3.9 3.13 3) do (
+    for %%V in (3.11 3.12 3.10 3.9) do (
         if not defined SYS_PY (
             py -%%V --version >nul 2>nul
             if not errorlevel 1 set "SYS_PY=py -%%V"
@@ -23,8 +25,15 @@ if not errorlevel 1 (
 if not defined SYS_PY (
     where python >nul 2>nul
     if not errorlevel 1 (
-        python --version >nul 2>nul
-        if not errorlevel 1 set "SYS_PY=python"
+        python -c "import sys; sys.exit(0 if (3,9) <= sys.version_info[:2] <= (3,12) else 1)" >nul 2>nul
+        if not errorlevel 1 (
+            set "SYS_PY=python"
+        ) else (
+            echo [ERROR] Unsupported Python version detected ^(e.g. 3.13+ or ^<3.9^).
+            echo         Please install Python 3.11 ^(supported: 3.9 - 3.12^) and run again.
+            pause
+            exit /b 1
+        )
     )
 )
 
