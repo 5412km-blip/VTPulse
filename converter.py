@@ -8723,9 +8723,11 @@ class ClipperApp(tk.Tk):
             or self._bridge_media_active > 0
             or self._vod_cancel_token is not None
         )
+        from version import APP_VERSION
+
         self._bridge_snapshot = {
             "connected": bool(self._bridge_server and self._bridge_server.running),
-            "version": "dev",
+            "version": APP_VERSION,
             "title": self.vod_title_var.get().strip(),
             "url": current_url,
             "busy": busy,

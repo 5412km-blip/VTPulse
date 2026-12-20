@@ -9724,6 +9724,87 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         finally:
             i18n.set_language(orig_lang)
 
+    def test_version_semver_and_offline_github_update_check(self) -> None:
+        """離線測試：驗證語意化版本比對、僅本機模式攔截與 Mock GitHub Releases 回應及四語提醒文案。"""
+        import urllib.error
+        import i18n
+        import version
+
+        # 1. 語意化版本比對（較新、相同、較舊、v 前綴、預發布版、無效字串）
+        self.assertEqual(version.compare_semver("1.2.3", "v1.2.4"), -1)
+        self.assertEqual(version.compare_semver("v1.2.3", "1.2.3"), 0)
+        self.assertEqual(version.compare_semver("V1.3.0", "v1.2.9"), 1)
+        self.assertEqual(version.compare_semver("1.2.3-beta.1", "1.2.3"), -1)
+        self.assertEqual(version.compare_semver("1.2.3", "1.2.3-rc.1"), 1)
+        self.assertEqual(version.compare_semver("1.2.3-alpha.1", "1.2.3-alpha.2"), -1)
+        self.assertIsNone(version.compare_semver("dev", "1.0.0"))
+
+        # 2. 🔒 僅本機模式攔截（不得呼叫 fetcher 發出外網請求）
+        called = []
+
+        def _should_not_be_called(_url: str, _timeout: float, _ua: str) -> dict:
+            called.append(True)
+            return {"tag_name": "v9.9.9", "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v9.9.9"}
+
+        res_local_arg = version.check_github_update("1.0.0", local_only=True, fetcher=_should_not_be_called)
+        self.assertEqual(res_local_arg.status, version.STATUS_LOCAL_ONLY)
+        self.assertEqual(called, [])
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}, clear=False):
+            res_local_env = version.check_github_update("1.0.0", local_only=None, fetcher=_should_not_be_called)
+        self.assertEqual(res_local_env.status, version.STATUS_LOCAL_ONLY)
+        self.assertEqual(called, [])
+
+        # 3. Mock GitHub Releases 回應：有新版、已是最新、404 尚未發版、網路錯誤
+        def _fake_newer(_url: str, _timeout: float, _ua: str) -> dict:
+            return {
+                "tag_name": "v1.2.0",
+                "name": "VTPulse v1.2.0",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.0",
+            }
+
+        res_new = version.check_github_update("1.0.0", local_only=False, fetcher=_fake_newer)
+        self.assertEqual(res_new.status, version.STATUS_UPDATE_AVAILABLE)
+        self.assertEqual(res_new.current_version, "1.0.0")
+        self.assertEqual(res_new.latest_version, "1.2.0")
+        self.assertEqual(res_new.release_url, "https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.0")
+
+        res_same = version.check_github_update("1.2.0", local_only=False, fetcher=_fake_newer)
+        self.assertEqual(res_same.status, version.STATUS_UP_TO_DATE)
+
+        def _fake_404(url: str, _timeout: float, _ua: str) -> dict:
+            raise urllib.error.HTTPError(url, 404, "Not Found", hdrs=None, fp=None)
+
+        res_404 = version.check_github_update("1.0.0", local_only=False, fetcher=_fake_404)
+        self.assertEqual(res_404.status, version.STATUS_UP_TO_DATE)
+
+        def _fake_err(_url: str, _timeout: float, _ua: str) -> dict:
+            raise TimeoutError("timed out")
+
+        res_err = version.check_github_update("1.0.0", local_only=False, fetcher=_fake_err)
+        self.assertEqual(res_err.status, version.STATUS_ERROR)
+        self.assertIn("timed out", res_err.error)
+
+        # 4. 驗證四語提醒文案可正確組裝且 en/ko 零殘留中文
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        orig_lang = i18n.get_language()
+        try:
+            for code in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(code)
+                msg = i18n.t(
+                    "env_check.update_available_msg",
+                    current=res_new.current_version,
+                    latest=res_new.latest_version,
+                    url=res_new.release_url,
+                )
+                self.assertIn("1.0.0", msg)
+                self.assertIn("1.2.0", msg)
+                self.assertIn(res_new.release_url, msg)
+                if code in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(msg), f"{code} 更新提醒殘留中文：{msg}")
+        finally:
+            i18n.set_language(orig_lang)
+
 
 if __name__ == "__main__":
     unittest.main()

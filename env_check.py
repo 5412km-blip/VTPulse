@@ -23,6 +23,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from i18n import UI_LANGUAGE_LABELS, apply_i18n_to_widget_tree, get_language, normalize_language_code, t
 from ui_theme import create_scrollable_frame
+from version import (
+    APP_VERSION,
+    STATUS_LOCAL_ONLY,
+    STATUS_UP_TO_DATE,
+    STATUS_UPDATE_AVAILABLE,
+    check_github_update,
+)
 
 STATUS_OK = "ok"
 STATUS_WARN = "warn"
@@ -765,6 +772,7 @@ class EnvCheckDialog(tk.Toplevel):
         self._report: Optional[EnvCheckReport] = preloaded_report
         self._scanning = False
         self._downloading_ytdlp = False
+        self._checking_update = False
         self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
 
         self.title(t("env_check.title"))
@@ -799,6 +807,12 @@ class EnvCheckDialog(tk.Toplevel):
             command=self._copy_diagnostics,
         )
         self.copy_btn.pack(side="left", padx=(6, 0))
+        self.update_btn = ttk.Button(
+            footer_btns,
+            text=t("env_check.check_update_btn"),
+            command=self._check_update,
+        )
+        self.update_btn.pack(side="left", padx=(6, 0))
         self.close_btn = ttk.Button(
             footer_btns,
             text=t("env_check.close_btn"),
@@ -874,6 +888,7 @@ class EnvCheckDialog(tk.Toplevel):
             self.dismiss_chk.configure(text=t("env_check.dismiss_checkbox"))
             self.rescan_btn.configure(text=t("env_check.rescan_btn"))
             self.copy_btn.configure(text=t("env_check.copy_diag_btn"))
+            self.update_btn.configure(text=t("env_check.check_update_btn"))
             self.close_btn.configure(text=t("env_check.close_btn"))
             if self._report is not None:
                 self._render_report(self._report)
@@ -1198,3 +1213,69 @@ class EnvCheckDialog(tk.Toplevel):
                 t("env_check.copy_fail_msg", error=str(exc)),
                 parent=self,
             )
+
+    def _check_update(self) -> None:
+        if self._checking_update:
+            return
+        local_only_now = bool(getattr(self.app, "local_only_privacy", False)) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        if local_only_now:
+            messagebox.showinfo(
+                t("env_check.update_title"),
+                t("env_check.update_local_only_msg"),
+                parent=self,
+            )
+            return
+
+        self._checking_update = True
+        self.update_btn.configure(state="disabled")
+        self.header_status_var.set(t("env_check.update_checking"))
+
+        def _worker() -> None:
+            res = check_github_update(current_version=APP_VERSION, local_only=False)
+
+            def _done() -> None:
+                self._checking_update = False
+                if not self.winfo_exists():
+                    return
+                self.update_btn.configure(state="normal")
+                if self._report is not None:
+                    self._render_report(self._report)
+                if res.status == STATUS_LOCAL_ONLY:
+                    messagebox.showinfo(
+                        t("env_check.update_title"),
+                        t("env_check.update_local_only_msg"),
+                        parent=self,
+                    )
+                elif res.status == STATUS_UPDATE_AVAILABLE:
+                    if messagebox.askyesno(
+                        t("env_check.update_title"),
+                        t(
+                            "env_check.update_available_msg",
+                            current=res.current_version,
+                            latest=res.latest_version,
+                            url=res.release_url,
+                        ),
+                        parent=self,
+                    ):
+                        webbrowser.open(res.release_url)
+                elif res.status == STATUS_UP_TO_DATE:
+                    messagebox.showinfo(
+                        t("env_check.update_title"),
+                        t("env_check.update_up_to_date_msg", current=res.current_version),
+                        parent=self,
+                    )
+                else:
+                    messagebox.showwarning(
+                        t("env_check.update_title"),
+                        t("env_check.update_error_msg", error=res.error or "unknown"),
+                        parent=self,
+                    )
+
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="vtp-update-check").start()
