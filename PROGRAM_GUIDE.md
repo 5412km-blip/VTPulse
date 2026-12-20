@@ -198,11 +198,11 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 ### 系統設定與 AI 設定
 
-- 系統設定包含下載前檔名確認、背景運行、插件預設下載程度與畫質、自動分類優先級、AI 批次大小／逾時、歌回歌詞補救、開機模型清單同步、表格時間軸策略、選配 MCP 連線，以及底部「🩺 環境健檢」入口（首次啟動若缺必備元件亦會自動彈出一次精靈，提供 10 項環境偵測與去敏感化診斷複製）。
+- 系統設定包含下載前檔名確認、背景運行、插件預設下載程度與畫質、自動分類優先級、AI 批次大小／逾時、歌回歌詞補救、開機模型清單同步、表格時間軸策略，以及底部的「🩺 環境健檢」與「🧪 進階選用（MCP）」入口（首次啟動若缺必備元件會自動彈出環境健檢精靈）。
 - AI 設定可選 Gemini 或 OpenAI 相容服務，也可設定本機 Ollama／LM Studio 端點及模型，並內建「🔌 測試連線」白話探測（不提前寫入 `config.json`、遵守僅本機模式並遮罩金鑰）。遠端服務通常需要 API Key；本機服務可不填金鑰。
 - 試算表批次視窗亦提供唯讀「🔌 測試連線」按鈕，以白話分類回報連線成功（含可讀取列數）、僅本機模式攔截、權限／密鑰錯誤或工作表不存在等狀態，且不修改試算表或覆寫設定檔。
 - 專名詞庫及主播記憶各有獨立管理視窗。
-- MCP 設定可測試 HTTP／SSE 或 Stdio JSON-RPC 連線；它是選配整合，不是主流程必需元件。
+- 進階／選用整合（MCP）子視窗集中收納 VTPulse 本機 MCP 伺服器就緒狀態、本機已偵測 AI 總覽（自動偵測 **Claude Desktop** Windows 2026 MSIX `Claude-Data\claude_*\`／舊版 `Packages\Claude_*\`／`AppData\Roaming\Claude\`、**Google Antigravity** `~/.gemini/config/` 與舊版 `~/.gemini/antigravity/`、以及 **ChatGPT Desktop／Codex** `$CODEX_HOME/config.toml` 或 `~/.codex/config.toml`）的 **⚡ 一鍵連結全部已偵測到的 AI／🗑️ 一鍵全部移除**（未安裝自動略過、自動使用 `python.exe` 與 `cwd`、自動建立 `.vtpulse.bak` 備份、完整保留其他 MCP 伺服器與註解且原檔損壞時絕不覆蓋），下方亦保留單一目標操作、設定範本複製（JSON／TOML，不含任何 Token，可選配 `--allow-stop`）及實驗性外部 MCP 用戶端 HTTP／SSE／Stdio 連線測試；它屬進階選配，不是主流程必需元件。
 
 ## AI、語音辨識與硬體加速
 
@@ -265,7 +265,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 - **防提示詞注入護欄**：`vtpulse_stop` 預設停用，避免不受信任網頁內容誘使 AI 誤停正在錄製的直播；若確實需要，須於啟動參數顯式加上 `--allow-stop`（或設定 `VTPULSE_MCP_ALLOW_STOP=1`），且僅允許停止單一明確 `stream_key`（拒絕 `all` 與萬用字元）。
 - **誠實隱私邊界**：`vtpulse_mcp_server.py` 強制只連線至 `127.0.0.1` 本機橋接並全程遮罩 Token，絕不對外部 AI 傳送金鑰；但回傳給雲端 AI 用戶端的任務狀態或標題資訊，會隨對話送往該 AI 供應商，請依自身隱私需求斟酌使用。
 
-`claude_desktop_config.json` 精簡設定範例（若需啟用單場停止功能，可於 `args` 末尾選配加上 `"--allow-stop"`）：
+`claude_desktop_config.json` 精簡設定範例（亦可直接在「系統設定 → 🧪 進階選用（MCP）」使用「⚡ 一鍵連結全部已偵測到的 AI」一次完成 Claude Desktop／Google Antigravity／ChatGPT Desktop & Codex 設定；若需啟用單場停止功能，可於 `args` 末尾選配加上 `"--allow-stop"`）：
 
 ```json
 {
@@ -274,7 +274,8 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
       "command": "D:\\vtuber_clipper\\.venv\\Scripts\\python.exe",
       "args": [
         "D:\\vtuber_clipper\\vtpulse_mcp_server.py"
-      ]
+      ],
+      "cwd": "D:\\vtuber_clipper"
     }
   }
 }

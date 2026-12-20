@@ -8721,6 +8721,393 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             self.assertTrue(r_dead["result"]["isError"])
             self.assertNotIn(secret_tok, r_dead["result"]["content"][0]["text"])
 
+    def test_phase3_advanced_mcp_claude_config_template_and_compat(self) -> None:
+        """階段三：驗證 Claude Desktop 設定範本 JSON 合法性、--allow-stop 切換、零憑證外洩，以及系統設定精簡與舊 MCP 欄位相容"""
+        import inspect
+        import ui_dialogs
+
+        # 1. 預設範本（allow_stop=False，模擬傳入 pythonw.exe 必轉 python.exe 且附帶 cwd）
+        raw_default = ui_dialogs.build_claude_desktop_mcp_config(
+            python_exe=Path(r"D:\vtuber_clipper\.venv\Scripts\pythonw.exe"),
+            server_script=Path(r"D:\vtuber_clipper\vtpulse_mcp_server.py"),
+            project_root=Path(r"D:\vtuber_clipper"),
+            allow_stop=False,
+        )
+        parsed_def = json.loads(raw_default)
+        vtp_def = parsed_def["mcpServers"]["vtpulse"]
+        self.assertTrue(vtp_def["command"].lower().endswith("python.exe"))
+        self.assertNotIn("pythonw.exe", vtp_def["command"].lower())
+        self.assertEqual(vtp_def["cwd"], r"D:\vtuber_clipper")
+        self.assertEqual(vtp_def["args"], [r"D:\vtuber_clipper\vtpulse_mcp_server.py"])
+        self.assertNotIn("--allow-stop", vtp_def["args"])
+        for forbidden in ("token", "X-Clipper-Token", "GEMINI_API_KEY", "OPENAI_API_KEY", "secret"):
+            self.assertNotIn(forbidden.lower(), raw_default.lower())
+
+        # 2. 勾選 allow_stop=True 後於 args 尾端附帶 --allow-stop
+        raw_stop = ui_dialogs.build_claude_desktop_mcp_config(
+            python_exe=Path(r"D:\vtuber_clipper\.venv\Scripts\pythonw.exe"),
+            server_script=Path(r"D:\vtuber_clipper\vtpulse_mcp_server.py"),
+            project_root=Path(r"D:\vtuber_clipper"),
+            allow_stop=True,
+        )
+        parsed_stop = json.loads(raw_stop)
+        self.assertTrue(parsed_stop["mcpServers"]["vtpulse"]["command"].lower().endswith("python.exe"))
+        self.assertEqual(
+            parsed_stop["mcpServers"]["vtpulse"]["args"],
+            [r"D:\vtuber_clipper\vtpulse_mcp_server.py", "--allow-stop"],
+        )
+        for forbidden in ("token", "X-Clipper-Token", "GEMINI_API_KEY", "OPENAI_API_KEY", "secret"):
+            self.assertNotIn(forbidden.lower(), raw_stop.lower())
+
+        # 3. 系統設定主畫面不再直接暴露 MCP 連線測試元件，並由 AdvancedMcpDialog 承接舊設定欄位儲存
+        settings_src = inspect.getsource(ui_dialogs.AppSettingsDialog)
+        self.assertNotIn("test_mcp_connection", settings_src)
+        self.assertIn("open_advanced_mcp_dialog", settings_src)
+        adv_src = inspect.getsource(ui_dialogs.AdvancedMcpDialog)
+        self.assertIn("mcp_enabled_var", adv_src)
+        self.assertIn("mcp_transport_var", adv_src)
+        self.assertIn("mcp_endpoint_var", adv_src)
+        self.assertIn("test_mcp_connection", adv_src)
+
+    def test_phase3_mcp_client_auto_install_and_uninstall_safety(self) -> None:
+        """階段三補強：驗證一鍵寫入／移除 MCP 設定之新建、合併保留他項、.bak 備份、損壞 JSON 防護與 pythonw 舊設定偵測"""
+        import tempfile
+        import ui_dialogs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. 空白新建（自動建資料夾、使用 python.exe、附 cwd、無 Token）
+            claude_cfg = root / "Claude" / "claude_desktop_config.json"
+            with mock.patch.object(ui_dialogs.sys, "executable", r"C:\Python39\pythonw.exe"):
+                ok_new, _msg = ui_dialogs.install_vtpulse_mcp_to_client(
+                    ui_dialogs.MCP_TARGET_CLAUDE,
+                    allow_stop=False,
+                    config_path=claude_cfg,
+                    project_root=root,
+                )
+            self.assertTrue(ok_new)
+            self.assertTrue(claude_cfg.is_file())
+            data_new = json.loads(claude_cfg.read_text(encoding="utf-8"))
+            vtp_new = data_new["mcpServers"]["vtpulse"]
+            self.assertTrue(vtp_new["command"].lower().endswith("python.exe"))
+            self.assertEqual(vtp_new["cwd"], str(root))
+            self.assertNotIn("--allow-stop", vtp_new["args"])
+            reg_info = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CLAUDE, config_path=claude_cfg)
+            self.assertTrue(reg_info["registered"])
+            self.assertFalse(reg_info["needs_update"])
+
+            # 2. 既有設定安全合併（保留其他 MCP 伺服器與頂層設定、建立 .vtpulse.bak、切換 allow_stop=True）
+            ag_cfg = root / ".gemini" / "config" / "mcp_config.json"
+            ag_cfg.parent.mkdir(parents=True, exist_ok=True)
+            ag_cfg.write_text(
+                json.dumps({
+                    "theme": "dark",
+                    "mcpServers": {
+                        "other_server": {"command": "node", "args": ["srv.js"]},
+                        "vtpulse": {"command": r"D:\old\pythonw.exe", "args": ["old.py"]},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            legacy_info = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_ANTIGRAVITY, config_path=ag_cfg)
+            self.assertTrue(legacy_info["registered"])
+            self.assertTrue(legacy_info["needs_update"])
+
+            ok_merge, _msg = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_ANTIGRAVITY,
+                allow_stop=True,
+                config_path=ag_cfg,
+                project_root=root,
+            )
+            self.assertTrue(ok_merge)
+            self.assertTrue((ag_cfg.with_name(ag_cfg.name + ".vtpulse.bak")).is_file())
+            merged = json.loads(ag_cfg.read_text(encoding="utf-8"))
+            self.assertEqual(merged["theme"], "dark")
+            self.assertIn("other_server", merged["mcpServers"])
+            self.assertIn("--allow-stop", merged["mcpServers"]["vtpulse"]["args"])
+            self.assertTrue(merged["mcpServers"]["vtpulse"]["command"].lower().endswith("python.exe"))
+
+            # 3. 一鍵移除：僅刪 vtpulse、保留 other_server；重複移除友善回報
+            ok_rm, _msg = ui_dialogs.uninstall_vtpulse_mcp_from_client(ui_dialogs.MCP_TARGET_ANTIGRAVITY, config_path=ag_cfg)
+            self.assertTrue(ok_rm)
+            after_rm = json.loads(ag_cfg.read_text(encoding="utf-8"))
+            self.assertNotIn("vtpulse", after_rm["mcpServers"])
+            self.assertIn("other_server", after_rm["mcpServers"])
+            ok_rm2, _msg2 = ui_dialogs.uninstall_vtpulse_mcp_from_client(ui_dialogs.MCP_TARGET_ANTIGRAVITY, config_path=ag_cfg)
+            self.assertTrue(ok_rm2)
+
+            # 4. 原檔 JSON 損壞時立即中止，絕不覆蓋原檔
+            corrupt_cfg = root / "corrupt.json"
+            corrupt_raw = "{ broken json :::"
+            corrupt_cfg.write_text(corrupt_raw, encoding="utf-8")
+            ok_bad, _msg_bad = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CLAUDE,
+                config_path=corrupt_cfg,
+                project_root=root,
+            )
+            self.assertFalse(ok_bad)
+            self.assertEqual(corrupt_cfg.read_text(encoding="utf-8"), corrupt_raw)
+
+    def test_phase3_windows_claude_desktop_msix_path_resolution(self) -> None:
+        """階段三補強：Windows Claude Desktop 設定檔路徑優先偵測 2026 MSIX Claude-Data、舊版 Packages 與標準 AppData"""
+        import tempfile
+        import ui_dialogs
+
+        with mock.patch.object(ui_dialogs.os, "name", "nt"):
+            # 1. 同時存在 Claude-Data\claude_pzs8sxrjxfjjc\ 與舊 AppData\Roaming\Claude\ -> 優先命中 Claude-Data
+            with tempfile.TemporaryDirectory() as td:
+                local_dir = Path(td) / "Local"
+                roaming_dir = Path(td) / "Roaming"
+                (roaming_dir / "Claude").mkdir(parents=True, exist_ok=True)
+                (roaming_dir / "Claude" / "claude_desktop_config.json").write_text("{}", encoding="utf-8")
+                (local_dir / "Claude-Data" / "claude_aaa_empty").mkdir(parents=True, exist_ok=True)
+                msix_dir = local_dir / "Claude-Data" / "claude_pzs8sxrjxfjjc"
+                (msix_dir / "Claude Extensions").mkdir(parents=True, exist_ok=True)
+
+                resolved = ui_dialogs.get_mcp_client_config_path(
+                    ui_dialogs.MCP_TARGET_CLAUDE,
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                )
+                self.assertEqual(resolved, msix_dir / "claude_desktop_config.json")
+
+            # 2. 舊版 Packages 含 .user-data-left.* 遷移標記時自動略過並退回 Roaming\Claude
+            with tempfile.TemporaryDirectory() as td:
+                local_dir = Path(td) / "Local"
+                roaming_dir = Path(td) / "Roaming"
+                pkg_claude = local_dir / "Packages" / "Claude_pzs8sxrjxfjjc" / "LocalCache" / "Roaming" / "Claude"
+                pkg_claude.mkdir(parents=True, exist_ok=True)
+                (pkg_claude / ".user-data-left.2026").write_text("", encoding="utf-8")
+
+                resolved_left = ui_dialogs.get_mcp_client_config_path(
+                    ui_dialogs.MCP_TARGET_CLAUDE,
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                )
+                self.assertEqual(resolved_left, roaming_dir / "Claude" / "claude_desktop_config.json")
+
+                # 移除遷移標記後應命中舊版 Packages 目錄
+                (pkg_claude / ".user-data-left.2026").unlink()
+                resolved_pkg = ui_dialogs.get_mcp_client_config_path(
+                    ui_dialogs.MCP_TARGET_CLAUDE,
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                )
+                self.assertEqual(resolved_pkg, pkg_claude / "claude_desktop_config.json")
+
+            # 3. 兩者皆無時退回 %APPDATA%\Claude\claude_desktop_config.json
+            with tempfile.TemporaryDirectory() as td:
+                local_dir = Path(td) / "Local"
+                roaming_dir = Path(td) / "Roaming"
+                local_dir.mkdir(parents=True, exist_ok=True)
+                roaming_dir.mkdir(parents=True, exist_ok=True)
+                resolved_fallback = ui_dialogs.get_mcp_client_config_path(
+                    ui_dialogs.MCP_TARGET_CLAUDE,
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                )
+                self.assertEqual(resolved_fallback, roaming_dir / "Claude" / "claude_desktop_config.json")
+
+    def test_phase3_codex_toml_install_update_uninstall_and_antigravity_paths(self) -> None:
+        """階段三升級：ChatGPT Desktop/Codex 純標準庫 TOML 讀寫與備份保護，以及 Antigravity 新舊路徑優先解析"""
+        import tempfile
+        import ui_dialogs
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_pyw = root / ".venv" / "Scripts" / "pythonw.exe"
+            fake_py = root / ".venv" / "Scripts" / "python.exe"
+            fake_srv = root / "vtpulse_mcp_server.py"
+            fake_py.parent.mkdir(parents=True, exist_ok=True)
+            fake_pyw.write_bytes(b"")
+            fake_py.write_bytes(b"")
+            fake_srv.write_text("# stub\n", encoding="utf-8")
+
+            # 1. Codex 空白新建（pythonw.exe 必轉 python.exe、Windows 反斜線正確跳脫、不含敏感字）
+            codex_new = root / "codex_new" / "config.toml"
+            ok_new, _msg_new = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                allow_stop=False,
+                config_path=codex_new,
+                python_exe=fake_pyw,
+                server_script=fake_srv,
+                project_root=root,
+            )
+            self.assertTrue(ok_new)
+            new_text = codex_new.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.vtpulse]", new_text)
+            self.assertNotIn("pythonw.exe", new_text.lower())
+            self.assertIn("python.exe", new_text.lower())
+            self.assertIn("cwd = ", new_text)
+            self.assertNotIn("--allow-stop", new_text)
+            for forbidden in ("token", "X-Clipper-Token", "GEMINI_API_KEY", "secret"):
+                self.assertNotIn(forbidden.lower(), new_text.lower())
+            insp_new = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CODEX, config_path=codex_new)
+            self.assertTrue(insp_new["registered"])
+            self.assertFalse(insp_new["needs_update"])
+
+            # 2. 既有 config.toml（含註解與其他 [mcp_servers.other]）安全附加 → 覆寫更新（allow_stop=True）→ 建 .vtpulse.bak
+            codex_existing = root / "codex_existing" / "config.toml"
+            codex_existing.parent.mkdir(parents=True, exist_ok=True)
+            orig_toml = (
+                "# User Codex settings\n"
+                'model = "gpt-5"\n\n'
+                "[mcp_servers.other]\n"
+                'command = "npx"\n'
+                'args = ["-y", "other-mcp"]\n'
+            )
+            codex_existing.write_text(orig_toml, encoding="utf-8")
+            ok_add, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                allow_stop=False,
+                config_path=codex_existing,
+                python_exe=fake_pyw,
+                server_script=fake_srv,
+                project_root=root,
+            )
+            self.assertTrue(ok_add)
+            bak_toml = codex_existing.with_name("config.toml.vtpulse.bak")
+            self.assertTrue(bak_toml.is_file())
+            self.assertEqual(bak_toml.read_text(encoding="utf-8"), orig_toml)
+
+            ok_upd, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                allow_stop=True,
+                config_path=codex_existing,
+                python_exe=fake_pyw,
+                server_script=fake_srv,
+                project_root=root,
+            )
+            self.assertTrue(ok_upd)
+            upd_text = codex_existing.read_text(encoding="utf-8")
+            self.assertEqual(upd_text.count("[mcp_servers.vtpulse]"), 1)
+            self.assertIn("--allow-stop", upd_text)
+            self.assertIn("# User Codex settings", upd_text)
+            self.assertIn("[mcp_servers.other]", upd_text)
+
+            # 3. 安全移除僅刪 [mcp_servers.vtpulse]，保留其他區塊與註解
+            ok_rm, _ = ui_dialogs.uninstall_vtpulse_mcp_from_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                config_path=codex_existing,
+            )
+            self.assertTrue(ok_rm)
+            after_rm = codex_existing.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.vtpulse]", after_rm)
+            self.assertIn("# User Codex settings", after_rm)
+            self.assertIn("[mcp_servers.other]", after_rm)
+            self.assertIn('model = "gpt-5"', after_rm)
+
+            # 4. 非法二進位 / 非 UTF-8 檔案立即中止且不覆蓋
+            corrupt_toml = root / "corrupt.toml"
+            corrupt_bytes = b"\xff\xfe\x00\x00broken"
+            corrupt_toml.write_bytes(corrupt_bytes)
+            ok_bad, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                config_path=corrupt_toml,
+                project_root=root,
+            )
+            self.assertFalse(ok_bad)
+            self.assertEqual(corrupt_toml.read_bytes(), corrupt_bytes)
+
+            # 5. Antigravity 新舊路徑優先解析（~/.gemini/config 優先於 ~/.gemini/antigravity）
+            home_dir = root / "home_ag"
+            legacy_dir = home_dir / ".gemini" / "antigravity"
+            legacy_dir.mkdir(parents=True, exist_ok=True)
+            # 僅舊目錄存在 -> 命中舊路徑
+            self.assertEqual(
+                ui_dialogs.get_mcp_client_config_path(ui_dialogs.MCP_TARGET_ANTIGRAVITY, home=home_dir),
+                legacy_dir / "mcp_config.json",
+            )
+            # 新版 mcp_config.json 存在 -> 優先命中新路徑
+            modern_cfg = home_dir / ".gemini" / "config" / "mcp_config.json"
+            modern_cfg.parent.mkdir(parents=True, exist_ok=True)
+            modern_cfg.write_text("{}", encoding="utf-8")
+            self.assertEqual(
+                ui_dialogs.get_mcp_client_config_path(ui_dialogs.MCP_TARGET_ANTIGRAVITY, home=home_dir),
+                modern_cfg,
+            )
+
+    def test_phase3_batch_detect_install_and_uninstall_all_ai_clients(self) -> None:
+        """階段三升級：一鍵全連自動偵測多套已安裝 AI、略過未安裝 AI，並支援一鍵全部安全移除"""
+        import tempfile
+        import ui_dialogs
+
+        with mock.patch.object(ui_dialogs.os, "name", "nt"):
+            with tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                local_dir = root / "Local"
+                roaming_dir = root / "Roaming"
+                home_dir = root / "Home"
+                codex_dir = home_dir / ".codex"
+                msix_claude = local_dir / "Claude-Data" / "claude_pzs8sxrjxfjjc"
+
+                # 僅建立 Claude (2026 MSIX) 與 Codex 目錄；刻意不建立 Antigravity
+                msix_claude.mkdir(parents=True, exist_ok=True)
+                roaming_dir.mkdir(parents=True, exist_ok=True)
+                codex_dir.mkdir(parents=True, exist_ok=True)
+
+                fake_py = root / ".venv" / "Scripts" / "python.exe"
+                fake_srv = root / "vtpulse_mcp_server.py"
+                fake_py.parent.mkdir(parents=True, exist_ok=True)
+                fake_py.write_bytes(b"")
+                fake_srv.write_text("# stub\n", encoding="utf-8")
+
+                detected = ui_dialogs.detect_all_mcp_clients(
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                    home=home_dir,
+                    codex_home=codex_dir,
+                )
+                by_id = {d["target_id"]: d for d in detected}
+                self.assertTrue(by_id[ui_dialogs.MCP_TARGET_CLAUDE]["installed"])
+                self.assertFalse(by_id[ui_dialogs.MCP_TARGET_ANTIGRAVITY]["installed"])
+                self.assertTrue(by_id[ui_dialogs.MCP_TARGET_CODEX]["installed"])
+
+                # 1. 一鍵全連：同時寫入 Claude 與 Codex，略過未安裝的 Antigravity 且不憑空建目錄
+                res_inst = ui_dialogs.install_vtpulse_mcp_to_all_detected(
+                    allow_stop=False,
+                    python_exe=fake_py,
+                    server_script=fake_srv,
+                    project_root=root,
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                    home=home_dir,
+                    codex_home=codex_dir,
+                )
+                self.assertTrue(res_inst["ok"])
+                self.assertEqual(
+                    {x["target_id"] for x in res_inst["succeeded"]},
+                    {ui_dialogs.MCP_TARGET_CLAUDE, ui_dialogs.MCP_TARGET_CODEX},
+                )
+                self.assertEqual(
+                    {x["target_id"] for x in res_inst["skipped"]},
+                    {ui_dialogs.MCP_TARGET_ANTIGRAVITY},
+                )
+                self.assertFalse((home_dir / ".gemini").exists())
+                self.assertTrue((msix_claude / "claude_desktop_config.json").is_file())
+                self.assertTrue((codex_dir / "config.toml").is_file())
+
+                # 2. 一鍵全部移除：同時移除 Claude 與 Codex，再次呼叫友善回報無須移除
+                res_rm = ui_dialogs.uninstall_vtpulse_mcp_from_all_registered(
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                    home=home_dir,
+                    codex_home=codex_dir,
+                )
+                self.assertTrue(res_rm["ok"])
+                self.assertEqual(
+                    {x["target_id"] for x in res_rm["removed"]},
+                    {ui_dialogs.MCP_TARGET_CLAUDE, ui_dialogs.MCP_TARGET_CODEX},
+                )
+                res_rm2 = ui_dialogs.uninstall_vtpulse_mcp_from_all_registered(
+                    localappdata=local_dir,
+                    appdata=roaming_dir,
+                    home=home_dir,
+                    codex_home=codex_dir,
+                )
+                self.assertTrue(res_rm2["ok"])
+                self.assertEqual(res_rm2["removed"], [])
+
 
 if __name__ == "__main__":
     unittest.main()

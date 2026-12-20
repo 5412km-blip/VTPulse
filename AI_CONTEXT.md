@@ -27,10 +27,10 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 41 支：根目錄 36 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **860 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **925 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **192 / 192 通過**）。
-   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **104 / 104 通過**，含環境健檢精靈、CUDA 安裝引導四語 footer 與按鈕可視檢查）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **197 / 197 通過**）。
+   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **116 / 116 通過**，含環境健檢精靈、進階 MCP 子視窗、CUDA 安裝引導四語 footer 與按鈕可視檢查）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
 ---
@@ -62,7 +62,7 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **860 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **925 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `env_check.py` | 視覺化環境健檢／首次啟動精靈（固定底部 footer＋可捲動內容區、背景非阻塞掃描、10 項必備與選配元件偵測、Windows 註冊表 `PATH` 即時重讀、`bin/yt-dlp.exe` 官方單鍵下載與 SHA-256 驗證、去敏感化診斷報告複製） |
 | `vtpulse_mcp_server.py` | 獨立零依賴 MCP stdio JSON-RPC 2.0 伺服器（強制僅連 `127.0.0.1` 本機橋接、動態重讀 `bridge_config.json`、Token 遮罩、嚴格白名單工具與預設停用 `vtpulse_stop` 之防提示詞注入護欄） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
@@ -249,3 +249,8 @@
 - **白名單工具與防提示詞注入護欄**：對接 `vtpulse_status`、`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（上限 50 筆）、`vtpulse_add_marker`（全部嚴格驗證公開 `http(s)://`，拒絕 `file://`／內網 IP／控制字元），以及**預設停用**的 `vtpulse_stop`（僅顯式指定 `--allow-stop` 或 `VTPULSE_MCP_ALLOW_STOP=1` 時開放，且強制單一明確 `stream_key`、拒絕 `all` 與萬用字元）。
 - **誠實隱私邊界**：MCP 伺服器只連線至本機 `127.0.0.1` 且絕不傳送金鑰／Token 給外部 AI；但工具回傳給雲端 AI 用戶端（如 Claude Desktop）的直播狀態與標題資訊，仍會由該用戶端送往對應 AI 供應商處理。
 - 2026-12-20 階段二驗證：全專案 Python 編譯 **41 支**、回歸 **192 / 192**（含真實子程序 UTF-8 stdio 測試）、GUI 煙霧 **104 / 104**、`pre_release_check.py` PASS、`git diff --check` 通過；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。
+
+### 23. 階段三：精簡系統設定並收整 MCP 工具至「進階／選用整合（MCP）」子視窗（2026-12-20）
+- **精簡「系統設定」主視窗（`AppSettingsDialog`）**：移出原本直接暴露的 MCP JSON-RPC 連線設定與測試區塊，避免新手開啟系統設定看到技術欄位；於底部按鈕列與「🩺 環境健檢」同級新增低調入口 **「🧪 進階選用（MCP）」**。
+- **獨立「進階／選用整合（MCP）」子視窗（`AdvancedMcpDialog`）**：沿用 `_fit_dialog_to_content()` 與 `create_scrollable_frame()`（固定底部 footer＋可捲動內容區＋動態滾輪綁定），頂部標註「選配進階功能，一般使用者可略過」；內分 **區塊 A（VTPulse MCP 伺服器）**（強制將 `pythonw.exe` 轉為 `python.exe` 並補齊 `cwd`；自動偵測並總覽 3 大本機 AI 用戶端：**Claude Desktop**（Windows 依序偵測 2026 MSIX `%LOCALAPPDATA%\Claude-Data\claude_*\`、舊版 MSIX `Packages\Claude_*\`（略過 `.user-data-left.*`）與標準 `%APPDATA%\Claude\`）、**Google Antigravity**（優先 `~/.gemini/config/mcp_config.json`，次之舊版 `~/.gemini/antigravity/mcp_config.json`）與 **ChatGPT Desktop／Codex**（`$CODEX_HOME/config.toml` 或 `~/.codex/config.toml`，以純 Python 3.9 標準庫安全讀寫 TOML、不依賴 `tomllib`）；提供 **⚡ 一鍵連結全部已偵測到的 AI**／**🗑️ 一鍵全部移除**（未安裝者自動略過、自動建立 `.vtpulse.bak` 備份、完整保留其他 MCP 伺服器與註解、原檔損壞時絕不覆蓋、原子替換），下方保留單一目標選擇／寫入／移除、`--allow-stop` 預設關閉勾選框與無 Token 範本預覽／複製，附誠實隱私邊界說明）與 **區塊 B（外部 MCP 用戶端連線測試・實驗性）**（完整承接既有 `mcp_client.py` HTTP/SSE／Stdio 測試與 `config.json` 向後相容儲存）。
+- 2026-12-20 階段三＋三家 AI 一鍵全連驗證：主程式四語各 **925 個 Key** 100% 對齊；全專案 Python 編譯 **41 支**、回歸 **197 / 197**、GUI 煙霧 **116 / 116**（四語像素防裁切與 800×600 低解析度夾限全通過）、`pre_release_check.py` PASS、`git diff --check` 通過；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致。

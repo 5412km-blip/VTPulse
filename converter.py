@@ -488,6 +488,7 @@ from ui_glossary import (  # noqa: F401,E402
     WhisperGlossaryDialog,
 )
 from ui_dialogs import (  # noqa: F401,E402
+    AdvancedMcpDialog,
     AppSettingsDialog,
     BatchQueueWindow,
     SHEET_APPROX_POLICY_KEY_TO_LABEL,
@@ -769,6 +770,7 @@ class ClipperApp(tk.Tk):
         self._glossary_window: Optional[WhisperGlossaryDialog] = None
         self._memory_window: Optional[StreamerMemoryDialog] = None
         self._settings_window: Optional[AppSettingsDialog] = None
+        self._advanced_mcp_window: Optional[AdvancedMcpDialog] = None
         self._sheet_window: Optional[SheetBatchWindow] = None
         self.streamer_memory = StreamerMemoryStore()
         self.streamer_memory_enabled_var = tk.BooleanVar(value=True)
@@ -10809,13 +10811,22 @@ class ClipperApp(tk.Tk):
         self._glossary_window = WhisperGlossaryDialog(self)
 
     def open_settings_dialog(self) -> None:
-        """開啟系統設定視窗（下載前確認檔名開關＋MCP 連線設定與測試）"""
+        """開啟系統設定視窗（下載前確認檔名開關＋自動分類＋偏好設定）"""
         if self._settings_window and self._settings_window.winfo_exists():
             apply_i18n_to_widget_tree(self._settings_window)
             self._settings_window.lift()
             self._settings_window.focus_force()
             return
         self._settings_window = AppSettingsDialog(self)
+
+    def open_advanced_mcp_dialog(self) -> None:
+        """開啟進階／選用整合（MCP）獨立子視窗。"""
+        if self._advanced_mcp_window and self._advanced_mcp_window.winfo_exists():
+            apply_i18n_to_widget_tree(self._advanced_mcp_window)
+            self._advanced_mcp_window.lift()
+            self._advanced_mcp_window.focus_force()
+            return
+        self._advanced_mcp_window = AdvancedMcpDialog(self)
 
     def _update_sheet_btn_label(self, running: bool, detail: str = "") -> None:
         if hasattr(self, "sheet_batch_btn") and self.winfo_exists():

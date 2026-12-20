@@ -7,6 +7,10 @@ from __future__ import annotations
 
 
 import copy
+import json
+import os
+import re
+import sys
 from i18n import apply_i18n_to_widget_tree, t, tr_log
 
 from i18n import tr_text
@@ -65,11 +69,15 @@ from typing import (
 
     Callable,
 
+    Dict,
+
     List,
 
     Optional,
 
     Sequence,
+
+    Tuple,
 
 )
 
@@ -1334,33 +1342,16 @@ class AppSettingsDialog(tk.Toplevel):
 
         )
 
-        self.mcp_enabled_var = tk.BooleanVar(value=bool(app.mcp_enabled_var.get()))
-
-        self.mcp_transport_var = tk.StringVar(value=app.mcp_transport_var.get() or "http")
-
-        self.mcp_endpoint_var = tk.StringVar(value=app.mcp_endpoint_var.get() or "http://127.0.0.1:8000/mcp")
-
         self.ai_chunk_size_var = tk.IntVar(value=max(1, int(app.ai_chunk_size_var.get())))
-
         self.ai_timeout_sec_var = tk.IntVar(value=max(20, int(app.ai_timeout_sec_var.get())))
-
         self.song_lyrics_fallback_var = tk.BooleanVar(value=bool(app.song_lyrics_fallback_var.get()))
-
         self.auto_sync_models_on_startup_var = tk.BooleanVar(
-
             value=bool(app.auto_sync_models_on_startup_var.get())
-
         )
-
         self.tab1_asr_engine_lbl_var = tk.StringVar(
-
             value=app.tab1_asr_engine_lbl_var.get() or ENGINE_KEY_TO_LABEL[ENGINE_AUTO]
-
         )
-
         self.whisper_device_lbl_var = tk.StringVar(value=t("settings.whisper_device_" + app.whisper_device_var.get()))
-
-        self._testing = False
 
         self._background_run_trace_id = self.app.background_run_var.trace_add(
 
@@ -1883,116 +1874,14 @@ class AppSettingsDialog(tk.Toplevel):
 
         pref_frame.columnconfigure(1, weight=1)
 
-
-
-        # 區塊 5：MCP 連線設定與測試
-
-        mcp_frame = ttk.LabelFrame(content, text="5. MCP (Model Context Protocol) 連線設定與測試")
-
-        mcp_frame.pack(fill="x", padx=12, pady=4)
-
-
-
-        r_en = ttk.Frame(mcp_frame)
-
-        r_en.pack(fill="x", padx=10, pady=(8, 4))
-
-        ttk.Checkbutton(r_en, text="啟用 MCP 整合", variable=self.mcp_enabled_var).pack(side="left", padx=(0, 14))
-
-        ttk.Label(r_en, text="傳輸方式：").pack(side="left")
-
-        ttk.Radiobutton(
-
-            r_en, text="HTTP / SSE 網址", value="http", variable=self.mcp_transport_var, command=self._on_transport_changed
-
-        ).pack(side="left", padx=(2, 8))
-
-        ttk.Radiobutton(
-
-            r_en, text="Stdio 本機指令", value="stdio", variable=self.mcp_transport_var, command=self._on_transport_changed
-
-        ).pack(side="left")
-
-
-
-        r_ep = ttk.Frame(mcp_frame)
-
-        r_ep.pack(fill="x", padx=10, pady=4)
-
-        self.ep_lbl = ttk.Label(r_ep, text="伺服器網址：")
-
-        self.ep_lbl.pack(side="left")
-
-        ttk.Entry(r_ep, textvariable=self.mcp_endpoint_var).pack(side="left", fill="x", expand=True, padx=(4, 6))
-
-        self.test_btn = ttk.Button(r_ep, text="🔌 確認連線", command=self._run_mcp_test)
-
-        self.test_btn.pack(side="left")
-
-
-
-        self.ep_hint_var = tk.StringVar()
-
-        ttk.Label(mcp_frame, textvariable=self.ep_hint_var, foreground="#555", font=("Microsoft JhengHei UI", 8)).pack(
-
-            anchor="w", padx=10, pady=(0, 6)
-
-        )
-
-
-
-        # 即時連線狀態燈＋工具列表預覽
-
-        status_row = ttk.Frame(mcp_frame)
-
-        status_row.pack(fill="x", padx=10, pady=(2, 4))
-
-        self.mcp_badge_lbl = tk.Label(
-
-            status_row,
-
-            text="● 尚未測試連線",
-
-            bg="#e5e7eb",
-
-            fg="#374151",
-
-            font=("Microsoft JhengHei UI", 9, "bold"),
-
-            padx=8,
-
-            pady=2,
-
-            relief="groove",
-
-        )
-
-        self.mcp_badge_lbl.pack(side="left")
-
-
-
-        self.tools_box = scrolledtext.ScrolledText(mcp_frame, height=5, state="disabled", font=("Consolas", 9))
-
-        self.tools_box.pack(fill="both", expand=True, padx=10, pady=(2, 8))
-
-
-
         # 底部動作列
-
         btn_bar = ttk.Frame(self)
-
         self._settings_button_bar = btn_bar
-
         btn_bar.pack(fill="x", padx=12, pady=(4, 10))
-
         ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close).pack(side="left")
         ttk.Button(btn_bar, text=t("env_check.open_btn"), command=self.app.open_env_check_dialog).pack(side="left", padx=(8, 0))
-
+        ttk.Button(btn_bar, text=t("mcp_adv.open_btn"), command=self.app.open_advanced_mcp_dialog).pack(side="left", padx=(8, 0))
         ttk.Button(btn_bar, text="取消", command=self._on_close).pack(side="right")
-
-
-
-        self._on_transport_changed()
 
 
 
@@ -2023,106 +1912,6 @@ class AppSettingsDialog(tk.Toplevel):
             if bool(self.background_run_var.get()) != value:
 
                 self.background_run_var.set(value)
-
-
-
-    def _on_transport_changed(self) -> None:
-
-        if self.mcp_transport_var.get() == "stdio":
-
-            self.ep_lbl.configure(text=tr_text("啟動指令："))
-
-            self.ep_hint_var.set(tr_log("例：python D:\\path\\to\\davinci_resolve_mcp.py 或 npx -y <mcp-package>"))
-
-        else:
-
-            self.ep_lbl.configure(text=tr_text("伺服器網址："))
-
-            self.ep_hint_var.set(tr_log("例：http://127.0.0.1:8000/mcp（支援標準 MCP Streamable HTTP / SSE JSON-RPC）"))
-
-
-
-    def _set_tools_text(self, text: str) -> None:
-
-        self.tools_box.configure(state="normal")
-
-        self.tools_box.delete("1.0", "end")
-
-        self.tools_box.insert("1.0", text)
-
-        self.tools_box.configure(state="disabled")
-
-
-
-    def _run_mcp_test(self) -> None:
-
-        if self._testing:
-
-            return
-
-        transport = self.mcp_transport_var.get().strip() or "http"
-
-        endpoint = self.mcp_endpoint_var.get().strip()
-
-        self._testing = True
-
-        self.test_btn.configure(state="disabled", text=tr_text("測試中..."))
-
-        self.mcp_badge_lbl.configure(text=tr_text("● 正在測試 MCP 連線..."), bg="#fef3c7", fg="#92400e")
-
-        self._set_tools_text("正在發送 MCP JSON-RPC initialize 與 tools/list 握手請求...\n")
-
-
-
-        def _worker() -> None:
-
-            res = test_mcp_connection(transport, endpoint, timeout_sec=6.0)
-
-
-
-            def _done() -> None:
-
-                self._testing = False
-
-                if not self.winfo_exists():
-
-                    return
-
-                self.test_btn.configure(state="normal", text=tr_text("🔌 確認連線"))
-
-                if res.ok:
-
-                    self.mcp_badge_lbl.configure(text=f"● {res.message}", bg="#dcfce7", fg="#166534")
-
-                    if res.tools:
-
-                        lines = [f"伺服器：{res.server_name} {res.server_version}".strip(), f"可用工具（共 {len(res.tools)} 個）："]
-
-                        lines.extend(f"  • {t}" for t in res.tools)
-
-                        self._set_tools_text("\n".join(lines))
-
-                    else:
-
-                        self._set_tools_text(f"伺服器：{res.server_name} {res.server_version}\n（已通過 initialize 握手，未回傳工具列表）")
-
-                    self.app.log(tr_log(f"[MCP 連線測試] ✅ {res.message}"))
-
-                else:
-
-                    self.mcp_badge_lbl.configure(text=tr_text("● 連線失敗"), bg="#fee2e2", fg="#991b1b")
-
-                    self._set_tools_text(f"❌ {res.message}")
-
-                    self.app.log(tr_log(f"[MCP 連線測試] ❌ {res.message}"))
-
-
-
-            self.after(0, _done)
-
-
-
-        threading.Thread(target=_worker, daemon=True).start()
 
 
 
@@ -2327,12 +2116,6 @@ class AppSettingsDialog(tk.Toplevel):
         }
         self.app.whisper_device_var.set(device_by_label.get(self.whisper_device_lbl_var.get(), "auto"))
 
-        self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))
-
-        self.app.mcp_transport_var.set(self.mcp_transport_var.get().strip() or "http")
-
-        self.app.mcp_endpoint_var.set(self.mcp_endpoint_var.get().strip())
-
         self.app._save_config()
 
         cur_grp = self.app.vod_group_map.get(self.app._current_vod_folder, "") if self.app._current_vod_folder else ""
@@ -2353,7 +2136,7 @@ class AppSettingsDialog(tk.Toplevel):
 
             f"正確區間：{self.exact_policy_lbl_var.get()}｜大概時間點：{self.approx_policy_lbl_var.get()}｜"
 
-            f"格式錯誤：{self.invalid_policy_lbl_var.get()}｜MCP：{'啟用' if self.mcp_enabled_var.get() else '停用'}）")
+            f"格式錯誤：{self.invalid_policy_lbl_var.get()}）")
 
         )
 
@@ -2378,4 +2161,1195 @@ class AppSettingsDialog(tk.Toplevel):
         self.app._settings_window = None
 
         self.destroy()
+
+
+MCP_TARGET_CLAUDE = "claude_desktop"
+MCP_TARGET_ANTIGRAVITY = "antigravity"
+MCP_TARGET_CODEX = "chatgpt_codex"
+
+_MCP_TARGET_LABEL_TO_ID: Dict[str, str] = {
+    "Claude Desktop": MCP_TARGET_CLAUDE,
+    "Google Antigravity (App / IDE / CLI)": MCP_TARGET_ANTIGRAVITY,
+    "ChatGPT Desktop / Codex": MCP_TARGET_CODEX,
+}
+_MCP_TARGET_ID_TO_LABEL: Dict[str, str] = {v: k for k, v in _MCP_TARGET_LABEL_TO_ID.items()}
+_MCP_ALL_TARGETS: Tuple[str, ...] = (MCP_TARGET_CLAUDE, MCP_TARGET_ANTIGRAVITY, MCP_TARGET_CODEX)
+
+
+def _resolve_mcp_python_exe(
+    python_exe: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+) -> Path:
+    """
+    解析供外部 MCP 用戶端啟動 stdio 伺服器用的 Python 執行檔路徑：
+    - 若為 pythonw.exe（無 console stdin/stdout，會導致 MCP 握手立刻中斷），自動改為同目錄 python.exe。
+    - 未明確指定時優先採用專案 .venv\\Scripts\\python.exe（或 POSIX .venv/bin/python）。
+    """
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    if python_exe is not None:
+        p = Path(python_exe)
+        if p.name.lower() == "pythonw.exe":
+            return p.with_name("python.exe")
+        return p
+
+    venv_py = (
+        root / ".venv" / "Scripts" / "python.exe"
+        if os.name == "nt"
+        else root / ".venv" / "bin" / "python"
+    )
+    if venv_py.is_file():
+        return venv_py
+
+    cur = Path(sys.executable)
+    if cur.name.lower() == "pythonw.exe":
+        return cur.with_name("python.exe")
+    return cur
+
+
+def build_vtpulse_mcp_server_entry(
+    *,
+    python_exe: Optional[Path] = None,
+    server_script: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    allow_stop: bool = False,
+) -> Dict[str, Any]:
+    """組出 mcpServers.vtpulse 物件（保證使用 python.exe、含 cwd，絕不含任何 Token 或 API Key）。"""
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    py_path = _resolve_mcp_python_exe(python_exe=python_exe, project_root=root)
+    srv_path = Path(server_script) if server_script is not None else (root / "vtpulse_mcp_server.py")
+    args: List[str] = [str(srv_path)]
+    if allow_stop:
+        args.append("--allow-stop")
+    return {
+        "command": str(py_path),
+        "args": args,
+        "cwd": str(root),
+    }
+
+
+def build_claude_desktop_mcp_config(
+    *,
+    python_exe: Optional[Path] = None,
+    server_script: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    allow_stop: bool = False,
+) -> str:
+    """動態組出合法的 MCP 客戶端設定 JSON 片段（保證使用 python.exe、含 cwd、絕不含任何 Token 或 API Key）。"""
+    entry = build_vtpulse_mcp_server_entry(
+        python_exe=python_exe,
+        server_script=server_script,
+        project_root=project_root,
+        allow_stop=allow_stop,
+    )
+    payload = {
+        "mcpServers": {
+            "vtpulse": entry,
+        }
+    }
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _resolve_windows_claude_desktop_config_path(
+    *,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+) -> Path:
+    """
+    依優先順序自動定位 Windows 上實際生效的 Claude Desktop 設定檔路徑：
+    1. 2026 新版 MSIX：%LOCALAPPDATA%\\Claude-Data\\claude_*\\claude_desktop_config.json
+       （優先含 claude_desktop_config.json 或 Claude Extensions 之子資料夾；次之為 Claude-Data 根目錄）
+    2. 舊版 MSIX：%LOCALAPPDATA%\\Packages\\Claude_*\\LocalCache\\Roaming\\Claude\\claude_desktop_config.json
+       （若目錄內含 .user-data-left.* 遷移標記檔則自動略過）
+    3. 標準安裝版：%APPDATA%\\Claude\\claude_desktop_config.json
+    """
+    local_base = (
+        Path(localappdata)
+        if localappdata is not None
+        else Path(os.environ.get("LOCALAPPDATA", "").strip() or (Path.home() / "AppData" / "Local"))
+    )
+    roaming_base = (
+        Path(appdata)
+        if appdata is not None
+        else Path(os.environ.get("APPDATA", "").strip() or (Path.home() / "AppData" / "Roaming"))
+    )
+
+    # 1. 第一優先：2026 新版 MSIX Claude-Data 目錄
+    claude_data = local_base / "Claude-Data"
+    if claude_data.is_dir():
+        try:
+            sub_dirs = sorted(
+                (p for p in claude_data.iterdir() if p.is_dir() and p.name.lower().startswith("claude_")),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            sub_dirs = []
+        if sub_dirs:
+            preferred = [
+                d for d in sub_dirs
+                if (d / "claude_desktop_config.json").is_file() or (d / "Claude Extensions").is_dir()
+            ]
+            chosen_dir = preferred[0] if preferred else sub_dirs[0]
+            return chosen_dir / "claude_desktop_config.json"
+        direct_cfg = claude_data / "claude_desktop_config.json"
+        if direct_cfg.is_file():
+            return direct_cfg
+
+    # 2. 第二優先：舊版 MSIX Packages 目錄（排除含 .user-data-left.* 遷移標記）
+    packages_dir = local_base / "Packages"
+    if packages_dir.is_dir():
+        try:
+            pkg_dirs = sorted(
+                (p for p in packages_dir.iterdir() if p.is_dir() and p.name.lower().startswith("claude_")),
+                key=lambda p: p.name.lower(),
+            )
+        except OSError:
+            pkg_dirs = []
+        for pkg in pkg_dirs:
+            cand_dir = pkg / "LocalCache" / "Roaming" / "Claude"
+            if not cand_dir.is_dir():
+                continue
+            try:
+                has_left_marker = any(
+                    f.name.lower().startswith(".user-data-left.")
+                    for f in cand_dir.iterdir()
+                )
+            except OSError:
+                has_left_marker = False
+            if not has_left_marker:
+                return cand_dir / "claude_desktop_config.json"
+
+    # 3. 第三優先：標準安裝版預設路徑
+    return roaming_base / "Claude" / "claude_desktop_config.json"
+
+
+def build_codex_mcp_toml_block(
+    *,
+    python_exe: Optional[Path] = None,
+    server_script: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    allow_stop: bool = False,
+) -> str:
+    """純標準庫產生 ChatGPT Desktop / Codex 用的 [mcp_servers.vtpulse] TOML 區塊（絕不含 Token 或 pythonw.exe）。"""
+    entry = build_vtpulse_mcp_server_entry(
+        python_exe=python_exe,
+        server_script=server_script,
+        project_root=project_root,
+        allow_stop=allow_stop,
+    )
+    cmd_lit = json.dumps(entry["command"], ensure_ascii=False)
+    args_lit = "[" + ", ".join(json.dumps(a, ensure_ascii=False) for a in entry["args"]) + "]"
+    cwd_lit = json.dumps(entry["cwd"], ensure_ascii=False)
+    return "\n".join([
+        "[mcp_servers.vtpulse]",
+        f"command = {cmd_lit}",
+        f"args = {args_lit}",
+        f"cwd = {cwd_lit}",
+    ])
+
+
+_TOML_HEADER_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+
+
+def _find_toml_section_spans(lines: List[str], section_name: str = "mcp_servers.vtpulse") -> List[Tuple[int, int]]:
+    """找出 TOML 中指定區段（含其子表 section_name.*）的起訖行索引 [(start, end), ...]。"""
+    target_low = section_name.strip().lower()
+    target_prefix = target_low + "."
+    headers: List[Tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        m = _TOML_HEADER_RE.match(line)
+        if m:
+            headers.append((idx, m.group(1).strip().lower()))
+    spans: List[Tuple[int, int]] = []
+    for pos, (start_idx, name) in enumerate(headers):
+        if name == target_low or name.startswith(target_prefix):
+            end_idx = headers[pos + 1][0] if (pos + 1 < len(headers)) else len(lines)
+            spans.append((start_idx, end_idx))
+    return spans
+
+
+def _atomic_write_text_file(path: Path, text: str) -> None:
+    """以同目錄暫存檔＋os.replace() 原子寫入 UTF-8 文字檔。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        tmp_path.write_text(text, encoding="utf-8")
+        os.replace(str(tmp_path), str(path))
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def get_mcp_client_config_path(
+    target_id: str,
+    *,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> Path:
+    """回傳指定外部 AI 用戶端的預設 MCP 設定檔絕對路徑。"""
+    home_dir = Path(home) if home is not None else Path.home()
+    if target_id == MCP_TARGET_ANTIGRAVITY:
+        new_cfg = home_dir / ".gemini" / "config" / "mcp_config.json"
+        old_cfg = home_dir / ".gemini" / "antigravity" / "mcp_config.json"
+        if new_cfg.is_file():
+            return new_cfg
+        if old_cfg.is_file() or (not new_cfg.parent.is_dir() and old_cfg.parent.is_dir()):
+            return old_cfg
+        return new_cfg
+    if target_id == MCP_TARGET_CODEX:
+        if codex_home is not None:
+            codex_dir = Path(codex_home)
+        else:
+            env_codex = os.environ.get("CODEX_HOME", "").strip()
+            codex_dir = Path(env_codex) if env_codex else (home_dir / ".codex")
+        return codex_dir / "config.toml"
+    # 預設為 Claude Desktop
+    if os.name == "nt":
+        return _resolve_windows_claude_desktop_config_path(
+            localappdata=localappdata,
+            appdata=appdata,
+        )
+    if sys.platform == "darwin":
+        return home_dir / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    return home_dir / ".config" / "Claude" / "claude_desktop_config.json"
+
+
+def _inspect_codex_toml_registration(path: Path, info: Dict[str, Any]) -> Dict[str, Any]:
+    """純標準庫唯讀檢查 Codex config.toml 是否已登錄 [mcp_servers.vtpulse]。"""
+    if not path.is_file():
+        return info
+    try:
+        raw_bytes = path.read_bytes()
+        if b"\x00" in raw_bytes:
+            info["invalid_json"] = True
+            return info
+        text = raw_bytes.decode("utf-8-sig")
+    except Exception:
+        info["invalid_json"] = True
+        return info
+    lines = text.splitlines()
+    spans = _find_toml_section_spans(lines, "mcp_servers.vtpulse")
+    if not spans:
+        return info
+    info["registered"] = True
+    sec_lines = lines[spans[0][0] + 1 : spans[0][1]]
+    sec_blob = "\n".join(sec_lines)
+    has_pythonw = bool(re.search(r"(?i)pythonw\.exe", sec_blob))
+    has_cwd = bool(re.search(r"(?m)^\s*cwd\s*=", sec_blob))
+    info["allow_stop"] = "--allow-stop" in sec_blob
+    info["needs_update"] = has_pythonw or (not has_cwd)
+    return info
+
+
+def inspect_mcp_client_registration(
+    target_id: str,
+    *,
+    config_path: Optional[Path] = None,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """唯讀檢查目標 AI 用戶端是否已安裝、是否已登錄 vtpulse（並偵測舊版 pythonw.exe／缺 cwd）。"""
+    path = (
+        Path(config_path)
+        if config_path is not None
+        else get_mcp_client_config_path(
+            target_id,
+            localappdata=localappdata,
+            appdata=appdata,
+            home=home,
+            codex_home=codex_home,
+        )
+    )
+    installed = path.parent.is_dir() or path.is_file()
+    if target_id == MCP_TARGET_ANTIGRAVITY and config_path is None:
+        home_dir = Path(home) if home is not None else Path.home()
+        installed = (
+            (home_dir / ".gemini" / "config").is_dir()
+            or (home_dir / ".gemini" / "antigravity").is_dir()
+            or path.is_file()
+        )
+    info: Dict[str, Any] = {
+        "target_id": target_id,
+        "label": _MCP_TARGET_ID_TO_LABEL.get(target_id, target_id),
+        "path": str(path),
+        "dir_exists": path.parent.is_dir(),
+        "installed": installed,
+        "file_exists": path.is_file(),
+        "registered": False,
+        "needs_update": False,
+        "invalid_json": False,
+        "allow_stop": False,
+    }
+    if target_id == MCP_TARGET_CODEX:
+        return _inspect_codex_toml_registration(path, info)
+    if not path.is_file():
+        return info
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        info["invalid_json"] = True
+        return info
+    if not isinstance(raw, dict):
+        info["invalid_json"] = True
+        return info
+    servers = raw.get("mcpServers")
+    if isinstance(servers, dict) and isinstance(servers.get("vtpulse"), dict):
+        entry = servers["vtpulse"]
+        info["registered"] = True
+        cmd_str = str(entry.get("command") or "").strip()
+        cwd_str = str(entry.get("cwd") or "").strip()
+        args_val = entry.get("args")
+        info["allow_stop"] = isinstance(args_val, list) and ("--allow-stop" in args_val)
+        info["needs_update"] = cmd_str.lower().endswith("pythonw.exe") or (not cwd_str)
+    return info
+
+
+def _atomic_write_json_file(path: Path, data: Dict[str, Any]) -> None:
+    """以同目錄暫存檔＋os.replace() 原子寫入 UTF-8 JSON 設定檔。"""
+    _atomic_write_text_file(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _install_vtpulse_mcp_to_codex_toml(
+    path: Path,
+    *,
+    allow_stop: bool = False,
+    python_exe: Optional[Path] = None,
+    server_script: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """純標準庫安全寫入或更新 Codex config.toml 的 [mcp_servers.vtpulse] 區塊（保留其他設定與註解）。"""
+    new_block = build_codex_mcp_toml_block(
+        python_exe=python_exe,
+        server_script=server_script,
+        project_root=project_root,
+        allow_stop=allow_stop,
+    )
+    orig_text = ""
+    orig_bytes: Optional[bytes] = None
+    if path.is_file():
+        try:
+            orig_bytes = path.read_bytes()
+            if b"\x00" in orig_bytes:
+                return False, t("mcp_adv.install_corrupt_toml", path=str(path))
+            orig_text = orig_bytes.decode("utf-8-sig")
+        except Exception:
+            return False, t("mcp_adv.install_corrupt_toml", path=str(path))
+        try:
+            bak_path = path.with_name(path.name + ".vtpulse.bak")
+            bak_path.write_bytes(orig_bytes)
+        except OSError as exc:
+            return False, t("mcp_adv.install_write_failed", error=str(exc))
+
+    lines = orig_text.splitlines()
+    spans = _find_toml_section_spans(lines, "mcp_servers.vtpulse")
+    block_lines = new_block.splitlines()
+    if spans:
+        first_s, first_e = spans[0]
+        # 替換第一個區段，並移除其餘子表或重複區段
+        out_lines: List[str] = []
+        skip_ranges = set()
+        for s_i, e_i in spans[1:]:
+            for k in range(s_i, e_i):
+                skip_ranges.add(k)
+        for idx, ln in enumerate(lines):
+            if idx == first_s:
+                out_lines.extend(block_lines)
+                if first_e < len(lines) and lines[first_e].strip():
+                    out_lines.append("")
+            elif first_s < idx < first_e or idx in skip_ranges:
+                continue
+            else:
+                out_lines.append(ln)
+        final_text = "\n".join(out_lines).rstrip() + "\n"
+    else:
+        stripped = orig_text.rstrip()
+        if stripped:
+            final_text = stripped + "\n\n" + new_block + "\n"
+        else:
+            final_text = new_block + "\n"
+
+    try:
+        _atomic_write_text_file(path, final_text)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=str(exc))
+    return True, t("mcp_adv.install_ok_codex", path=str(path))
+
+
+def _uninstall_vtpulse_mcp_from_codex_toml(path: Path) -> Tuple[bool, str]:
+    """純標準庫安全移除 Codex config.toml 的 [mcp_servers.vtpulse] 區塊（保留其他設定與註解）。"""
+    if not path.is_file():
+        return True, t("mcp_adv.uninstall_not_found")
+    try:
+        orig_bytes = path.read_bytes()
+        if b"\x00" in orig_bytes:
+            return False, t("mcp_adv.install_corrupt_toml", path=str(path))
+        orig_text = orig_bytes.decode("utf-8-sig")
+    except Exception:
+        return False, t("mcp_adv.install_corrupt_toml", path=str(path))
+
+    lines = orig_text.splitlines()
+    spans = _find_toml_section_spans(lines, "mcp_servers.vtpulse")
+    if not spans:
+        return True, t("mcp_adv.uninstall_not_found")
+
+    skip_set: set[int] = set()
+    for s_i, e_i in spans:
+        for k in range(s_i, e_i):
+            skip_set.add(k)
+    kept = [ln for idx, ln in enumerate(lines) if idx not in skip_set]
+    cleaned_text = "\n".join(kept).strip()
+    final_text = (cleaned_text + "\n") if cleaned_text else ""
+
+    try:
+        bak_path = path.with_name(path.name + ".vtpulse.bak")
+        bak_path.write_bytes(orig_bytes)
+        _atomic_write_text_file(path, final_text)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=str(exc))
+    return True, t("mcp_adv.uninstall_ok", path=str(path))
+
+
+def install_vtpulse_mcp_to_client(
+    target_id: str,
+    *,
+    allow_stop: bool = False,
+    config_path: Optional[Path] = None,
+    python_exe: Optional[Path] = None,
+    server_script: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """
+    安全地將 vtpulse MCP 設定寫入或更新至指定外部 AI 用戶端設定檔：
+    - 支援 JSON（Claude Desktop、Google Antigravity）與 TOML（ChatGPT Desktop / Codex）。
+    - 原檔損壞時立即中止，合法原檔自動建立 .vtpulse.bak 備份並保留其他所有設定與註解，採原子寫入。
+    """
+    path = (
+        Path(config_path)
+        if config_path is not None
+        else get_mcp_client_config_path(
+            target_id,
+            localappdata=localappdata,
+            appdata=appdata,
+            home=home,
+            codex_home=codex_home,
+        )
+    )
+    if target_id == MCP_TARGET_CODEX:
+        return _install_vtpulse_mcp_to_codex_toml(
+            path,
+            allow_stop=allow_stop,
+            python_exe=python_exe,
+            server_script=server_script,
+            project_root=project_root,
+        )
+
+    data: Dict[str, Any] = {}
+    orig_bytes: Optional[bytes] = None
+    if path.is_file():
+        try:
+            orig_bytes = path.read_bytes()
+            parsed = json.loads(orig_bytes.decode("utf-8-sig"))
+        except Exception:
+            return False, t("mcp_adv.install_corrupt_json", path=str(path))
+        if not isinstance(parsed, dict):
+            return False, t("mcp_adv.install_corrupt_json", path=str(path))
+        data = parsed
+
+    existing_servers = data.get("mcpServers")
+    if existing_servers is None:
+        data["mcpServers"] = {}
+    elif not isinstance(existing_servers, dict):
+        return False, t("mcp_adv.install_corrupt_json", path=str(path))
+
+    if orig_bytes is not None:
+        try:
+            bak_path = path.with_name(path.name + ".vtpulse.bak")
+            bak_path.write_bytes(orig_bytes)
+        except OSError as exc:
+            return False, t("mcp_adv.install_write_failed", error=str(exc))
+
+    data["mcpServers"]["vtpulse"] = build_vtpulse_mcp_server_entry(
+        python_exe=python_exe,
+        server_script=server_script,
+        project_root=project_root,
+        allow_stop=allow_stop,
+    )
+    try:
+        _atomic_write_json_file(path, data)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=str(exc))
+
+    ok_key = "mcp_adv.install_ok_antigravity" if target_id == MCP_TARGET_ANTIGRAVITY else "mcp_adv.install_ok_claude"
+    return True, t(ok_key, path=str(path))
+
+
+def uninstall_vtpulse_mcp_from_client(
+    target_id: str,
+    *,
+    config_path: Optional[Path] = None,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> Tuple[bool, str]:
+    """
+    安全地從指定外部 AI 用戶端設定檔移除 vtpulse MCP 設定（保留其他設定、先建 .vtpulse.bak 並原子寫入）。
+    """
+    path = (
+        Path(config_path)
+        if config_path is not None
+        else get_mcp_client_config_path(
+            target_id,
+            localappdata=localappdata,
+            appdata=appdata,
+            home=home,
+            codex_home=codex_home,
+        )
+    )
+    if target_id == MCP_TARGET_CODEX:
+        return _uninstall_vtpulse_mcp_from_codex_toml(path)
+
+    if not path.is_file():
+        return True, t("mcp_adv.uninstall_not_found")
+    try:
+        orig_bytes = path.read_bytes()
+        data = json.loads(orig_bytes.decode("utf-8-sig"))
+    except Exception:
+        return False, t("mcp_adv.install_corrupt_json", path=str(path))
+    if not isinstance(data, dict):
+        return False, t("mcp_adv.install_corrupt_json", path=str(path))
+
+    servers = data.get("mcpServers")
+    if not isinstance(servers, dict) or "vtpulse" not in servers:
+        return True, t("mcp_adv.uninstall_not_found")
+
+    try:
+        bak_path = path.with_name(path.name + ".vtpulse.bak")
+        bak_path.write_bytes(orig_bytes)
+        del servers["vtpulse"]
+        _atomic_write_json_file(path, data)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=str(exc))
+
+    return True, t("mcp_adv.uninstall_ok", path=str(path))
+
+
+def detect_all_mcp_clients(
+    *,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    """一次掃描 Claude Desktop、Google Antigravity 與 ChatGPT Desktop / Codex 的安裝與登錄狀態。"""
+    return [
+        inspect_mcp_client_registration(
+            tid,
+            localappdata=localappdata,
+            appdata=appdata,
+            home=home,
+            codex_home=codex_home,
+        )
+        for tid in _MCP_ALL_TARGETS
+    ]
+
+
+def install_vtpulse_mcp_to_all_detected(
+    *,
+    allow_stop: bool = False,
+    python_exe: Optional[Path] = None,
+    server_script: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """自動將 VTPulse MCP 一次寫入所有本機已偵測到的 AI 用戶端（未安裝者自動略過）。"""
+    detected = detect_all_mcp_clients(
+        localappdata=localappdata,
+        appdata=appdata,
+        home=home,
+        codex_home=codex_home,
+    )
+    installed_targets = [d for d in detected if d["installed"]]
+    skipped = [d for d in detected if not d["installed"]]
+    if not installed_targets:
+        return {
+            "ok": False,
+            "none_detected": True,
+            "succeeded": [],
+            "failed": [],
+            "skipped": skipped,
+            "message": t("mcp_adv.batch_none_detected"),
+        }
+    succeeded: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for item in installed_targets:
+        ok, msg = install_vtpulse_mcp_to_client(
+            item["target_id"],
+            allow_stop=allow_stop,
+            config_path=Path(item["path"]),
+            python_exe=python_exe,
+            server_script=server_script,
+            project_root=project_root,
+        )
+        rec = {"target_id": item["target_id"], "label": item["label"], "path": item["path"], "message": msg}
+        if ok:
+            succeeded.append(rec)
+        else:
+            failed.append(rec)
+    summary_lines: List[str] = []
+    if succeeded:
+        summary_lines.append(
+            t("mcp_adv.batch_install_done_line", names=", ".join(x["label"] for x in succeeded))
+        )
+    if skipped:
+        summary_lines.append(
+            t("mcp_adv.batch_skipped_line", names=", ".join(x["label"] for x in skipped))
+        )
+    if failed:
+        summary_lines.append(
+            t("mcp_adv.batch_failed_line", names=", ".join(x["label"] for x in failed))
+        )
+    if succeeded:
+        summary_lines.append(t("mcp_adv.batch_restart_hint"))
+    return {
+        "ok": bool(succeeded) and not failed,
+        "none_detected": False,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped": skipped,
+        "message": "\n".join(summary_lines),
+    }
+
+
+def uninstall_vtpulse_mcp_from_all_registered(
+    *,
+    localappdata: Optional[Path] = None,
+    appdata: Optional[Path] = None,
+    home: Optional[Path] = None,
+    codex_home: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """針對目前已登錄 vtpulse 的所有 AI 用戶端一次安全移除（各自備份 .vtpulse.bak）。"""
+    detected = detect_all_mcp_clients(
+        localappdata=localappdata,
+        appdata=appdata,
+        home=home,
+        codex_home=codex_home,
+    )
+    registered_targets = [d for d in detected if d["registered"]]
+    if not registered_targets:
+        return {
+            "ok": True,
+            "removed": [],
+            "failed": [],
+            "message": t("mcp_adv.batch_uninstall_none"),
+        }
+    removed: List[Dict[str, Any]] = []
+    failed: List[Dict[str, Any]] = []
+    for item in registered_targets:
+        ok, msg = uninstall_vtpulse_mcp_from_client(
+            item["target_id"],
+            config_path=Path(item["path"]),
+        )
+        rec = {"target_id": item["target_id"], "label": item["label"], "path": item["path"], "message": msg}
+        if ok:
+            removed.append(rec)
+        else:
+            failed.append(rec)
+    lines: List[str] = []
+    if removed:
+        lines.append(t("mcp_adv.batch_uninstall_done_line", names=", ".join(x["label"] for x in removed)))
+    if failed:
+        lines.append(t("mcp_adv.batch_failed_line", names=", ".join(x["label"] for x in failed)))
+    return {
+        "ok": not failed,
+        "removed": removed,
+        "failed": failed,
+        "message": "\n".join(lines),
+    }
+
+
+class AdvancedMcpDialog(tk.Toplevel):
+    """進階／選用整合（MCP）獨立子視窗：集中管理 VTPulse MCP 伺服器範本與實驗性外部 MCP 連線測試。"""
+
+    def __init__(self, app: "ClipperApp") -> None:
+        super().__init__(app)
+        self.app = app
+        self.title(t("mcp_adv.title"))
+        self.transient(app)
+
+        self.target_client_var = tk.StringVar(value="Claude Desktop")
+        self.target_status_var = tk.StringVar(value="")
+        self.target_path_var = tk.StringVar(value="")
+        self._overview_vars: Dict[str, tk.StringVar] = {
+            tid: tk.StringVar(value="") for tid in _MCP_ALL_TARGETS
+        }
+        self.allow_stop_var = tk.BooleanVar(value=False)
+        self.mcp_enabled_var = tk.BooleanVar(value=bool(app.mcp_enabled_var.get()))
+        self.mcp_transport_var = tk.StringVar(value=app.mcp_transport_var.get() or "http")
+        self.mcp_endpoint_var = tk.StringVar(value=app.mcp_endpoint_var.get() or "http://127.0.0.1:8000/mcp")
+        self._testing = False
+
+        # 底部固定 footer（先 pack，確保高 DPI 與低解析度下按鈕永遠可見）
+        footer = ttk.Frame(self)
+        footer.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
+        self._footer = footer
+        self.save_btn = ttk.Button(
+            footer,
+            text=t("mcp_adv.save_client_btn"),
+            command=self._save_client_settings,
+        )
+        self.save_btn.pack(side="left")
+        self.close_btn = ttk.Button(
+            footer,
+            text=t("mcp_adv.close_btn"),
+            command=self._on_close,
+            style="Primary.TButton",
+        )
+        self.close_btn.pack(side="right")
+
+        # 頂部選用提醒橫幅
+        banner = ttk.Frame(self)
+        banner.pack(side="top", fill="x", padx=14, pady=(10, 4))
+        ttk.Label(
+            banner,
+            text=t("mcp_adv.optional_banner"),
+            wraplength=620,
+            justify="left",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        ).pack(anchor="w", fill="x")
+
+        # 中段可捲動內容區（沿用 ui_theme.create_scrollable_frame）
+        scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(self)
+        self._content = content
+        scroll_outer.pack(fill="both", expand=True, padx=10, pady=(4, 4))
+
+        self._build_server_section(content)
+        self._build_client_section(content)
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.app._fit_dialog_to_content(self, min_w=640, max_w=820, min_h=440, max_h=680)
+
+    def _build_server_section(self, parent: ttk.Frame) -> None:
+        sec_a = ttk.LabelFrame(parent, text=t("mcp_adv.server_section"))
+        sec_a.pack(fill="x", padx=6, pady=(4, 8))
+
+        srv_path = Path(__file__).resolve().parent / "vtpulse_mcp_server.py"
+        srv_ok = srv_path.is_file()
+        bridge_srv = getattr(self.app, "_bridge_server", None)
+        bridge_ok = bool(bridge_srv is not None and getattr(bridge_srv, "running", False))
+        srv_tag = t("env_check.state_ready") if srv_ok else t("env_check.state_not_installed")
+        bridge_tag = t("mcp_adv.bridge_running") if bridge_ok else t("mcp_adv.bridge_stopped")
+
+        ttk.Label(
+            sec_a,
+            text=t("mcp_adv.server_status_line", server=srv_tag, bridge=bridge_tag),
+            wraplength=580,
+            justify="left",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        ).pack(anchor="w", padx=10, pady=(6, 4))
+
+        # 本機已偵測 AI 狀態總覽（3 大用戶端）
+        overview_box = ttk.Frame(sec_a)
+        overview_box.pack(fill="x", padx=10, pady=(2, 4))
+        ttk.Label(
+            overview_box,
+            text=t("mcp_adv.detected_overview_title"),
+            wraplength=560,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8, "bold"),
+        ).pack(anchor="w", pady=(0, 2))
+        for tid in _MCP_ALL_TARGETS:
+            lbl = ttk.Label(
+                overview_box,
+                textvariable=self._overview_vars[tid],
+                wraplength=560,
+                justify="left",
+                font=("Microsoft JhengHei UI", 8),
+            )
+            setattr(lbl, "_vtp_i18n_skip", True)
+            lbl.pack(anchor="w", padx=(8, 0), pady=1)
+
+        ttk.Checkbutton(
+            sec_a,
+            text=t("mcp_adv.allow_stop_checkbox"),
+            variable=self.allow_stop_var,
+            command=self._refresh_config_preview,
+        ).pack(anchor="w", padx=10, pady=(4, 4))
+
+        # 主要操作列（獨立兩列避免英／日文在 800x600 下按鈕壓縮裁切）
+        batch_install_row = ttk.Frame(sec_a)
+        batch_install_row.pack(fill="x", padx=10, pady=(0, 4))
+        self.batch_install_btn = ttk.Button(
+            batch_install_row,
+            text=t("mcp_adv.batch_install_btn"),
+            command=self._batch_install_all_detected,
+            style="Primary.TButton",
+        )
+        self.batch_install_btn.pack(side="left")
+
+        batch_uninstall_row = ttk.Frame(sec_a)
+        batch_uninstall_row.pack(fill="x", padx=10, pady=(0, 6))
+        self.batch_uninstall_btn = ttk.Button(
+            batch_uninstall_row,
+            text=t("mcp_adv.batch_uninstall_btn"),
+            command=self._batch_uninstall_all_registered,
+        )
+        self.batch_uninstall_btn.pack(side="left")
+
+        ttk.Separator(sec_a, orient="horizontal").pack(fill="x", padx=10, pady=(2, 6))
+
+        # 下方保留單獨目標選擇與單一寫入／移除／複製範本
+        target_row = ttk.Frame(sec_a)
+        target_row.pack(fill="x", padx=10, pady=(2, 2))
+        ttk.Label(target_row, text=t("mcp_adv.target_client_label")).pack(side="left")
+        self.target_client_cb = ttk.Combobox(
+            target_row,
+            textvariable=self.target_client_var,
+            values=list(_MCP_TARGET_LABEL_TO_ID.keys()),
+            state="readonly",
+            width=30,
+        )
+        setattr(self.target_client_cb, "_vtp_i18n_skip", True)
+        self.target_client_cb.pack(side="left", padx=(6, 8))
+        self.target_client_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_target_client_selected())
+
+        ttk.Label(
+            sec_a,
+            textvariable=self.target_status_var,
+            wraplength=580,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8, "bold"),
+        ).pack(anchor="w", padx=10, pady=(2, 0))
+        ttk.Label(
+            sec_a,
+            textvariable=self.target_path_var,
+            wraplength=580,
+            justify="left",
+            style="Muted.TLabel",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=10, pady=(0, 4))
+
+        # 單一目標操作列（獨立一列）
+        auto_row = ttk.Frame(sec_a)
+        auto_row.pack(fill="x", padx=10, pady=(0, 4))
+        self.auto_install_btn = ttk.Button(
+            auto_row,
+            text=t("mcp_adv.auto_install_btn"),
+            command=self._auto_install_mcp_config,
+        )
+        self.auto_install_btn.pack(side="left")
+        self.auto_uninstall_btn = ttk.Button(
+            auto_row,
+            text=t("mcp_adv.auto_uninstall_btn"),
+            command=self._auto_uninstall_mcp_config,
+        )
+        self.auto_uninstall_btn.pack(side="left", padx=(8, 0))
+
+        # 複製設定範本（供 Cursor 或手動貼上）
+        copy_row = ttk.Frame(sec_a)
+        copy_row.pack(fill="x", padx=10, pady=(0, 4))
+        self.copy_cfg_btn = ttk.Button(
+            copy_row,
+            text=t("mcp_adv.copy_config_btn"),
+            command=self._copy_claude_config,
+        )
+        self.copy_cfg_btn.pack(side="left")
+
+        self.config_preview = tk.Text(sec_a, height=8, state="disabled", font=("Consolas", 9), wrap="none")
+        self.config_preview.pack(fill="x", padx=10, pady=(2, 4))
+        self._refresh_all_clients_overview()
+        self._refresh_config_preview()
+        self._refresh_target_registration()
+
+        ttk.Label(
+            sec_a,
+            text=t("mcp_adv.server_privacy_note"),
+            wraplength=580,
+            justify="left",
+            style="Muted.TLabel",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=10, pady=(2, 8))
+
+    def _build_client_section(self, parent: ttk.Frame) -> None:
+        sec_b = ttk.LabelFrame(parent, text=t("mcp_adv.client_section"))
+        sec_b.pack(fill="x", padx=6, pady=(0, 8))
+
+        ttk.Label(
+            sec_b,
+            text=t("mcp_adv.client_experimental_note"),
+            wraplength=580,
+            justify="left",
+            style="Muted.TLabel",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=10, pady=(6, 4))
+
+        r_en = ttk.Frame(sec_b)
+        r_en.pack(fill="x", padx=10, pady=(4, 4))
+        ttk.Checkbutton(r_en, text="啟用 MCP 整合", variable=self.mcp_enabled_var).pack(side="left", padx=(0, 14))
+        ttk.Label(r_en, text="傳輸方式：").pack(side="left")
+        ttk.Radiobutton(
+            r_en, text="HTTP / SSE 網址", value="http", variable=self.mcp_transport_var, command=self._on_transport_changed
+        ).pack(side="left", padx=(2, 8))
+        ttk.Radiobutton(
+            r_en, text="Stdio 本機指令", value="stdio", variable=self.mcp_transport_var, command=self._on_transport_changed
+        ).pack(side="left")
+
+        r_ep = ttk.Frame(sec_b)
+        r_ep.pack(fill="x", padx=10, pady=4)
+        self.ep_lbl = ttk.Label(r_ep, text="伺服器網址：")
+        self.ep_lbl.pack(side="left")
+        ttk.Entry(r_ep, textvariable=self.mcp_endpoint_var).pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.test_btn = ttk.Button(r_ep, text="🔌 確認連線", command=self._run_mcp_test)
+        self.test_btn.pack(side="left")
+
+        self.ep_hint_var = tk.StringVar()
+        ttk.Label(
+            sec_b,
+            textvariable=self.ep_hint_var,
+            wraplength=580,
+            justify="left",
+            style="Muted.TLabel",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=10, pady=(0, 6))
+
+        status_row = ttk.Frame(sec_b)
+        status_row.pack(fill="x", padx=10, pady=(2, 4))
+        self.mcp_badge_lbl = tk.Label(
+            status_row,
+            text="● 尚未測試連線",
+            bg="#e5e7eb",
+            fg="#374151",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+            padx=8,
+            pady=2,
+            relief="groove",
+        )
+        self.mcp_badge_lbl.pack(side="left")
+
+        self.tools_box = scrolledtext.ScrolledText(sec_b, height=4, state="disabled", font=("Consolas", 9))
+        self.tools_box.pack(fill="both", expand=True, padx=10, pady=(2, 8))
+        self._on_transport_changed()
+
+    def _current_target_id(self) -> str:
+        return _MCP_TARGET_LABEL_TO_ID.get(self.target_client_var.get().strip(), MCP_TARGET_CLAUDE)
+
+    def _on_target_client_selected(self) -> None:
+        self._refresh_target_registration()
+        self._refresh_config_preview()
+
+    def _refresh_all_clients_overview(self) -> None:
+        for info in detect_all_mcp_clients():
+            tid = info["target_id"]
+            var = self._overview_vars.get(tid)
+            if var is None:
+                continue
+            if info["invalid_json"]:
+                state = t("mcp_adv.overview_state_invalid")
+            elif info["registered"] and info["needs_update"]:
+                state = t("mcp_adv.overview_state_needs_update")
+            elif info["registered"]:
+                state = t("mcp_adv.overview_state_registered")
+            elif info["installed"]:
+                state = t("mcp_adv.overview_state_installed")
+            else:
+                state = t("mcp_adv.overview_state_not_installed")
+            var.set(f"{info['label']}：{state}")
+
+    def _refresh_target_registration(self) -> None:
+        target_id = self._current_target_id()
+        info = inspect_mcp_client_registration(target_id)
+        if info["invalid_json"]:
+            status_txt = t("mcp_adv.reg_status_invalid_json")
+        elif info["registered"] and info["needs_update"]:
+            status_txt = t("mcp_adv.reg_status_needs_update")
+        elif info["registered"]:
+            status_txt = t("mcp_adv.reg_status_registered")
+        else:
+            status_txt = t("mcp_adv.reg_status_not_registered")
+        self.target_status_var.set(status_txt)
+        self.target_path_var.set(t("mcp_adv.target_path_line", path=info["path"]))
+
+    def _batch_install_all_detected(self) -> None:
+        detected = detect_all_mcp_clients()
+        installed_targets = [d for d in detected if d["installed"]]
+        if not installed_targets:
+            messagebox.showinfo(t("mcp_adv.install_fail_title"), t("mcp_adv.batch_none_detected"), parent=self)
+            return
+        target_lines = "\n".join(f"• {d['label']}\n  {d['path']}" for d in installed_targets)
+        if not messagebox.askyesno(
+            t("mcp_adv.batch_install_confirm_title"),
+            t("mcp_adv.batch_install_confirm_msg", targets=target_lines),
+            parent=self,
+        ):
+            return
+        res = install_vtpulse_mcp_to_all_detected(allow_stop=bool(self.allow_stop_var.get()))
+        self._refresh_all_clients_overview()
+        self._refresh_target_registration()
+        if res["ok"]:
+            messagebox.showinfo(t("mcp_adv.install_ok_title"), res["message"], parent=self)
+        else:
+            messagebox.showwarning(t("mcp_adv.install_fail_title"), res["message"], parent=self)
+
+    def _batch_uninstall_all_registered(self) -> None:
+        detected = detect_all_mcp_clients()
+        registered_targets = [d for d in detected if d["registered"]]
+        if not registered_targets:
+            messagebox.showinfo(t("mcp_adv.uninstall_ok_title"), t("mcp_adv.batch_uninstall_none"), parent=self)
+            return
+        target_lines = "\n".join(f"• {d['label']}\n  {d['path']}" for d in registered_targets)
+        if not messagebox.askyesno(
+            t("mcp_adv.batch_uninstall_confirm_title"),
+            t("mcp_adv.batch_uninstall_confirm_msg", targets=target_lines),
+            parent=self,
+        ):
+            return
+        res = uninstall_vtpulse_mcp_from_all_registered()
+        self._refresh_all_clients_overview()
+        self._refresh_target_registration()
+        if res["ok"]:
+            messagebox.showinfo(t("mcp_adv.uninstall_ok_title"), res["message"], parent=self)
+        else:
+            messagebox.showwarning(t("mcp_adv.install_fail_title"), res["message"], parent=self)
+
+    def _auto_install_mcp_config(self) -> None:
+        target_id = self._current_target_id()
+        info = inspect_mcp_client_registration(target_id)
+        extra_note = "" if info["dir_exists"] else ("\n\n" + t("mcp_adv.confirm_dir_missing_note"))
+        if not messagebox.askyesno(
+            t("mcp_adv.install_confirm_title"),
+            t("mcp_adv.install_confirm_msg", path=info["path"]) + extra_note,
+            parent=self,
+        ):
+            return
+        ok, msg = install_vtpulse_mcp_to_client(
+            target_id,
+            allow_stop=bool(self.allow_stop_var.get()),
+        )
+        self._refresh_all_clients_overview()
+        self._refresh_target_registration()
+        if ok:
+            messagebox.showinfo(t("mcp_adv.install_ok_title"), msg, parent=self)
+        else:
+            messagebox.showwarning(t("mcp_adv.install_fail_title"), msg, parent=self)
+
+    def _auto_uninstall_mcp_config(self) -> None:
+        target_id = self._current_target_id()
+        info = inspect_mcp_client_registration(target_id)
+        if not messagebox.askyesno(
+            t("mcp_adv.uninstall_confirm_title"),
+            t("mcp_adv.uninstall_confirm_msg", path=info["path"]),
+            parent=self,
+        ):
+            return
+        ok, msg = uninstall_vtpulse_mcp_from_client(target_id)
+        self._refresh_all_clients_overview()
+        self._refresh_target_registration()
+        if ok:
+            messagebox.showinfo(t("mcp_adv.uninstall_ok_title"), msg, parent=self)
+        else:
+            messagebox.showwarning(t("mcp_adv.install_fail_title"), msg, parent=self)
+
+    def _build_current_target_preview_text(self) -> str:
+        allow_stop = bool(self.allow_stop_var.get())
+        if self._current_target_id() == MCP_TARGET_CODEX:
+            return build_codex_mcp_toml_block(allow_stop=allow_stop)
+        return build_claude_desktop_mcp_config(allow_stop=allow_stop)
+
+    def _refresh_config_preview(self) -> None:
+        cfg_text = self._build_current_target_preview_text()
+        self.config_preview.configure(state="normal")
+        self.config_preview.delete("1.0", "end")
+        self.config_preview.insert("1.0", cfg_text)
+        self.config_preview.configure(state="disabled")
+
+    def _copy_claude_config(self) -> None:
+        cfg_text = self._build_current_target_preview_text()
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(cfg_text)
+            self.update_idletasks()
+            messagebox.showinfo(t("mcp_adv.copy_done_title"), t("mcp_adv.copy_done_msg"), parent=self)
+        except Exception as exc:
+            messagebox.showwarning(t("mcp_adv.title"), t("env_check.copy_fail_msg", error=str(exc)), parent=self)
+
+    def _on_transport_changed(self) -> None:
+        if self.mcp_transport_var.get() == "stdio":
+            self.ep_lbl.configure(text=tr_text("啟動指令："))
+            self.ep_hint_var.set(tr_log("例：python D:\\path\\to\\davinci_resolve_mcp.py 或 npx -y <mcp-package>"))
+        else:
+            self.ep_lbl.configure(text=tr_text("伺服器網址："))
+            self.ep_hint_var.set(tr_log("例：http://127.0.0.1:8000/mcp（支援標準 MCP Streamable HTTP / SSE JSON-RPC）"))
+
+    def _set_tools_text(self, text: str) -> None:
+        self.tools_box.configure(state="normal")
+        self.tools_box.delete("1.0", "end")
+        self.tools_box.insert("1.0", text)
+        self.tools_box.configure(state="disabled")
+
+    def _run_mcp_test(self) -> None:
+        if self._testing:
+            return
+        transport = self.mcp_transport_var.get().strip() or "http"
+        endpoint = self.mcp_endpoint_var.get().strip()
+        self._testing = True
+        self.test_btn.configure(state="disabled", text=tr_text("測試中..."))
+        self.mcp_badge_lbl.configure(text=tr_text("● 正在測試 MCP 連線..."), bg="#fef3c7", fg="#92400e")
+        self._set_tools_text(t("mcp_adv.client_testing_detail") + "\n")
+
+        def _worker() -> None:
+            res = test_mcp_connection(transport, endpoint, timeout_sec=6.0)
+
+            def _done() -> None:
+                self._testing = False
+                if not self.winfo_exists():
+                    return
+                self.test_btn.configure(state="normal", text=tr_text("🔌 確認連線"))
+                if res.ok:
+                    self.mcp_badge_lbl.configure(text=f"● {res.message}", bg="#dcfce7", fg="#166534")
+                    srv_info = f"{res.server_name} {res.server_version}".strip()
+                    if res.tools:
+                        lines = [
+                            t("mcp_adv.client_server_line", server=srv_info),
+                            t("mcp_adv.client_tools_count", count=len(res.tools)),
+                        ]
+                        lines.extend(f"  • {tool_name}" for tool_name in res.tools)
+                        self._set_tools_text("\n".join(lines))
+                    else:
+                        self._set_tools_text(t("mcp_adv.client_no_tools", server=srv_info))
+                    self.app.log(tr_log(f"[MCP 連線測試] ✅ {res.message}"))
+                else:
+                    self.mcp_badge_lbl.configure(text=tr_text("● 連線失敗"), bg="#fee2e2", fg="#991b1b")
+                    self._set_tools_text(f"❌ {res.message}")
+                    self.app.log(tr_log(f"[MCP 連線測試] ❌ {res.message}"))
+
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, daemon=True, name="vtp-mcp-test").start()
+
+    def _save_client_settings(self) -> None:
+        self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))
+        self.app.mcp_transport_var.set(self.mcp_transport_var.get().strip() or "http")
+        self.app.mcp_endpoint_var.set(self.mcp_endpoint_var.get().strip())
+        self.app._save_config()
+        messagebox.showinfo(t("mcp_adv.save_done_title"), t("mcp_adv.save_done_msg"), parent=self)
+
+    def _on_close(self) -> None:
+        self.app._advanced_mcp_window = None
+        if self.winfo_exists():
+            self.destroy()
 

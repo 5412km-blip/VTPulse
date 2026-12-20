@@ -674,6 +674,7 @@ def run_gui_smoke() -> int:
 
                     for dlg_label, opener in (
                         ("系統設定", app.open_settings_dialog),
+                        ("進階選用（MCP）", app.open_advanced_mcp_dialog),
                         ("環境健檢精靈", _open_env_check_mocked),
                         ("AI 模型後端與 API Key 設定", app.open_api_key_dialog),
                         ("表格批次", app.open_sheet_batch_window),
@@ -747,6 +748,21 @@ def run_gui_smoke() -> int:
                                 _check(
                                     f"環境健檢精靈低解析度工作區夾限（{code}）",
                                     top.winfo_height() <= 510 and all(b is not None and b.winfo_rooty() + b.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2 for b in footer_btns),
+                                    f"window={top.winfo_geometry()}",
+                                )
+                            if dlg_label == "進階選用（MCP）":
+                                adv_btns = [getattr(top, name, None) for name in ("save_btn", "close_btn")]
+                                _check(
+                                    f"進階 MCP 子視窗底部按鈕列四語可視（{code}）",
+                                    all(b is not None and b.winfo_rooty() + b.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2 for b in adv_btns),
+                                    f"window={top.winfo_geometry()}",
+                                )
+                                with mock.patch.object(converter, "get_screen_work_area", return_value=(0, 0, 800, 600)):
+                                    app._fit_dialog_to_content(top, min_w=640, max_w=820, min_h=440, max_h=680)
+                                top.update_idletasks()
+                                _check(
+                                    f"進階 MCP 子視窗低解析度工作區夾限（{code}）",
+                                    top.winfo_height() <= 510 and all(b is not None and b.winfo_rooty() + b.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2 for b in adv_btns),
                                     f"window={top.winfo_geometry()}",
                                 )
                             if dlg_label == "系統設定":
