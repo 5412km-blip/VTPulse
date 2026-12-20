@@ -9108,6 +9108,77 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                 self.assertTrue(res_rm2["ok"])
                 self.assertEqual(res_rm2["removed"], [])
 
+    def test_windows_launcher_guardrails_version_rebuild_and_top_bat(self) -> None:
+        """Windows 啟動器防呆：C# MessageBoxW 提示、版本標記自動重編、csc 錯誤日誌與 00_START_VTPulse.bat 釋出放行"""
+        import subprocess
+        import sys
+        import tempfile
+        import local_bridge
+        from scripts import pre_release_check
+
+        # 1. C# 啟動器原始碼防呆斷言
+        cs = local_bridge._VTPULSE_LAUNCHER_CS
+        self.assertIn("MessageBoxW", cs)
+        self.assertIn("建立捷徑", cs)
+        self.assertIn("catch (Exception ex)", cs)
+        self.assertIn("File.Exists(converterPy) && File.Exists(batPath)", cs)
+        self.assertIn("JoinArgs(args)", cs)
+
+        # 2. 頂端薄入口檔 00_START_VTPulse.bat 存在且釋出檢查放行（VTPulse.exe / config.json 維持排除）
+        top_bat = PROJECT_ROOT / "00_START_VTPulse.bat"
+        self.assertTrue(top_bat.is_file())
+        bat_txt = top_bat.read_text(encoding="utf-8")
+        self.assertIn("Windows Launch Tool.bat", bat_txt)
+        self.assertIn("%*", bat_txt)
+        self.assertFalse(pre_release_check.is_excluded_from_release("00_START_VTPulse.bat"))
+        self.assertTrue(pre_release_check.is_excluded_from_release("VTPulse.exe"))
+        self.assertTrue(pre_release_check.is_excluded_from_release("config.json"))
+
+        # 3. build_vtpulse_launcher_exe() 日誌不吞錯誤 + 舊版自動觸發重編
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            logs_missing: list[str] = []
+            with mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge, "_find_windows_csc_exe", return_value=None):
+                res_none = local_bridge.build_vtpulse_launcher_exe(root, log=logs_missing.append)
+            self.assertIsNone(res_none)
+            self.assertTrue(any("csc.exe" in m for m in logs_missing))
+
+            logs_fail: list[str] = []
+            fake_fail = subprocess.CompletedProcess(["csc.exe"], 1, stdout="", stderr="CS0001 syntax error")
+            with mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge, "_find_windows_csc_exe", return_value=Path("csc.exe")), \
+                 mock.patch.object(local_bridge.subprocess, "run", return_value=fake_fail):
+                local_bridge.build_vtpulse_launcher_exe(root, log=logs_fail.append)
+            self.assertTrue(any("CS0001" in m for m in logs_fail))
+
+            # 舊版 1.0.0.0 存在時應觸發自動重編日誌
+            old_exe = root / "VTPulse.exe"
+            old_exe.write_bytes(b"MZ" + b"\x00" * 3000)
+            logs_outdated: list[str] = []
+            with mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge, "_read_pe_file_version", return_value="1.0.0.0"), \
+                 mock.patch.object(local_bridge, "_find_windows_csc_exe", return_value=None):
+                local_bridge.build_vtpulse_launcher_exe(root, log=logs_outdated.append)
+            self.assertTrue(any("1.0.0.0" in m and local_bridge._VTPULSE_LAUNCHER_VERSION in m for m in logs_outdated))
+
+        # 4. Windows 本機若有 csc.exe，於暫存目錄實編一次並驗證 PE FileVersion 與免重編快取
+        if sys.platform == "win32" and local_bridge._find_windows_csc_exe() is not None:
+            with tempfile.TemporaryDirectory() as td:
+                tmp_root = Path(td)
+                build_logs: list[str] = []
+                built = local_bridge.build_vtpulse_launcher_exe(tmp_root, log=build_logs.append)
+                self.assertIsNotNone(built)
+                self.assertTrue(built.is_file())
+                self.assertEqual(
+                    local_bridge._read_pe_file_version(built),
+                    local_bridge._VTPULSE_LAUNCHER_VERSION,
+                )
+                # 版本已最新時再次呼叫不重複編譯
+                with mock.patch.object(local_bridge.subprocess, "run", side_effect=AssertionError("版本最新不應重編")):
+                    reused = local_bridge.build_vtpulse_launcher_exe(tmp_root, log=build_logs.append)
+                self.assertEqual(reused, built)
+
 
 if __name__ == "__main__":
     unittest.main()

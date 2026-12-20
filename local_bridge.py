@@ -81,6 +81,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "time_neg_or_invalid": "時間不可為負數或無效數值。",
         "sec_lt_60": "秒數必須小於 60。",
         "min_sec_lt_60": "分鐘與秒數必須小於 60。",
+        "launcher_rebuild_outdated": "[啟動器] 偵測到舊版 VTPulse.exe（目前版本：{current}，目標版本：{target}），正在自動重新編譯更新...",
+        "launcher_csc_missing": "[啟動器] 找不到 Windows 內建 .NET Framework 編譯器 csc.exe，略過 VTPulse.exe 編譯。",
+        "launcher_compile_failed": "[啟動器] 編譯 VTPulse.exe 失敗（結束碼：{code}）：{detail}",
+        "launcher_replace_locked": "[啟動器] VTPulse.exe 目前正在使用中，無法立即覆蓋更新（{error}），將於下次關閉後重試。",
+        "launcher_build_exception": "[啟動器] 編譯 VTPulse.exe 時發生例外：{error}",
     },
     "en": {
         "live_range_blocked": (
@@ -132,6 +137,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "time_neg_or_invalid": "Time cannot be negative or invalid.",
         "sec_lt_60": "Seconds must be less than 60.",
         "min_sec_lt_60": "Minutes and seconds must be less than 60.",
+        "launcher_rebuild_outdated": "[Launcher] Outdated VTPulse.exe detected (current: {current}, target: {target}); rebuilding automatically...",
+        "launcher_csc_missing": "[Launcher] Windows built-in .NET Framework compiler (csc.exe) not found; skipping VTPulse.exe build.",
+        "launcher_compile_failed": "[Launcher] Failed to compile VTPulse.exe (exit code: {code}): {detail}",
+        "launcher_replace_locked": "[Launcher] VTPulse.exe is currently in use and could not be replaced ({error}); will retry on next launch.",
+        "launcher_build_exception": "[Launcher] Exception while building VTPulse.exe: {error}",
     },
     "ja": {
         "live_range_blocked": (
@@ -183,6 +193,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "time_neg_or_invalid": "時刻に負の数または無効な値は指定できません。",
         "sec_lt_60": "秒は 60 未満にしてください。",
         "min_sec_lt_60": "分と秒は 60 未満にしてください。",
+        "launcher_rebuild_outdated": "[ランチャー] 旧版の VTPulse.exe を検出しました（現在：{current}、最新：{target}）。自動で再ビルドします...",
+        "launcher_csc_missing": "[ランチャー] Windows 標準の .NET Framework コンパイラ（csc.exe）が見つからないため、VTPulse.exe のビルドをスキップします。",
+        "launcher_compile_failed": "[ランチャー] VTPulse.exe のコンパイルに失敗しました（終了コード：{code}）：{detail}",
+        "launcher_replace_locked": "[ランチャー] VTPulse.exe が使用中のため上書きできませんでした（{error}）。次回起動時に再試行します。",
+        "launcher_build_exception": "[ランチャー] VTPulse.exe のビルド中に例外が発生しました：{error}",
     },
     "ko": {
         "live_range_blocked": (
@@ -234,6 +249,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "time_neg_or_invalid": "시간은 음수이거나 올바르지 않은 값일 수 없습니다.",
         "sec_lt_60": "초는 60 미만이어야 합니다.",
         "min_sec_lt_60": "분과 초는 60 미만이어야 합니다.",
+        "launcher_rebuild_outdated": "[런처] 구버전 VTPulse.exe를 감지했습니다(현재: {current}, 대상: {target}). 자동으로 다시 빌드합니다...",
+        "launcher_csc_missing": "[런처] Windows 기본 .NET Framework 컴파일러(csc.exe)를 찾을 수 없어 VTPulse.exe 빌드를 건너뜁니다.",
+        "launcher_compile_failed": "[런처] VTPulse.exe 컴파일 실패(종료 코드: {code}): {detail}",
+        "launcher_replace_locked": "[런처] VTPulse.exe가 사용 중이어서 덮어쓸 수 없습니다({error}). 다음 실행 시 다시 시도합니다.",
+        "launcher_build_exception": "[런처] VTPulse.exe 빌드 중 예외 발생: {error}",
     },
 }
 
@@ -373,21 +393,42 @@ def focus_browser_window(tab_title: str = "") -> bool:
         return False
 
 
+_VTPULSE_LAUNCHER_VERSION = "1.1.0.0"
+
 _VTPULSE_LAUNCHER_CS = r'''using System;
 using System.Diagnostics;
 using System.IO;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text;
 
 [assembly: AssemblyTitle("VTPulse")]
 [assembly: AssemblyProduct("VTPulse")]
 [assembly: AssemblyDescription("VTPulse")]
 [assembly: AssemblyCompany("VTPulse")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("__VTPULSE_LAUNCHER_VERSION__")]
+[assembly: AssemblyFileVersion("__VTPULSE_LAUNCHER_VERSION__")]
 
 internal static class Program
 {
+    private const uint MB_OK = 0x00000000;
+    private const uint MB_ICONERROR = 0x00000010;
+    private const uint MB_ICONWARNING = 0x00000030;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = false)]
+    private static extern int MessageBoxW(IntPtr hWnd, string lpText, string lpCaption, uint uType);
+
+    private static void ShowMessage(string text, uint flags)
+    {
+        try
+        {
+            MessageBoxW(IntPtr.Zero, text, "VTPulse 啟動器", MB_OK | flags);
+        }
+        catch
+        {
+        }
+    }
+
     private static string QuoteArg(string arg)
     {
         if (string.IsNullOrEmpty(arg))
@@ -442,12 +483,30 @@ internal static class Program
         return sb.ToString();
     }
 
+    private static string JoinArgs(string[] args)
+    {
+        if (args == null || args.Length == 0)
+        {
+            return string.Empty;
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < args.Length; i++)
+        {
+            if (i > 0)
+            {
+                sb.Append(' ');
+            }
+            sb.Append(QuoteArg(args[i]));
+        }
+        return sb.ToString();
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
+        string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
         try
         {
-            string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
             string converterPy = Path.Combine(baseDir, "converter.py");
             string venvPythonw = Path.Combine(baseDir, ".venv", "Scripts", "pythonw.exe");
             string venvPython = Path.Combine(baseDir, ".venv", "Scripts", "python.exe");
@@ -476,22 +535,50 @@ internal static class Program
                 return 0;
             }
 
+            // 僅當主程式 converter.py 仍在同目錄（例如尚未建立 .venv 的首次安裝情境）時，才退回啟動批次安裝腳本，避免與 .bat 互叫形成無窮迴圈。
             string batPath = Path.Combine(baseDir, "Windows Launch Tool.bat");
-            if (File.Exists(batPath))
+            if (File.Exists(converterPy) && File.Exists(batPath))
             {
+                string forwardedArgs = JoinArgs(args);
+                if (!string.IsNullOrEmpty(forwardedArgs))
+                {
+                    ShowMessage(
+                        "尚未偵測到 .venv 執行環境，將先開啟「Windows Launch Tool.bat」進行初始化並嘗試轉傳啟動參數。\n\n"
+                        + "若首次安裝過程中需要重新啟動視窗，原本的命令列／vtpulse:// 協定參數可能會在重開後遺失，請於安裝完成後再操作一次。",
+                        MB_ICONWARNING
+                    );
+                }
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = batPath;
+                if (!string.IsNullOrEmpty(forwardedArgs))
+                {
+                    psi.Arguments = forwardedArgs;
+                }
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = true;
                 Process.Start(psi);
                 return 0;
             }
-        }
-        catch
-        {
+
+            ShowMessage(
+                "無法啟動 VTPulse：在目前資料夾找不到主程式（converter.py）或啟動環境（.venv／Windows Launch Tool.bat）。\n\n"
+                + "目前位置：\n" + baseDir + "\n\n"
+                + "請勿將 VTPulse.exe 單獨移動或複製到桌面！\n"
+                + "請將 VTPulse.exe 放回原本解壓縮的完整 VTPulse 資料夾，再對它按右鍵選擇「建立捷徑」（或「傳送到 → 桌面（建立捷徑）」）。",
+                MB_ICONERROR
+            );
             return 1;
         }
-        return 1;
+        catch (Exception ex)
+        {
+            ShowMessage(
+                "啟動 VTPulse 時發生未預期的錯誤：\n" + ex.Message + "\n\n"
+                + "目前位置：\n" + baseDir + "\n\n"
+                + "請確認 VTPulse.exe 位於原本的專案資料夾內，或改點擊資料夾內的「00_START_VTPulse.bat」／「Windows Launch Tool.bat」檢視詳細訊息。",
+                MB_ICONERROR
+            );
+            return 1;
+        }
     }
 }
 '''
@@ -512,30 +599,124 @@ def _find_windows_csc_exe() -> Optional[Path]:
     return None
 
 
-def build_vtpulse_launcher_exe(project_root: Path, force: bool = False) -> Optional[Path]:
-    """利用 Windows 內建 csc.exe 編譯無主控台原生啟動器 VTPulse.exe。"""
+class _VS_FIXEDFILEINFO(ctypes.Structure):
+    _fields_ = [
+        ("dwSignature", ctypes.c_uint32),
+        ("dwStrucVersion", ctypes.c_uint32),
+        ("dwFileVersionMS", ctypes.c_uint32),
+        ("dwFileVersionLS", ctypes.c_uint32),
+        ("dwProductVersionMS", ctypes.c_uint32),
+        ("dwProductVersionLS", ctypes.c_uint32),
+        ("dwFileFlagsMask", ctypes.c_uint32),
+        ("dwFileFlags", ctypes.c_uint32),
+        ("dwFileOS", ctypes.c_uint32),
+        ("dwFileType", ctypes.c_uint32),
+        ("dwFileSubtype", ctypes.c_uint32),
+        ("dwFileDateMS", ctypes.c_uint32),
+        ("dwFileDateLS", ctypes.c_uint32),
+    ]
+
+
+def _read_pe_file_version(exe_path: Path) -> Optional[str]:
+    """透過 Windows version.dll 讀取 PE 執行檔的 FileVersion（如 '1.1.0.0'），非 Windows 或失敗回傳 None。"""
+    if sys.platform != "win32" or not exe_path.is_file():
+        return None
+    try:
+        version_dll = ctypes.WinDLL("version", use_last_error=True)
+        version_dll.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
+        version_dll.GetFileVersionInfoSizeW.restype = ctypes.c_uint32
+        version_dll.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
+        version_dll.GetFileVersionInfoW.restype = ctypes.c_bool
+        version_dll.VerQueryValueW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_wchar_p,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        version_dll.VerQueryValueW.restype = ctypes.c_bool
+
+        dummy = ctypes.c_uint32(0)
+        size = version_dll.GetFileVersionInfoSizeW(str(exe_path), ctypes.byref(dummy))
+        if not size:
+            return None
+        buf = ctypes.create_string_buffer(size)
+        if not version_dll.GetFileVersionInfoW(str(exe_path), 0, size, buf):
+            return None
+        ptr = ctypes.c_void_p()
+        val_len = ctypes.c_uint32(0)
+        if not version_dll.VerQueryValueW(buf, "\\", ctypes.byref(ptr), ctypes.byref(val_len)):
+            return None
+        if not ptr.value or val_len.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+            return None
+        info = ctypes.cast(ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+        if info.dwSignature != 0xFEEF04BD:
+            return None
+        major = (info.dwFileVersionMS >> 16) & 0xFFFF
+        minor = info.dwFileVersionMS & 0xFFFF
+        build = (info.dwFileVersionLS >> 16) & 0xFFFF
+        rev = info.dwFileVersionLS & 0xFFFF
+        return f"{major}.{minor}.{build}.{rev}"
+    except Exception:
+        return None
+
+
+def _emit_launcher_log(log: Optional[Callable[[str], None]], message: str) -> None:
+    if log is not None:
+        try:
+            log(message)
+            return
+        except Exception:
+            pass
+    try:
+        sys.stderr.write(message + "\n")
+    except Exception:
+        pass
+
+
+def build_vtpulse_launcher_exe(
+    project_root: Path,
+    force: bool = False,
+    log: Optional[Callable[[str], None]] = None,
+) -> Optional[Path]:
+    """利用 Windows 內建 csc.exe 編譯無主控台原生啟動器 VTPulse.exe（支援版本標記自動安全重編與清楚日誌）。"""
     if sys.platform != "win32":
         return None
     root = Path(project_root).resolve()
     exe_path = root / "VTPulse.exe"
     if not force and exe_path.is_file() and exe_path.stat().st_size > 2048:
-        return exe_path
+        cur_ver = _read_pe_file_version(exe_path)
+        if cur_ver == _VTPULSE_LAUNCHER_VERSION:
+            return exe_path
+        _emit_launcher_log(
+            log,
+            _bt(
+                "launcher_rebuild_outdated",
+                current=cur_ver or "unknown",
+                target=_VTPULSE_LAUNCHER_VERSION,
+            ),
+        )
     csc_exe = _find_windows_csc_exe()
     if csc_exe is None:
+        _emit_launcher_log(log, _bt("launcher_csc_missing"))
         return exe_path if exe_path.is_file() else None
     tmp_cs: Optional[Path] = None
     tmp_exe: Optional[Path] = None
     try:
+        cs_source = _VTPULSE_LAUNCHER_CS.replace(
+            "__VTPULSE_LAUNCHER_VERSION__", _VTPULSE_LAUNCHER_VERSION
+        )
         with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".cs", prefix="vtpulse_launcher_", encoding="utf-8", delete=False
+            mode="w", suffix=".cs", prefix="vtpulse_launcher_", encoding="utf-8-sig", delete=False
         ) as f:
-            f.write(_VTPULSE_LAUNCHER_CS)
+            f.write(cs_source)
             tmp_cs = Path(f.name)
         tmp_exe = root / "VTPulse.exe.tmp"
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
         csc_args = [
             str(csc_exe),
             "/nologo",
+            "/utf8output",
+            "/codepage:65001",
             "/target:winexe",
             "/optimize+",
         ]
@@ -553,10 +734,21 @@ def build_vtpulse_launcher_exe(project_root: Path, force: bool = False) -> Optio
             creationflags=creationflags,
         )
         if res.returncode == 0 and tmp_exe.is_file() and tmp_exe.stat().st_size > 2048:
-            os.replace(str(tmp_exe), str(exe_path))
-            return exe_path
-    except Exception:
-        pass
+            try:
+                os.replace(str(tmp_exe), str(exe_path))
+                return exe_path
+            except PermissionError as exc:
+                _emit_launcher_log(log, _bt("launcher_replace_locked", error=str(exc)))
+                return exe_path if exe_path.is_file() else None
+        detail = (res.stderr or res.stdout or "").strip()
+        if len(detail) > 400:
+            detail = detail[:400] + "..."
+        _emit_launcher_log(
+            log,
+            _bt("launcher_compile_failed", code=res.returncode, detail=detail or "no compiler output"),
+        )
+    except Exception as exc:
+        _emit_launcher_log(log, _bt("launcher_build_exception", error=str(exc)))
     finally:
         for p in (tmp_cs, tmp_exe):
             if p is not None and p.exists():
@@ -587,7 +779,7 @@ def register_vtpulse_url_protocol(
         venv_python = root / ".venv" / "Scripts" / "python.exe"
         bat_launcher = root / "Windows Launch Tool.bat"
 
-        launcher_exe = build_vtpulse_launcher_exe(root)
+        launcher_exe = build_vtpulse_launcher_exe(root, log=log)
         if launcher_exe is not None and launcher_exe.is_file():
             cmd_str = f'"{launcher_exe}" "%1"'
         elif venv_pythonw.is_file() and converter_py.is_file():
