@@ -13,7 +13,7 @@ from i18n import tr_text
 import threading
 
 import tkinter as tk
-from ui_theme import calculate_centered_geometry, enable_drag_multi_select, get_screen_work_area, style_toplevel_window
+from ui_theme import calculate_centered_geometry, create_scrollable_frame, enable_drag_multi_select, get_screen_work_area, style_toplevel_window
 
 
 
@@ -148,6 +148,7 @@ class BatchQueueWindow(tk.Toplevel):
 
 
         self._build_ui()
+        self.app._fit_dialog_to_content(self, min_w=760, max_w=1100, min_h=420, max_h=760)
 
         if changed_stale:
 
@@ -798,6 +799,7 @@ class StreamerMemoryDialog(tk.Toplevel):
         self._build_ui()
 
         self._refresh_streamer_list(select_name=app._get_current_streamer_name())
+        self.app._fit_dialog_to_content(self, min_w=740, max_w=1080, min_h=440, max_h=760)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -1356,6 +1358,8 @@ class AppSettingsDialog(tk.Toplevel):
 
         )
 
+        self.whisper_device_lbl_var = tk.StringVar(value=t("settings.whisper_device_" + app.whisper_device_var.get()))
+
         self._testing = False
 
         self._background_run_trace_id = self.app.background_run_var.trace_add(
@@ -1372,6 +1376,37 @@ class AppSettingsDialog(tk.Toplevel):
 
         self._prepare_settings_geometry_and_show()
 
+
+    def _update_cuda_runtime_status(
+        self,
+        status: Optional[dict[str, Any]],
+        *,
+        installing: bool = False,
+    ) -> None:
+        if not hasattr(self, "cuda_runtime_status_var"):
+            return
+        if status is None:
+            message = t("cuda_runtime.status_checking")
+            has_gpu = False
+            ready = False
+        elif status.get("has_nvidia") and status.get("runtime_ready"):
+            message = t("cuda_runtime.status_ready")
+            has_gpu = True
+            ready = True
+        elif status.get("has_nvidia"):
+            message = t("cuda_runtime.status_missing")
+            has_gpu = True
+            ready = False
+        else:
+            message = t("cuda_runtime.status_no_gpu")
+            has_gpu = False
+            ready = False
+        if bool(self.app.local_only_privacy_var.get()):
+            message = t("cuda_runtime.status_local_only")
+        self.cuda_runtime_status_var.set(message)
+        self.cuda_runtime_install_btn.configure(
+            state="disabled" if installing or ready or not has_gpu else "normal"
+        )
 
     def _prepare_settings_geometry_and_show(self) -> None:
         """Measure translated sections, fit the work area, center, then show once."""
@@ -1737,6 +1772,24 @@ class AppSettingsDialog(tk.Toplevel):
                     self.tab1_asr_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[ENGINE_AUTO])
 
 
+
+        ttk.Label(asr_row, text=t("settings.whisper_device")).pack(side="left", padx=(4, 2))
+        self.whisper_device_cb = ttk.Combobox(
+            asr_row, textvariable=self.whisper_device_lbl_var,
+            values=[t("settings.whisper_device_auto"), t("settings.whisper_device_cuda"), t("settings.whisper_device_cpu")],
+            state="readonly", width=13,
+        )
+        self.whisper_device_cb.pack(side="left", padx=(2, 4))
+        self.cuda_runtime_status_var = tk.StringVar(value=t("cuda_runtime.status_checking"))
+        ttk.Label(asr_row, textvariable=self.cuda_runtime_status_var).pack(side="left", padx=(4, 4))
+        self.cuda_runtime_install_btn = ttk.Button(
+            asr_row,
+            text=t("cuda_runtime.install_button"),
+            command=self.app._start_cuda_runtime_installation,
+        )
+        self.cuda_runtime_install_btn.pack(side="left", padx=(2, 4))
+        self.app._cuda_install_buttons.append(self.cuda_runtime_install_btn)
+        self._update_cuda_runtime_status(self.app._cuda_runtime_status, installing=self.app._cuda_install_in_progress)
 
         ttk.Button(
 
@@ -2265,6 +2318,13 @@ class AppSettingsDialog(tk.Toplevel):
             to_canonical_zh(self.tab1_asr_engine_lbl_var.get()) or ENGINE_KEY_TO_LABEL[ENGINE_AUTO]
 
         )
+
+        device_by_label = {
+            t("settings.whisper_device_auto"): "auto",
+            t("settings.whisper_device_cuda"): "cuda",
+            t("settings.whisper_device_cpu"): "cpu",
+        }
+        self.app.whisper_device_var.set(device_by_label.get(self.whisper_device_lbl_var.get(), "auto"))
 
         self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))
 

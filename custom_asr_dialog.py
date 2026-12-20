@@ -26,6 +26,7 @@ from custom_asr import (
     upsert_custom_asr_model,
 )
 from whisper_engine import sync_custom_asr_engines
+from ui_theme import create_scrollable_frame
 
 
 class CustomAsrManagerDialog(tk.Toplevel):
@@ -45,8 +46,6 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self._cancel_event = threading.Event()
 
         self.title(tr_text("🧩 自訂語音模型管理（獨立隔離環境）"))
-        self.geometry("860x700")
-        self.minsize(780, 620)
         self.transient(parent)
 
         self.name_var = tk.StringVar()
@@ -62,10 +61,19 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self._reload_list()
         self._sync_form_field_states()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        fit_owner = parent if hasattr(parent, "_fit_dialog_to_content") else getattr(parent, "app", None)
+        if fit_owner is not None and hasattr(fit_owner, "_fit_dialog_to_content"):
+            self.update_idletasks()
+            self._custom_canvas.configure(width=880, height=min(620, max(300, self._custom_content.winfo_reqheight() + 8)))
+            fit_owner._fit_dialog_to_content(self, min_w=600, max_w=920, min_h=360, max_h=760)
 
     def _build_ui(self) -> None:
+        scroll_outer, content, canvas, _scrollbar = create_scrollable_frame(self)
+        self._custom_content = content
+        self._custom_canvas = canvas
+        scroll_outer.pack(fill="both", expand=True)
         intro = ttk.Label(
-            self,
+            content,
             text=(
                 "可自行下載或匯入任何語音模型（Hugging Face Transformers、NeMo／BlackBear-ASR、faster-whisper CT2、"
                 "本機 GGML .bin 或自訂外部指令）。所有隔離環境皆安裝於 bin/custom_asr/，絕不影響原本主程式環境；新增後立即出現在所有「轉錄引擎」下拉選單。"
@@ -77,7 +85,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         intro.pack(fill="x", padx=12, pady=(10, 6))
 
         # 1. 已新增模型清單
-        list_frame = ttk.LabelFrame(self, text="1. 已註冊的自訂語音模型")
+        list_frame = ttk.LabelFrame(content, text="1. 已註冊的自訂語音模型")
         list_frame.pack(fill="both", expand=False, padx=12, pady=(0, 6))
 
         cols = ("name", "backend", "source", "status")
@@ -94,7 +102,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
 
         # 2. 快速範例列
-        tpl_row = ttk.Frame(self)
+        tpl_row = ttk.Frame(content)
         tpl_row.pack(fill="x", padx=12, pady=(0, 4))
         ttk.Label(tpl_row, text="快速範本：", foreground="#475569").pack(side="left")
         ttk.Button(
@@ -119,7 +127,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         ).pack(side="right")
 
         # 3. 編輯／安裝表單
-        form = ttk.LabelFrame(self, text="2. 模型設定與下載安裝")
+        form = ttk.LabelFrame(content, text="2. 模型設定與下載安裝")
         form.pack(fill="x", padx=12, pady=(0, 6))
         form.columnconfigure(1, weight=1)
 
@@ -186,7 +194,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
 
         # 4. 操作按鈕列
         btn_row = ttk.Frame(self)
-        btn_row.pack(fill="x", padx=12, pady=(0, 6))
+        btn_row.pack(side="bottom", fill="x", padx=12, pady=(0, 6))
         self.btn_save = ttk.Button(btn_row, text="💾 僅儲存設定", command=self._save_only)
         self.btn_save.pack(side="left", padx=(0, 6))
         self.btn_install = ttk.Button(btn_row, text="⬇️ 下載並安裝模型（獨立隔離環境）", command=self._start_install)
@@ -198,7 +206,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         ttk.Button(btn_row, text="關閉", command=self._on_close).pack(side="right")
 
         # 5. 即時安裝與下載日誌
-        log_frame = ttk.LabelFrame(self, text="3. 安裝／下載即時日誌")
+        log_frame = ttk.LabelFrame(content, text="3. 安裝／下載即時日誌")
         log_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
         self.log_box = scrolledtext.ScrolledText(
             log_frame,

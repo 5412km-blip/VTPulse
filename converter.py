@@ -138,9 +138,11 @@ from whisper_engine import (
     apply_text_replacements,
     detect_cohere_capabilities,
     detect_whisper_capabilities,
+    get_nvidia_cuda_runtime_status,
     download_ggml_model,
     format_srt_timestamp,
     install_cohere_isolated_backend,
+    install_cuda_runtime,
     make_unique_srt_path,
     parse_glossary_entries,
     parse_srt_text,
@@ -542,6 +544,7 @@ from ui_theme import (
     resolve_theme_name,
     set_windows_app_user_model_id,
     style_toplevel_window,
+    create_scrollable_frame,
 )
 
 BRIDGE_STREAM_MODE_LABELS = {
@@ -621,6 +624,23 @@ def _install_global_exception_hooks() -> None:
     sys.excepthook = _sys_hook
     if hasattr(threading, "excepthook"):
         threading.excepthook = _thread_hook
+
+
+def should_prompt_nvidia_cuda_install(
+    status: Optional[dict[str, Any]],
+    whisper_device: str,
+    local_only: bool,
+    dismissed: bool,
+) -> bool:
+    """Pure startup-prompt gate, kept separate so the safety conditions are offline-testable."""
+    return bool(
+        status
+        and status.get("has_nvidia")
+        and not status.get("runtime_ready")
+        and str(whisper_device).lower() != "cpu"
+        and not local_only
+        and not dismissed
+    )
 
 
 class ClipperApp(tk.Tk):
@@ -752,6 +772,13 @@ class ClipperApp(tk.Tk):
         self.song_lyrics_fallback_var = tk.BooleanVar(value=True)
         self.auto_sync_models_on_startup_var = tk.BooleanVar(value=False)
         self.local_only_privacy_var = tk.BooleanVar(value=False)
+        self.whisper_device_var = tk.StringVar(value="auto")
+        self.cuda_runtime_prompt_dismissed = False
+        self._cuda_startup_prompt_checked = False
+        self._cuda_runtime_prompt_shown = False
+        self._cuda_install_in_progress = False
+        self._cuda_runtime_status: Optional[dict[str, Any]] = None
+        self._cuda_install_buttons: List[ttk.Button] = []
         self.sheet_google_url_var = tk.StringVar(value="")
         self.sheet_webhook_url_var = tk.StringVar(value="")
         self.sheet_exact_policy_var = tk.StringVar(value="only_specified")
@@ -849,6 +876,7 @@ class ClipperApp(tk.Tk):
         # 將磁碟快取與下載歷史載入延後至視窗顯示後 20ms，讓啟動速度秒開見主畫面
         self.after(20, self._deferred_startup_loads)
         self.after(250, self._run_startup_housekeeping)
+        self.after_idle(self._schedule_cuda_runtime_startup_prompt)
         self._last_clip_prune_ts: float = 0.0
         self.bind("<FocusIn>", self._on_main_focus_in)
         self.bind("<Control-z>", self._undo_clips)
@@ -1174,7 +1202,7 @@ class ClipperApp(tk.Tk):
             model_box,
             textvariable=self.model_var,
             values=GEMINI_MODEL_CHOICES,
-            width=22,
+            width=25,
         )
         self.model_cb.pack(side="left")
         ttk.Button(model_box, text="AI 設定", command=self.open_api_key_dialog).pack(side="left", padx=(6, 0))
@@ -2297,11 +2325,23 @@ class ClipperApp(tk.Tk):
                 win._vtp_i18n_applied = True
         except Exception:
             pass
-        win.minsize(min_w, min_h)
         win.update_idletasks()
-        req_w = max(min_w, min(max_w, win.winfo_reqwidth() + 16))
-        req_h = max(min_h, min(max_h, win.winfo_reqheight() + 14))
         work_left, work_top, work_right, work_bottom = get_screen_work_area(win)
+        work_w = max(1, work_right - work_left)
+        work_h = max(1, work_bottom - work_top)
+        limit_w = max(1, int(work_w * 0.90))
+        limit_h = max(1, int(work_h * 0.85))
+        req_content_w = win.winfo_reqwidth() + 16
+        req_content_h = win.winfo_reqheight() + 14
+        overflow = req_content_w > limit_w or req_content_h > limit_h
+        req_w = min(limit_w, max(min(min_w, limit_w), min(max_w, req_content_w)))
+        req_h = min(limit_h, max(min(min_h, limit_h), min(max_h, req_content_h)))
+        try:
+            if overflow:
+                win.resizable(True, True)
+            win.minsize(min(min_w, req_w), min(min_h, req_h))
+        except Exception:
+            pass
         if position == "top_right":
             px = work_right - req_w - 20
             py = work_top + 88
@@ -4411,6 +4451,10 @@ class ClipperApp(tk.Tk):
         ttk.Label(hw_bar, text="本機加速狀態：", font=("Microsoft JhengHei UI", 9, "bold")).pack(side="left")
         ttk.Label(hw_bar, textvariable=self.srt_hw_info_var, foreground="#1a5fb4").pack(side="left", fill="x", expand=True, padx=(4, 6))
         ttk.Button(hw_bar, text="重新偵測硬體", command=self._srt_detect_hw_async).pack(side="right")
+        self.srt_cuda_install_btn = ttk.Button(
+            hw_bar, text=t("cuda_runtime.install_button"), command=self._start_cuda_runtime_installation,
+        )
+        self._cuda_install_buttons.append(self.srt_cuda_install_btn)
 
         # 2. 影片／音訊／現成 SRT 檔案清單
         file_frame = ttk.LabelFrame(parent, text="1. 選擇影片／音訊（轉出 SRT），或直接選現成 .srt 字幕檔（校對／多國翻譯）")
@@ -4579,6 +4623,228 @@ class ClipperApp(tk.Tk):
     def _srt_detect_hw_async(self) -> None:
         cli = self.srt_ggml_cli_var.get().strip()
         mdl = self.srt_ggml_model_var.get().strip()
+        device = self.whisper_device_var.get()
+
+        def _bg() -> None:
+            try:
+                caps = detect_whisper_capabilities(custom_cli=cli, custom_ggml_model=mdl, device=device)
+                status = get_nvidia_cuda_runtime_status(Path(__file__).resolve().parent)
+            except Exception as exc:
+                status = None
+                caps = {"summary": t("cuda_runtime.status_error") + ": " + str(exc)}
+            def _ui() -> None:
+                if not self.winfo_exists():
+                    return
+                self._cuda_runtime_status = status
+                suffix = ""
+                if status:
+                    if status.get("has_nvidia") and status.get("runtime_ready"):
+                        suffix = " — " + t("cuda_runtime.status_ready")
+                    elif status.get("has_nvidia"):
+                        suffix = " — " + t("cuda_runtime.status_missing")
+                    else:
+                        suffix = " — " + t("cuda_runtime.status_no_gpu")
+                self.srt_hw_info_var.set(str(caps.get("summary", "")) + suffix)
+                self._update_cuda_runtime_widgets(status)
+                if not self.srt_ggml_cli_var.get().strip() and caps.get("ggml_cli"):
+                    self.srt_ggml_cli_var.set(str(caps["ggml_cli"]))
+            try:
+                self.after(0, _ui)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        self._run_in_thread(_bg)
+
+    def _update_cuda_runtime_widgets(self, status: Optional[dict[str, Any]]) -> None:
+        """Refresh both persistent one-click entry points on the Tk main thread."""
+        if hasattr(self, "srt_cuda_install_btn") and self.srt_cuda_install_btn.winfo_exists():
+            if status and status.get("has_nvidia") and not status.get("runtime_ready"):
+                if not self.srt_cuda_install_btn.winfo_manager():
+                    self.srt_cuda_install_btn.pack(side="right", padx=(0, 6))
+            else:
+                self.srt_cuda_install_btn.pack_forget()
+            self.srt_cuda_install_btn.configure(
+                state="disabled" if self._cuda_install_in_progress else "normal"
+            )
+        dialog = getattr(self, "_settings_window", None)
+        if dialog is not None and dialog.winfo_exists() and hasattr(dialog, "_update_cuda_runtime_status"):
+            dialog._update_cuda_runtime_status(status, installing=self._cuda_install_in_progress)
+
+    def _schedule_cuda_runtime_startup_prompt(self) -> None:
+        """Check asynchronously after startup and only offer installation when all gates pass."""
+        if self._cuda_startup_prompt_checked:
+            return
+        self._cuda_startup_prompt_checked = True
+        app_name = Path(sys.argv[0] or "").name.lower()
+        if (
+            os.environ.get("VTPULSE_SKIP_CUDA_RUNTIME_PROMPT") == "1"
+            or os.environ.get("VTPULSE_TEST_MODE") == "1"
+            or "test_gui_smoke" in app_name
+            or "unittest" in sys.modules
+            or "pytest" in sys.modules
+        ):
+            return
+        whisper_device = self.whisper_device_var.get()
+        local_only = bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled()
+        dismissed = bool(self.cuda_runtime_prompt_dismissed)
+        if local_only or dismissed or whisper_device == "cpu":
+            return
+
+        def _bg() -> None:
+            try:
+                status = get_nvidia_cuda_runtime_status(Path(__file__).resolve().parent)
+            except Exception:
+                return
+            def _ui() -> None:
+                if (
+                    self.winfo_exists()
+                    and should_prompt_nvidia_cuda_install(
+                        status,
+                        self.whisper_device_var.get(),
+                        bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled(),
+                        bool(self.cuda_runtime_prompt_dismissed),
+                    )
+                    and not self._cuda_runtime_prompt_shown
+                ):
+                    self._cuda_runtime_prompt_shown = True
+                    self._cuda_runtime_status = status
+                    self._show_cuda_runtime_welcome()
+                self._update_cuda_runtime_widgets(status)
+            try:
+                self.after(0, _ui)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        self._run_in_thread(_bg)
+
+    def _show_cuda_runtime_welcome(self) -> None:
+        """Show a centered, delayed Toplevel with a fixed three-choice footer."""
+        win = tk.Toplevel(self)
+        win.title(t("cuda_runtime.prompt_title"))
+        win.transient(self)
+        ttk.Label(
+            win, text=t("cuda_runtime.prompt_message"), wraplength=470,
+            justify="left",
+        ).pack(fill="x", padx=18, pady=(18, 14))
+        footer = ttk.Frame(win)
+        footer.pack(side="bottom", fill="x", padx=14, pady=(4, 12))
+
+        def _later() -> None:
+            if win.winfo_exists():
+                win.destroy()
+
+        def _never() -> None:
+            self.cuda_runtime_prompt_dismissed = True
+            self._save_config()
+            _later()
+
+        def _install() -> None:
+            _later()
+            self._start_cuda_runtime_installation()
+
+        ttk.Button(footer, text=t("cuda_runtime.prompt_never"), command=_never).pack(side="left")
+        ttk.Button(footer, text=t("cuda_runtime.prompt_later"), command=_later).pack(side="right", padx=(6, 0))
+        ttk.Button(
+            footer, text=t("cuda_runtime.prompt_install"), command=_install, style="Primary.TButton",
+        ).pack(side="right")
+        win.protocol("WM_DELETE_WINDOW", _later)
+        self._fit_dialog_to_content(win, min_w=500, max_w=650, min_h=160, max_h=260)
+
+    def _start_cuda_runtime_installation(self) -> None:
+        """Run pip only in bin/cuda_runtime and marshal all progress to Tk with after()."""
+        if self._cuda_install_in_progress:
+            return
+        local_only = bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled()
+        if local_only:
+            messagebox.showwarning(t("cuda_runtime.prompt_title"), t("cuda_runtime.local_only_blocked"), parent=self)
+            return
+        if bool(self._step1_running or self._srt_running or self._step2_running):
+            messagebox.showinfo(t("cuda_runtime.prompt_title"), t("cuda_runtime.wait_for_tasks"), parent=self)
+            return
+        self._cuda_install_in_progress = True
+        self._update_cuda_runtime_widgets(self._cuda_runtime_status)
+        win = tk.Toplevel(self)
+        win.title(t("cuda_runtime.progress_title"))
+        win.transient(self)
+        status_var = tk.StringVar(value=t("cuda_runtime.install_start"))
+        ttk.Label(win, textvariable=status_var, wraplength=540, justify="left").pack(
+            fill="x", padx=14, pady=(14, 6)
+        )
+        progress = ttk.Progressbar(win, maximum=100.0, mode="determinate")
+        progress.pack(fill="x", padx=14, pady=5)
+        output = scrolledtext.ScrolledText(win, height=9, width=76, state="disabled", font=("Consolas", 8))
+        output.pack(fill="both", expand=True, padx=14, pady=6)
+        close_btn = ttk.Button(win, text=t("common.close"), state="disabled", command=win.destroy)
+        close_btn.pack(anchor="e", padx=14, pady=(0, 10))
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+        self._fit_dialog_to_content(win, min_w=520, max_w=760, min_h=300, max_h=520)
+
+        def _append_line(line: str) -> None:
+            if not win.winfo_exists():
+                return
+            output.configure(state="normal")
+            output.insert("end", line + "\n")
+            output.see("end")
+            output.configure(state="disabled")
+
+        def _progress(value: float, message: str) -> None:
+            try:
+                self.after(0, lambda: _apply_progress(value, message))
+            except (tk.TclError, RuntimeError):
+                pass
+
+        def _log(line: str) -> None:
+            try:
+                self.after(0, lambda: _append_line(line))
+            except (tk.TclError, RuntimeError):
+                pass
+
+        def _apply_progress(value: float, message: str) -> None:
+            if not win.winfo_exists():
+                return
+            status_var.set(message)
+            progress.configure(value=max(0.0, min(100.0, value)))
+
+        def _worker() -> None:
+            result: Optional[dict[str, Any]] = None
+            error = ""
+            try:
+                result = install_cuda_runtime(
+                    Path(__file__).resolve().parent,
+                    local_only=local_only,
+                    progress_cb=_progress,
+                    log_cb=_log,
+                )
+            except Exception as exc:
+                error = str(exc)
+                _progress(0.0, t("cuda_runtime.install_failed"))
+
+            def _done() -> None:
+                self._cuda_install_in_progress = False
+                self._cuda_runtime_status = result if result else self._cuda_runtime_status
+                self._update_cuda_runtime_widgets(self._cuda_runtime_status)
+                if win.winfo_exists():
+                    close_btn.configure(state="normal")
+                    if error:
+                        status_var.set(t("cuda_runtime.install_failed"))
+                        _append_line(error)
+                    else:
+                        status_var.set(t("cuda_runtime.install_complete"))
+                        progress.configure(value=100.0)
+                if error:
+                    self.log(tr_log("[Whisper GPU] " + error))
+                    messagebox.showerror(t("cuda_runtime.prompt_title"), t("cuda_runtime.install_failed") + "\n\n" + error, parent=win if win.winfo_exists() else self)
+                else:
+                    self.log(tr_log("[Whisper GPU] " + t("cuda_runtime.install_complete")))
+                self._srt_detect_hw_async()
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        self._run_in_thread(_worker)
+        cli = self.srt_ggml_cli_var.get().strip()
+        mdl = self.srt_ggml_model_var.get().strip()
 
         def _bg() -> None:
             caps = detect_whisper_capabilities(custom_cli=cli, custom_ggml_model=mdl)
@@ -4645,6 +4911,8 @@ class ClipperApp(tk.Tk):
         """檢查指定的 Cohere 版本（2B 或 450M Nano）隔離執行環境與對應模型權重是否皆已就緒"""
         caps = detect_cohere_capabilities()
         if not caps["available"]:
+            return False
+        if not caps.get("timestamp_runtime", True):
             return False
         mdl_key = "model_nano" if engine_key == "cohere_transcribe_nano" else "model_2b"
         return bool(caps.get(mdl_key))
@@ -4842,7 +5110,7 @@ class ClipperApp(tk.Tk):
 
         ttk.Label(
             dlg,
-            text=f"尚未安裝「{lbl_name}」選配隔離後端",
+            text=t("cohere.install_repair_title"),
             font=("Microsoft JhengHei UI", 11, "bold"),
         ).pack(anchor="w", padx=16, pady=(14, 6))
 
@@ -4870,7 +5138,8 @@ class ClipperApp(tk.Tk):
             mdl_ok = bool(caps[mdl_key])
             status_var.set(
                 tr_log(f"• 獨立隔離環境（bin/cohere_transcribe/）：{'✅ 已就緒 (' + Path(caps['cli']).name + ')' if cli_ok else '❌ 尚未安裝'}\n"
-                f"• 模型權重（{variant.upper()}）：{'✅ 已就緒 (' + Path(caps[mdl_key]).name + ')' if mdl_ok else '❌ 尚未下載'}")
+                f"• 模型權重（{variant.upper()}）：{'✅ 已就緒 (' + Path(caps[mdl_key]).name + ')' if mdl_ok else '❌ 尚未下載'}\n"
+                f"{t('cohere.timestamp_runtime_ready') if caps.get('timestamp_runtime', True) else t('cohere.timestamp_runtime_missing')}")
             )
             return cli_ok and mdl_ok
 
@@ -5325,6 +5594,8 @@ class ClipperApp(tk.Tk):
 
         engine_key = ENGINE_LABEL_TO_KEY.get(self.srt_engine_lbl_var.get(), ENGINE_AUTO)
         model_size = self.srt_model_var.get().strip() or "large-v3-turbo"
+        whisper_device = self.whisper_device_var.get()
+        whisper_device_state = {"device": whisper_device}
         lang_code = LANGUAGE_LABEL_TO_CODE.get(self.srt_lang_lbl_var.get(), "")
         ai_proofread = bool(self.srt_ai_proofread_var.get())
         ggml_cli = self.srt_ggml_cli_var.get().strip()
@@ -5449,6 +5720,8 @@ class ClipperApp(tk.Tk):
                                 cancel_event=self._srt_stop_evt,
                                 log=self._srt_log,
                                 progress_cb=_pcb,
+                                device=whisper_device,
+                                device_state=whisper_device_state,
                             )
 
                         saved_srts: List[Path] = []
@@ -5605,6 +5878,7 @@ class ClipperApp(tk.Tk):
         box.pack(fill="both", expand=True, padx=10, pady=10)
         box.insert("1.0", srt_p.read_text(encoding="utf-8", errors="ignore"))
         box.configure(state="disabled")
+        self._fit_dialog_to_content(dlg, min_w=500, max_w=900, min_h=320, max_h=760)
 
     def _srt_open_out_dir(self) -> None:
         sel = self.srt_tree.selection()
@@ -5641,6 +5915,7 @@ class ClipperApp(tk.Tk):
             return
 
         bad_fields: List[str] = []
+        self.cuda_runtime_prompt_dismissed = data.get("cuda_runtime_prompt_dismissed") is True
 
         def _load_field(field_name: str, fn: Callable[[], None]) -> None:
             try:
@@ -5840,6 +6115,8 @@ class ClipperApp(tk.Tk):
                 self.streamer_memory_enabled_var.set(bool(data["streamer_memory_enabled"]))
             if "srt_engine" in data and str(data["srt_engine"]) in ENGINE_KEY_TO_LABEL:
                 self.srt_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[str(data["srt_engine"])])
+            device = str(data.get("whisper_device") or "auto").lower()
+            self.whisper_device_var.set(device if device in ("auto", "cuda", "cpu") else "auto")
             if "tab1_asr_engine" in data and str(data["tab1_asr_engine"]) in ENGINE_KEY_TO_LABEL:
                 self.tab1_asr_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[str(data["tab1_asr_engine"])])
             self._sync_srt_engine_ui_states()
@@ -6053,6 +6330,13 @@ class ClipperApp(tk.Tk):
                 "streamer_memory_enabled": bool(self.streamer_memory_enabled_var.get()),
                 "srt_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.srt_engine_lbl_var.get()), ENGINE_AUTO),
                 "tab1_asr_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.tab1_asr_engine_lbl_var.get()), ENGINE_AUTO),
+                "whisper_device": (
+                    getattr(self, "whisper_device_var", None).get()
+                    if getattr(self, "whisper_device_var", None) is not None
+                    and getattr(self, "whisper_device_var", None).get() in ("auto", "cuda", "cpu")
+                    else "auto"
+                ),
+                "cuda_runtime_prompt_dismissed": bool(getattr(self, "cuda_runtime_prompt_dismissed", False)),
                 "srt_model": self.srt_model_var.get().strip(),
                 "srt_lang": LANGUAGE_LABEL_TO_CODE.get(to_canonical_zh(self.srt_lang_lbl_var.get()), ""),
                 "srt_output_langs": [c for c, v in self.srt_out_lang_vars.items() if bool(v.get())],
@@ -9478,6 +9762,7 @@ class ClipperApp(tk.Tk):
             or getattr(self, "_media_running", False)
             or getattr(self, "_step1_running", False)
             or getattr(self, "_srt_running", False)
+            or getattr(self, "_cuda_install_in_progress", False)
         ):
             return True
         if (
@@ -10657,7 +10942,6 @@ class ClipperApp(tk.Tk):
         """AI 模型後端與 API Key 設定（支援 Gemini 與 OpenAI 相容端點／本機 Ollama，金鑰存入 Windows 環境變數）"""
         win = tk.Toplevel(self)
         win.title(tr_text("AI 模型後端與 API Key 設定"))
-        win.geometry("540x330")
         win.transient(self)
         win.grab_set()
 
@@ -10665,9 +10949,37 @@ class ClipperApp(tk.Tk):
         base_url_var = tk.StringVar(value=self.llm_base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL)
         gem_key_var = tk.StringVar(value=get_gemini_api_key())
         oai_key_var = tk.StringVar(value=get_openai_api_key())
+        model_var = tk.StringVar(value=self.model_var.get().strip())
+        scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(win)
+        dirty = [False]
+        original = [None]
+        model_cbs = []
+        candidate_models = {
+            LLM_PROVIDER_GEMINI: list(self._discovered_gemini_models),
+            LLM_PROVIDER_OPENAI: list(self._discovered_openai_models),
+        }
+
+        def _mark_dirty(*_args: Any) -> None:
+            dirty[0] = original[0] is None or (
+                prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get()
+            ) != original[0]
+
+        def _models_for(provider: str) -> List[str]:
+            if provider == LLM_PROVIDER_OPENAI:
+                return list(candidate_models[LLM_PROVIDER_OPENAI] or OPENAI_MODEL_CHOICES)
+            return list(candidate_models[LLM_PROVIDER_GEMINI] or GEMINI_MODEL_CHOICES)
+
+        def _refresh_candidate_models(*_args: Any) -> None:
+            if not model_cbs:
+                return
+            choices = _models_for(prov_var.get())
+            for combo in model_cbs:
+                combo.configure(values=choices)
+            if model_var.get().strip() not in choices and choices:
+                model_var.set(choices[0])
 
         # 後端選擇
-        prov_frame = ttk.LabelFrame(win, text="AI 後端引擎")
+        prov_frame = ttk.LabelFrame(content, text="AI 後端引擎")
         prov_frame.pack(fill="x", padx=14, pady=(10, 6))
         ttk.Radiobutton(
             prov_frame,
@@ -10683,13 +10995,19 @@ class ClipperApp(tk.Tk):
         ).pack(anchor="w", padx=10, pady=(2, 6))
 
         # Gemini 設定區
-        gem_frame = ttk.LabelFrame(win, text="Gemini API Key（存入 Windows 環境變數 GEMINI_API_KEY）")
+        gem_frame = ttk.LabelFrame(content, text="Gemini API Key（存入 Windows 環境變數 GEMINI_API_KEY）")
         gem_frame.pack(fill="x", padx=14, pady=4)
         gem_row = ttk.Frame(gem_frame)
         gem_row.pack(fill="x", padx=10, pady=6)
         ttk.Entry(gem_row, textvariable=gem_key_var, show="*", width=44).pack(side="left", fill="x", expand=True)
         gem_detect_btn = ttk.Button(gem_row, text="偵測可用模型")
         gem_detect_btn.pack(side="left", padx=(6, 0))
+        gem_model_row = ttk.Frame(gem_frame)
+        gem_model_row.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Label(gem_model_row, text=t("ai.settings_model")).pack(side="left")
+        gem_model_cb = ttk.Combobox(gem_model_row, textvariable=model_var, state="readonly", width=38)
+        gem_model_cb.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        model_cbs.append(gem_model_cb)
 
         def _detect_gemini_models() -> None:
             if self._is_cloud_llm_blocked(LLM_PROVIDER_GEMINI):
@@ -10708,23 +11026,23 @@ class ClipperApp(tk.Tk):
                     models = fetch_gemini_models(key_now)
 
                     def _on_ok() -> None:
-                        self._discovered_gemini_models = models
+                        if not win.winfo_exists():
+                            return
+                        candidate_models[LLM_PROVIDER_GEMINI] = list(models)
                         prov_var.set(LLM_PROVIDER_GEMINI)
-                        self.llm_provider_var.set(LLM_PROVIDER_GEMINI)
-                        self._refresh_model_choices()
-                        if self.model_var.get().strip() not in models:
-                            self.model_var.set(models[0])
-                        self._save_config()
+                        for combo in model_cbs:
+                            combo.configure(values=models)
+                        model_var.set(models[0])
+                        dirty[0] = True
                         self.log(tr_log(f"[AI 設定] 已從 Gemini API 篩選 {len(models)} 個高速模型（依序備援）：{', '.join(models[:6])}{'...' if len(models) > 6 else ''}"))
-                        if win.winfo_exists():
-                            gem_detect_btn.configure(state="normal", text=tr_text("偵測可用模型"))
-                            preview = "\n".join(f"{i}. {m}" for i, m in enumerate(models[:10], start=1))
-                            more = f"\n…等共 {len(models)} 個模型" if len(models) > 10 else ""
-                            messagebox.showinfo(
-                                tr_log("偵測成功（已依速度排序並設為自動備援順序）"),
-                                tr_log(f"已自動篩選高速對話模型並填入下拉選單（呼叫失敗或過慢時將依序自動切換下一個）：\n\n{preview}{more}"),
-                                parent=win,
-                            )
+                        gem_detect_btn.configure(state="normal", text=tr_text("偵測可用模型"))
+                        preview = "\n".join(f"{i}. {m}" for i, m in enumerate(models[:10], start=1))
+                        more = f"\n…等共 {len(models)} 個模型" if len(models) > 10 else ""
+                        messagebox.showinfo(
+                            tr_log("偵測成功（已依速度排序並設為自動備援順序）"),
+                            tr_log(f"已自動篩選高速對話模型並填入下拉選單（呼叫失敗或過慢時將依序自動切換下一個）：\n\n{preview}{more}") + "\n\n" + t("ai.models_detected_save_hint"),
+                            parent=win,
+                        )
 
                     self.after(0, _on_ok)
                 except Exception as exc:
@@ -10743,7 +11061,7 @@ class ClipperApp(tk.Tk):
         gem_detect_btn.configure(command=_detect_gemini_models)
 
         # OpenAI 相容設定區
-        oai_frame = ttk.LabelFrame(win, text="OpenAI 相容 / Ollama 設定（金鑰存入 CLIPPER_OPENAI_API_KEY，本機模型可留空）")
+        oai_frame = ttk.LabelFrame(content, text="OpenAI 相容 / Ollama 設定（金鑰存入 CLIPPER_OPENAI_API_KEY，本機模型可留空）")
         oai_frame.pack(fill="x", padx=14, pady=4)
         url_row = ttk.Frame(oai_frame)
         url_row.pack(fill="x", padx=10, pady=(6, 3))
@@ -10755,6 +11073,12 @@ class ClipperApp(tk.Tk):
         key_row.pack(fill="x", padx=10, pady=(2, 6))
         ttk.Label(key_row, text="API Key：", width=10).pack(side="left")
         ttk.Entry(key_row, textvariable=oai_key_var, show="*", width=48).pack(side="left", fill="x", expand=True)
+        oai_model_row = ttk.Frame(oai_frame)
+        oai_model_row.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Label(oai_model_row, text=t("ai.settings_model")).pack(side="left")
+        oai_model_cb = ttk.Combobox(oai_model_row, textvariable=model_var, state="readonly", width=38)
+        oai_model_cb.pack(side="left", fill="x", expand=True, padx=(6, 0))
+        model_cbs.append(oai_model_cb)
 
         def _detect_models() -> None:
             url_now = base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL
@@ -10775,24 +11099,24 @@ class ClipperApp(tk.Tk):
                     models = fetch_openai_compat_models(url_now, api_key=key_now)
 
                     def _on_ok() -> None:
-                        self._discovered_openai_models = models
+                        if not win.winfo_exists():
+                            return
+                        candidate_models[LLM_PROVIDER_OPENAI] = list(models)
                         prov_var.set(LLM_PROVIDER_OPENAI)
-                        self.llm_provider_var.set(LLM_PROVIDER_OPENAI)
-                        self.llm_base_url_var.set(url_now)
-                        self._refresh_model_choices()
-                        if self.model_var.get().strip() not in models:
-                            self.model_var.set(models[0])
-                        self._save_config()
+                        base_url_var.set(url_now)
+                        for combo in model_cbs:
+                            combo.configure(values=models)
+                        model_var.set(models[0])
+                        dirty[0] = True
                         self.log(tr_log(f"[AI 設定] 已從 {url_now} 篩選 {len(models)} 個高速模型（依序備援）：{', '.join(models[:6])}{'...' if len(models) > 6 else ''}"))
-                        if win.winfo_exists():
-                            detect_btn.configure(state="normal", text=tr_text("偵測可用模型"))
-                            preview = "\n".join(f"{i}. {m}" for i, m in enumerate(models[:8], start=1))
-                            more = f"\n…等共 {len(models)} 個模型" if len(models) > 8 else ""
-                            messagebox.showinfo(
-                                tr_log("偵測成功（已依速度排序並設為自動備援順序）"),
-                                tr_log(f"已自動篩選高速對話模型並填入下拉選單（呼叫失敗或過慢時將依序自動切換下一個）：\n\n{preview}{more}"),
-                                parent=win,
-                            )
+                        detect_btn.configure(state="normal", text=tr_text("偵測可用模型"))
+                        preview = "\n".join(f"{i}. {m}" for i, m in enumerate(models[:8], start=1))
+                        more = f"\n…等共 {len(models)} 個模型" if len(models) > 8 else ""
+                        messagebox.showinfo(
+                            tr_log("偵測成功（已依速度排序並設為自動備援順序）"),
+                            tr_log(f"已自動篩選高速對話模型並填入下拉選單（呼叫失敗或過慢時將依序自動切換下一個）：\n\n{preview}{more}") + "\n\n" + t("ai.models_detected_save_hint"),
+                            parent=win,
+                        )
 
                     self.after(0, _on_ok)
                 except Exception as exc:
@@ -10815,14 +11139,18 @@ class ClipperApp(tk.Tk):
         detect_btn.configure(command=_detect_models)
 
         ttk.Label(
-            win,
+            content,
             text="註：所有 API Key 皆安全存於 Windows 使用者環境變數，專案資料夾與 config.json 絕不留存明文金鑰。",
             foreground="#555",
             font=("Microsoft JhengHei UI", 8),
         ).pack(anchor="w", padx=14, pady=(2, 4))
 
         btn_row = ttk.Frame(win)
-        btn_row.pack(fill="x", padx=14, pady=(6, 10))
+        btn_row.pack(side="bottom", fill="x", padx=14, pady=(6, 10))
+
+        def _close() -> None:
+            if win.winfo_exists():
+                win.destroy()
 
         def _save() -> None:
             new_prov = prov_var.get().strip() or LLM_PROVIDER_GEMINI
@@ -10831,6 +11159,8 @@ class ClipperApp(tk.Tk):
             try:
                 loc_gem = save_gemini_api_key(gem_key_var.get().strip())
                 save_openai_api_key(oai_key_var.get().strip())
+                self._discovered_gemini_models = list(candidate_models[LLM_PROVIDER_GEMINI])
+                self._discovered_openai_models = list(candidate_models[LLM_PROVIDER_OPENAI])
                 self.llm_provider_var.set(new_prov)
                 self.llm_base_url_var.set(new_url)
                 self._refresh_model_choices()
@@ -10842,16 +11172,48 @@ class ClipperApp(tk.Tk):
                         self.model_var.set(oai_list[0])
                     elif new_prov == LLM_PROVIDER_GEMINI and self.model_var.get().strip() not in gem_list:
                         self.model_var.set(gem_list[0])
+                self.model_var.set(model_var.get().strip())
                 self._save_config()
                 engine_label = f"OpenAI 相容 ({new_url})" if new_prov == LLM_PROVIDER_OPENAI else f"Gemini ({loc_gem})"
                 self.log(tr_log(f"[AI 設定] 已更新後端為：{engine_label}，金鑰已同步存入 Windows 使用者環境變數。"))
                 messagebox.showinfo(tr_log("儲存成功"), tr_log(f"AI 後端設定已生效：{engine_label}"), parent=win)
-                win.destroy()
+                dirty[0] = False
+                _close()
+                return True
             except Exception as exc:
                 messagebox.showerror(tr_log("儲存失敗"), tr_log(f"儲存設定失敗：{exc}"), parent=win)
+                return False
 
-        ttk.Button(btn_row, text="儲存並生效", command=_save).pack(side="right", padx=(6, 0))
-        ttk.Button(btn_row, text="取消", command=win.destroy).pack(side="right")
+        def _request_close() -> None:
+            if not dirty[0]:
+                _close()
+                return
+            answer = messagebox.askyesnocancel(
+                t("ai.settings_unsaved_title"),
+                t("ai.settings_unsaved_message"),
+                parent=win,
+            )
+            if answer is True:
+                _save()
+            elif answer is False:
+                _close()
+
+        ttk.Button(btn_row, text=t("ai.settings_save_apply_btn"), command=_save).pack(side="right", padx=(6, 0))
+        ttk.Button(btn_row, text="取消", command=_request_close).pack(side="right")
+        scroll_outer.pack(fill="both", expand=True)
+        prov_var.trace_add("write", _mark_dirty)
+        base_url_var.trace_add("write", _mark_dirty)
+        gem_key_var.trace_add("write", _mark_dirty)
+        oai_key_var.trace_add("write", _mark_dirty)
+        model_var.trace_add("write", _mark_dirty)
+        original[0] = (prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get())
+        for combo in model_cbs:
+            combo.configure(values=_models_for(prov_var.get()))
+        prov_var.trace_add("write", _refresh_candidate_models)
+        win.protocol("WM_DELETE_WINDOW", _request_close)
+        win.update_idletasks()
+        _canvas.configure(width=690, height=min(620, max(280, content.winfo_reqheight() + 8)))
+        self._fit_dialog_to_content(win, min_w=500, max_w=720, min_h=300, max_h=760)
 
     def _get_selected_browser(self, params_override: Optional[dict[str, Any]] = None) -> str:
         """取得目前選擇的瀏覽器登入模式（cdp_chrome / cdp_edge / firefox / 空字串）"""
@@ -11187,12 +11549,7 @@ class ClipperApp(tk.Tk):
             ttk.Button(btn_row, text=ok_btn_txt, command=lambda: _choose("reuse")).pack(side="left", padx=(0, 8))
             ttk.Button(btn_row, text="取消", command=lambda: _choose("cancel")).pack(side="right")
 
-            win.update_idletasks()
-            req_w = max(540, min(680, win.winfo_reqwidth() + 12))
-            req_h = max(215, min(420, win.winfo_reqheight() + 12))
-            px = self.winfo_rootx() + max(20, (self.winfo_width() - req_w) // 2)
-            py = self.winfo_rooty() + max(20, (self.winfo_height() - req_h) // 2)
-            win.geometry(f"{req_w}x{req_h}+{px}+{py}")
+            self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=220, max_h=680)
             return win
 
         if threading.current_thread() is threading.main_thread():
@@ -11371,12 +11728,7 @@ class ClipperApp(tk.Tk):
             ttk.Button(btn_row, text="✏️ 修改檔名（免重下）", command=_choose_rename).pack(side="left", padx=(0, 8))
             ttk.Button(btn_row, text="⏭️ 跳過", command=_choose_skip).pack(side="left", padx=(0, 8))
             ttk.Button(btn_row, text="取消", command=_choose_cancel).pack(side="right")
-            win.update_idletasks()
-            req_w = max(560, min(680, win.winfo_reqwidth() + 12))
-            req_h = max(255, min(420, win.winfo_reqheight() + 12))
-            px = self.winfo_rootx() + max(20, (self.winfo_width() - req_w) // 2)
-            py = self.winfo_rooty() + max(20, (self.winfo_height() - req_h) // 2)
-            win.geometry(f"{req_w}x{req_h}+{px}+{py}")
+            self._fit_dialog_to_content(win, min_w=520, max_w=720, min_h=250, max_h=680)
             return win
 
         if threading.current_thread() is threading.main_thread():
@@ -11410,6 +11762,7 @@ class ClipperApp(tk.Tk):
             "provider": self.llm_provider_var.get().strip() or LLM_PROVIDER_GEMINI,
             "base_url": self.llm_base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL,
             "asr_engine_label": self.tab1_asr_engine_lbl_var.get(),
+            "whisper_device": getattr(self, "whisper_device_var", None).get() if getattr(self, "whisper_device_var", None) is not None else "auto",
             "srt_model": self.srt_model_var.get().strip() or "large-v3-turbo",
             "srt_lang_label": self.srt_lang_lbl_var.get(),
             "srt_ggml_cli": self.srt_ggml_cli_var.get().strip(),
@@ -12146,6 +12499,7 @@ class ClipperApp(tk.Tk):
         media_path: Optional[Path],
         sub_path: Optional[Path],
         params_override: Optional[dict[str, Any]] = None,
+        device_state: Optional[dict[str, str]] = None,
     ) -> None:
         """
         為音軌偵測到的未命名歌曲自動辨識歌名：
@@ -12157,6 +12511,8 @@ class ClipperApp(tk.Tk):
             format_default_song_title,
             is_default_song_placeholder_title,
         )
+        if device_state is None:
+            device_state = {"device": str((params_override or {}).get("whisper_device", "auto") or "auto")}
         unnamed = [(i, c) for i, c in enumerate(song_clips, start=1) if is_default_song_placeholder_title(str(c.title or ""))]
         if not unnamed:
             return
@@ -12253,6 +12609,8 @@ class ClipperApp(tk.Tk):
                     log=None,
                     engine=eng_k,
                     language=lang_k,
+                    device=str(p.get("whisper_device", "auto") or "auto"),
+                    device_state=device_state,
                 )
                 self.transcript_cache[ck] = [src, txt]
                 cache_dirty = True
@@ -12436,6 +12794,8 @@ class ClipperApp(tk.Tk):
                             duration_sec=float(l_dur),
                             cancel_event=self._step1_cancel_event,
                             log=None,
+                            device=str(p.get("whisper_device", "auto") or "auto"),
+                            device_state=device_state,
                         )
                         lyrics_txt = " / ".join(s.text.strip() for s in l_segs if s.text.strip())
                     except Exception:
@@ -12546,6 +12906,7 @@ class ClipperApp(tk.Tk):
     def _do_rust_scan(self, params_override: Optional[dict[str, Any]] = None) -> bool:
         try:
             p = params_override or {}
+            whisper_device_state = {"device": str(p.get("whisper_device", "auto") or "auto")}
             self.after(0, self._save_config)
             self.set_progress(10.0, tr_log("Step 1: 分析彈幕與音軌熱點中..."))
             chat_str = str(p["chat_path"] if "chat_path" in p else self.chat_var.get()).strip()
@@ -12669,6 +13030,7 @@ class ClipperApp(tk.Tk):
                         media_path=video_path if (has_video and video_path is not None) else song_media,
                         sub_path=sub_p_s if (sub_p_s and sub_p_s.is_file()) else None,
                         params_override=p,
+                        device_state=whisper_device_state,
                     )
 
                 if songs_only:
@@ -12928,6 +13290,7 @@ class ClipperApp(tk.Tk):
         clip_dir_override: Optional[Path] = None,
     ) -> bool:
         p = params_override or {}
+        whisper_device_state = {"device": str(p.get("whisper_device", "auto") or "auto")}
         song_clips = list(self._detected_song_clips or [])
         if not self.clusters and not song_clips:
             self.log(tr_log("[提示] 沒有可用的熱點或歌曲清單，請先完成 Step 1 熱點預篩。"))
@@ -13092,6 +13455,8 @@ class ClipperApp(tk.Tk):
                         engine=_step_b_engine,
                         language=_step_b_lang,
                         glossary_pairs=_step_b_pairs,
+                        device=str(p.get("whisper_device", "auto") or "auto"),
+                        device_state=whisper_device_state,
                     )
                     self.transcript_cache[cache_key] = [source, transcript]
                     cache_dirty = True

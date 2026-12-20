@@ -70,6 +70,7 @@ FORBIDDEN_DIR_PREFIXES = (
     "bin/cohere_transcribe/",
     "bin/custom_asr/",
     "bin/audio_separator/",
+    "bin/cuda_runtime/",
 )
 
 FORBIDDEN_GLOBS = (

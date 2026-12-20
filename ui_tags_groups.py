@@ -649,6 +649,7 @@ class VodGroupManagerDialog(tk.Toplevel):
         self._default_bg = self.cget("bg")
         self._build_ui()
         self._refresh_list()
+        self.app._fit_dialog_to_content(self, min_w=600, max_w=920, min_h=420, max_h=760)
 
     def _build_ui(self) -> None:
         list_frame = ttk.LabelFrame(

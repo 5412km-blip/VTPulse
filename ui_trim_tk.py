@@ -241,6 +241,31 @@ class ShortcutConfigDialog(tk.Toplevel):
 
         canvas.configure(yscrollcommand=sb.set)
 
+        wheel_bindings = []
+        def _scroll_shortcuts(event: tk.Event) -> str:
+            units = int(-getattr(event, "delta", 0) / 120)
+            if getattr(event, "num", None) == 4:
+                units = -3
+            elif getattr(event, "num", None) == 5:
+                units = 3
+            if units:
+                canvas.yview_scroll(units, "units")
+            return "break"
+        def _enter_shortcuts(_event: Optional[tk.Event] = None) -> None:
+            if not wheel_bindings:
+                root = list_wrap._root()
+                for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                    wheel_bindings.append((root, seq, root.bind_all(seq, _scroll_shortcuts, add="+")))
+        def _leave_shortcuts(_event: Optional[tk.Event] = None) -> None:
+            while wheel_bindings:
+                root, seq, funcid = wheel_bindings.pop()
+                try:
+                    root._unbind(("bind", "all", seq), funcid)
+                except Exception:
+                    pass
+        list_wrap.bind("<Enter>", _enter_shortcuts, add="+")
+        list_wrap.bind("<Leave>", _leave_shortcuts, add="+")
+        list_wrap.bind("<Destroy>", lambda event: _leave_shortcuts() if event.widget is list_wrap else None, add="+")
         canvas.pack(side="left", fill="both", expand=True)
 
         sb.pack(side="right", fill="y")

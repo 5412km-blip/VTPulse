@@ -216,6 +216,8 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 切換本機辨識模型時，程式設計上會釋放先前快取模型，避免多個大型模型同時占用記憶體。GPU 加速需硬體、驅動、模型及執行檔均相容；加速失敗不等於功能完全不可用，通常會轉用 CPU。
 
+系統設定的「Whisper 運算裝置」可選自動、優先 CUDA 或強制 CPU，設定會保存在 `config.json` 的 `whisper_device`。自動模式會依 CTranslate2 Windows 二進位參照名稱檢查對應 CUDA／cuDNN DLL；若無法讀取參照，則依版本規則回退：`<4.0` 使用 CUDA 11／cuDNN 8，`4.0–4.4` 使用 CUDA 12／cuDNN 8，`>=4.5` 的 4.x（包含 **4.9.1**）使用 CUDA 12／cuDNN 9。cuDNN 9 會檢查 `cudnn64_9.dll` 與拆分元件 DLL（例如 `cudnn_ops64_9.dll`、`cudnn_cnn64_9.dll`）。轉錄時若 CUDA／cuBLAS／cuDNN 執行期載入失敗，程式會切換 CPU int8 並重試目前區段。若 Windows 環境沒有相應 CUDA DLL，仍可使用 CPU；不需要將大型 CUDA 套件強制安裝到主 `.venv`。AI 後端設定視窗的模型偵測結果需按「儲存並生效」才會套用，未儲存時關閉會先詢問。
+
 ### LLM 分析
 
 - Gemini 與 OpenAI 相容 API 可進行精華語意分析、逐字稿修正／翻譯及歌名等需要雲端推論的工作。
@@ -416,3 +418,6 @@ VTPulse 建構於眾多開源專案與社群模型之上，核心感謝名單與
 - 系統設定依翻譯後第 1 至第 5 區和底部按鈕的真實需求高度展開並置中；只有完整內容超過工作區時才夾限並使用內部捲動。
 - 候選草稿在視窗關閉時保存。使用免載分析音訊（例如 `_audio.mp3`）時，檔案仍有效並可與修改後的候選清單及來源網址一同於下次啟動還原。
 - 2026-12-18 實機問題修復後驗證：主程式四語各 698 個 Key 且完全對齊；插件離線測試 12 / 12、Python 編譯 39 支、離線回歸 162 / 162、GUI 煙霧 68 / 68（含四語像素防裁切），`pre_release_check.py` PASS。插件 JavaScript 語法及 JSON／JSONL 格式通過；`cache/ui_crash.log` 驗證前後 SHA-256 相同。關鍵字搜尋支援雙擊先預覽、確認套用才新增，並依來源句／時間區間去重；本機影片優先使用 Qt6，Tk 備援預覽擴大為 16:9 畫布。
+- 2026-12-19 高 DPI 彈窗與 Whisper CUDA 降級修復後驗證：主程式四語各 711 個 Key 且完全對齊；全專案 Python 編譯 39 支、回歸 170 / 170、GUI 煙霧 80 / 80、`pre_release_check.py` PASS。`config.json` 未變更，`cache/ui_crash.log` SHA-256 驗證前後一致；未安裝 CUDA DLL 套件或其他新套件。
+- 2026-12-19 CTranslate2 DLL 規則更正：本機 `.venv` 4.9.1 的 `ctranslate2.dll` 參照 `cublas64_12.dll`，隨套件的 `cudnn64_9.dll` shim 參照 cuDNN 9 元件，因此動態對應 CUDA 12／cuDNN 9；已補 4.4／4.5 邊界及嵌入 DLL 名稱優先判定的離線回歸測試。完整驗證：Python 編譯 39 支、回歸 180 / 180、GUI 煙霧 92 / 92、瀏覽器插件 12 / 12、`pre_release_check.py` PASS。未下載 NVIDIA wheel，`config.json` 未變更。首次受限權限執行 GUI smoke 因 loopback socket 權限被拒，新增例外至 `cache/ui_crash.log`；一般權限重跑已通過。
+- 2026-12-20 Cohere 單段字幕與 CUDA 補裝保護修復：內建隔離 worker 依賴 Transformers 的 `align_word_timestamps()`，但舊安裝流程漏裝它所需的 `torchaudio`，且 worker 靜默吞掉對齊例外，才會以全音檔長度輸出單一字幕段。現改為在 `bin/cohere_transcribe/.venv` 安裝／檢查匹配 Torch 的 `torchaudio`，補裝前會探測既有 `torch` 版本（例如 `2.6.0+cu124`）並鎖定對應 CUDA wheel index 避免洗成 CPU 版，全新安裝亦依本機 NVIDIA 硬體判定（不再要求主環境先裝 `cublas64_12.dll`），並為子程序補齊 `PYTHONUTF8=1`／`PYTHONIOENCODING=utf-8`。Cohere 選項會提示修復缺失依賴，且 worker 每次執行前會同步為目前版本；對齊失敗或沒有詞時間戳則交由既有 Whisper 降級，不再產出假成功的一段長字幕。完整驗證：Python 編譯 39 支、四語 733 鍵對齊、回歸 182 / 182、GUI 煙霧 92 / 92、瀏覽器插件 12 / 12、`pre_release_check.py` PASS，`config.json` 與 `cache/ui_crash.log` 皆無變動。

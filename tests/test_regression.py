@@ -4407,6 +4407,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
                             "offset": 1.5,
                             "model": "gemini-test-isolated",
                             "llm_provider": converter.LLM_PROVIDER_OPENAI,
+                            "cuda_runtime_prompt_dismissed": True,
                         },
                         ensure_ascii=False,
                     ),
@@ -4446,6 +4447,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
                     streamer_memory_enabled_var=_Var(True),
                     srt_engine_lbl_var=_Var(""),
                     tab1_asr_engine_lbl_var=_Var(""),
+                    whisper_device_var=_Var("auto"),
                     _sync_srt_engine_ui_states=lambda: None,
                     srt_model_var=_Var("large-v3-turbo"),
                     srt_lang_lbl_var=_Var(""),
@@ -4521,6 +4523,8 @@ class TestI18nMultiLanguage(unittest.TestCase):
                 self.assertEqual(saved["ai_chunk_size"], 5)
                 self.assertEqual(saved["bridge_port"], converter.DEFAULT_BRIDGE_PORT)
                 self.assertEqual(saved["model"], "gemini-test-isolated")
+                self.assertEqual(saved["whisper_device"], "auto")
+                self.assertTrue(saved["cuda_runtime_prompt_dismissed"])
                 self.assertEqual(saved["generic_quality"], "最高畫質 MP4（預設）")
         finally:
             i18n.set_language("zh-TW")
@@ -7355,6 +7359,490 @@ class TestKeywordSearchPreviewAndDeduplication(unittest.TestCase):
         self.assertIsNotNone(restored)
         self.assertEqual(restored.keyword_anchor, 10.25)
         self.assertEqual(restored.keyword_text, "來源原句")
+
+
+class TestAISettingsDialog(unittest.TestCase):
+    def test_detection_is_draft_and_unsaved_close_choices_work(self) -> None:
+        import tkinter as tk
+        import converter
+        i18n.set_language("zh-TW")
+        root = tk.Tk()
+        root.geometry("900x700+40+40")
+        root.llm_provider_var = tk.StringVar(root, value=converter.LLM_PROVIDER_GEMINI)
+        root.llm_base_url_var = tk.StringVar(root, value=converter.DEFAULT_OPENAI_BASE_URL)
+        root.model_var = tk.StringVar(root, value="old-model")
+        root._discovered_gemini_models = []
+        root._discovered_openai_models = []
+        root._is_cloud_llm_blocked = lambda *_a, **_k: False
+        root._refresh_model_choices = lambda: None
+        root._run_in_thread = lambda fn: fn()
+        saves = []
+        root._save_config = lambda: saves.append(True)
+        root.log = lambda *_a, **_k: None
+        root._fit_dialog_to_content = lambda win, **kw: converter.ClipperApp._fit_dialog_to_content(root, win, **kw)
+
+        def _buttons(win):
+            result = []
+            def _walk(widget):
+                for child in widget.winfo_children():
+                    if isinstance(child, tk.Widget) and child.winfo_class() in ("TButton", "Button"):
+                        result.append(child)
+                    _walk(child)
+            _walk(win)
+            return result
+
+        try:
+            root.update()
+            with mock.patch.object(converter, "get_gemini_api_key", return_value="test-key"), \
+                 mock.patch.object(converter, "fetch_gemini_models", return_value=["new-model"]), \
+                 mock.patch.object(converter.messagebox, "showinfo") as info, \
+                 mock.patch.object(converter.messagebox, "showwarning") as warning, \
+                 mock.patch.object(converter.messagebox, "askyesnocancel", return_value=None) as ask:
+                converter.ClipperApp.open_api_key_dialog(root)
+                root.update()
+                wins = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]
+                dlg = wins[-1]
+                detect = next(b for b in _buttons(dlg) if str(b.cget("text")) == i18n.t("dyn.detect_models"))
+                detect.invoke()
+                root.update()
+                self.assertEqual(saves, [])
+                self.assertEqual(root.llm_provider_var.get(), converter.LLM_PROVIDER_GEMINI)
+                self.assertEqual(root.model_var.get(), "old-model")
+                info.assert_called_once()
+                warning.assert_not_called()
+                close_cmd = dlg.protocol("WM_DELETE_WINDOW")
+                root.tk.call(close_cmd)
+                self.assertTrue(dlg.winfo_exists())
+                ask.assert_called_once()
+                dlg.destroy()
+
+            with mock.patch.object(converter, "get_gemini_api_key", return_value="test-key"), \
+                 mock.patch.object(converter, "get_openai_api_key", return_value=""), \
+                 mock.patch.object(converter, "save_gemini_api_key", return_value="env"), \
+                 mock.patch.object(converter, "save_openai_api_key"), \
+                 mock.patch.object(converter.messagebox, "showinfo"), \
+                 mock.patch.object(converter.messagebox, "showwarning"), \
+                 mock.patch.object(converter.messagebox, "askyesnocancel", return_value=True):
+                converter.ClipperApp.open_api_key_dialog(root)
+                root.update()
+                dlg = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()][-1]
+                save_btn = next(b for b in _buttons(dlg) if str(b.cget("text")) == i18n.t("ai.settings_save_apply_btn"))
+                save_btn.invoke()
+                root.update()
+                self.assertEqual(len(saves), 1)
+                self.assertFalse(dlg.winfo_exists())
+        finally:
+            root.destroy()
+            i18n.set_language("zh-TW")
+
+
+class TestWhisperCudaRecovery(unittest.TestCase):
+    def test_cuda_runtime_spec_tracks_ctranslate2_cuda_and_cudnn_versions(self) -> None:
+        cases = (
+            ("3.24.0", "cublas64_11.dll", "cudnn64_8.dll", "nvidia-cublas-cu11"),
+            ("4.4.1", "cublas64_12.dll", "cudnn64_8.dll", "nvidia-cublas-cu12"),
+            ("4.5.0", "cublas64_12.dll", "cudnn64_9.dll", "nvidia-cublas-cu12"),
+            ("4.9.1", "cublas64_12.dll", "cudnn64_9.dll", "nvidia-cublas-cu12"),
+            ("5.0.0", "cublas64_13.dll", "cudnn64_9.dll", "nvidia-cublas-cu13"),
+        )
+        for version, cublas, cudnn, package in cases:
+            spec = whisper_engine.resolve_required_cuda_runtime_spec(version)
+            self.assertIn(cublas, spec["dll_names"])
+            self.assertIn(cudnn, spec["dll_names"])
+            self.assertIn(package, spec["packages"])
+            self.assertTrue(any(value.startswith("nvidia-cudnn-") for value in spec["packages"]))
+            if cudnn.endswith("_9.dll"):
+                self.assertIn("cudnn_ops64_9.dll", spec["dll_names"])
+                self.assertIn("nvidia-cudnn-cu%d>=9,<10" % spec["cuda_major"], spec["packages"])
+
+    def test_cuda_runtime_spec_prefers_embedded_ctranslate2_dll_references(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            binary_dir = Path(td)
+            (binary_dir / "ctranslate2.dll").write_bytes(
+                b"LoadLibraryA(cublas64_13.dll)\x00"
+            )
+            (binary_dir / "cudnn64_9.dll").write_bytes(
+                b"cudnn_ops64_9.dll\x00cudnn_cnn64_9.dll\x00"
+            )
+            refs = whisper_engine._scan_ctranslate2_runtime_dll_references(binary_dir)
+            self.assertEqual(refs, {"cublas": ["13"], "cudnn": ["9"]})
+            spec = whisper_engine.resolve_required_cuda_runtime_spec("4.9.1", binary_dir)
+            self.assertEqual((spec["cuda_major"], spec["cudnn_major"]), (13, 9))
+            self.assertEqual(spec["source"], "binary")
+            self.assertIn("cudnn_ops64_9.dll", spec["dll_names"])
+
+    def test_runtime_dll_directories_prioritize_isolated_bin_and_keep_handles(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            isolated = root / "bin" / "cuda_runtime" / "nvidia" / "cublas" / "bin"
+            site = root / "site-packages" / "nvidia" / "cudnn" / "bin"
+            isolated.mkdir(parents=True)
+            site.mkdir(parents=True)
+            handles_before = list(whisper_engine._CUDA_DLL_DIRECTORY_HANDLES)
+            registered_before = set(whisper_engine._CUDA_DLL_DIRECTORY_PATHS)
+            with mock.patch.object(whisper_engine.sys, "path", [str(site.parents[2])]), \
+                 mock.patch.object(whisper_engine.os, "add_dll_directory", side_effect=lambda path: ("handle", path)), \
+                 mock.patch.dict(os.environ, {"PATH": "original-path"}):
+                registered = whisper_engine._register_cuda_dll_directories(root)
+                self.assertEqual(Path(registered[0]), isolated)
+                self.assertIn(str(isolated), os.environ["PATH"].split(os.pathsep)[0])
+                self.assertEqual(len(whisper_engine._CUDA_DLL_DIRECTORY_HANDLES), len(handles_before) + 2)
+            whisper_engine._CUDA_DLL_DIRECTORY_HANDLES[:] = handles_before
+            whisper_engine._CUDA_DLL_DIRECTORY_PATHS.clear()
+            whisper_engine._CUDA_DLL_DIRECTORY_PATHS.update(registered_before)
+
+    def test_runtime_status_reports_exact_missing_package_and_isolated_install(self) -> None:
+        import tempfile
+        from pathlib import Path
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            spec = whisper_engine.resolve_required_cuda_runtime_spec()
+            for dll_name in spec["dll_names"]:
+                folder = root / "bin" / "cuda_runtime" / "nvidia" / dll_name.split("64_")[0].lower() / "bin"
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / dll_name).write_bytes(b"mock dll")
+            with mock.patch.object(whisper_engine, "_register_cuda_dll_directories", return_value=[]), \
+                 mock.patch.object(whisper_engine, "_has_visible_nvidia_hardware", return_value=True), \
+                 mock.patch.object(
+                     whisper_engine.ctypes, "WinDLL",
+                     side_effect=lambda value: object() if Path(value).is_file() else (_ for _ in ()).throw(OSError("missing DLL")),
+                     create=True,
+                 ), \
+                 mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": "0"}):
+                ready = whisper_engine.get_nvidia_cuda_runtime_status(root)
+                self.assertTrue(ready["has_nvidia"])
+                self.assertTrue(ready["runtime_ready"])
+                self.assertTrue(ready["installed_in_bin"])
+                missing_dll = spec["dll_names"][2]
+                missing_path = next((root / "bin" / "cuda_runtime").rglob(missing_dll))
+                missing_path.unlink()
+                incomplete = whisper_engine.get_nvidia_cuda_runtime_status(root)
+                self.assertFalse(incomplete["runtime_ready"])
+                self.assertIn(spec["cudnn_package"].split(">=")[0], incomplete["missing_packages"])
+                self.assertIn(missing_dll, incomplete["missing_dlls"])
+
+    def test_install_cuda_runtime_targets_bin_and_resets_model_cache(self) -> None:
+        import tempfile
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            old_cache = dict(whisper_engine._MODEL_CACHE)
+            whisper_engine._MODEL_CACHE.clear()
+            whisper_engine._MODEL_CACHE[("faster_whisper", "cached", "cpu")] = object()
+            proc = SimpleNamespace(stdout=iter(["Collecting nvidia-cublas-cu12\n", "Downloading 52%\n"]), wait=lambda: 0)
+            progress = []
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.subprocess, "Popen", return_value=proc) as popen, \
+                 mock.patch.object(whisper_engine, "_register_cuda_dll_directories", return_value=[]), \
+                 mock.patch.object(whisper_engine, "get_nvidia_cuda_runtime_status", return_value={"runtime_ready": True}):
+                status = whisper_engine.install_cuda_runtime(
+                    root, progress_cb=lambda value, msg: progress.append((value, msg)),
+                )
+            command = popen.call_args.args[0]
+            self.assertEqual(status["runtime_ready"], True)
+            self.assertIn("--no-deps", command)
+            self.assertIn("--target", command)
+            self.assertEqual(command[command.index("--target") + 1], str(root / "bin" / "cuda_runtime"))
+            self.assertEqual(popen.call_args.kwargs["creationflags"], getattr(whisper_engine.subprocess, "CREATE_NO_WINDOW", 0))
+            self.assertEqual(whisper_engine._MODEL_CACHE, {})
+            self.assertTrue(any(value >= 100 for value, _message in progress))
+            whisper_engine._MODEL_CACHE.update(old_cache)
+
+    def test_local_only_blocks_install_before_spawning_pip(self) -> None:
+        with mock.patch.object(whisper_engine.subprocess, "Popen") as popen:
+            with self.assertRaisesRegex(RuntimeError, "僅本機模式"):
+                whisper_engine.install_cuda_runtime(local_only=True)
+            popen.assert_not_called()
+
+    def test_startup_cuda_prompt_requires_every_user_facing_gate(self) -> None:
+        import converter
+        status = {"has_nvidia": True, "runtime_ready": False}
+        self.assertTrue(converter.should_prompt_nvidia_cuda_install(status, "auto", False, False))
+        self.assertTrue(converter.should_prompt_nvidia_cuda_install(status, "cuda", False, False))
+        self.assertFalse(converter.should_prompt_nvidia_cuda_install(status, "cpu", False, False))
+        self.assertFalse(converter.should_prompt_nvidia_cuda_install(status, "auto", True, False))
+        self.assertFalse(converter.should_prompt_nvidia_cuda_install(status, "auto", False, True))
+        self.assertFalse(converter.should_prompt_nvidia_cuda_install({"has_nvidia": False, "runtime_ready": False}, "auto", False, False))
+        self.assertFalse(converter.should_prompt_nvidia_cuda_install({"has_nvidia": True, "runtime_ready": True}, "auto", False, False))
+
+    def test_cuda_install_locks_language_and_background_exit_state(self) -> None:
+        import converter
+        from types import SimpleNamespace
+        self.assertTrue(
+            converter.ClipperApp._has_active_background_tasks(
+                SimpleNamespace(_cuda_install_in_progress=True)
+            )
+        )
+
+    def test_cuda_runtime_locale_keys_align_and_have_four_translations(self) -> None:
+        keys = (
+            "cuda_runtime.install_button", "cuda_runtime.status_checking", "cuda_runtime.status_ready",
+            "cuda_runtime.status_missing", "cuda_runtime.status_no_gpu", "cuda_runtime.status_local_only",
+            "cuda_runtime.status_error", "cuda_runtime.prompt_title", "cuda_runtime.prompt_message",
+            "cuda_runtime.prompt_install", "cuda_runtime.prompt_later", "cuda_runtime.prompt_never",
+            "cuda_runtime.progress_title", "cuda_runtime.install_start", "cuda_runtime.install_complete",
+            "cuda_runtime.install_failed", "cuda_runtime.pip_failed", "cuda_runtime.local_only_blocked",
+            "cuda_runtime.wait_for_tasks",
+        )
+        catalogs = [json.loads((PROJECT_ROOT / "locales" / (lang + ".json")).read_text(encoding="utf-8")) for lang in ("zh-TW", "en", "ja", "ko")]
+        for key in keys:
+            values = [catalog.get(key, "") for catalog in catalogs]
+            self.assertTrue(all(values), key)
+            self.assertTrue(all(value != key for value in values), key)
+        self.assertEqual({len(catalog) for catalog in catalogs}, {len(catalogs[0])})
+
+    def test_cuda_runtime_is_excluded_from_source_and_release(self) -> None:
+        from scripts import pre_release_check
+        gitignore = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("bin/cuda_runtime/", gitignore)
+        self.assertTrue(pre_release_check.is_excluded_from_release("bin/cuda_runtime/nvidia/cublas/bin/cublas64_12.dll"))
+
+    def test_cuda_visibility_disables_device_probe(self) -> None:
+        for value in ("", "-1", "none"):
+            with mock.patch.dict(os.environ, {"CUDA_VISIBLE_DEVICES": value}), \
+                 mock.patch.object(whisper_engine.subprocess, "run") as run:
+                self.assertFalse(whisper_engine._has_nvidia_cuda())
+                run.assert_not_called()
+
+    def test_force_cpu_skips_cuda_detection_and_registers_cpu_model(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        name = "test-device-cpu-model"
+        key = ("faster_whisper", name, "cpu")
+        whisper_engine._MODEL_CACHE.pop(key, None)
+        constructor = Mock(return_value=object())
+        module = SimpleNamespace(WhisperModel=constructor)
+        with mock.patch.dict(sys.modules, {"faster_whisper": module}), \
+             mock.patch.object(whisper_engine, "_has_nvidia_cuda", side_effect=AssertionError("CUDA probe called")), \
+             mock.patch.object(whisper_engine, "release_cached_whisper_models"), \
+             mock.patch.object(whisper_engine, "_register_cuda_dll_directories", return_value=[]):
+            whisper_engine._get_cached_faster_whisper(name, device="cpu")
+        self.assertEqual(constructor.call_args.kwargs["device"], "cpu")
+        self.assertEqual(constructor.call_args.kwargs["compute_type"], "int8")
+        whisper_engine._MODEL_CACHE.pop(key, None)
+
+    def test_missing_optional_nvidia_dll_directory_is_ignored(self) -> None:
+        import tempfile
+        with tempfile.TemporaryDirectory() as td, \
+             mock.patch.object(whisper_engine.sys, "path", [td]), \
+             mock.patch.object(whisper_engine.os, "add_dll_directory", create=True) as add_dir:
+            self.assertEqual(whisper_engine._register_cuda_dll_directories(), [])
+            add_dir.assert_not_called()
+
+    def test_missing_cuda12_dll_is_not_reported_as_cuda(self) -> None:
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(whisper_engine.os, "name", "nt"), \
+             mock.patch.object(whisper_engine.ctypes, "WinDLL", side_effect=OSError("missing"), create=True):
+            self.assertFalse(whisper_engine._has_nvidia_cuda())
+
+    def test_cuda_generator_failure_retries_same_segment_on_cpu(self) -> None:
+        from types import SimpleNamespace
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td) / "source.mp4"
+            wav = Path(td) / "audio.wav"
+            media.write_bytes(b"media")
+            wav.write_bytes(b"audio")
+
+            def _broken_segments():
+                raise RuntimeError("Library cublas64_12.dll is not found or cannot be loaded")
+                yield None
+
+            class CudaModel:
+                def transcribe(self, *_args, **_kwargs):
+                    return _broken_segments(), SimpleNamespace(duration=4.0)
+
+            class CpuModel:
+                def transcribe(self, *_args, **_kwargs):
+                    return iter([SimpleNamespace(start=0.0, end=2.0, text="recovered", words=None)]), SimpleNamespace(duration=4.0)
+
+            state = {"device": "cuda"}
+            with mock.patch.object(whisper_engine, "detect_whisper_capabilities", return_value={"has_faster_whisper": True, "has_openai_whisper": False, "recommended": whisper_engine.ENGINE_FASTER_WHISPER}), \
+                 mock.patch.object(whisper_engine, "_extract_wav_16k_mono", return_value=wav), \
+                 mock.patch.object(whisper_engine, "_get_cached_faster_whisper", side_effect=[CudaModel(), CpuModel()]) as get_model, \
+                 mock.patch.object(whisper_engine, "release_cached_whisper_models"):
+                result = whisper_engine.transcribe_media_to_segments(media, engine=whisper_engine.ENGINE_FASTER_WHISPER, device="cuda", device_state=state)
+            self.assertEqual([seg.text for seg in result], ["recovered"])
+            self.assertEqual(state["device"], "cpu")
+            self.assertEqual(get_model.call_count, 2)
+            self.assertEqual(get_model.call_args_list[1].kwargs["device"], "cpu")
+
+    def test_general_transcription_error_does_not_retry_cpu(self) -> None:
+        from types import SimpleNamespace
+        import tempfile
+        with tempfile.TemporaryDirectory() as td:
+            media = Path(td) / "source.mp4"
+            wav = Path(td) / "audio.wav"
+            media.write_bytes(b"media")
+            wav.write_bytes(b"audio")
+            class BrokenModel:
+                def transcribe(self, *_args, **_kwargs):
+                    raise ValueError("invalid audio parameters")
+            with mock.patch.object(whisper_engine, "detect_whisper_capabilities", return_value={"has_faster_whisper": True, "has_openai_whisper": False, "recommended": whisper_engine.ENGINE_FASTER_WHISPER}), \
+                 mock.patch.object(whisper_engine, "_extract_wav_16k_mono", return_value=wav), \
+                 mock.patch.object(whisper_engine, "_get_cached_faster_whisper", return_value=BrokenModel()) as get_model:
+                with self.assertRaisesRegex(ValueError, "invalid audio"):
+                    whisper_engine.transcribe_media_to_segments(media, engine=whisper_engine.ENGINE_FASTER_WHISPER, device="cuda")
+            self.assertEqual(get_model.call_count, 1)
+
+    def test_locale_keys_align_and_have_translations(self) -> None:
+        keys = ("ai.settings_model", "ai.models_detected_save_hint", "ai.settings_unsaved_title", "ai.settings_unsaved_message", "ai.settings_save_apply_btn", "settings.whisper_device", "settings.whisper_device_auto", "settings.whisper_device_cuda", "settings.whisper_device_cpu", "whisper.cuda_fallback_retry", "whisper.device_cpu_fw_summary", "whisper.device_cpu_oai_summary", "whisper.device_cpu_missing_summary")
+        catalogs = [json.loads((PROJECT_ROOT / "locales" / (lang + ".json")).read_text(encoding="utf-8")) for lang in ("zh-TW", "en", "ja", "ko")]
+        for key in keys:
+            values = [cat.get(key, "") for cat in catalogs]
+            self.assertTrue(all(values), key)
+            self.assertTrue(all(value != key for value in values), key)
+        self.assertEqual({len(cat) for cat in catalogs}, {len(catalogs[0])})
+
+    def test_cohere_missing_torchaudio_readiness_worker_sync_and_no_silent_single_cue(self) -> None:
+        """12/20: Cohere 缺少 torchaudio 應回報 timestamp_runtime=False、執行前同步 worker 且不吞掉詞級對齊例外"""
+        import tempfile
+        import whisper_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cli_dir = root / "bin" / "cohere_transcribe"
+            site_dir = cli_dir / ".venv" / "Lib" / "site-packages"
+            scripts_dir = cli_dir / ".venv" / "Scripts"
+            site_dir.mkdir(parents=True, exist_ok=True)
+            scripts_dir.mkdir(parents=True, exist_ok=True)
+            (scripts_dir / "python.exe").write_bytes(b"")
+            worker_py = cli_dir / "cohere_worker.py"
+            worker_py.write_text("# outdated worker\n", encoding="utf-8")
+
+            with mock.patch.object(whisper_engine, "find_cohere_transcribe_cli", return_value=worker_py), \
+                 mock.patch.object(whisper_engine, "find_cohere_model_path", return_value=None):
+                caps_missing = whisper_engine.detect_cohere_capabilities()
+            self.assertTrue(caps_missing["available"])
+            self.assertFalse(caps_missing["timestamp_runtime"])
+
+            # 補上 torchaudio/__init__.py 後即判定就緒
+            ta_dir = site_dir / "torchaudio"
+            ta_dir.mkdir(parents=True, exist_ok=True)
+            (ta_dir / "__init__.py").write_text("", encoding="utf-8")
+            with mock.patch.object(whisper_engine, "find_cohere_transcribe_cli", return_value=worker_py), \
+                 mock.patch.object(whisper_engine, "find_cohere_model_path", return_value=None):
+                caps_ready = whisper_engine.detect_cohere_capabilities()
+            self.assertTrue(caps_ready["timestamp_runtime"])
+
+            # 內建 worker 原始碼必檢查 torchaudio 且在無詞時間戳時明確拋錯（不靜默退回單段字幕）
+            self.assertIn("import torchaudio", whisper_engine._COHERE_WORKER_PY)
+            self.assertIn("align_word_timestamps", whisper_engine._COHERE_WORKER_PY)
+            self.assertIn("if full_text and not words_out:", whisper_engine._COHERE_WORKER_PY)
+            self.assertIn("refusing to emit one full-length subtitle", whisper_engine._COHERE_WORKER_PY)
+
+            # 模擬 _transcribe_via_cohere_cli 在執行前自動將舊版 cohere_worker.py 同步為最新版
+            wav_p = root / "in.wav"
+            wav_p.write_bytes(b"RIFF" + b"\x00" * 64)
+            fake_engine_file = root / "whisper_engine.py"
+            fake_engine_file.write_text("", encoding="utf-8")
+
+            class _FailProc:
+                def __init__(self, *_a, **_kw) -> None:
+                    self.stdout = iter(["RuntimeError: align_word_timestamps failed\n"])
+                    self.returncode = 1
+
+                def poll(self):
+                    return 1
+
+                def wait(self, timeout=None):
+                    return 1
+
+            with mock.patch.object(whisper_engine, "__file__", str(fake_engine_file)), \
+                 mock.patch.object(whisper_engine, "release_cached_whisper_models"), \
+                 mock.patch.object(whisper_engine, "_ensure_wav_min_duration", return_value=(wav_p, 5.0)), \
+                 mock.patch.object(whisper_engine.subprocess, "Popen", side_effect=_FailProc):
+                with self.assertRaisesRegex(RuntimeError, "align_word_timestamps failed"):
+                    whisper_engine._transcribe_via_cohere_cli(wav_p, worker_py)
+            self.assertEqual(worker_py.read_text(encoding="utf-8"), whisper_engine._COHERE_WORKER_PY)
+
+    def test_cohere_h1_torchaudio_repair_preserves_cuda_torch_and_utf8_env(self) -> None:
+        """H1: Cohere 補裝 torchaudio 鎖定既有 CUDA torch 版本不洗成 CPU；全新安裝依 NVIDIA 硬體而非主環境 cublas DLL"""
+        import tempfile
+        import types
+        import whisper_engine
+
+        # 1. 純函式單元驗證：既有 2.6.0+cu124、全新有 N 卡、全新無 N 卡
+        args_repair, _ = whisper_engine._build_cohere_torch_install_args("2.6.0+cu124", has_nvidia_hardware=False)
+        self.assertIn("--index-url", args_repair)
+        self.assertEqual(args_repair[args_repair.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertIn("--extra-index-url", args_repair)
+        self.assertIn("torch==2.6.0+cu124", args_repair)
+        self.assertIn("torchaudio==2.6.0+cu124", args_repair)
+
+        args_fresh_gpu, _ = whisper_engine._build_cohere_torch_install_args("", has_nvidia_hardware=True)
+        self.assertEqual(args_fresh_gpu[args_fresh_gpu.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertIn("torch", args_fresh_gpu)
+        self.assertIn("torchaudio", args_fresh_gpu)
+
+        args_fresh_cpu, _ = whisper_engine._build_cohere_torch_install_args("", has_nvidia_hardware=False)
+        self.assertNotIn("--index-url", args_fresh_cpu)
+        self.assertEqual(args_fresh_cpu, ["torch", "torchaudio"])
+
+        # 2. 端對端離線驗證 install_cohere_isolated_backend（全 mock，不連網不動本機 .venv）
+        def _run_mock_install(existing_torch: str, has_nvidia_hw: bool) -> list[tuple[list[str], dict]]:
+            captured_cmds: list[tuple[list[str], dict]] = []
+            with tempfile.TemporaryDirectory() as td:
+                cli_dir = Path(td) / "cohere"
+                model_dir = cli_dir / "models" / "cohere-transcribe-2-nano"
+                iso_py = cli_dir / ".venv" / "Scripts" / "python.exe"
+                uv_exe = cli_dir / "uv.exe"
+                iso_py.parent.mkdir(parents=True, exist_ok=True)
+                model_dir.mkdir(parents=True, exist_ok=True)
+                iso_py.write_bytes(b"")
+                uv_exe.write_bytes(b"")
+
+                def _fake_popen(cmd, **kwargs):
+                    captured_cmds.append((list(cmd), dict(kwargs.get("env") or {})))
+
+                    class _OkProc:
+                        stdout = iter(["ok\n"])
+                        returncode = 0
+
+                        def poll(self):
+                            return 0
+
+                        def wait(self, timeout=None):
+                            return 0
+
+                    return _OkProc()
+
+                # 模擬 import 檢查失敗（缺 torchaudio）進入補裝流程
+                fail_chk = types.SimpleNamespace(returncode=1, stdout="", stderr="No module named 'torchaudio'")
+                with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                     mock.patch.object(whisper_engine, "prepare_cohere_install_dir", return_value=(cli_dir, model_dir)), \
+                     mock.patch.object(whisper_engine.subprocess, "run", return_value=fail_chk), \
+                     mock.patch.object(whisper_engine, "_probe_isolated_torch_version", return_value=existing_torch), \
+                     mock.patch.object(whisper_engine, "_has_visible_nvidia_hardware", return_value=has_nvidia_hw), \
+                     mock.patch.object(whisper_engine, "_has_nvidia_cuda", return_value=False), \
+                     mock.patch.object(whisper_engine.subprocess, "Popen", side_effect=_fake_popen):
+                    whisper_engine.install_cohere_isolated_backend("nano")
+            return captured_cmds
+
+        # 情境 A：既有 torch 2.6.0+cu124 且主環境無 cublas64_12.dll（_has_nvidia_cuda=False）
+        repair_cmds = _run_mock_install("2.6.0+cu124", has_nvidia_hw=False)
+        self.assertGreaterEqual(len(repair_cmds), 2)
+        torch_cmd, torch_env = repair_cmds[0]
+        self.assertIn("--index-url", torch_cmd)
+        self.assertEqual(torch_cmd[torch_cmd.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertIn("torch==2.6.0+cu124", torch_cmd)
+        self.assertIn("torchaudio==2.6.0+cu124", torch_cmd)
+        self.assertEqual(torch_env.get("PYTHONUTF8"), "1")
+        self.assertEqual(torch_env.get("PYTHONIOENCODING"), "utf-8")
+
+        # 情境 B：全新安裝（無既有 torch）、乾淨 N 卡電腦（_has_visible_nvidia_hardware=True 但主環境 _has_nvidia_cuda=False）
+        fresh_cmds = _run_mock_install("", has_nvidia_hw=True)
+        fresh_torch_cmd, fresh_env = fresh_cmds[0]
+        self.assertIn("--index-url", fresh_torch_cmd)
+        self.assertEqual(fresh_torch_cmd[fresh_torch_cmd.index("--index-url") + 1], "https://download.pytorch.org/whl/cu124")
+        self.assertIn("torch", fresh_torch_cmd)
+        self.assertIn("torchaudio", fresh_torch_cmd)
+        self.assertEqual(fresh_env.get("PYTHONUTF8"), "1")
+        self.assertEqual(fresh_env.get("PYTHONIOENCODING"), "utf-8")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 # VTPulse 專案現況總覽（供協作 AI 快速上手）
 
-> **最後更新**：2026-12-18
+> **最後更新**：2026-12-20
 > **專案路徑**：`D:\vtuber_clipper\`  
 > **品牌名稱**：**VTPulse**（向後相容既有 `downloads/`、`clips/`、`cache/`、`config.json` 路徑與結構）  
 > **目標平台**：Windows 10 / 11（已實機驗證；`macOS`／`Linux` 啟動腳本屬未實機測試之參考檔）  
@@ -27,10 +27,10 @@
 4. **每次修改後必跑驗證**：
    - 全專案 `.py`（目前 39 支：根目錄 34 支＋`tests/` 2 支＋`scripts/` 1 支＋`bin/` 工作器 2 支）通過 `D:\vtuber_clipper\.venv\Scripts\python.exe -m py_compile`；釋出自檢亦會對這些原始碼執行 F821 未定義名稱檢查（排除虛擬環境、build、`rust_core/target/` 與 `__pycache__/`）。
    - `browser_extension/` 內 4 支 `.js` 通過 `node --check`，`manifest.json`、`bridge_config.example.json` 與 `_locales/*/messages.json` 通過 JSON 格式解析。
-   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **698 個 Key**。
+   - `node D:\vtuber_clipper\tests\test_browser_extension.js`（目前 **12 / 12 通過**）；插件 `i18n.js` 四語各 **168 個 Key**，主程式四語各 **733 個 Key**。
    - 若動到 `rust_core/`，需執行 `cd D:\vtuber_clipper\rust_core && maturin develop --release`（或 `cargo build --release`）重新編譯 Rust 加速模組。
-   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **162 / 162 通過**）。
-   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（本次 **68 / 68 通過**，含四語像素防裁切）。
+   - 執行全套回歸測試：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_regression.py`（最新 **182 / 182 通過**）。
+   - 執行全套 GUI 煙霧壓測：`D:\vtuber_clipper\.venv\Scripts\python.exe D:\vtuber_clipper\tests\test_gui_smoke.py`（最新 **92 / 92 通過**，含 CUDA 安裝引導四語 footer 與兩處按鈕可視檢查）。
    - 確認 `cache/ui_crash.log` 無新增未捕獲例外。
 
 ---
@@ -62,12 +62,12 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、獨立置頂瀏覽器空降預覽（`transient("")`）、設定讀寫、全域例外捕捉 |
 | `i18n.py` | 集中式四國語言（`zh-TW` / `en` / `ja` / `ko`）管理、`t()`、`tr_text()`、`tr_log()`（具 `_TR_LOG_OUTPUT_CACHE` 冪等保護與相鄰重複詞安全網）、`to_canonical_zh()`、`apply_i18n_to_widget_tree()`、`VTUBER_PRESERVE_ORIGINAL_KEYS` |
-| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **698 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
+| `locales/*.json` | `zh-TW.json`、`en.json`、`ja.json`、`ko.json`（各 **733 個 Key**，100% 鍵值對齊）與 `runtime_phrases.json`（**1,477 條**執行期日誌四語片語庫） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（Toolhelp32 子孫程序樹優雅停止＋VOD 禮讓暫停）、`LiveRangeBlockedError`、`.mp4.part`／`.mkv.part` 封裝轉正與 `ffprobe` 驗證、熱點預篩與偏移對齊 |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（`resolve_browser_auth` 安全產生器，絕不吞掉手動停止例外；暫存 `vtclip_ck_*.txt` 寫於目前使用者專屬 `%TEMP%` 目錄，用完即刪＋`atexit` 清理） |
 | `local_bridge.py` | 只綁定 `127.0.0.1` 的本機 HTTP JSON 橋接（Host 防 DNS rebinding、`X-Clipper-Token` 驗證、`VTPulse.exe` 編譯與 `vtpulse://` 註冊），提供 `/api/ping`、`/api/status`（含 `ui_language` 與 `language_locked`）、`/api/set_language`（任務中回 409）、`/api/stop`、`/api/send_url`、`/api/send_range`、`/api/send_urls_batch`、`/api/add_marker`、`/api/focus`、`/api/open_settings` |
 | `media_ops.py` | FFmpeg／FFprobe 媒體操作、跨平台 `stream_key` 正規化、同場直播自動歸庫（`register_stream_recording_to_library`）、`scan_local_vod_library`（排除一般 `video_downloads/` 與 `image_downloads/` 下載素材，但放行已登記且具 `stream_key` 的歷史直播側錄紀錄）、無損分段合併、多音軌偵測與分軌匯出、Step 1 Whisper 局部快取清理 |
-| `whisper_engine.py` | 多引擎 ASR 轉錄、模型單一駐留與 VRAM 釋放、Cohere Transcribe 2 隔離 CLI、AI 字幕翻譯（含 `auto_proofread` 與逾時保護） |
+| `whisper_engine.py` | 多引擎 ASR 轉錄、依 CTranslate2 版本對應的 NVIDIA CUDA/cuDNN 執行期偵測與 `bin/cuda_runtime/` 隔離安裝、模型單一駐留與 VRAM 釋放、Cohere Transcribe 2 隔離 CLI、AI 字幕翻譯 |
 | `lyrics_aligner.py` | 已知歌詞／純文字強制時間軸對齊（保留原文、平滑補齊間奏、輸出 `.srt`） |
 | `vocal_separator.py` / `ui_vocal_sep.py` | 人聲／背景分離核心與分頁 UI（RoFormer／HTDemucs 隔離執行、多音軌指定與全抽） |
 | `song_detector.py` | 歌回歌曲區間聲學偵測（NumPy 8kHz 串流）、資訊欄／章節歌單解析 |
@@ -200,3 +200,26 @@
 - 已開啟視窗若可見，雙擊或切換候選只更新欄位並跳轉瀏覽器；隱藏／最小化時才在瀏覽器移交完成後恢復顯示。候選 Treeview 的雙擊只有一個事件綁定。
 - 新增離線事件順序回歸，逐項記錄 transient、置頂、樣式／圖示、i18n、量測、geometry、瀏覽器移交及唯一顯示的先後，並確認顯示後沒有二次重繪設定。
 - 本輪驗證：主程式四語各 **698 個 Key** 且完全對齊；插件 **12 / 12**、全專案 Python 編譯 **39 支**、回歸 **162 / 162**、GUI **68 / 68**（四語防裁切全通過）、`pre_release_check.py` PASS；插件 JavaScript 語法與本機 JSON／JSONL 格式檢查通過。`cache/ui_crash.log` 前後 SHA-256 相同。
+
+### 17. 高 DPI 彈窗與 Whisper CUDA 執行期回退（2026-12-19）
+- `_fit_dialog_to_content()` 和共用 Toplevel idle prepare 依 Windows 工作區夾限至約 90% 寬、85% 高並置中；內容超出時允許視窗縮放。可捲動區使用 Canvas／Scrollbar，滑鼠滾輪只在游標進入區域時綁定，離開或銷毀時解除。空降微調視窗保留 `_vtp_manual_show`、`show=False`、`position="top_right"`、`transient("")` 與置頂自管流程。
+- AI 模型後端與 API Key 視窗使用固定 footer 與可捲動內容；模型偵測結果只更新視窗候選狀態，不在偵測階段寫入設定。未儲存時關閉會提供儲存、放棄或返回選項。
+- 系統設定新增 `whisper_device`：`auto`（預設）、`cuda`、`cpu`；舊版 `config.json` 缺少欄位時仍採 `auto`。CPU 模式跳過 CUDA 偵測；Windows 在偵測前註冊現存 NVIDIA wheel DLL 目錄並檢查 `cublas64_12.dll`。停用值 `CUDA_VISIBLE_DEVICES` 視為無可見 CUDA。
+- faster-whisper CUDA 執行期錯誤偵測涵蓋模型建構、轉錄呼叫與 generator 消耗；只對 CUDA／cuBLAS／cuDNN DLL 載入錯誤清除快取、將本次工作裝置狀態鎖定 CPU int8、記錄四語訊息並重試原區段。一般例外不自動改以 CPU 重跑。此功能不要求在主 `.venv` 安裝額外 CUDA 套件。
+- 四語新增 AI 設定、Whisper 裝置與 CUDA 回退 Key；新增離線 CUDA fallback 與按鈕可視區檢查。
+- 最終驗證：主程式四語各 **711 個 Key** 且完全對齊；全專案 Python 編譯 **39 支**、回歸 **170 / 170**、GUI **80 / 80**、`pre_release_check.py` PASS；`config.json` 未變更，`cache/ui_crash.log` SHA-256 前後一致。
+
+### 18. Whisper NVIDIA GPU 一鍵隔離安裝（2026-12-19）
+- 優先掃描已安裝 CTranslate2 Windows `.dll`／`.pyd` 內嵌的 CUDA／cuDNN DLL 名稱，再以版本規則回退：CTranslate2 `<4.0` 對應 CUDA 11／cuDNN 8；`4.0–4.4` 對應 CUDA 12／cuDNN 8；`>=4.5` 的 4.x 對應 CUDA 12／cuDNN 9。主 `.venv` 的 CTranslate2 **4.9.1** 二進位參照 `cublas64_12.dll`，所附 `cudnn64_9.dll` shim 參照 cuDNN 9 元件（含 `cudnn_ops64_9.dll`、`cudnn_cnn64_9.dll`、`cudnn_adv64_9.dll`、`cudnn_graph64_9.dll`）。未來若二進位參照 CUDA 13，會依參照名稱動態對應 `cu13`。
+- 優先掛載 `bin/cuda_runtime/nvidia/*/bin`，再掛載現有 `site-packages/nvidia/*/bin`；保留 `os.add_dll_directory()` handles 並更新行程 PATH。執行期狀態會尊重 `CUDA_VISIBLE_DEVICES`，核對所需 DLL 是否存在且可載入。
+- 由介面按需以 `sys.executable -m pip` 將 cuBLAS、cuDNN、CUDA Runtime 與 NVJitLink wheel 安裝到 `bin/cuda_runtime/`，不碰主 `.venv`；Windows 子程序隱藏視窗。安裝完成後清除 Whisper 模型快取並即時刷新狀態。僅本機模式會在啟動子程序前拒絕下載。
+- 啟動引導只在偵測到 NVIDIA、缺少執行期 DLL、裝置不是 CPU、未啟用僅本機模式且使用者未停用提醒時出現；測試可用 `VTPULSE_SKIP_CUDA_RUNTIME_PROMPT=1` 或 `VTPULSE_TEST_MODE=1` 跳過。分頁 3 與系統設定可隨時查看狀態並一鍵補裝。
+- `bin/cuda_runtime/` 已加入 `.gitignore` 與釋出排除清單。NVIDIA wheel 屬專有授權且下載量較大，目錄不隨原始碼或釋出包散佈；授權資訊已補入第三方授權文件。
+- 最近驗證：CTranslate2 **4.9.1**；主程式四語各 **730 個 Key** 且對齊；Python 編譯 **39 支**、回歸 **180 / 180**、GUI **92 / 92**、瀏覽器插件 **12 / 12**、`pre_release_check.py` PASS。未執行實際 pip 下載；`config.json` 未變更。本次受限權限下初次 GUI smoke 造成 `cache/ui_crash.log` 新增 loopback 權限拒絕與輸出編碼例外；以正常本機權限重跑 GUI smoke 已通過。
+
+### 19. Cohere 詞級時間戳相依與單段字幕修復（2026-12-20）
+- 根因：內建 Cohere worker 呼叫 Transformers `align_word_timestamps()`，此方法需要隔離環境內的 `torchaudio`；舊安裝流程未安裝／檢查它，而 worker 將對齊例外吞掉並輸出覆蓋整段音訊的單一 cue。
+- 安裝／修復流程只在 `bin/cohere_transcribe/.venv` 安裝與 Torch 相容的 `torchaudio`，已就緒檢查也納入此依賴。選用 Cohere 時若缺少時間戳套件會開啟既有一鍵安裝／修復視窗，並在狀態中清楚顯示缺項。
+- 內建 worker 每次執行前會同步為主程式目前版本；不再吞掉時間戳對齊例外。若辨識有文字但沒有任何詞級時間戳，就回報失敗並讓既有主程式自動退回 Whisper，避免錯誤地宣告成功並輸出整段單 cue。錯誤訊息、修復標題及依賴狀態已同步四語。
+- **CUDA 版本對齊與補裝保護（H1）**：補裝前先探測 `bin/cohere_transcribe/.venv` 既有 `torch` 版本（如 `2.6.0+cu124`），若已有 `+cuXXX` 則鎖定原版本並優先使用 `--index-url https://download.pytorch.org/whl/<cuXXX>` 搭配 `--extra-index-url https://pypi.org/simple` 補裝同版 `torchaudio`，絕不洗成 CPU 版；全新安裝改依 `_has_visible_nvidia_hardware()` 判定（與主環境 `cublas64_12.dll` 脫鉤），並為 `whisper_engine.py` 子程序統一注入 `PYTHONUTF8=1` 與 `PYTHONIOENCODING=utf-8`。
+- 2026-12-20 驗證：主程式四語各 **733 個 Key** 100% 對齊；全專案 Python 編譯 **39 支**、插件語法／JSON 與 **12 / 12** 測試通過、回歸 **182 / 182**、GUI 煙霧 **92 / 92**（四語像素防裁切全通過）、`pre_release_check.py` PASS；`config.json` 與 `cache/ui_crash.log` 雜湊前後一致，未修改本機 `bin/cohere_transcribe/.venv`。

@@ -50,6 +50,8 @@
 本專案透過獨立子行程呼叫或 Python 虛擬環境（`requirements.txt` 與隔離子環境）載入以下開源專案，感謝各開發團隊的貢獻。
 （註：Windows 系統匣背景運行由 `windows_tray.py` 純以 `ctypes` 呼叫原生 Win32 API 實作，不依賴任何第三方系統匣或影像套件。）
 
+Whisper GPU 一鍵安裝會依主 `.venv` 內的 CTranslate2 版本，按需從 PyPI 下載 NVIDIA CUDA wheel 至 `bin/cuda_runtime/`。這些套件不會隨原始碼或釋出包散佈，屬 NVIDIA 專有軟體；使用者安裝前應自行檢視並遵守 [NVIDIA CUDA EULA](https://docs.nvidia.com/cuda/eula/index.html) 與 [cuDNN 授權](https://docs.nvidia.com/deeplearning/cudnn/latest/reference/eula.html)。
+
 | 專案名稱 | 來源網址 | 授權條款 | 用途 |
 | :--- | :--- | :--- | :--- |
 | **yt-dlp** | https://github.com/yt-dlp/yt-dlp | The Unlicense | 多平台直播、影片、彈幕與中繼資料下載（優先使用獨立封裝版 `yt-dlp.exe`） |
@@ -66,6 +68,7 @@
 | **PyO3 / maturin** | https://github.com/PyO3/pyo3 | Apache-2.0 / MIT | 選配編譯本專案自製之 `rust_core` 加速擴充模組（未編譯時自動降級為純 Python） |
 | **uv** | https://github.com/astral-sh/uv | Apache-2.0 / MIT | 選配快速建立獨立 AI 隔離環境（`bin/cohere_transcribe/`、`bin/audio_separator/`、`bin/custom_asr/`） |
 | **Cohere Transcribe 2 (2B / 450M Nano)** | https://huggingface.co/CohereLabs/cohere-transcribe-2.0 | Apache License 2.0 | 選配隔離語音轉錄後端（透過獨立隔離子行程於 `bin/cohere_transcribe/` 呼叫，未安裝時自動無縫退回 Whisper） |
+| **NVIDIA CUDA Runtime / cuBLAS / cuDNN / NVJitLink wheels** | https://pypi.org/project/nvidia-cublas-cu12/ | NVIDIA 專有授權（依套件與版本的授權文件為準） | Whisper GPU 加速按需下載至 `bin/cuda_runtime/`；不安裝到主 `.venv`，亦不包含於原始碼與釋出包 |
 | **ONNX Runtime** | https://github.com/microsoft/onnxruntime | MIT License | 選配隔離子行程推論執行時期（供外部轉錄／分離隔離環境獨立使用） |
 | **python-audio-separator** | https://github.com/nomadkaraoke/python-audio-separator | MIT License | 選配隔離人聲／背景分離引擎（安裝於 `bin/audio_separator/.venv`，不污染主環境） |
 | **Music-Source-Separation-Training (MSST) / BS-RoFormer / Mel-Band-RoFormer** | https://github.com/ZFTurbo/Music-Source-Separation-Training | MIT License | 選配人聲分離、去混響、降噪與去合聲模型架構與權重（經由 `audio-separator` 按需下載於 `bin/audio_separator/models/`） |

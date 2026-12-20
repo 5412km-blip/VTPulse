@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from i18n import tr_log
+import ctypes
+import importlib.metadata
+from i18n import t, tr_log
 import os
 import random
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -80,12 +83,14 @@ def _terminate_process_tree(proc: subprocess.Popen[Any], wait_sec: float = 3.0) 
 
 
 def _sanitized_subprocess_env() -> Dict[str, str]:
-    """ASR worker／模型安裝程序不繼承主程式的 API 與存取 Token；僅本機模式時強制注入離線旗標。"""
+    """ASR worker／模型安裝程序不繼承主程式的 API 與存取 Token；強制注入 UTF-8，僅本機模式時注入離線旗標。"""
     env = os.environ.copy()
     for key in list(env):
         upper = key.upper()
         if upper in _SENSITIVE_ENV_NAMES or "API_KEY" in upper or upper.endswith("_SECRET"):
             env.pop(key, None)
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     if _is_local_only_privacy_enabled():
         env["HF_HUB_OFFLINE"] = "1"
         env["TRANSFORMERS_OFFLINE"] = "1"
@@ -198,8 +203,345 @@ GGML_RECOMMENDED_MODELS: List[Tuple[str, str, str]] = [
     ),
 ]
 
-_MODEL_CACHE: Dict[Tuple[str, str], Any] = {}
+_MODEL_CACHE: Dict[Tuple[str, ...], Any] = {}
 _MODEL_LOCK = threading.Lock()
+_CUDA_DLL_DIRECTORY_HANDLES: List[Any] = []
+_CUDA_DLL_DIRECTORY_PATHS: set[str] = set()
+
+
+def _scan_ctranslate2_runtime_dll_references(binary_dir: Optional[Path] = None) -> Dict[str, List[str]]:
+    """Read CUDA DLL names embedded in CTranslate2's Windows binaries without extra packages."""
+    if binary_dir is None:
+        try:
+            import importlib.util
+            module_spec = importlib.util.find_spec("ctranslate2")
+            if module_spec and module_spec.origin:
+                binary_dir = Path(module_spec.origin).resolve().parent
+        except (ImportError, OSError, ValueError):
+            binary_dir = None
+    if binary_dir is None or not Path(binary_dir).is_dir():
+        return {"cublas": [], "cudnn": []}
+    patterns = {
+        "cublas": re.compile(rb"(?i)cublas64_(\d+)\.dll"),
+        "cudnn": re.compile(rb"(?i)cudnn(?:_[a-z0-9_]+)?64_(\d+)\.dll"),
+    }
+    found: Dict[str, set[str]] = {"cublas": set(), "cudnn": set()}
+    try:
+        binaries = [path for path in Path(binary_dir).iterdir() if path.suffix.lower() in (".dll", ".pyd")]
+    except OSError:
+        binaries = []
+    for path in binaries:
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        # The runtime load names are ASCII strings in CT2's DLL. Also inspect UTF-16LE
+        # because some Windows toolchains store import names in wide strings.
+        for kind, pattern in patterns.items():
+            for match in pattern.finditer(data):
+                found[kind].add(match.group(1).decode("ascii"))
+            wide_source = pattern.pattern[4:] if pattern.pattern.startswith(b"(?i)") else pattern.pattern
+            wide_pattern = re.compile(b"\\x00".join(bytes((byte,)) for byte in wide_source), re.IGNORECASE)
+            for match in wide_pattern.finditer(data):
+                start, end = match.span()
+                if end < len(data) and data[end:end + 1] == b"\x00":
+                    found[kind].add(match.group(1).decode("ascii"))
+    return {key: sorted(values, key=int) for key, values in found.items()}
+
+
+def resolve_required_cuda_runtime_spec(
+    ctranslate2_version: Optional[str] = None,
+    binary_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Resolve NVIDIA DLL and isolated wheel specs, preferring installed binary references."""
+    explicit_version = ctranslate2_version is not None
+    if not ctranslate2_version:
+        try:
+            ctranslate2_version = importlib.metadata.version("ctranslate2")
+        except importlib.metadata.PackageNotFoundError as exc:
+            raise RuntimeError("ctranslate2 is not installed") from exc
+    match = re.match(r"^\s*(\d+)\.(\d+)(?:\.(\d+))?", str(ctranslate2_version))
+    if not match:
+        raise ValueError("Unsupported ctranslate2 version: %s" % ctranslate2_version)
+    major, minor = int(match.group(1)), int(match.group(2))
+    refs = _scan_ctranslate2_runtime_dll_references(binary_dir) if (binary_dir is not None or not explicit_version) else {"cublas": [], "cudnn": []}
+    if refs["cublas"]:
+        cuda_major = int(refs["cublas"][-1])
+    elif major < 4:
+        cuda_major = 11
+    elif major == 4:
+        cuda_major = 12
+    else:
+        cuda_major = 13
+    if refs["cudnn"]:
+        cudnn_major = int(refs["cudnn"][-1])
+    elif major < 4 or (major == 4 and minor < 5):
+        cudnn_major = 8
+    else:
+        cudnn_major = 9
+    suffix = "cu%d" % cuda_major
+    dll_names = [
+        "cublas64_%d.dll" % cuda_major,
+        "cublasLt64_%d.dll" % cuda_major,
+        "cudnn64_%d.dll" % cudnn_major,
+        "cudart64_%s.dll" % ("110" if cuda_major == 11 else str(cuda_major)),
+    ]
+    if cudnn_major >= 9:
+        # cuDNN 9 is split into component DLLs; CT2's bundled cudnn64_9.dll
+        # shim names these dependencies even when they are not PE import entries.
+        dll_names.extend([
+            "cudnn_ops64_%d.dll" % cudnn_major,
+            "cudnn_cnn64_%d.dll" % cudnn_major,
+            "cudnn_adv64_%d.dll" % cudnn_major,
+            "cudnn_graph64_%d.dll" % cudnn_major,
+        ])
+    packages = [
+        "nvidia-cublas-%s" % suffix,
+        "nvidia-cudnn-%s>=%d,<%d" % (suffix, cudnn_major, cudnn_major + 1),
+        "nvidia-cuda-runtime-%s" % suffix,
+    ]
+    if cuda_major >= 12:
+        dll_names.append("nvJitLink_%d0_0.dll" % cuda_major)
+        packages.append("nvidia-nvjitlink-%s" % suffix)
+    return {
+        "ctranslate2_version": str(ctranslate2_version),
+        "cuda_major": cuda_major,
+        "cudnn_major": cudnn_major,
+        "dll_names": dll_names,
+        "cublas_package": "nvidia-cublas-%s" % suffix,
+        "cudnn_package": "nvidia-cudnn-%s>=%d,<%d" % (suffix, cudnn_major, cudnn_major + 1),
+        "runtime_package": "nvidia-cuda-runtime-%s" % suffix,
+        "nvjitlink_package": "nvidia-nvjitlink-%s" % suffix,
+        "packages": packages,
+        "source": "binary" if refs["cublas"] or refs["cudnn"] else "version_fallback",
+        "binary_references": refs,
+    }
+
+
+def _register_cuda_dll_directories(project_root: Optional[Path] = None) -> List[str]:
+    """Register isolated NVIDIA wheels first, then existing environment DLL folders."""
+    registered: List[str] = []
+    add_dir = getattr(os, "add_dll_directory", None)
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    candidates: List[Path] = []
+    isolated_root = root / "bin" / "cuda_runtime" / "nvidia"
+    try:
+        candidates.extend(sorted(isolated_root.glob("*/bin")))
+    except OSError:
+        pass
+    for entry in sys.path:
+        try:
+            nvidia_root = Path(entry) / "nvidia"
+            if not nvidia_root.is_dir():
+                continue
+            candidates.extend(sorted(nvidia_root.glob("*/bin")))
+        except (OSError, RuntimeError):
+            continue
+    unique: List[Path] = []
+    for path in candidates:
+        try:
+            key = str(path.resolve()).lower()
+        except OSError:
+            continue
+        if key in _CUDA_DLL_DIRECTORY_PATHS or not path.is_dir():
+            continue
+        _CUDA_DLL_DIRECTORY_PATHS.add(key)
+        unique.append(path)
+        if add_dir is not None:
+            try:
+                _CUDA_DLL_DIRECTORY_HANDLES.append(add_dir(str(path)))
+            except (OSError, RuntimeError):
+                pass
+    if unique:
+        old_path = os.environ.get("PATH", "")
+        existing = {part.rstrip("\\/").lower() for part in old_path.split(os.pathsep) if part}
+        prefix = [str(path) for path in unique if str(path).rstrip("\\/").lower() not in existing]
+        if prefix:
+            os.environ["PATH"] = os.pathsep.join(prefix + ([old_path] if old_path else []))
+        registered = [str(path) for path in unique]
+    return registered
+
+
+def _cuda_visible_device_tokens() -> Optional[List[str]]:
+    raw = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if raw is None:
+        return None
+    values = [value.strip() for value in raw.split(",") if value.strip()]
+    if not values or any(value.lower() in ("-1", "none", "null", "off", "disabled", "nodevfiles") for value in values):
+        return []
+    return values
+
+
+def _has_visible_nvidia_hardware() -> bool:
+    visible = _cuda_visible_device_tokens()
+    if visible == []:
+        return False
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "-L"], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=3, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+        if proc.returncode != 0:
+            return False
+        output = (proc.stdout or b"").decode("utf-8", errors="replace")
+        lines = output.splitlines()
+        gpu_lines = [line for line in lines if line.strip().lower().startswith("gpu ")]
+        if visible is None:
+            return bool(gpu_lines)
+        for token in visible:
+            if token.isdigit() and any(line.lower().startswith("gpu %s:" % token) for line in gpu_lines):
+                return True
+            if token.lower() in output.lower():
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def get_nvidia_cuda_runtime_status(project_root: Optional[Path] = None) -> Dict[str, Any]:
+    """Return GPU visibility, required DLL readiness, missing wheels, and install location."""
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    _register_cuda_dll_directories(root)
+    spec = resolve_required_cuda_runtime_spec()
+    directories = [root / "bin" / "cuda_runtime" / "nvidia"]
+    directories.extend(Path(entry) / "nvidia" for entry in sys.path)
+    found: Dict[str, Path] = {}
+    for dll_name in spec["dll_names"]:
+        for nvidia_root in directories:
+            try:
+                matches = list(nvidia_root.glob("*/bin/%s" % dll_name))
+            except OSError:
+                matches = []
+            if matches:
+                found[dll_name] = matches[0]
+                break
+        if dll_name not in found and os.name == "nt":
+            try:
+                ctypes.WinDLL(dll_name)
+                found[dll_name] = Path(dll_name)
+            except (AttributeError, OSError):
+                pass
+        if dll_name in found and os.name == "nt":
+            try:
+                ctypes.WinDLL(str(found[dll_name]))
+            except (AttributeError, OSError):
+                found.pop(dll_name, None)
+    missing_packages: List[str] = []
+    providers = {
+        "cublas": spec["cublas_package"],
+        "cudnn": spec["cudnn_package"].split(">=")[0],
+        "cudart": spec["runtime_package"],
+        "nvjitlink": spec["nvjitlink_package"],
+    }
+    for dll_name in spec["dll_names"]:
+        if dll_name in found:
+            continue
+        lower_name = dll_name.lower()
+        package = providers["cudnn"] if lower_name.startswith("cudnn") else (
+            providers["cudart"] if lower_name.startswith("cudart") else (
+                providers["nvjitlink"] if lower_name.startswith("nvjitlink") else providers["cublas"]
+            )
+        )
+        if package not in missing_packages:
+            missing_packages.append(package)
+    in_bin = bool(found) and all(
+        str(path).lower().startswith(str(root / "bin" / "cuda_runtime").lower())
+        for path in found.values()
+    )
+    gpu = _has_visible_nvidia_hardware()
+    return {
+        "has_nvidia": gpu,
+        "cuda_visible": _cuda_visible_device_tokens() != [],
+        "runtime_ready": not missing_packages,
+        "missing_dlls": [name for name in spec["dll_names"] if name not in found],
+        "missing_packages": missing_packages,
+        "installed_in_bin": in_bin,
+        "ctranslate2_version": spec["ctranslate2_version"],
+        "spec": spec,
+    }
+
+
+def install_cuda_runtime(
+    project_root: Optional[Path] = None,
+    *,
+    local_only: bool = False,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    log_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
+    """Install matching NVIDIA wheels under bin/cuda_runtime, never into the main venv."""
+    if local_only or _is_local_only_privacy_enabled():
+        raise RuntimeError(t("cuda_runtime.local_only_blocked"))
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    target = root / "bin" / "cuda_runtime"
+    spec = resolve_required_cuda_runtime_spec()
+    command = [
+        sys.executable, "-m", "pip", "install", "--upgrade", "--no-deps",
+        "--target", str(target),
+    ] + list(spec["packages"])
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    if progress_cb:
+        progress_cb(0.0, t("cuda_runtime.install_start"))
+    if log_cb:
+        log_cb("$ " + " ".join(command))
+    try:
+        proc = subprocess.Popen(
+            command, cwd=str(root), env=_sanitized_subprocess_env(),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace",
+            bufsize=1, creationflags=creationflags,
+        )
+        last_line = ""
+        if proc.stdout is not None:
+            for raw_line in proc.stdout:
+                line = raw_line.rstrip()
+                if line:
+                    last_line = line
+                    if log_cb:
+                        log_cb(line)
+                    if progress_cb:
+                        match = re.search(r"(\d{1,3})%", line)
+                        fraction = float(match.group(1)) if match else 0.0
+                        progress_cb(min(95.0, fraction), line)
+        return_code = proc.wait()
+    except Exception:
+        if progress_cb:
+            progress_cb(0.0, t("cuda_runtime.install_failed"))
+        raise
+    if return_code != 0:
+        message = t("cuda_runtime.pip_failed")
+        if last_line:
+            message += "\n" + last_line
+        if progress_cb:
+            progress_cb(0.0, t("cuda_runtime.install_failed"))
+        raise RuntimeError(message)
+    _register_cuda_dll_directories(root)
+    with _MODEL_LOCK:
+        _MODEL_CACHE.clear()
+    status = get_nvidia_cuda_runtime_status(root)
+    if not status.get("runtime_ready"):
+        missing = ", ".join(status.get("missing_dlls") or [])
+        raise RuntimeError(t("cuda_runtime.pip_failed") + ("\n" + missing if missing else ""))
+    if progress_cb:
+        progress_cb(100.0, t("cuda_runtime.install_complete"))
+    return status
+
+
+def is_cuda_runtime_load_error(exc: BaseException) -> bool:
+    """Return true only for CUDA runtime/DLL load failures, not arbitrary model errors."""
+    msg = str(exc).lower()
+    markers = (
+        "cublas64_12.dll", "cublaslt", "cudnn", "libcudart", "cudart64",
+        "cuda_error", "cuda error", "cuda driver", "cuda runtime", "cannot load cuda",
+        "failed to load cuda", "could not load cuda", "cuda dll", "no cuda device",
+    )
+    return any(marker in msg for marker in markers) and any(
+        token in msg for token in ("not found", "cannot be loaded", "failed", "load", "unavailable", "error")
+    )
+
+
+def _normalize_whisper_device(device: str) -> str:
+    value = str(device or "auto").strip().lower()
+    return value if value in ("auto", "cuda", "cpu") else "auto"
 _SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
 )
@@ -714,6 +1056,15 @@ def _find_ffmpeg_bin() -> str:
 
 
 def _has_nvidia_cuda() -> bool:
+    if _cuda_visible_device_tokens() == []:
+        return False
+    if os.name == "nt":
+        _register_cuda_dll_directories()
+        try:
+            cublas_name = resolve_required_cuda_runtime_spec()["dll_names"][0]
+            ctypes.WinDLL(cublas_name)
+        except (AttributeError, OSError):
+            return False
     try:
         import ctranslate2  # type: ignore
 
@@ -772,6 +1123,7 @@ def find_default_ggml_cli(custom_cli: str = "") -> Optional[Path]:
 def detect_whisper_capabilities(
     custom_cli: str = "",
     custom_ggml_model: str = "",
+    device: str = "auto",
 ) -> Dict[str, Any]:
     """偵測目前電腦的 Whisper 硬體與引擎可用狀態（供 UI 顯示與自動選引擎）"""
     has_fw = False
@@ -790,11 +1142,21 @@ def detect_whisper_capabilities(
     except Exception:
         has_oai = False
 
-    has_cuda = _has_nvidia_cuda()
+    device = _normalize_whisper_device(device)
+    has_cuda = False if device == "cpu" else _has_nvidia_cuda()
     cli_path = find_default_ggml_cli(custom_cli)
     ggml_model = find_default_ggml_model(custom_ggml_model)
 
-    if has_cuda and has_fw:
+    if device == "cpu" and has_fw:
+        summary = t("whisper.device_cpu_fw_summary")
+        recommended = ENGINE_FASTER_WHISPER
+    elif device == "cpu" and has_oai:
+        summary = t("whisper.device_cpu_oai_summary")
+        recommended = ENGINE_OPENAI_WHISPER
+    elif device == "cpu":
+        summary = t("whisper.device_cpu_missing_summary")
+        recommended = ENGINE_AUTO
+    elif has_fw and (has_cuda or device == "cuda"):
         summary = "偵測到 NVIDIA CUDA + faster-whisper（自動使用 GPU float16 最高速加速）"
         recommended = ENGINE_FASTER_WHISPER
     elif cli_path is not None and ggml_model is not None:
@@ -929,11 +1291,25 @@ def detect_cohere_capabilities(custom_cli: str = "", custom_model_dir: str = "")
     cli_p = find_cohere_transcribe_cli(custom_cli)
     m_2b = find_cohere_model_path("2b", custom_model_dir)
     m_nano = find_cohere_model_path("nano", custom_model_dir)
+    # The generated Python worker uses Transformers' align_word_timestamps,
+    # which is decorated with a torchaudio backend requirement. Treat a missing
+    # package as an incomplete install so selecting Cohere opens the repair flow.
+    timestamp_runtime = True
+    if cli_p is not None and cli_p.name.lower() == "cohere_worker.py":
+        iso_root = cli_p.parent / ".venv"
+        timestamp_runtime = any(
+            (site / "torchaudio" / "__init__.py").is_file()
+            for site in (
+                iso_root / "Lib" / "site-packages",
+                iso_root / "lib" / "python3.11" / "site-packages",
+            )
+        )
     return {
         "available": cli_p is not None,
         "cli": str(cli_p) if cli_p else "",
         "model_2b": str(m_2b) if m_2b else "",
         "model_nano": str(m_nano) if m_nano else "",
+        "timestamp_runtime": timestamp_runtime,
     }
 
 
@@ -1053,6 +1429,13 @@ def main() -> int:
 
     import soundfile as sf
     import torch
+    try:
+        import torchaudio  # noqa: F401 - required by align_word_timestamps in Transformers
+    except Exception as exc:
+        raise RuntimeError(
+            "Cohere word-level subtitle timestamps require torchaudio in the isolated environment; "
+            "rerun the Cohere isolated installer to repair dependencies."
+        ) from exc
     from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
 
     default_repo = (
@@ -1087,31 +1470,35 @@ def main() -> int:
         if hasattr(processor, "apply_transcription_request"):
             inputs = processor.apply_transcription_request(audio, language=eff_lang).to(model.device, dtype=model.dtype)
             with torch.inference_mode():
-                try:
-                    outputs = model.generate(**inputs, return_alignment_logits=True)
-                    transcripts = processor.decode(outputs.sequences, skip_special_tokens=True)
-                    ts_list = processor.align_word_timestamps(
-                        transcripts,
-                        outputs.alignment_logits,
-                        inputs["attention_mask"],
-                        language=eff_lang,
-                        audio_chunk_index=inputs["audio_chunk_index"],
-                    )
-                    chunks = (ts_list[0].get("chunks") if isinstance(ts_list, list) and ts_list else (ts_list.get("chunks") if isinstance(ts_list, dict) else [])) or []
-                    for ch in chunks:
-                        wt = str(ch.get("text") or "").strip()
-                        ts = ch.get("timestamp") or (0.0, 0.0)
-                        if wt:
-                            words_out.append({
-                                "word": wt,
-                                "start": round(float(ts[0] or 0.0), 3),
-                                "end": round(float(ts[1] or (float(ts[0] or 0.0) + 0.1)), 3),
-                            })
-                    full_text = str(transcripts[0] if isinstance(transcripts, list) and transcripts else transcripts).strip()
-                except Exception:
-                    outputs = model.generate(**inputs)
-                    decoded = processor.decode(outputs, skip_special_tokens=True, audio_chunk_index=inputs.get("audio_chunk_index"))
-                    full_text = str(decoded[0] if isinstance(decoded, list) and decoded else decoded).strip()
+                outputs = model.generate(**inputs, return_alignment_logits=True)
+            transcripts = processor.decode(outputs.sequences, skip_special_tokens=True)
+            ts_list = processor.align_word_timestamps(
+                transcripts,
+                outputs.alignment_logits,
+                inputs["attention_mask"],
+                language=eff_lang,
+                audio_chunk_index=inputs.get("audio_chunk_index"),
+            )
+            aligned = ts_list if isinstance(ts_list, list) else [ts_list]
+            for result in aligned:
+                if not isinstance(result, dict):
+                    continue
+                for ch in result.get("chunks") or []:
+                    wt = str(ch.get("text") or "").strip()
+                    ts = ch.get("timestamp") or (0.0, 0.0)
+                    if wt:
+                        start = float(ts[0] or 0.0)
+                        end = float(ts[1] or (start + 0.1))
+                        words_out.append({
+                            "word": wt,
+                            "start": round(start, 3),
+                            "end": round(max(start + 0.01, end), 3),
+                        })
+            full_text = str(transcripts[0] if isinstance(transcripts, list) and transcripts else transcripts).strip()
+            if full_text and not words_out:
+                raise RuntimeError(
+                    "Cohere returned transcription text but no word timestamps; refusing to emit one full-length subtitle."
+                )
         else:
             inputs = processor(audio, sampling_rate=int(sr), return_tensors="pt")
             inputs = {k: (v.to(device=device, dtype=dtype) if hasattr(v, "is_floating_point") and v.is_floating_point() else v.to(device)) for k, v in inputs.items()}
@@ -1141,6 +1528,85 @@ if __name__ == "__main__":
 '''
 
 
+def _probe_isolated_torch_version(iso_py: Path) -> str:
+    """探測隔離環境內已安裝的 torch 完整版本字串（例如 '2.6.0+cu124'）；未安裝或失敗回傳空字串。"""
+    if not iso_py.is_file():
+        return ""
+    try:
+        c_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        proc = subprocess.run(
+            [str(iso_py), "-c", "import torch; print(getattr(torch, '__version__', ''))"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            env=_sanitized_subprocess_env(),
+            creationflags=c_flags,
+        )
+        if proc.returncode == 0:
+            for line in reversed((proc.stdout or "").splitlines()):
+                s = line.strip()
+                if s:
+                    return s
+    except Exception:
+        pass
+    return ""
+
+
+def _build_cohere_torch_install_args(
+    existing_torch_version: str,
+    has_nvidia_hardware: bool,
+) -> Tuple[List[str], str]:
+    """依既有隔離環境 torch 版本或本機 NVIDIA 硬體，組出不洗掉 GPU 版 torch 的 uv pip install 參數。"""
+    ver = str(existing_torch_version or "").strip()
+    m_cu = re.match(r"^([0-9]+\.[0-9]+\.[0-9]+)\+(cu[0-9]+)$", ver, re.IGNORECASE)
+    if m_cu:
+        cuda_tag = m_cu.group(2).lower()
+        return (
+            [
+                "--index-url",
+                f"https://download.pytorch.org/whl/{cuda_tag}",
+                "--extra-index-url",
+                "https://pypi.org/simple",
+                f"torch=={ver}",
+                f"torchaudio=={ver}",
+            ],
+            f"NVIDIA CUDA GPU 版（對齊既有 torch {ver}）",
+        )
+    m_cpu = re.match(r"^([0-9]+\.[0-9]+\.[0-9]+)\+cpu$", ver, re.IGNORECASE)
+    if m_cpu and not has_nvidia_hardware:
+        return (
+            [
+                "--index-url",
+                "https://download.pytorch.org/whl/cpu",
+                "--extra-index-url",
+                "https://pypi.org/simple",
+                f"torch=={ver}",
+                f"torchaudio=={ver}",
+            ],
+            f"CPU 通用版（對齊既有 torch {ver}）",
+        )
+    if has_nvidia_hardware:
+        return (
+            [
+                "--index-url",
+                "https://download.pytorch.org/whl/cu124",
+                "--extra-index-url",
+                "https://pypi.org/simple",
+                "torch",
+                "torchaudio",
+            ],
+            "NVIDIA CUDA GPU 版（cu124）",
+        )
+    if re.match(r"^[0-9]+\.[0-9]+\.[0-9]+$", ver):
+        return (
+            [f"torch=={ver}", f"torchaudio=={ver}"],
+            f"CPU 通用版（對齊既有 torch {ver}）",
+        )
+    return (["torch", "torchaudio"], "CPU 通用版")
+
+
 def install_cohere_isolated_backend(
     variant: str = "nano",
     *,
@@ -1152,7 +1618,7 @@ def install_cohere_isolated_backend(
     全自動於 bin/cohere_transcribe/ 建立獨立隔離 Python 3.11 環境與模型權重（絕對不碰主 .venv）：
     1. 自動下載官方免安裝 uv.exe（約 15MB）
     2. 由 uv 自動下載獨立可攜式 Python 3.11 並建立 bin/cohere_transcribe/.venv
-    3. 安裝 transformers / torch / soundfile / huggingface_hub
+    3. 安裝 transformers / torch / torchaudio / soundfile / huggingface_hub
     4. 寫入 cohere_worker.py 並預載對應模型權重（Nano 450M 或 2B）
     """
     import zipfile
@@ -1251,14 +1717,15 @@ def install_cohere_isolated_backend(
         _log(tr_log("[2/4] 正在建立獨立隔離環境 bin/cohere_transcribe/.venv（不碰主 Python 3.9）..."))
         _run_step([str(uv_exe), "venv", "--python", "3.11", str(iso_venv)], cli_dir, "建立隔離 Python 3.11 環境")
 
-    # 3. 安裝 Cohere 推論相依套件（若隔離環境已裝妥核心套件則跳過，避免補載另一版模型時重跑數分鐘）
+    # 3. 安裝 Cohere 推論相依套件（含詞級時間軸所需 torchaudio；只安裝於隔離環境）
     need_deps = True
     try:
         c_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         chk = subprocess.run(
-            [str(iso_py), "-c", "import transformers, torch, soundfile, huggingface_hub"],
+            [str(iso_py), "-c", "import transformers, torch, torchaudio, soundfile, huggingface_hub"],
             capture_output=True,
             timeout=20,
+            env=_sanitized_subprocess_env(),
             creationflags=c_flags,
         )
         if chk.returncode == 0:
@@ -1270,9 +1737,17 @@ def install_cohere_isolated_backend(
 
     if need_deps:
         _prog(40.0, "步驟 3/4：安裝獨立隔離推論套件（初次需數分鐘）...")
-        has_cuda = _has_nvidia_cuda()
-        _log(tr_log(f"[3/4] 正在安裝隔離套件（{'NVIDIA CUDA GPU 版' if has_cuda else 'CPU 通用版'}）..."))
-        pip_cmd = [
+        existing_torch_ver = _probe_isolated_torch_version(iso_py)
+        has_nvidia_hw = _has_visible_nvidia_hardware()
+        torch_args, mode_desc = _build_cohere_torch_install_args(existing_torch_ver, has_nvidia_hw)
+        _log(tr_log(f"[3/4] 正在安裝隔離套件（{mode_desc}）..."))
+        torch_cmd = [
+            str(uv_exe), "pip", "install",
+            "--python", str(iso_py),
+            *torch_args,
+        ]
+        _run_step(torch_cmd, cli_dir, "安裝隔離 PyTorch / torchaudio")
+        hf_cmd = [
             str(uv_exe), "pip", "install",
             "--python", str(iso_py),
             "transformers>=4.48",
@@ -1282,11 +1757,7 @@ def install_cohere_isolated_backend(
             "sentencepiece",
             "protobuf",
         ]
-        if has_cuda:
-            pip_cmd.extend(["torch", "--extra-index-url", "https://download.pytorch.org/whl/cu124"])
-        else:
-            pip_cmd.append("torch")
-        _run_step(pip_cmd, cli_dir, "安裝隔離推論套件")
+        _run_step(hf_cmd, cli_dir, "安裝隔離推論套件")
 
     # 4. 寫入獨立子進程腳本並下載模型權重
     worker_py.write_text(_COHERE_WORKER_PY, encoding="utf-8")
@@ -1456,6 +1927,14 @@ def _transcribe_via_cohere_cli(
     - 支援解析標準 .srt 或 .json（含詞級時間軸）輸出。
     """
     release_cached_whisper_models(log=log)
+    bundled_worker = (Path(__file__).resolve().parent / "bin" / "cohere_transcribe" / "cohere_worker.py").resolve()
+    try:
+        if cli_path.resolve() == bundled_worker:
+            current_worker = cli_path.read_text(encoding="utf-8")
+            if current_worker != _COHERE_WORKER_PY:
+                cli_path.write_text(_COHERE_WORKER_PY, encoding="utf-8")
+    except OSError as exc:
+        raise RuntimeError(tr_log(f"無法更新 Cohere 隔離工作器：{exc}")) from exc
     td_path = _make_ascii_temp_dir(prefix="vt_cohere_")
     try:
         ascii_wav, orig_dur = _ensure_wav_min_duration(wav_path, td_path, min_sec=COHERE_MIN_SEGMENT_SEC)
@@ -1603,8 +2082,13 @@ def _extract_wav_16k_mono(
 def _get_cached_faster_whisper(
     model_size: str,
     log: Optional[Callable[[str], None]] = None,
+    device: str = "auto",
 ) -> Any:
-    key = ("faster_whisper", model_size)
+    requested_device = _normalize_whisper_device(device)
+    use_cuda = requested_device == "cuda" or (requested_device == "auto" and _has_nvidia_cuda())
+    selected_device = "cuda" if use_cuda else "cpu"
+    _register_cuda_dll_directories()
+    key = ("faster_whisper", model_size, selected_device)
     with _MODEL_LOCK:
         cached = _MODEL_CACHE.get(key)
     if cached is not None:
@@ -1620,24 +2104,19 @@ def _get_cached_faster_whisper(
             if _MODEL_CACHE:
                 _MODEL_CACHE.clear()
 
+            _register_cuda_dll_directories()
             if log:
-                log(tr_log(f"[Whisper] 首次載入 faster-whisper ({model_size}) 模型..."))
+                log(tr_log(f"[Whisper] 首次載入 faster-whisper ({model_size}) 模型（{selected_device}）..."))
             fw_local_only = _is_local_only_privacy_enabled()
-            try:
+            if use_cuda:
                 model = WhisperModel(model_size, device="cuda", compute_type="float16", local_files_only=fw_local_only)
                 if log:
                     log(tr_log("[Whisper] 已啟用 NVIDIA CUDA GPU (float16) 硬體加速。"))
-            except Exception:
-                try:
-                    # 4~6GB 顯存（如 GTX 1650 / RTX 3050）自動降級 int8_float16，顯存用量減半
-                    model = WhisperModel(model_size, device="cuda", compute_type="int8_float16", local_files_only=fw_local_only)
-                    if log:
-                        log(tr_log("[Whisper] 已啟用 NVIDIA CUDA GPU 低顯存模式 (int8_float16)。"))
-                except Exception:
-                    threads = max(2, min(8, os.cpu_count() or 4))
-                    model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=fw_local_only)
-                    if log:
-                        log(tr_log(f"[Whisper] 已啟用 CPU int8 多核心模式（{threads} 執行緒，跨顯卡通用）。"))
+            else:
+                threads = max(2, min(8, os.cpu_count() or 4))
+                model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads, local_files_only=fw_local_only)
+                if log:
+                    log(tr_log(f"[Whisper] 已啟用 CPU int8 多核心模式（{threads} 執行緒，跨顯卡通用）。"))
             _MODEL_CACHE[key] = model
         return model
 
@@ -1790,6 +2269,8 @@ def transcribe_media_to_segments(
     cancel_event: Optional[threading.Event] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    device: str = "auto",
+    device_state: Optional[Dict[str, str]] = None,
 ) -> List[SrtSegment]:
     """
     統一跨顯卡語音轉錄入口：依電腦硬體自動挑選最合適的引擎，回傳時間軸對齊的 SrtSegment 清單。
@@ -1845,7 +2326,8 @@ def transcribe_media_to_segments(
                 progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
             return segs
 
-    caps = detect_whisper_capabilities(ggml_cli_path, ggml_model_path)
+    device = _normalize_whisper_device(device_state.get("device", device) if device_state is not None else device)
+    caps = detect_whisper_capabilities(ggml_cli_path, ggml_model_path, device=device)
     valid_explicit = (
         ENGINE_FASTER_WHISPER,
         ENGINE_WHISPER_CPP,
@@ -1942,9 +2424,6 @@ def transcribe_media_to_segments(
             return segs
 
         if chosen == ENGINE_FASTER_WHISPER or (chosen != ENGINE_OPENAI_WHISPER and caps["has_faster_whisper"]):
-            if progress_cb:
-                progress_cb(15.0, tr_log(f"載入 faster-whisper ({model_size}) 中..."))
-            model = _get_cached_faster_whisper(model_size, log=log)
             kw: Dict[str, Any] = {
                 "beam_size": 5,
                 "vad_filter": bool(vad_filter),
@@ -1963,32 +2442,48 @@ def transcribe_media_to_segments(
             kw["language"] = language.strip() if (language and language.strip()) else None
             if eff_prompt:
                 kw["initial_prompt"] = eff_prompt
-            try:
-                seg_iter, info = model.transcribe(str(wav_path), **kw)
-            except TypeError:
-                # 舊版 faster-whisper 若不支援 hallucination_silence_threshold 參數則自動移除重試
-                kw.pop("hallucination_silence_threshold", None)
-                seg_iter, info = model.transcribe(str(wav_path), **kw)
-            total_dur = max(1.0, float(getattr(info, "duration", 0.0) or duration_sec or 1.0))
-            out: List[SrtSegment] = []
-            for seg in seg_iter:
-                if cancel_event is not None and cancel_event.is_set():
-                    raise RuntimeError(tr_log("使用者已中止轉錄。"))
-                txt = str(seg.text or "").strip()
-                if not txt:
-                    continue
-                # 優先採用字級時間戳的第一字起點與最後一字終點，將起訖時間軸誤差壓到 0.1 秒等級
-                words = getattr(seg, "words", None)
-                if words and len(words) > 0:
-                    s_t = float(getattr(words[0], "start", seg.start))
-                    e_t = float(getattr(words[-1], "end", seg.end))
-                else:
-                    s_t = float(seg.start)
-                    e_t = float(seg.end)
-                out.append(SrtSegment(s_t, max(s_t + 0.1, e_t), txt))
+            def _run_fw(active_device: str) -> List[SrtSegment]:
                 if progress_cb:
-                    pct = min(98.0, 20.0 + (e_t / total_dur) * 78.0)
-                    progress_cb(pct, tr_log(f"轉錄中 {format_srt_timestamp(e_t)} ({len(out)} 句)..."))
+                    progress_cb(15.0, tr_log(f"載入 faster-whisper ({model_size}) 中..."))
+                model = _get_cached_faster_whisper(model_size, log=log, device=active_device)
+                try:
+                    seg_iter, info = model.transcribe(str(wav_path), **kw)
+                except TypeError:
+                    retry_kw = dict(kw)
+                    retry_kw.pop("hallucination_silence_threshold", None)
+                    seg_iter, info = model.transcribe(str(wav_path), **retry_kw)
+                total_dur = max(1.0, float(getattr(info, "duration", 0.0) or duration_sec or 1.0))
+                result: List[SrtSegment] = []
+                for seg in seg_iter:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError(tr_log("使用者已中止轉錄。"))
+                    txt = str(seg.text or "").strip()
+                    if not txt:
+                        continue
+                    words = getattr(seg, "words", None)
+                    if words:
+                        s_t = float(getattr(words[0], "start", seg.start))
+                        e_t = float(getattr(words[-1], "end", seg.end))
+                    else:
+                        s_t, e_t = float(seg.start), float(seg.end)
+                    result.append(SrtSegment(s_t, max(s_t + 0.1, e_t), txt))
+                    if progress_cb:
+                        pct = min(98.0, 20.0 + (e_t / total_dur) * 78.0)
+                        progress_cb(pct, tr_log(f"轉錄中 {format_srt_timestamp(e_t)} ({len(result)} 句)..."))
+                return result
+
+            active_device = device_state.get("device", device) if device_state is not None else device
+            try:
+                out = _run_fw(active_device)
+            except Exception as exc:
+                if active_device == "cpu" or not is_cuda_runtime_load_error(exc):
+                    raise
+                release_cached_whisper_models(log=None)
+                if device_state is not None:
+                    device_state["device"] = "cpu"
+                if log:
+                    log(t("whisper.cuda_fallback_retry"))
+                out = _run_fw("cpu")
             out = filter_hallucination_segments(out, log=log)
             if progress_cb:
                 progress_cb(100.0, tr_log(f"完成（共 {len(out)} 句字幕）"))

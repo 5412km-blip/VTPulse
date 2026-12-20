@@ -1072,6 +1072,53 @@ def get_screen_work_area(win: tk.Misc) -> Tuple[int, int, int, int]:
     return 0, 0, int(win.winfo_screenwidth()), int(win.winfo_screenheight())
 
 
+def create_scrollable_frame(parent: tk.Misc) -> Tuple[ttk.Frame, ttk.Frame, tk.Canvas, ttk.Scrollbar]:
+    """Create a width-fitted Canvas viewport with a vertical scrollbar and scoped wheel bindings."""
+    outer = ttk.Frame(parent)
+    canvas = tk.Canvas(outer, highlightthickness=0, borderwidth=0)
+    scrollbar = ttk.Scrollbar(outer, orient="vertical", command=canvas.yview)
+    canvas.configure(yscrollcommand=scrollbar.set)
+    canvas.pack(side="left", fill="both", expand=True)
+    scrollbar.pack(side="right", fill="y")
+    content = ttk.Frame(canvas)
+    window_id = canvas.create_window((0, 0), window=content, anchor="nw")
+    content.bind("<Configure>", lambda _event: canvas.configure(scrollregion=canvas.bbox("all")), add="+")
+    canvas.bind("<Configure>", lambda event: canvas.itemconfigure(window_id, width=event.width), add="+")
+    bindings = []
+
+    def _scroll(event: tk.Event) -> str:
+        if getattr(event, "num", None) == 4:
+            units = -3
+        elif getattr(event, "num", None) == 5:
+            units = 3
+        else:
+            units = int(-getattr(event, "delta", 0) / 120)
+        if units:
+            canvas.yview_scroll(units, "units")
+        return "break"
+
+    def _bind_wheel(_event: Optional[tk.Event] = None) -> None:
+        if bindings:
+            return
+        root = outer._root()
+        for sequence in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            func_id = root.bind_all(sequence, _scroll, add="+")
+            bindings.append((root, sequence, func_id))
+
+    def _unbind_wheel(_event: Optional[tk.Event] = None) -> None:
+        while bindings:
+            root, sequence, func_id = bindings.pop()
+            try:
+                root._unbind(("bind", "all", sequence), func_id)
+            except Exception:
+                pass
+
+    outer.bind("<Enter>", _bind_wheel, add="+")
+    outer.bind("<Leave>", _unbind_wheel, add="+")
+    outer.bind("<Destroy>", lambda event: _unbind_wheel() if event.widget is outer else None, add="+")
+    return outer, content, canvas, scrollbar
+
+
 def style_toplevel_window(win: tk.Toplevel, project_root: Optional[Path] = None) -> None:
     """為新建立的子視窗套用目前主題配色、原生深淺標題列與 VTPulse 圖示。"""
     p = get_theme_palette()
@@ -1132,10 +1179,21 @@ def install_toplevel_auto_prepare() -> None:
                     self.update_idletasks()
                     if not getattr(self, "_vtp_preserve_position", False) and not self.overrideredirect():
                         work_left, work_top, work_right, work_bottom = get_screen_work_area(self)
+                        work_w = max(1, work_right - work_left)
+                        work_h = max(1, work_bottom - work_top)
+                        limit_w = max(1, int(work_w * 0.90))
+                        limit_h = max(1, int(work_h * 0.85))
                         w = max(self.winfo_reqwidth(), self.winfo_width())
                         h = max(self.winfo_reqheight(), self.winfo_height())
-                        w = min(w, max(1, work_right - work_left - 24))
-                        h = min(h, max(1, work_bottom - work_top - 48))
+                        overflow = w > limit_w or h > limit_h
+                        w = min(w, limit_w)
+                        h = min(h, limit_h)
+                        if overflow:
+                            try:
+                                self.resizable(True, True)
+                                self.minsize(min(self.winfo_reqwidth(), w), min(self.winfo_reqheight(), h))
+                            except Exception:
+                                pass
                         parent = self.master
                         if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
                             x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2

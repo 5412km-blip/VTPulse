@@ -101,17 +101,22 @@ _WHISPER_LOCK = threading.Lock()
 def _get_cached_faster_whisper(
     model_size: str,
     log: Optional[Callable[[str], None]] = None,
+    device: str = "auto",
 ) -> Any:
     """快取 faster-whisper 模型實例，避免每個熱點重複載入模型"""
-    key = ("faster_whisper", model_size)
+    import whisper_engine as _we
+
+    requested_device = _we._normalize_whisper_device(device)
+    use_cuda = requested_device == "cuda" or (requested_device == "auto" and _we._has_nvidia_cuda())
+    selected_device = "cuda" if use_cuda else "cpu"
+    _we._register_cuda_dll_directories()
+    key = ("faster_whisper", model_size + ":" + selected_device)
     with _WHISPER_LOCK:
         model = _WHISPER_MODEL_CACHE.get(key)
     if model is not None:
         return model
     try:
-        import whisper_engine as _whisper_engine
-
-        _whisper_engine.release_cached_whisper_models(log=log)
+        _we.release_cached_whisper_models(log=log)
     except Exception:
         clear_media_whisper_cache()
     from faster_whisper import WhisperModel  # type: ignore
@@ -122,12 +127,13 @@ def _get_cached_faster_whisper(
             if log:
                 log(tr_log(f"[Whisper] 首次載入 faster-whisper ({model_size}) 模型並駐留記憶體快取..."))
             # 自動優先使用 NVIDIA CUDA (float16)，無獨顯則以多核心 CPU int8 執行（跨電腦相容）
-            try:
+            _we._register_cuda_dll_directories()
+            if use_cuda:
                 model = WhisperModel(model_size, device="cuda", compute_type="float16")
                 if log:
                     log(tr_log("[Whisper] 已啟用 CUDA GPU (float16) 硬體加速。"))
-            except Exception:
-                threads = max(2, os.cpu_count() or 4)
+            else:
+                threads = max(2, min(8, os.cpu_count() or 4))
                 model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads)
                 if log:
                     log(tr_log(f"[Whisper] 已啟用 CPU int8 多核心加速（{threads} 執行緒）。"))
@@ -192,6 +198,8 @@ def transcribe_with_whisper(
     engine: str = ENGINE_AUTO,
     language: str = "",
     glossary_pairs: Optional[Sequence[tuple[str, str]]] = None,
+    device: str = "auto",
+    device_state: Optional[dict[str, str]] = None,
 ) -> str:
     """
     當沒有 CC 字幕時，先用 FFmpeg 擷取 [window_start, window_end] 的音訊，
@@ -263,7 +271,8 @@ def transcribe_with_whisper(
         # 若本機無 NVIDIA CUDA，優先檢查內建 Const-me/Whisper DirectCompute（AMD / Intel 全顯卡 GPU 加速）
         try:
             import whisper_engine as _we
-            if not _we._has_nvidia_cuda():
+            active_device = _we._normalize_whisper_device(device_state.get("device", device) if device_state is not None else device)
+            if active_device != "cpu" and not _we._has_nvidia_cuda():
                 cli_p = _we.find_default_ggml_cli("")
                 ggml_m = _we.find_default_ggml_model("")
                 if cli_p is not None and ggml_m is not None:
@@ -292,8 +301,8 @@ def transcribe_with_whisper(
                 log(t("log.transcript_gpu_fallback", err=gpu_exc))
 
         # 優先嘗試 faster-whisper（啟用 VAD 濾除靜音／BGM＋beam_size=1，速度提升 2~3 倍）
-        try:
-            model = _get_cached_faster_whisper(model_size, log=log)
+        def _run_faster_whisper(active_device: str) -> list[str]:
+            model = _get_cached_faster_whisper(model_size, log=log, device=active_device)
             if log:
                 log(t("log.transcript_engine_running", engine=f"faster-whisper ({model_size} / VAD)", start=f"{window_start:.0f}", end=f"{window_end:.0f}"))
             fw_base_kwargs: dict[str, Any] = {}
@@ -318,7 +327,23 @@ def transcribe_with_whisper(
                 seg_txt = _apply_pairs_to_text(str(seg.text or ""))
                 if seg_txt:
                     lines.append(f"[{abs_start:.1f}s - {abs_end:.1f}s] {seg_txt}")
-            return "\n".join(lines)
+            return lines
+
+        try:
+            import whisper_engine as _we
+            active_device = _we._normalize_whisper_device(device_state.get("device", device) if device_state is not None else device)
+            try:
+                return "\n".join(_run_faster_whisper(active_device))
+            except Exception as fw_exc:
+                if active_device == "cpu" or not _we.is_cuda_runtime_load_error(fw_exc):
+                    raise
+                clear_media_whisper_cache(log=None)
+                _we.release_cached_whisper_models(log=None)
+                if device_state is not None:
+                    device_state["device"] = "cpu"
+                if log:
+                    log(t("whisper.cuda_fallback_retry"))
+                return "\n".join(_run_faster_whisper("cpu"))
         except ImportError:
             pass
 
@@ -357,6 +382,8 @@ def get_transcript_for_window(
     engine: str = ENGINE_AUTO,
     language: str = "",
     glossary_pairs: Optional[Sequence[tuple[str, str]]] = None,
+    device: str = "auto",
+    device_state: Optional[dict[str, str]] = None,
 ) -> tuple[str, str]:
     """
     取得指定絕對時間區間 [win_start, win_end] 的逐字稿。
@@ -390,6 +417,8 @@ def get_transcript_for_window(
         engine=engine,
         language=language,
         glossary_pairs=glossary_pairs,
+        device=device,
+        device_state=device_state,
     )
     src_name = "Cohere" if engine in COHERE_ENGINES else "Whisper"
     return (src_name, whisper_text)

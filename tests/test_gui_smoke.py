@@ -21,7 +21,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from tkinter import messagebox
-from typing import Any, List, Tuple
+from typing import Any, List, Optional, Tuple
 from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -569,6 +569,42 @@ def run_gui_smoke() -> int:
                     app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS[code])
                     app._apply_ui_language(save=False, force=True)
                     app.update()
+                    app._update_cuda_runtime_widgets({"has_nvidia": True, "runtime_ready": False})
+                    _check(
+                        f"四語分頁 3 GPU 安裝入口顯示（{code}）",
+                        str(app.srt_cuda_install_btn.cget("text")) == i18n.t("cuda_runtime.install_button")
+                        and app.srt_cuda_install_btn.winfo_manager() == "pack",
+                        str(app.srt_cuda_install_btn.cget("text")),
+                    )
+                    app._show_cuda_runtime_welcome()
+                    app.update()
+                    welcome = next(
+                        (w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()),
+                        None,
+                    )
+                    welcome_buttons: List[ttk.Button] = []
+                    def _collect_welcome_buttons(widget: tk.Misc) -> None:
+                        for child in widget.winfo_children():
+                            if isinstance(child, ttk.Button):
+                                welcome_buttons.append(child)
+                            _collect_welcome_buttons(child)
+                    if welcome is not None:
+                        _collect_welcome_buttons(welcome)
+                    expected_welcome_buttons = {
+                        i18n.t("cuda_runtime.prompt_install"),
+                        i18n.t("cuda_runtime.prompt_later"),
+                        i18n.t("cuda_runtime.prompt_never"),
+                    }
+                    _check(
+                        f"四語 GPU 引導三選項與 footer 可視（{code}）",
+                        welcome is not None
+                        and expected_welcome_buttons.issubset({str(button.cget("text")) for button in welcome_buttons})
+                        and all(button.winfo_rooty() + button.winfo_height() <= welcome.winfo_rooty() + welcome.winfo_height() - 2 for button in welcome_buttons),
+                        f"buttons={[str(button.cget('text')) for button in welcome_buttons]}",
+                    )
+                    if welcome is not None:
+                        welcome.destroy()
+                        app.update()
                     app.update_idletasks()
 
                     # 驗證左上角主視窗標題列與所有分頁名稱皆已隨語系翻譯、零殘留中文
@@ -619,6 +655,7 @@ def run_gui_smoke() -> int:
 
                     for dlg_label, opener in (
                         ("系統設定", app.open_settings_dialog),
+                        ("AI 模型後端與 API Key 設定", app.open_api_key_dialog),
                         ("表格批次", app.open_sheet_batch_window),
                         ("本機直播庫", app.open_vod_library_window),
                         ("管理標籤", app.open_vod_tags_dialog),
@@ -648,6 +685,54 @@ def run_gui_smoke() -> int:
                                     )
                                 except Exception as _exc:
                                     failures.append(f"英文表格批次點選檢查例外: {_exc!r}")
+                            if dlg_label == "AI 模型後端與 API Key 設定":
+                                save_btn = next(
+                                    (w for w in top.winfo_children() if isinstance(w, ttk.Frame)), None
+                                )
+                                buttons = []
+                                def _collect_buttons(widget: tk.Misc) -> None:
+                                    for child in widget.winfo_children():
+                                        if isinstance(child, ttk.Button):
+                                            buttons.append(child)
+                                        _collect_buttons(child)
+                                _collect_buttons(top)
+                                save_btn = next((b for b in buttons if str(b.cget("text")) == i18n.t("ai.settings_save_apply_btn")), None)
+                                if save_btn is None:
+                                    save_btn = next((b for b in buttons if "Save and Apply" in str(b.cget("text")) or "保存して適用" in str(b.cget("text")) or "저장 후 적용" in str(b.cget("text"))), None)
+                                _check(
+                                    "AI 設定儲存按鈕位於視窗可視高度內",
+                                    save_btn is not None and save_btn.winfo_rooty() + save_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
+                                    f"找不到按鈕或 footer 超出視窗底邊；window={top.winfo_geometry()} req={top.winfo_reqwidth()}x{top.winfo_reqheight()} children={len(top.winfo_children())}",
+                                )
+                                if save_btn is not None:
+                                    with mock.patch.object(converter, "get_screen_work_area", return_value=(0, 0, 800, 600)):
+                                        app._fit_dialog_to_content(top, min_w=480, max_w=720, min_h=280, max_h=700)
+                                    top.update_idletasks()
+                                    _check(
+                                        "AI 設定低解析度工作區夾限",
+                                        top.winfo_height() <= 510 and save_btn.winfo_rooty() + save_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
+                                        f"window={top.winfo_geometry()} req={top.winfo_reqwidth()}x{top.winfo_reqheight()} button={save_btn.winfo_rooty()}+{save_btn.winfo_height()}",
+                                    )
+                            if dlg_label == "系統設定":
+                                cuda_btn = next(
+                                    (w for w in top.winfo_children() if isinstance(w, ttk.Button)
+                                     and str(w.cget("text")) == i18n.t("cuda_runtime.install_button")),
+                                    None,
+                                )
+                                def _find_cuda_button(widget: tk.Misc) -> Optional[ttk.Button]:
+                                    for child in widget.winfo_children():
+                                        if isinstance(child, ttk.Button) and str(child.cget("text")) == i18n.t("cuda_runtime.install_button"):
+                                            return child
+                                        found = _find_cuda_button(child)
+                                        if found is not None:
+                                            return found
+                                    return None
+                                cuda_btn = cuda_btn or _find_cuda_button(top)
+                                _check(
+                                    f"系統設定 GPU 安裝入口四語可視（{code}）",
+                                    cuda_btn is not None and cuda_btn.winfo_rooty() + cuda_btn.winfo_height() <= top.winfo_rooty() + top.winfo_height() - 2,
+                                    f"找不到按鈕或超出視窗底邊；window={top.winfo_geometry()}",
+                                )
                             dlg_issues.extend(_audit_real_pixels(top, dlg_label))
                         _check(
                             f"四語{dlg_label}真實像素防裁切（{code}）",
@@ -657,6 +742,7 @@ def run_gui_smoke() -> int:
                         _close_extra_toplevels()
 
                 # 還原為繁體中文
+                app._update_cuda_runtime_widgets({"has_nvidia": False, "runtime_ready": False})
                 app.notebook.select(0)
                 app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS["zh-TW"])
                 app._apply_ui_language(save=False, force=True)

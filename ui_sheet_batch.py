@@ -1088,8 +1088,6 @@ class SheetBatchWindow(tk.Toplevel):
 
         dlg = tk.Toplevel(self)
         dlg.title(tr_text(f"編輯 / 檢視第 {idx + 1:02d} 列詳情"))
-        dlg.geometry("620x470")
-        dlg.minsize(520, 400)
         dlg.transient(self)
         dlg.grab_set()
 
@@ -1120,7 +1118,7 @@ class SheetBatchWindow(tk.Toplevel):
         note_box.configure(state="disabled")
 
         btn_row = ttk.Frame(dlg)
-        btn_row.pack(fill="x", padx=12, pady=(0, 10))
+        btn_row.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
 
         def _apply_edit() -> None:
             new_title = title_var.get().strip()
@@ -1142,6 +1140,7 @@ class SheetBatchWindow(tk.Toplevel):
 
         ttk.Button(btn_row, text="✓ 套用修改並保存", command=_apply_edit).pack(side="left")
         ttk.Button(btn_row, text="關閉", command=dlg.destroy).pack(side="right")
+        self.app._fit_dialog_to_content(dlg, min_w=500, max_w=760, min_h=320, max_h=680)
 
     def _save_urls_to_config(self) -> None:
         self.app.sheet_google_url_var.set(self.gsheet_url_var.get().strip())
