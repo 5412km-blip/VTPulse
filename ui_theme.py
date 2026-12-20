@@ -186,18 +186,18 @@ FONT_BODY_BOLD = (FONT_FAMILY, 9, "bold")
 FONT_MUTED = (FONT_FAMILY, 8)
 
 THEME_ORDER: List[str] = [
-    "輕鬆明亮（Light Pro）",
-    "舒適黑暗（Dark Pro）",
-    "溫潤奶油（Warm Cream）",
-    "自然大地（Earth Tone）",
-    "悠閒海藍（Ocean Blue）",
-    "質感暮紫（Modern Purple）",
+    "明亮清新（Light Pro）",
+    "沉穩黑曜（Dark Pro）",
+    "焦糖奶霜（Warm Cream）",
+    "森野大地（Earth Tone）",
+    "湛藍海霧（Ocean Blue）",
+    "暮紫星塵（Modern Purple）",
 ]
 
 DEFAULT_THEME_NAME = THEME_ORDER[0]
 
 THEME_PALETTES: Dict[str, Dict[str, Any]] = {
-    "舒適黑暗（Dark Pro）": {
+    "沉穩黑曜（Dark Pro）": {
         "key": "dark_pro",
         "is_dark": True,
         "bg": "#18181B",
@@ -229,7 +229,7 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
         "warn": "#F59E0B",
         "success": "#22C55E",
     },
-    "輕鬆明亮（Light Pro）": {
+    "明亮清新（Light Pro）": {
         "key": "macos_light",
         "is_dark": False,
         "bg": "#F8FAFC",
@@ -261,7 +261,7 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
         "warn": "#D97706",
         "success": "#16A34A",
     },
-    "溫潤奶油（Warm Cream）": {
+    "焦糖奶霜（Warm Cream）": {
         "key": "warm_cream",
         "is_dark": False,
         "bg": "#FAF7F2",
@@ -293,7 +293,7 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
         "warn": "#9A5B25",
         "success": "#3F6E4A",
     },
-    "自然大地（Earth Tone）": {
+    "森野大地（Earth Tone）": {
         "key": "earth_tone",
         "is_dark": False,
         "bg": "#F2F4F0",
@@ -325,7 +325,7 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
         "warn": "#A66A4C",
         "success": "#4B6E47",
     },
-    "悠閒海藍（Ocean Blue）": {
+    "湛藍海霧（Ocean Blue）": {
         "key": "ocean_blue",
         "is_dark": False,
         "bg": "#F0F4F8",
@@ -357,7 +357,7 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
         "warn": "#B7791F",
         "success": "#2F855A",
     },
-    "質感暮紫（Modern Purple）": {
+    "暮紫星塵（Modern Purple）": {
         "key": "modern_purple",
         "is_dark": True,
         "bg": "#14121F",
@@ -392,12 +392,18 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
 }
 
 _THEME_LEGACY_ALIASES: Dict[str, str] = {
-    "macos 明亮白（macos light）": "輕鬆明亮（Light Pro）",
-    "極簡明亮（light pro）": "輕鬆明亮（Light Pro）",
-    "專業暗黑（dark pro）": "舒適黑暗（Dark Pro）",
-    "極致暗黑（dark pro）": "舒適黑暗（Dark Pro）",
-    "海洋藍（ocean blue）": "悠閒海藍（Ocean Blue）",
-    "質感海藍（ocean blue）": "悠閒海藍（Ocean Blue）",
+    "macos 明亮白（macos light）": "明亮清新（Light Pro）",
+    "極簡明亮（light pro）": "明亮清新（Light Pro）",
+    "輕鬆明亮（light pro）": "明亮清新（Light Pro）",
+    "專業暗黑（dark pro）": "沉穩黑曜（Dark Pro）",
+    "極致暗黑（dark pro）": "沉穩黑曜（Dark Pro）",
+    "舒適黑暗（dark pro）": "沉穩黑曜（Dark Pro）",
+    "溫潤奶油（warm cream）": "焦糖奶霜（Warm Cream）",
+    "自然大地（earth tone）": "森野大地（Earth Tone）",
+    "海洋藍（ocean blue）": "湛藍海霧（Ocean Blue）",
+    "質感海藍（ocean blue）": "湛藍海霧（Ocean Blue）",
+    "悠閒海藍（ocean blue）": "湛藍海霧（Ocean Blue）",
+    "質感暮紫（modern purple）": "暮紫星塵（Modern Purple）",
 }
 
 _CURRENT_THEME_NAME: str = DEFAULT_THEME_NAME

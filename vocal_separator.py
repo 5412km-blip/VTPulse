@@ -394,19 +394,38 @@ def _ensure_uv_exe(log_cb: Optional[Callable[[str], None]] = None) -> Path:
     SEP_BASE_DIR.mkdir(parents=True, exist_ok=True)
     uv_zip = SEP_BASE_DIR / "uv.zip"
     uv_exe = SEP_BASE_DIR / "uv.exe"
+    uv_tmp = SEP_BASE_DIR / "uv.exe.tmp"
     url = "https://github.com/astral-sh/uv/releases/latest/download/uv-x86_64-pc-windows-msvc.zip"
     if log_cb:
         log_cb(tr_log("[人聲分離安裝] 正在下載獨立環境建置工具 uv.exe..."))
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=90) as resp, uv_zip.open("wb") as fp:
-        shutil.copyfileobj(resp, fp)
-    with zipfile.ZipFile(uv_zip, "r") as zf:
-        for member in zf.namelist():
-            if member.lower().endswith("uv.exe"):
-                with zf.open(member) as src, uv_exe.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
-                break
-    uv_zip.unlink(missing_ok=True)
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=90) as resp, uv_zip.open("wb") as fp:
+            shutil.copyfileobj(resp, fp)
+        extracted = False
+        with zipfile.ZipFile(uv_zip, "r") as zf:
+            for member in zf.namelist():
+                if member.lower().endswith("uv.exe"):
+                    with zf.open(member) as src, uv_tmp.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    extracted = True
+                    break
+        if not extracted or not uv_tmp.is_file() or uv_tmp.stat().st_size < 1024:
+            raise RuntimeError(tr_log("下載 uv.exe 失敗，請確認網路連線後重試。"))
+        with uv_tmp.open("rb") as chk:
+            if chk.read(2) != b"MZ":
+                raise RuntimeError(tr_log("下載的 uv.exe 並非有效 Windows 執行檔（PE 標頭驗證失敗）。"))
+        os.replace(str(uv_tmp), str(uv_exe))
+    finally:
+        try:
+            uv_zip.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            if uv_tmp.exists():
+                uv_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     if not uv_exe.is_file():
         raise RuntimeError(tr_log("下載 uv.exe 失敗，請確認網路連線後重試。"))
     return uv_exe
@@ -848,8 +867,17 @@ def _extract_audio_for_separation(
     return out_wav
 
 
+def _is_same_path(a: Path, b: Path) -> bool:
+    try:
+        return os.path.normcase(str(a.resolve())) == os.path.normcase(str(b.resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(str(a))) == os.path.normcase(os.path.abspath(str(b)))
+
+
 def _remux_video_with_audio(video_path: Path, audio_path: Path, out_video_path: Path) -> Path:
     """原畫面無損直拷 (-c:v copy) ＋ 替換新音軌 (AAC 256k)，產出可直接剪輯的 MP4"""
+    if _is_same_path(video_path, out_video_path) or _is_same_path(audio_path, out_video_path):
+        raise ValueError(tr_log(f"回封輸出路徑與來源檔案相同（{out_video_path.name}），已攔截以防止覆蓋原檔。"))
     ffmpeg_bin = get_ffmpeg_bin() or "ffmpeg"
     cmd = [
         ffmpeg_bin,
@@ -886,6 +914,8 @@ def _mix_vocals_and_inst(
     output_format: str = "WAV",
 ) -> Path:
     """以 FFmpeg 將分離後的人聲與背景依指定 dB 重新混音（例如人聲 +2dB、背景 -12dB）"""
+    if _is_same_path(vocals_path, out_audio_path) or _is_same_path(inst_path, out_audio_path):
+        raise ValueError(tr_log(f"混音輸出路徑與來源檔案相同（{out_audio_path.name}），已攔截以防止覆蓋原檔。"))
     ffmpeg_bin = get_ffmpeg_bin() or "ffmpeg"
     flt = (
         f"[0:a]volume={vocals_db:.1f}dB[v];"
@@ -928,9 +958,7 @@ def _rename_stem_friendly(
     if dst == src:
         return src
     try:
-        if dst.exists():
-            dst.unlink()
-        src.rename(dst)
+        os.replace(str(src), str(dst))
     except OSError:
         return src
     for i, p in enumerate(out_files):

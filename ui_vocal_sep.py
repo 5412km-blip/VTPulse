@@ -606,6 +606,8 @@ class VocalSeparatorTab(ttk.Frame):
                 btn_txt = "⬇️ 一鍵安裝分離引擎"
 
             def _apply() -> None:
+                if not self.winfo_exists():
+                    return
                 self.env_status_var.set(txt)
                 if not self._installing:
                     self.install_btn.configure(text=btn_txt, state="normal")
@@ -1018,7 +1020,8 @@ class VocalSeparatorTab(ttk.Frame):
     # ==========================================================
     def _parse_float(self, text: str, default: float) -> float:
         try:
-            return float(text.strip())
+            val = float(text.strip())
+            return val if math.isfinite(val) else default
         except Exception:
             return default
 
@@ -1074,11 +1077,13 @@ class VocalSeparatorTab(ttk.Frame):
         except Exception:
             pass
 
+        work_items = list(self._items)
+
         def _worker() -> None:
-            total = len(self._items)
+            total = len(work_items)
             ok_cnt = 0
             fail_cnt = 0
-            for idx, it in enumerate(self._items):
+            for idx, it in enumerate(work_items):
                 if self._cancel_event.is_set():
                     break
                 it.status = "處理中..."
@@ -1088,6 +1093,8 @@ class VocalSeparatorTab(ttk.Frame):
 
                 def _prog(pct: int, msg: str, _i: int = idx) -> None:
                     def _upd() -> None:
+                        if not self.winfo_exists():
+                            return
                         if pct >= 0:
                             overall = int(((_i * 100) + pct) / max(1, total))
                             self.progress_bar.configure(value=overall)

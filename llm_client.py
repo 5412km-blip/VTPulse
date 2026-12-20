@@ -627,9 +627,14 @@ def fetch_gemini_models(api_key: str, max_models: int = 10) -> List[str]:
     except ImportError as exc:
         raise RuntimeError(tr_log("尚未安裝新版 Gemini SDK，請執行 `pip install google-genai`。")) from exc
 
-    client = genai.Client(api_key=key)
+    client = _build_genai_client_with_timeout(genai, key, 15.0)
     raw_names: List[str] = []
-    for m in client.models.list():
+    listed_models = _run_with_daemon_timeout(
+        lambda: list(client.models.list()),
+        15.0,
+        "偵測 Gemini 可用模型逾時（超過 15 秒）",
+    )
+    for m in listed_models:
         name = str(getattr(m, "name", "") or "").strip()
         if not name:
             continue
@@ -730,7 +735,7 @@ def fetch_openai_compat_models(
     if not raw_ids:
         safe_url = _sanitize_url_for_log(models_url)
         if last_err is not None:
-            raise RuntimeError(tr_log(f"無法讀取模型清單 ({safe_url})：{_sanitize_error_text(str(last_err))}")) from last_err
+            raise RuntimeError(tr_log(f"無法讀取模型清單 ({safe_url})：{_mask_secret_in_text(str(last_err), api_key)}")) from last_err
         raise RuntimeError(tr_log(f"端點 ({safe_url}) 回傳的模型清單為空，請確認是否已下載模型。"))
 
     seen: set[str] = set()
@@ -797,11 +802,11 @@ def _call_openai_compat_chat(
         with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
             body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
-        err_body = _sanitize_error_text(exc.read().decode("utf-8", errors="replace")[:300])
+        err_body = _mask_secret_in_text(exc.read().decode("utf-8", errors="replace")[:300], api_key)
         raise RuntimeError(tr_log(f"OpenAI 相容端點回傳 HTTP {exc.code}：{err_body}")) from exc
     except Exception as exc:
         safe_ep = _sanitize_url_for_log(endpoint)
-        raise RuntimeError(tr_log(f"無法連線至 OpenAI 相容端點 ({safe_ep})：{_sanitize_error_text(str(exc))}")) from exc
+        raise RuntimeError(tr_log(f"無法連線至 OpenAI 相容端點 ({safe_ep})：{_mask_secret_in_text(str(exc), api_key)}")) from exc
 
     data = json.loads(body)
     choices = data.get("choices") or []
@@ -1320,7 +1325,9 @@ def analyze_batch_with_gemini(
                         not_found_models.add(m_name)
                     failed_in_chunk.append(m_name)
                     if log:
-                        short_err = err_str.splitlines()[0][:90] if err_str else type(exc).__name__
+                        active_secret = openai_key if use_openai else api_key
+                        masked_err = _mask_secret_in_text(err_str, active_secret)
+                        short_err = masked_err.splitlines()[0][:90] if masked_err else type(exc).__name__
                         log(tr_log(f"  -> 模型 {m_name} 不可用或回應異常（{short_err}），自動切換下一個可用模型..."))
                     time.sleep(1.5 if is_overload else (0.1 if is_404 else 0.5))
                     break
@@ -1833,7 +1840,8 @@ def select_relevant_glossary_groups(
                 else:
                     _LOGGER.warning(msg)
         except Exception as exc:
-            msg = f"[智慧詞庫] AI 預判失敗（{type(exc).__name__}: {exc}），自動降級為本機關鍵字規則比對。"
+            safe_exc = _mask_secret_in_text(str(exc), api_key)
+            msg = f"[智慧詞庫] AI 預判失敗（{type(exc).__name__}: {safe_exc}），自動降級為本機關鍵字規則比對。"
             if log:
                 log(msg)
             else:

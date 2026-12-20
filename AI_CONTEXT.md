@@ -75,7 +75,7 @@
 
 ## 三、介面架構與五大主分頁（由左到右）
 
-主程式為 Tkinter（`ttk`）桌面應用，採自研主題引擎 [ui_theme.py](ui_theme.py)，提供 6 套四字對齊現代主題（`輕鬆明亮`、`舒適黑暗`、`溫潤奶油`、`自然大地`、`悠閒海藍`、`質感暮紫`）與頂部工具列（系統設定、🧩 瀏覽器插件管理、本機直播庫、表格批次、關鍵字搜尋、主題切換、🌐 四語切換、`🔒 僅本機模式`），支援 Windows 系統匣背景運行（`windows_tray.py`）、單一實例 Mutex 與 `VTPulse.exe`（`vtpulse://` 協定喚醒）。
+主程式為 Tkinter（`ttk`）桌面應用，採自研主題引擎 [ui_theme.py](ui_theme.py)，提供 6 套四字對齊現代主題（`明亮清新`、`沉穩黑曜`、`焦糖奶霜`、`森野大地`、`湛藍海霧`、`暮紫星塵`）與頂部工具列（系統設定、🧩 瀏覽器插件管理、本機直播庫、表格批次、關鍵字搜尋、主題切換、🌐 四語切換、`🔒 僅本機模式`），支援 Windows 系統匣背景運行（`windows_tray.py`）、單一實例 Mutex 與 `VTPulse.exe`（`vtpulse://` 協定喚醒）。
 
 1. **🎬 直播精華剪輯**：網址載入／免載原片／多段 IN-OUT 區間管理、拆歌模式（預設上鎖防誤觸）、平行直播側錄池（最多 3 場並發＋VOD 禮讓續傳）、Step 1 熱點預篩（Rust 加速／音訊補點／歌回聲學偵測）→ Step 2 AI 精華分析 → 無損或精準重編碼切片、試聽微調（`trim_qt.py`／`ui_trim_tk.py`／獨立置頂瀏覽器空降預覽）、NLE 時間軸匯出（FCPXML／EDL／XML）。
 2. **🎙️ 人聲 / 背景分離**（`ui_vocal_sep.py` + `vocal_separator.py`）：隔離環境 `bin/audio_separator/`（RoFormer／HTDemucs），支援 OBS 多音軌自動偵測、單軌分離與無損全抽。

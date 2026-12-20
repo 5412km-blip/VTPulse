@@ -81,15 +81,7 @@ def _ensure_file_indexed(
     if row is not None and abs(float(row[0]) - mtime) < 1e-3 and int(row[1]) == size:
         return fp_key
 
-    # 檔案為新增或已更新：清除舊索引並重建該檔紀錄
-    if use_fts:
-        conn.execute(
-            "INSERT INTO entries_fts(entries_fts, rowid, author, text) "
-            "SELECT 'delete', id, author, text FROM entries WHERE file_path = ?",
-            (fp_key,),
-        )
-    conn.execute("DELETE FROM entries WHERE file_path = ?", (fp_key,))
-
+    # 先解析檔案內容，避免解析失敗時已刪除舊索引造成半套交易
     rows_to_insert: List[Tuple[str, str, float, str, str]] = []
     if source_type == "影片字幕":
         sub_entries: Optional[List[Tuple[float, str]]] = None
@@ -129,24 +121,40 @@ def _ensure_file_indexed(
             except Exception:
                 pass
 
-    if rows_to_insert:
-        cur = conn.cursor()
-        cur.executemany(
-            "INSERT INTO entries(file_path, source_type, time_sec, author, text) VALUES (?, ?, ?, ?, ?)",
-            rows_to_insert,
-        )
+    # 檔案為新增或已更新：於同一交易內清除舊索引並重建該檔紀錄，異常時回滾
+    try:
         if use_fts:
             conn.execute(
-                "INSERT INTO entries_fts(rowid, author, text) "
-                "SELECT id, author, text FROM entries WHERE file_path = ?",
+                "INSERT INTO entries_fts(entries_fts, rowid, author, text) "
+                "SELECT 'delete', id, author, text FROM entries WHERE file_path = ?",
                 (fp_key,),
             )
+        conn.execute("DELETE FROM entries WHERE file_path = ?", (fp_key,))
 
-    conn.execute(
-        "INSERT OR REPLACE INTO indexed_files(file_path, mtime, size, source_type) VALUES (?, ?, ?, ?)",
-        (fp_key, mtime, size, source_type),
-    )
-    conn.commit()
+        if rows_to_insert:
+            cur = conn.cursor()
+            cur.executemany(
+                "INSERT INTO entries(file_path, source_type, time_sec, author, text) VALUES (?, ?, ?, ?, ?)",
+                rows_to_insert,
+            )
+            if use_fts:
+                conn.execute(
+                    "INSERT INTO entries_fts(rowid, author, text) "
+                    "SELECT id, author, text FROM entries WHERE file_path = ?",
+                    (fp_key,),
+                )
+
+        conn.execute(
+            "INSERT OR REPLACE INTO indexed_files(file_path, mtime, size, source_type) VALUES (?, ?, ?, ?)",
+            (fp_key, mtime, size, source_type),
+        )
+        conn.commit()
+    except Exception:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        raise
     return fp_key
 
 
@@ -202,6 +210,11 @@ def expand_zh_variants(token: str) -> List[str]:
     return out
 
 
+def _escape_sql_like(val: str) -> str:
+    """跳脫 SQLite LIKE 萬用字元（\\、%、_），防止使用者輸入含 % 或 _ 時誤匹配整庫。"""
+    return str(val or "").replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _query_indexed_files(
     conn: sqlite3.Connection,
     file_keys: Sequence[str],
@@ -229,14 +242,14 @@ def _query_indexed_files(
         for tok in grp:
             variants = expand_zh_variants(tok)
             if len(variants) == 1:
-                and_parts.append("(LOWER(e.text) LIKE ? OR LOWER(e.author) LIKE ?)")
-                pat = f"%{variants[0]}%"
+                and_parts.append("(LOWER(e.text) LIKE ? ESCAPE '\\' OR LOWER(e.author) LIKE ? ESCAPE '\\')")
+                pat = f"%{_escape_sql_like(variants[0])}%"
                 like_params.extend([pat, pat])
             else:
                 v_clauses: List[str] = []
                 for v in variants:
-                    v_clauses.append("LOWER(e.text) LIKE ? OR LOWER(e.author) LIKE ?")
-                    pat = f"%{v}%"
+                    v_clauses.append("LOWER(e.text) LIKE ? ESCAPE '\\' OR LOWER(e.author) LIKE ? ESCAPE '\\'")
+                    pat = f"%{_escape_sql_like(v)}%"
                     like_params.extend([pat, pat])
                 and_parts.append("(" + " OR ".join(v_clauses) + ")")
         or_sql_parts.append("(" + " AND ".join(and_parts) + ")")

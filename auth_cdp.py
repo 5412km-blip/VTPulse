@@ -90,9 +90,12 @@ def find_chromium_executable(prefer: str = "chrome") -> Optional[tuple[str, str]
     return None
 
 
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
 def _http_get_json(url: str, timeout: float = 2.0) -> Any:
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8", errors="replace"))
 
 
@@ -295,7 +298,7 @@ def fetch_cdp_cookies(prefer: str = "chrome", use_cache: bool = True) -> tuple[s
     with _CDP_FETCH_LOCK:
         if use_cache:
             cached = _CDP_COOKIE_CACHE.get(cache_key)
-            if cached and (time.time() - cached[0]) < _CDP_COOKIE_CACHE_TTL:
+            if cached and (time.monotonic() - cached[0]) < _CDP_COOKIE_CACHE_TTL:
                 return cached[1], dict(cached[2]), cached[3]
 
         found = find_chromium_executable(prefer)
@@ -318,37 +321,37 @@ def fetch_cdp_cookies(prefer: str = "chrome", use_cache: bool = True) -> tuple[s
         # 2. 若未開啟且從未建立過專屬設定檔，直接回傳空狀態（避免平白啟動無頭 Chrome 拖慢 3~5 秒）
         if not ws_url and not (profile_dir / "Default").exists():
             empty_status = {"youtube": False, "bilibili": False, "twitch": False}
-            _CDP_COOKIE_CACHE[cache_key] = (time.time(), "", dict(empty_status), label)
+            _CDP_COOKIE_CACHE[cache_key] = (time.monotonic(), "", dict(empty_status), label)
             return "", empty_status, label
 
         # 3. 若未開啟但已有設定檔，於背景以無頭模式暫時啟動同一設定檔讀取 Cookie
-        if not ws_url:
-            port = _find_free_port()
-            cmd = [
-                exe_path,
-                f"--user-data-dir={profile_dir}",
-                f"--remote-debugging-port={port}",
-                "--headless=new",
-                "--disable-gpu",
-                "--no-first-run",
-                "--no-default-browser-check",
-                "about:blank",
-            ]
-            _cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
-            temp_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_cf)
-            deadline = time.time() + 12.0
-            while time.time() < deadline:
-                if temp_proc.poll() is not None:
-                    break
-                try:
-                    ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", timeout=0.35)
-                    ws_url = str(ver.get("webSocketDebuggerUrl") or "")
-                    if ws_url:
-                        break
-                except Exception:
-                    time.sleep(0.15)
-
         try:
+            if not ws_url:
+                port = _find_free_port()
+                cmd = [
+                    exe_path,
+                    f"--user-data-dir={profile_dir}",
+                    f"--remote-debugging-port={port}",
+                    "--headless=new",
+                    "--disable-gpu",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "about:blank",
+                ]
+                _cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+                temp_proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=_cf)
+                deadline = time.monotonic() + 12.0
+                while time.monotonic() < deadline:
+                    if temp_proc.poll() is not None:
+                        break
+                    try:
+                        ver = _http_get_json(f"http://127.0.0.1:{port}/json/version", timeout=0.35)
+                        ws_url = str(ver.get("webSocketDebuggerUrl") or "")
+                        if ws_url:
+                            break
+                    except Exception:
+                        time.sleep(0.15)
+
             if not ws_url:
                 raise RuntimeError(
                     tr_log(f"無法連線至專屬 {label} 設定檔（若您剛開啟過其他同設定檔視窗請先關閉，或按「登入帳號」重新開啟）。")
@@ -367,7 +370,7 @@ def fetch_cdp_cookies(prefer: str = "chrome", use_cache: bool = True) -> tuple[s
                 cookies = res.get("cookies") or []
 
             netscape_txt, status = _cookies_to_netscape(cookies)
-            _CDP_COOKIE_CACHE[cache_key] = (time.time(), netscape_txt, dict(status), label)
+            _CDP_COOKIE_CACHE[cache_key] = (time.monotonic(), netscape_txt, dict(status), label)
             return netscape_txt, status, label
         finally:
             if temp_proc is not None:
@@ -377,6 +380,7 @@ def fetch_cdp_cookies(prefer: str = "chrome", use_cache: bool = True) -> tuple[s
                 except Exception:
                     try:
                         temp_proc.kill()
+                        temp_proc.wait(timeout=2)
                     except Exception:
                         pass
 

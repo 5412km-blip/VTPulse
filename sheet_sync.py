@@ -1353,10 +1353,10 @@ def load_rows_from_apps_script_webhook(
     except urllib.error.HTTPError as exc:
         err_snippet = ""
         try:
-            err_snippet = _mask_url_secret(exc.read()[:180].decode("utf-8", errors="ignore").replace("\n", " ").strip())
+            err_snippet = _mask_sheet_secret(exc.read()[:180].decode("utf-8", errors="ignore").replace("\n", " ").strip(), sec)
         except Exception:
             pass
-        safe_reason = _mask_url_secret(str(exc.reason))
+        safe_reason = _mask_sheet_secret(str(exc.reason), sec)
         if log:
             log(tr_log(f"[試算表讀取] 通道：Apps Script Webhook｜HTTP {exc.code}｜摘要：{err_snippet or safe_reason}"))
         if exc.code in (401, 403):
@@ -1366,7 +1366,7 @@ def load_rows_from_apps_script_webhook(
             ) from exc
         raise RuntimeError(tr_log(f"透過 Apps Script Webhook 讀取私人試算表失敗（HTTP {exc.code}）：{safe_reason}")) from exc
     except Exception as exc:
-        safe_exc = _mask_url_secret(str(exc))
+        safe_exc = _mask_sheet_secret(str(exc), sec)
         if log:
             log(tr_log(f"[試算表讀取] 通道：Apps Script Webhook｜連線異常｜摘要：{safe_exc}"))
         raise RuntimeError(tr_log(f"無法連線讀取 Apps Script 私人試算表：{safe_exc}")) from exc
@@ -1439,21 +1439,23 @@ def load_rows_from_google_sheet(
         except urllib.error.HTTPError as exc:
             err_snippet = ""
             try:
-                err_snippet = exc.read()[:140].decode("utf-8", errors="ignore").replace("\n", " ").strip()
+                err_snippet = _mask_sheet_secret(exc.read()[:140].decode("utf-8", errors="ignore").replace("\n", " ").strip(), webhook_secret)
             except Exception:
                 pass
+            safe_reason = _mask_sheet_secret(str(exc.reason), webhook_secret)
             if log:
-                log(tr_log(f"[試算表讀取] 通道：公開試算表匯出｜HTTP {exc.code}｜摘要：{err_snippet or exc.reason}"))
+                log(tr_log(f"[試算表讀取] 通道：公開試算表匯出｜HTTP {exc.code}｜摘要：{err_snippet or safe_reason}"))
             if exc.code in (401, 403):
                 raise _PublicSheetAuthError(
                     f"無法讀取此 Google 試算表（權限不足 {exc.code}）。請在 Google 試算表右上角「共用」設為「知道連結的使用者皆可檢視」，"
                     "或於下方填入 Apps Script Webhook 網址與密鑰以維持私人權限讀取。"
                 ) from exc
-            raise RuntimeError(tr_log(f"讀取 Google 試算表失敗（HTTP {exc.code}）：{exc.reason}")) from exc
+            raise RuntimeError(tr_log(f"讀取 Google 試算表失敗（HTTP {exc.code}）：{safe_reason}")) from exc
         except Exception as exc:
+            safe_exc = _mask_sheet_secret(str(exc), webhook_secret)
             if log:
-                log(tr_log(f"[試算表讀取] 通道：公開試算表匯出｜連線異常｜摘要：{exc}"))
-            raise RuntimeError(tr_log(f"無法連線讀取 Google 試算表：{exc}")) from exc
+                log(tr_log(f"[試算表讀取] 通道：公開試算表匯出｜連線異常｜摘要：{safe_exc}"))
+            raise RuntimeError(tr_log(f"無法連線讀取 Google 試算表：{safe_exc}")) from exc
 
         head_txt = raw[:400].decode("utf-8", errors="ignore").lower()
         if "<html" in head_txt and "accounts.google.com" in head_txt:
@@ -1625,10 +1627,11 @@ def push_rows_to_webhook(
             try:
                 parsed_resp = json.loads(txt)
                 if isinstance(parsed_resp, dict) and parsed_resp.get("ok") is False:
-                    return False, f"回寫遭拒：{parsed_resp.get('error') or txt[:80]}"
+                    safe_err = _mask_sheet_secret(str(parsed_resp.get("error") or txt[:80]), sec)
+                    return False, f"回寫遭拒：{safe_err}"
             except Exception:
                 pass
-            return True, f"{action_desc}（回應：{txt[:80]}）"
+            return True, f"{action_desc}（回應：{_mask_sheet_secret(txt[:80], sec)}）"
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
             return (
@@ -1637,6 +1640,6 @@ def push_rows_to_webhook(
                 "1.「誰可以存取」必須選【所有人】（不可選「只有我自己」或「任何擁有 Google 帳戶的使用者」）\n"
                 "2. 貼上的網址結尾必須是 /exec（不可是 /dev）",
             )
-        return False, f"回寫線上試算表失敗（HTTP {exc.code}）：{_mask_url_secret(str(exc.reason))}"
+        return False, f"回寫線上試算表失敗（HTTP {exc.code}）：{_mask_sheet_secret(str(exc.reason), sec)}"
     except Exception as exc:
-        return False, f"回寫線上試算表失敗：{_mask_url_secret(str(exc))}"
+        return False, f"回寫線上試算表失敗：{_mask_sheet_secret(str(exc), sec)}"

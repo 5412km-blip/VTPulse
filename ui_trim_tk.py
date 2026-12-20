@@ -1604,6 +1604,12 @@ class ClipTrimDialog(tk.Toplevel):
 
     def _load_waveform_async(self) -> None:
 
+        self._wave_wheel_job = None
+
+        if self._closed or not self.winfo_exists():
+
+            return
+
         vs, ve = self.view_start, self.view_end
 
         self.play_status_var.set(tr_log("正在載入音訊波形..."))
@@ -1617,6 +1623,10 @@ class ClipTrimDialog(tk.Toplevel):
             if not self._closed:
 
                 def _done() -> None:
+
+                    if self._closed or not self.winfo_exists():
+
+                        return
 
                     self.waveform = peaks
 
@@ -2034,6 +2044,26 @@ class ClipTrimDialog(tk.Toplevel):
 
                     pass
 
+                try:
+
+                    p_out = getattr(p, "stdout", None)
+
+                    if p_out is not None:
+
+                        p_out.close()
+
+                except Exception:
+
+                    pass
+
+                try:
+
+                    p.wait(timeout=1.5)
+
+                except Exception:
+
+                    pass
+
         if self._pb_job is not None:
 
             try:
@@ -2253,6 +2283,24 @@ class ClipTrimDialog(tk.Toplevel):
             try:
 
                 p.kill()
+
+            except Exception:
+
+                pass
+
+            try:
+
+                if p.stdout is not None:
+
+                    p.stdout.close()
+
+            except Exception:
+
+                pass
+
+            try:
+
+                p.wait(timeout=1.5)
 
             except Exception:
 
@@ -2577,15 +2625,27 @@ class ClipTrimDialog(tk.Toplevel):
 
                 if not self._closed:
 
-                    self.after(0, lambda: messagebox.showinfo(tr_log("輸出完成"), f"{tag}：\n{out_file}", parent=self))
+                    ok_msg = f"{tag}：\n{out_file}"
+
+                    def _show_ok(msg: str = ok_msg) -> None:
+                        if not self._closed and self.winfo_exists():
+                            messagebox.showinfo(tr_log("輸出完成"), msg, parent=self)
+
+                    self.after(0, _show_ok)
 
             except Exception as exc:
 
-                self.app.log(tr_log(f"[錯誤] 單支輸出失敗：{exc}"))
+                err_msg = str(exc)
+
+                self.app.log(tr_log(f"[錯誤] 單支輸出失敗：{err_msg}"))
 
                 if not self._closed:
 
-                    self.after(0, lambda: messagebox.showerror(tr_log("輸出失敗"), str(exc), parent=self))
+                    def _show_err(msg: str = err_msg) -> None:
+                        if not self._closed and self.winfo_exists():
+                            messagebox.showerror(tr_log("輸出失敗"), msg, parent=self)
+
+                    self.after(0, _show_err)
 
 
 
@@ -2610,6 +2670,18 @@ class ClipTrimDialog(tk.Toplevel):
                 pass
 
             self._scrub_job = None
+
+        if getattr(self, "_wave_wheel_job", None) is not None:
+
+            try:
+
+                self.after_cancel(self._wave_wheel_job)
+
+            except Exception:
+
+                pass
+
+            self._wave_wheel_job = None
 
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
 

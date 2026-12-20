@@ -201,12 +201,12 @@ def download_standalone_yt_dlp(
         return False, t("env_check.ytdlp_dl_local_only")
 
     dest_dir = Path(target_dir) if target_dir is not None else (Path(__file__).resolve().parent / "bin")
-    dest_dir.mkdir(parents=True, exist_ok=True)
     dest_exe = dest_dir / "yt-dlp.exe"
     tmp_exe = dest_dir / "yt-dlp.exe.tmp"
 
     headers = {"User-Agent": "VTPulse/2.0 (Windows; Python urllib)"}
     try:
+        dest_dir.mkdir(parents=True, exist_ok=True)
         if progress_cb:
             progress_cb(t("env_check.ytdlp_dl_fetching_sha"))
         sha_req = urllib.request.Request(_URL_YTDLP_OFFICIAL_SHA256, headers=headers, method="GET")
@@ -347,8 +347,8 @@ def sanitize_diagnostic_text(text: str) -> str:
     s = re.sub(r"\bhf_[0-9A-Za-z]{10,}\b", "<REDACTED_KEY>", s)
     s = re.sub(r"(?i)(Bearer\s+)([0-9A-Za-z\-_\.]{6,})", r"\1***", s)
     s = re.sub(
-        r"(?i)(\b(?:api_key|apikey|token|secret|webhook_secret|password)\s*[=:]\s*)([^\s&'\",;]+)",
-        r"\1***",
+        r"""(?i)(["']?\b(?:[A-Za-z0-9_]*_)?(?:api_key|apikey|token|secret|password)["']?\s*[=:]\s*)(["']?)([^\s&'",;}\]]+)\2""",
+        r"\1\2***\2",
         s,
     )
     return s
@@ -772,6 +772,7 @@ class EnvCheckDialog(tk.Toplevel):
         self._report: Optional[EnvCheckReport] = preloaded_report
         self._scanning = False
         self._downloading_ytdlp = False
+        self._installing_winget = False
         self._checking_update = False
         self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
 
@@ -1092,11 +1093,14 @@ class EnvCheckDialog(tk.Toplevel):
                     pass
 
             def _dl_worker() -> None:
-                ok, msg = download_standalone_yt_dlp(
-                    target_dir=Path(__file__).resolve().parent / "bin",
-                    progress_cb=_progress,
-                    local_only=local_only_now,
-                )
+                try:
+                    ok, msg = download_standalone_yt_dlp(
+                        target_dir=Path(__file__).resolve().parent / "bin",
+                        progress_cb=_progress,
+                        local_only=local_only_now,
+                    )
+                except Exception as exc:
+                    ok, msg = False, t("env_check.ytdlp_dl_failed", error=str(exc)[:180])
 
                 def _dl_done() -> None:
                     self._downloading_ytdlp = False
@@ -1119,7 +1123,7 @@ class EnvCheckDialog(tk.Toplevel):
                 try:
                     self.after(0, _dl_done)
                 except (tk.TclError, RuntimeError):
-                    pass
+                    self._downloading_ytdlp = False
 
             threading.Thread(target=_dl_worker, daemon=True, name="vtp-ytdlp-dl").start()
             return
@@ -1127,6 +1131,8 @@ class EnvCheckDialog(tk.Toplevel):
             webbrowser.open(item.action_target)
             return
         if item.action_kind.startswith("winget_") and item.action_target:
+            if getattr(self, "_installing_winget", False):
+                return
             pkg_id = item.action_target
             cmd_preview = f"winget install --id {pkg_id} -e --accept-source-agreements --accept-package-agreements"
             if not messagebox.askyesno(
@@ -1135,6 +1141,7 @@ class EnvCheckDialog(tk.Toplevel):
                 parent=self,
             ):
                 return
+            self._installing_winget = True
             self.header_status_var.set(t("env_check.winget_running", pkg=pkg_id))
             self.rescan_btn.configure(state="disabled")
 
@@ -1169,6 +1176,7 @@ class EnvCheckDialog(tk.Toplevel):
                     err_line = str(exc)[:180]
 
                 def _finish() -> None:
+                    self._installing_winget = False
                     if not self.winfo_exists():
                         return
                     self.rescan_btn.configure(state="normal")
@@ -1190,7 +1198,7 @@ class EnvCheckDialog(tk.Toplevel):
                 try:
                     self.after(0, _finish)
                 except (tk.TclError, RuntimeError):
-                    pass
+                    self._installing_winget = False
 
             threading.Thread(target=_run_winget, daemon=True, name="vtp-winget").start()
 

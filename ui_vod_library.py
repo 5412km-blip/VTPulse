@@ -1674,10 +1674,19 @@ class VodLibraryWindow(tk.Toplevel):
         if not self._vod_dragging and (dx + dy) < 8:
             return
 
+        valid_indices = [i for i in self._vod_drag_indices if 0 <= i < len(self._filtered_entries)]
+        if not valid_indices:
+            self._set_folder_drop_hover(None)
+            self._hide_vod_drag_ghost()
+            self.configure(cursor="")
+            self._vod_dragging = False
+            self._vod_drag_indices = []
+            return
+        self._vod_drag_indices = valid_indices
         self._vod_dragging = True
         self.configure(cursor="hand2")
-        cnt = len(self._vod_drag_indices)
-        lead = f"🎬 {cnt} 場直播" if cnt > 1 else f"🎬 {self._filtered_entries[self._vod_drag_indices[0]].title[:18]}"
+        cnt = len(valid_indices)
+        lead = f"🎬 {cnt} 場直播" if cnt > 1 else f"🎬 {self._filtered_entries[valid_indices[0]].title[:18]}"
         self._set_folder_drop_hover(tgt_iid)
         tgt_key = self._folder_iid_to_key.get(tgt_iid, "")
         if tgt_key == "__unassigned__":
@@ -3049,6 +3058,13 @@ class VodLibraryWindow(tk.Toplevel):
 
     def _refresh_after_focus(self) -> None:
         self._library_focus_refresh_id = None
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+        if self._vod_dragging:
+            return
         self.refresh_library()
 
 
@@ -3792,6 +3808,15 @@ class VodLibraryWindow(tk.Toplevel):
 
 
     def _on_close(self) -> None:
+
+        pending_id = getattr(self, "_library_focus_refresh_id", None)
+        if pending_id is not None:
+            self._library_focus_refresh_id = None
+            try:
+                self.after_cancel(pending_id)
+            except tk.TclError:
+                pass
+        self._hide_vod_drag_ghost()
 
         self.app._library_window = None
 

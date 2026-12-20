@@ -1196,13 +1196,18 @@ class QtTrimWindow(QMainWindow):
             "shortcut_preset": self.shortcut_preset,
         }
         if self.result_path is not None:
+            tmp_path = self.result_path.with_name(f"{self.result_path.name}.{os.getpid()}.tmp")
             try:
-                self.result_path.write_text(
+                tmp_path.write_text(
                     json.dumps(self.result_payload, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
+                os.replace(str(tmp_path), str(self.result_path))
             except Exception:
-                pass
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _apply_only(self) -> None:
         self._save_result("apply")
@@ -1249,6 +1254,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             pass
 
     app = QApplication.instance() or QApplication(sys.argv)
+    app_icon = None
     try:
         from PySide6.QtGui import QIcon
         ico_p = Path(__file__).resolve().parent / "assets" / "vtpulse.ico"

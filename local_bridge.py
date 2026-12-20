@@ -10,6 +10,7 @@ import json
 import math
 import os
 import re
+import socket
 import subprocess
 import sys
 import tempfile
@@ -45,6 +46,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "status_read_failed": "無法讀取主程式任務狀態。",
         "not_found": "找不到 API 路徑。",
         "lang_not_enabled": "此版本尚未啟用遠端語系切換功能。",
+        "lang_switch_failed": "主程式無法切換介面語系。",
+        "cloud_trim_failed": "主程式無法套用空降剪裁時間點。",
         "stop_not_enabled": "主程式尚未啟用遠端停止功能。",
         "stop_failed": "主程式無法執行停止指令。",
         "stop_sent": "已送出停止指令。",
@@ -103,6 +106,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "status_read_failed": "Unable to read main app task status.",
         "not_found": "API endpoint not found.",
         "lang_not_enabled": "Remote language switching is not enabled in this build.",
+        "lang_switch_failed": "Main app failed to switch UI language.",
+        "cloud_trim_failed": "Main app failed to apply cloud trim point.",
         "stop_not_enabled": "Remote stop is not enabled in the main app.",
         "stop_failed": "Main app failed to execute stop command.",
         "stop_sent": "Stop signal sent.",
@@ -161,6 +166,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "status_read_failed": "メインアプリのタスク状態を取得できませんでした。",
         "not_found": "API パスが見つかりません。",
         "lang_not_enabled": "このバージョンではリモート言語切替が有効になっていません。",
+        "lang_switch_failed": "メインアプリで UI 言語を切り替えられませんでした。",
+        "cloud_trim_failed": "メインアプリでクラウド切り抜きポイントを適用できませんでした。",
         "stop_not_enabled": "メインアプリでリモート停止機能が有効になっていません。",
         "stop_failed": "メインアプリで停止コマンドを実行できませんでした。",
         "stop_sent": "停止コマンドを送信しました。",
@@ -219,6 +226,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "status_read_failed": "메인 앱 작업 상태를 읽을 수 없습니다.",
         "not_found": "API 경로를 찾을 수 없습니다.",
         "lang_not_enabled": "이 버전에서는 원격 언어 전환이 활성화되어 있지 않습니다.",
+        "lang_switch_failed": "메인 앱에서 UI 언어를 전환할 수 없습니다.",
+        "cloud_trim_failed": "메인 앱에서 클라우드 트림 지점을 적용할 수 없습니다.",
         "stop_not_enabled": "메인 앱에서 원격 중지 기능이 활성화되어 있지 않습니다.",
         "stop_failed": "메인 앱에서 중지 명령을 실행할 수 없습니다.",
         "stop_sent": "중지 명령을 보냈습니다.",
@@ -1291,10 +1300,51 @@ def parse_bridge_time_to_sec(value: Any) -> Optional[float]:
     return sec
 
 
+_SENSITIVE_LOG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"AIza[0-9A-Za-z_\-]{20,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\bsk-[0-9A-Za-z_\-]{16,}"), "[REDACTED_KEY]"),
+    (re.compile(r"\bhf_[0-9A-Za-z]{16,}"), "[REDACTED_KEY]"),
+    (re.compile(r"(?i)(Bearer\s+)\S+"), r"\1[REDACTED]"),
+    (re.compile(r"(?i)(X-Clipper-Token['\":\s=]+)\S+"), r"\1[REDACTED]"),
+    (re.compile(r'([A-Za-z]:\\Users\\)[^\\/\s"\']+'), r"\1<user>"),
+    (re.compile(r'(/home/|/Users/)[^/\s"\']+'), r"\1<user>"),
+)
+
+
+def _sanitize_bridge_log_text(text: str, token: str = "") -> str:
+    """遮罩本機橋接錯誤日誌中的 Token、金鑰與本機使用者路徑。"""
+    masked = str(text or "")
+    if token:
+        masked = masked.replace(token, "[REDACTED_TOKEN]")
+    for pattern, repl in _SENSITIVE_LOG_PATTERNS:
+        masked = pattern.sub(repl, masked)
+    return masked
+
+
+def _log_bridge_exception(endpoint: str, exc: BaseException, token: str = "") -> None:
+    """於伺服器端記錄去敏感化後的例外摘要（無主控台環境安全忽略）。"""
+    try:
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        detail = _sanitize_bridge_log_text(str(exc), token=token)
+        msg = f"[{ts}] [local_bridge] {endpoint} raised {type(exc).__name__}: {detail}\n"
+        if sys.stderr is not None:
+            sys.stderr.write(msg)
+    except Exception:
+        pass
+
+
 class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
     block_on_close = False
+
+    def server_bind(self) -> None:
+        if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 class LocalBridgeServer:
@@ -1413,13 +1463,13 @@ class LocalBridgeServer:
             command["seq"] = seq
             self._seek_commands.append(command)
             self._seek_event.set()
+        result_copy: Optional[dict[str, Any]] = None
         try:
             ack_event.wait(max(0.0, min(float(timeout), 0.8)))
-            if self._shutdown_event.is_set():
-                return {"tab_found": False, "shutdown": True}
-            return dict(ack_result) if ack_result else {"tab_found": False, "timeout": True}
         finally:
             with self._seek_lock:
+                if ack_result:
+                    result_copy = dict(ack_result)
                 self._seek_acks.pop(seq, None)
                 try:
                     self._seek_commands.remove(command)
@@ -1427,6 +1477,9 @@ class LocalBridgeServer:
                     pass
                 if not self._seek_commands:
                     self._seek_event.clear()
+        if self._shutdown_event.is_set():
+            return {"tab_found": False, "shutdown": True}
+        return result_copy if result_copy else {"tab_found": False, "timeout": True}
 
     def poll_seek(self, timeout: float = 0.5, video_id: str = "") -> Optional[dict[str, Any]]:
         deadline = time.monotonic() + max(0.0, min(float(timeout), 0.6))
@@ -1465,6 +1518,7 @@ class LocalBridgeServer:
         class Handler(BaseHTTPRequestHandler):
             server_version = "VTuberClipperBridge/1"
             sys_version = ""
+            timeout = 5.0
 
             def log_message(self, _format: str, *args: Any) -> None:
                 return
@@ -1521,6 +1575,10 @@ class LocalBridgeServer:
                 try:
                     raw = self.rfile.read(length)
                     value = json.loads(raw.decode("utf-8"))
+                except (socket.timeout, TimeoutError, OSError) as exc:
+                    self.close_connection = True
+                    _log_bridge_exception(self.path, exc, bridge.token)
+                    return None
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     self._send_json(400, {"ok": False, "error": _bt("invalid_json")})
                     return None
@@ -1576,7 +1634,8 @@ class LocalBridgeServer:
                     try:
                         detail = dict(bridge.get_detailed_status())
                     except Exception as exc:
-                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("status_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("status_read_failed")})
                         return
                     active_lives = detail.get("active_lives")
                     if not isinstance(active_lives, list):
@@ -1624,7 +1683,8 @@ class LocalBridgeServer:
                     try:
                         snap = dict(bridge.get_highlights())
                     except Exception as exc:
-                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("status_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("status_read_failed")})
                         return
                     items = snap.get("highlights")
                     if not isinstance(items, list):
@@ -1671,7 +1731,8 @@ class LocalBridgeServer:
                     try:
                         res = bridge.on_set_language(body)
                     except Exception as exc:
-                        self._send_json(500, {"ok": False, "error": str(exc)})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("lang_switch_failed")})
                         return
                     if isinstance(res, dict):
                         status_code = 409 if res.get("locked") else (200 if res.get("ok", True) else 400)
@@ -1693,7 +1754,9 @@ class LocalBridgeServer:
                     try:
                         result = bridge.on_cloud_trim_point({"url": url, "action": action, "time_sec": time_sec}) if bridge.on_cloud_trim_point else {"ok": True, "synced": False}
                     except Exception as exc:
-                        result = {"ok": False, "error": str(exc)}
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("cloud_trim_failed")})
+                        return
                     self._send_json(200 if result.get("ok", True) else 400, result)
                     return
                 if path == "/api/seek_ack":
@@ -1715,7 +1778,8 @@ class LocalBridgeServer:
                     try:
                         stop_res = bridge.on_stop_task({"target": target})
                     except Exception as exc:
-                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("stop_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("stop_failed")})
                         return
                     resp_body: dict[str, Any] = {"ok": True}
                     if isinstance(stop_res, Mapping):
@@ -1731,7 +1795,8 @@ class LocalBridgeServer:
                     try:
                         (bridge.on_open_settings if path == "/api/open_settings" else bridge.on_focus)()
                     except Exception as exc:
-                        self._send_json(500, {"ok": False, "error": str(exc) or _bt("focus_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("focus_failed")})
                         return
                     self._send_json(202, {"ok": True, "queued": True})
                     return
@@ -1780,7 +1845,8 @@ class LocalBridgeServer:
                                 skipped_cnt += 1
                             else:
                                 queued_cnt += 1
-                        except Exception:
+                        except Exception as exc:
+                            _log_bridge_exception(path, exc, bridge.token)
                             failed_cnt += 1
                     parts = [_bt("batch_queued_part", count=queued_cnt)]
                     if skipped_cnt:
@@ -1790,17 +1856,19 @@ class LocalBridgeServer:
                     cur_lang = get_language()
                     sep = "，" if cur_lang == "zh-TW" else ("、" if cur_lang == "ja" else ", ")
                     end_mark = "。" if cur_lang in ("zh-TW", "ja") else "."
-                    self._send_json(
-                        202,
-                        {
-                            "ok": True,
-                            "queued": True,
-                            "queued_count": queued_cnt,
-                            "skipped_count": skipped_cnt,
-                            "failed_count": failed_cnt,
-                            "message": sep.join(parts) + end_mark,
-                        },
-                    )
+                    msg = sep.join(parts) + end_mark
+                    all_failed = queued_cnt == 0 and skipped_cnt == 0 and failed_cnt > 0
+                    resp_payload: dict[str, Any] = {
+                        "ok": not all_failed,
+                        "queued": queued_cnt > 0,
+                        "queued_count": queued_cnt,
+                        "skipped_count": skipped_cnt,
+                        "failed_count": failed_cnt,
+                        "message": msg,
+                    }
+                    if all_failed:
+                        resp_payload["error"] = msg
+                    self._send_json(500 if all_failed else 202, resp_payload)
                     return
 
                 url = str(body.get("url") or "").strip()
@@ -1893,7 +1961,9 @@ class LocalBridgeServer:
                     try:
                         result = bridge.on_send_url(body)
                     except Exception as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc) or _bt("cannot_process_url")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        status_code = 400 if isinstance(exc, ValueError) else 500
+                        self._send_json(status_code, {"ok": False, "error": _bt("cannot_process_url")})
                         return
                     result_body = {"ok": True, "queued": True}
                     if isinstance(result, str) and result.strip():

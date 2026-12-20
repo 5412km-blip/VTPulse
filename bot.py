@@ -419,10 +419,17 @@ def _temp_guest_cookie_file(cookie_text: str) -> Iterator[Path]:
 
 
 def _finish_proc_safely(proc: subprocess.Popen, wait_timeout: float = 10.0) -> Optional[int]:
-    """安全關閉 stdout 並於有限逾時內回收子行程，避免取消或異常中斷後 proc.wait() 永久卡死。"""
-    if proc.stdout is not None:
+    """安全關閉 stdin／stdout 並於有限逾時內回收子行程，避免取消或異常中斷後 proc.wait() 永久卡死。"""
+    stdin_stream = getattr(proc, "stdin", None)
+    if stdin_stream is not None:
         try:
-            proc.stdout.close()
+            stdin_stream.close()
+        except Exception:
+            pass
+    stdout_stream = getattr(proc, "stdout", None)
+    if stdout_stream is not None:
+        try:
+            stdout_stream.close()
         except Exception:
             pass
     try:
@@ -3790,6 +3797,10 @@ def download_generic_video(
 
     # 若指定複數時間軸且為合併輸出模式：依序下載各段至暫存資料夾後以 FFmpeg 合併為單一檔案
     if segments and len(segments) >= 2 and not allow_playlist:
+        if is_live_hint is True:
+            if log:
+                log(_LIVE_RANGE_UNSUPPORTED_MSG)
+            raise LiveRangeBlockedError(_LIVE_RANGE_UNSUPPORTED_MSG)
         tmp_dir = out_dir / f".merge_tmp_{uuid.uuid4().hex[:8]}"
         tmp_dir.mkdir(parents=True, exist_ok=True)
         seg_files: List[Path] = []
@@ -3819,6 +3830,7 @@ def download_generic_video(
                     segments=None,
                     allow_playlist=False,
                     custom_filename=f"seg_{idx_s:02d}",
+                    is_live_hint=is_live_hint,
                     cancel_token=cancel_token,
                     log=log,
                     progress_cb=_seg_prog,
@@ -4080,36 +4092,39 @@ def download_generic_video(
                 log(_LIVE_RANGE_UNSUPPORTED_MSG)
             raise RuntimeError(_LIVE_RANGE_UNSUPPORTED_MSG)
 
+        def _finalize_or_raise_on_live_cancel() -> Path:
+            # 嚴禁先刪暫存檔！先檢查 >512KB 且具有效影音串流之檔案並將 .mkv.part 轉正
+            new_cands = sorted(
+                [
+                    p for p in out_dir.rglob("*")
+                    if p.is_file() and p not in before_snapshot and p not in before_files
+                    and p.name.lower().endswith((".mkv", ".ts", ".mp4", ".mkv.part", ".ts.part", ".mp4.part"))
+                    and (not expected_live_stem or p.name.startswith(expected_live_stem))
+                ],
+                key=lambda p: p.stat().st_size if p.exists() else 0,
+                reverse=True,
+            )
+            saved_live = _finalize_live_recorded_part_file(new_cands, log=log)
+            if saved_live is not None and saved_live.is_file() and saved_live.stat().st_size > _LIVE_MIN_VALID_BYTES:
+                if log:
+                    log(tr_log(f"⏹ 已手動停止直播側錄，影片已安全存檔：{saved_live.name}"))
+                return saved_live
+            extra_parts = [
+                p for p in out_dir.rglob("*")
+                if p.is_file() and p not in before_snapshot and p not in before_files
+                and p.name.lower().endswith((".part", ".ytdl"))
+                and (not expected_live_stem or p.name.startswith(expected_live_stem))
+            ]
+            _cleanup_invalid_live_part_files(new_cands, extra_files=extra_parts)
+            raise DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
+
         live_stopped_saved = False
         if cancel_token is not None and cancel_token.is_cancelled():
             if live_record_mode or cancel_token.is_graceful_live:
-                # 嚴禁先刪暫存檔！先檢查 >512KB 且具有效影音串流之檔案並將 .mkv.part 轉正
-                new_cands = sorted(
-                    [
-                        p for p in out_dir.rglob("*")
-                        if p.is_file() and p not in before_snapshot and p not in before_files
-                        and p.name.lower().endswith((".mkv", ".ts", ".mp4", ".mkv.part", ".ts.part", ".mp4.part"))
-                        and (not expected_live_stem or p.name.startswith(expected_live_stem))
-                    ],
-                    key=lambda p: p.stat().st_size if p.exists() else 0,
-                    reverse=True,
-                )
-                saved_live = _finalize_live_recorded_part_file(new_cands, log=log)
-                if saved_live is not None and saved_live.is_file() and saved_live.stat().st_size > _LIVE_MIN_VALID_BYTES:
-                    saved_list = [saved_live]
-                    live_stopped_saved = True
-                    rc = 0
-                    if log:
-                        log(tr_log(f"⏹ 已手動停止直播側錄，影片已安全存檔：{saved_live.name}"))
-                else:
-                    extra_parts = [
-                        p for p in out_dir.rglob("*")
-                        if p.is_file() and p not in before_snapshot and p not in before_files
-                        and p.name.lower().endswith((".part", ".ytdl"))
-                        and (not expected_live_stem or p.name.startswith(expected_live_stem))
-                    ]
-                    _cleanup_invalid_live_part_files(new_cands, extra_files=extra_parts)
-                    raise DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
+                saved_live = _finalize_or_raise_on_live_cancel()
+                saved_list = [saved_live]
+                live_stopped_saved = True
+                rc = 0
             elif cancel_token.is_paused_for_live:
                 raise DownloadPausedForLiveError("已暫停 VOD 下載（保留 .part／.ytdl 斷點進度），等待直播側錄完成後自動續傳。")
             else:
@@ -4123,9 +4138,14 @@ def download_generic_video(
                     log(tr_log("[全平台下載] 帶入登入狀態失敗，改以公開模式自動重試..."))
                 rc, out_txt, saved_list = _run_dl(use_auth=False, use_live_from_start=False)
                 if cancel_token is not None and cancel_token.is_cancelled():
-                    if cancel_token.is_paused_for_live:
+                    if live_record_mode or cancel_token.is_graceful_live:
+                        saved_live = _finalize_or_raise_on_live_cancel()
+                        saved_list = [saved_live]
+                        live_stopped_saved = True
+                        rc = 0
+                    elif cancel_token.is_paused_for_live:
                         raise DownloadPausedForLiveError("已暫停 VOD 下載（保留 .part／.ytdl 斷點進度），等待直播側錄完成後自動續傳。")
-                    if not live_record_mode:
+                    else:
                         _cleanup_new_entries(out_dir, before_snapshot)
                         raise DownloadCancelledError("使用者已中途停止下載，已清理暫存檔並恢復下載前狀態。")
 

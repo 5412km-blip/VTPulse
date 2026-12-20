@@ -2452,11 +2452,17 @@ class TestBugFixAndSecurityRegressions(unittest.TestCase):
         bot_src = (PROJECT_ROOT / "bot.py").read_text(encoding="utf-8")
         self.assertNotIn("get_ytdlp_bin()", bot_src)
 
-        # 3. 驗證「輕鬆明亮（Light Pro）」深藍色票對齊瀏覽器插件且舊主題別名相容，全部色碼皆合法 #RRGGBB
-        light = ui_theme.THEME_PALETTES["輕鬆明亮（Light Pro）"]
-        self.assertEqual(ui_theme.resolve_theme_name("極簡明亮（Light Pro）"), "輕鬆明亮（Light Pro）")
-        self.assertEqual(ui_theme.resolve_theme_name("極致暗黑（Dark Pro）"), "舒適黑暗（Dark Pro）")
-        self.assertEqual(ui_theme.resolve_theme_name("質感海藍（Ocean Blue）"), "悠閒海藍（Ocean Blue）")
+        # 3. 驗證「明亮清新（Light Pro）」深藍色票對齊瀏覽器插件且舊主題別名相容，全部色碼皆合法 #RRGGBB
+        light = ui_theme.THEME_PALETTES["明亮清新（Light Pro）"]
+        self.assertEqual(ui_theme.resolve_theme_name("極簡明亮（Light Pro）"), "明亮清新（Light Pro）")
+        self.assertEqual(ui_theme.resolve_theme_name("輕鬆明亮（Light Pro）"), "明亮清新（Light Pro）")
+        self.assertEqual(ui_theme.resolve_theme_name("極致暗黑（Dark Pro）"), "沉穩黑曜（Dark Pro）")
+        self.assertEqual(ui_theme.resolve_theme_name("舒適黑暗（Dark Pro）"), "沉穩黑曜（Dark Pro）")
+        self.assertEqual(ui_theme.resolve_theme_name("溫潤奶油（Warm Cream）"), "焦糖奶霜（Warm Cream）")
+        self.assertEqual(ui_theme.resolve_theme_name("自然大地（Earth Tone）"), "森野大地（Earth Tone）")
+        self.assertEqual(ui_theme.resolve_theme_name("質感海藍（Ocean Blue）"), "湛藍海霧（Ocean Blue）")
+        self.assertEqual(ui_theme.resolve_theme_name("悠閒海藍（Ocean Blue）"), "湛藍海霧（Ocean Blue）")
+        self.assertEqual(ui_theme.resolve_theme_name("質感暮紫（Modern Purple）"), "暮紫星塵（Modern Purple）")
         self.assertEqual(light["accent"], "#2563EB")
         self.assertEqual(light["accent_hover"], "#1D4ED8")
         self.assertEqual(light["accent_pressed"], "#1E40AF")
@@ -2910,7 +2916,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
 
         samples = [
             "chrome（專屬登入，免裝其他瀏覽器）",
-            "質感暮紫（Modern Purple）",
+            "暮紫星塵（Modern Purple）",
             "大台高流速（嚴格突波）",
             "🔒 一般精華（拆歌已鎖定）",
             "自動適配（依硬體挑最快 Whisper）",
@@ -3583,7 +3589,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
         root.withdraw()
         try:
             root.clips = [types.SimpleNamespace(start_time=120.0, end_time=155.0, title="測試空降精華", reason="ok")]
-            root.ui_theme_var = tk.StringVar(value="輕鬆明亮（Light Pro）")
+            root.ui_theme_var = tk.StringVar(value="明亮清新（Light Pro）")
             root._current_vod_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
             root.log = lambda _m: None
             root._refresh_clip_tree = lambda: None
@@ -3643,7 +3649,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
         events = []
         try:
             root.clips = [types.SimpleNamespace(start_time=42.0, end_time=60.0, title="handoff", reason="test")]
-            root.ui_theme_var = tk.StringVar(value="輕鬆明亮（Light Pro）")
+            root.ui_theme_var = tk.StringVar(value="明亮清新（Light Pro）")
             root._current_vod_url = "https://www.youtube.com/watch?v=handoff-order"
             root.log = lambda _message: None
             root._refresh_clip_tree = lambda: None
@@ -3989,7 +3995,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
                 self.fail("找不到「套用 IN / OUT」按鈕")
 
             root.clips = [types.SimpleNamespace(start_time=10.0, end_time=30.0, title="測試", reason="ok")]
-            root.ui_theme_var = tk.StringVar(value="輕鬆明亮（Light Pro）")
+            root.ui_theme_var = tk.StringVar(value="明亮清新（Light Pro）")
             root._current_vod_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
             root.log = lambda m: logs.append(m)
             root._refresh_clip_tree = lambda: None
@@ -4465,7 +4471,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
                     auto_sync_models_on_startup_var=_Var(False),
                     accurate_cut_var=_Var(False),
                     local_only_privacy_var=_Var(False),
-                    ui_theme_var=_Var("輕鬆明亮（Light Pro）"),
+                    ui_theme_var=_Var("明亮清新（Light Pro）"),
                     ui_language_var=_Var("English"),
                     mcp_enabled_var=_Var(False),
                     mcp_transport_var=_Var("http"),
@@ -9804,6 +9810,1168 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                     self.assertIsNone(cjk_re.search(msg), f"{code} 更新提醒殘留中文：{msg}")
         finally:
             i18n.set_language(orig_lang)
+
+    def test_local_bridge_s01_hardening_regression(self) -> None:
+        """驗證 local_bridge S01 四項修補：#01 timeout、#02 錯誤不外洩路徑＋遮罩日誌、#04 批次全敗回 500、#05 seek 鎖內讀取。"""
+        import io
+        import socket
+        import threading
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        import local_bridge
+
+        # --- #01: Handler 具備大於 poll_seek 上限 (0.6s) 的 socket timeout，且半開連線會於逾時後回收 ---
+        base_srv = local_bridge.LocalBridgeServer(
+            17865, "tok_timeout_check", lambda: {}, lambda _p: None, lambda _p: None
+        )
+        handler_cls = base_srv._make_handler()
+        self.assertIsNotNone(getattr(handler_cls, "timeout", None))
+        self.assertGreater(float(handler_cls.timeout), 0.6)
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port_t = s.getsockname()[1]
+        token_t = "tok_half_open_123456"
+        srv_t = local_bridge.LocalBridgeServer(
+            port_t, token_t, lambda: {"connected": True}, lambda _p: "ok", lambda _p: None
+        )
+        orig_make = srv_t._make_handler
+
+        def _short_timeout_handler():
+            cls = orig_make()
+            cls.timeout = 0.25
+            return cls
+
+        srv_t._make_handler = _short_timeout_handler  # type: ignore[method-assign]
+        self.assertTrue(srv_t.start(), srv_t.last_error)
+        try:
+            with patch("sys.stderr", new_callable=io.StringIO):
+                with socket.create_connection(("127.0.0.1", port_t), timeout=2.0) as raw_sock:
+                    raw_sock.settimeout(2.0)
+                    partial_req = (
+                        f"POST /api/focus HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{port_t}\r\n"
+                        f"X-Clipper-Token: {token_t}\r\n"
+                        f"Content-Type: application/json\r\n"
+                        f"Content-Length: 128\r\n\r\n"
+                        "{\"partial\":"
+                    ).encode("utf-8")
+                    raw_sock.sendall(partial_req)
+                    # 伺服器須在 timeout (0.25s) 後主動關閉半開連線，recv 應收到 EOF (b"")
+                    eof_data = raw_sock.recv(16)
+                    self.assertEqual(eof_data, b"")
+        finally:
+            srv_t.stop()
+
+        # --- #02: 7 處端點例外不外洩本機路徑／金鑰，且伺服器端 stderr 日誌完成去敏感化 ---
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port_e = s.getsockname()[1]
+        secret_tok = "tok_secret_bridge_99999"
+        secret_err = (
+            r"C:\Users\Alice\secret.json failed with "
+            f"{secret_tok} and AIzaSyDemoSecretKey1234567890123456"
+        )
+
+        def _boom(*_a, **_kw):
+            raise FileNotFoundError(secret_err)
+
+        srv_e = local_bridge.LocalBridgeServer(
+            port=port_e,
+            token=secret_tok,
+            get_status=lambda: {"connected": True},
+            get_detailed_status=_boom,
+            get_highlights=_boom,
+            on_set_language=_boom,
+            on_cloud_trim_point=_boom,
+            on_stop_task=_boom,
+            on_focus=_boom,
+            on_send_url=_boom,
+            on_add_marker=lambda _p: None,
+        )
+        self.assertTrue(srv_e.start(), srv_e.last_error)
+        captured_stderr = io.StringIO()
+        try:
+            endpoints = [
+                ("GET", "/api/status", None),
+                ("GET", "/api/highlights", None),
+                ("POST", "/api/set_language", {"language": "en"}),
+                (
+                    "POST",
+                    "/api/cloud_trim_point",
+                    {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA", "action": "in", "time_sec": 12.5},
+                ),
+                ("POST", "/api/stop", {"target": "all"}),
+                ("POST", "/api/focus", {}),
+                (
+                    "POST",
+                    "/api/send_url",
+                    {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA", "action": "download_video"},
+                ),
+            ]
+            with patch("sys.stderr", captured_stderr):
+                for method, ep, payload in endpoints:
+                    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+                    headers = {"X-Clipper-Token": secret_tok}
+                    if data is not None:
+                        headers["Content-Type"] = "application/json"
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port_e}{ep}", data=data, headers=headers, method=method
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as ctx:
+                        urllib.request.urlopen(req, timeout=3)
+                    self.assertEqual(ctx.exception.code, 500, f"{ep} 應回傳 500")
+                    body_text = ctx.exception.read().decode("utf-8")
+                    body_json = json.loads(body_text)
+                    self.assertFalse(body_json["ok"])
+                    self.assertNotIn("Alice", body_text)
+                    self.assertNotIn("secret.json", body_text)
+                    self.assertNotIn(secret_tok, body_text)
+                    self.assertNotIn("AIzaSy", body_text)
+            log_out = captured_stderr.getvalue()
+            self.assertIn("[local_bridge]", log_out)
+            self.assertIn("[REDACTED_TOKEN]", log_out)
+            self.assertIn("[REDACTED_KEY]", log_out)
+            self.assertIn(r"C:\Users\<user>", log_out)
+            self.assertNotIn("Alice", log_out)
+            self.assertNotIn(secret_tok, log_out)
+            self.assertNotIn("AIzaSyDemoSecretKey", log_out)
+        finally:
+            srv_e.stop()
+
+        # --- #04: /api/send_urls_batch 全數失敗回傳 HTTP 500 且 ok=False, queued=False；部分成功回 202 ---
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port_b = s.getsockname()[1]
+        tok_b = "tok_batch_test_12345"
+        fail_all = {"flag": True}
+
+        def _batch_handler(payload: dict) -> str:
+            if fail_all["flag"] or "FAIL" in str(payload.get("url", "")):
+                raise RuntimeError("enqueue boom")
+            return "ok"
+
+        srv_b = local_bridge.LocalBridgeServer(
+            port=port_b,
+            token=tok_b,
+            get_status=lambda: {"connected": True},
+            on_send_url=_batch_handler,
+            on_add_marker=lambda _p: None,
+        )
+        self.assertTrue(srv_b.start(), srv_b.last_error)
+        try:
+            with patch("sys.stderr", new_callable=io.StringIO):
+                req_all_fail = urllib.request.Request(
+                    f"http://127.0.0.1:{port_b}/api/send_urls_batch",
+                    data=json.dumps({
+                        "action": "download_video",
+                        "urls": [
+                            "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                            "https://www.youtube.com/watch?v=BBBBBBBBBBB",
+                        ],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": tok_b},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_b:
+                    urllib.request.urlopen(req_all_fail, timeout=3)
+                self.assertEqual(ctx_b.exception.code, 500)
+                res_all_fail = json.loads(ctx_b.exception.read().decode("utf-8"))
+                self.assertFalse(res_all_fail["ok"])
+                self.assertFalse(res_all_fail["queued"])
+                self.assertEqual(res_all_fail["queued_count"], 0)
+                self.assertEqual(res_all_fail["failed_count"], 2)
+                self.assertTrue(res_all_fail.get("error"))
+
+                # 部分成功仍回傳 202 且 ok=True, queued=True
+                fail_all["flag"] = False
+                req_partial = urllib.request.Request(
+                    f"http://127.0.0.1:{port_b}/api/send_urls_batch",
+                    data=json.dumps({
+                        "action": "download_video",
+                        "urls": [
+                            "https://www.youtube.com/watch?v=CCCCCCCCCCC",
+                            "https://www.youtube.com/watch?v=FAIL1234567",
+                        ],
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": tok_b},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_partial, timeout=3) as resp_p:
+                    self.assertEqual(resp_p.status, 202)
+                    res_partial = json.loads(resp_p.read().decode("utf-8"))
+                self.assertTrue(res_partial["ok"])
+                self.assertTrue(res_partial["queued"])
+                self.assertEqual(res_partial["queued_count"], 1)
+                self.assertEqual(res_partial["failed_count"], 1)
+        finally:
+            srv_b.stop()
+
+        # --- #05: request_seek 與 acknowledge_seek 併發壓測不發生字典迭代競態 ---
+        srv_s = local_bridge.LocalBridgeServer(
+            17865, "tok_seek_race", lambda: {}, lambda _p: None, lambda _p: None
+        )
+        stop_ack = threading.Event()
+        errors: list[BaseException] = []
+
+        def _ack_spammer() -> None:
+            while not stop_ack.is_set():
+                cur = srv_s._seek_seq
+                for seq_i in range(max(1, cur - 2), cur + 2):
+                    srv_s.acknowledge_seek(
+                        str(seq_i),
+                        {"tab_found": True, "tab_id": seq_i, "tab_title": "t", "window_focused": True},
+                    )
+
+        acker = threading.Thread(target=_ack_spammer, daemon=True)
+        acker.start()
+        try:
+            for _ in range(60):
+                try:
+                    out = srv_s.request_seek({"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA"}, timeout=0.002)
+                    self.assertIsInstance(out, dict)
+                except BaseException as exc:  # pragma: no cover
+                    errors.append(exc)
+        finally:
+            stop_ack.set()
+            acker.join(timeout=2.0)
+        self.assertEqual(errors, [])
+
+    def test_bridge_port_exclusive_and_converter_callbacks_regression(self) -> None:
+        """驗證 #06 Windows 同埠防互踩、#08 背景檢查不直碰 winfo_exists、#09 直播探測 TTL 快取與縮短逾時。"""
+        import socket
+        import sys
+        import threading
+        import time
+        from unittest.mock import patch
+        import converter
+        import local_bridge
+
+        # --- #06: Windows 下雙 LocalBridgeServer 不可靜默綁定同一埠 ---
+        if sys.platform == "win32":
+            self.assertFalse(local_bridge._LoopbackThreadingHTTPServer.allow_reuse_address)
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s0:
+                s0.bind(("127.0.0.1", 0))
+                port = s0.getsockname()[1]
+            srv1 = local_bridge.LocalBridgeServer(port, "tok1", lambda: {}, lambda _p: None, lambda _p: None)
+            srv2 = local_bridge.LocalBridgeServer(port, "tok2", lambda: {}, lambda _p: None, lambda _p: None)
+            try:
+                self.assertTrue(srv1.start(), srv1.last_error)
+                self.assertFalse(srv2.start(), "Windows 下第二個 LocalBridgeServer 綁同埠應失敗而非靜默成功")
+                self.assertTrue(bool(srv2.last_error))
+            finally:
+                srv2.stop()
+                srv1.stop()
+
+        # --- #08: _has_active_background_tasks 不可在背景執行緒呼叫 _sheet_window.winfo_exists() ---
+        class _ForbiddenTkSheet:
+            def __init__(self, running: bool) -> None:
+                self._running = running
+
+            def winfo_exists(self) -> bool:
+                raise AssertionError("_has_active_background_tasks 不得直接呼叫 Tk winfo_exists()")
+
+        class _DummyApp:
+            pass
+
+        dummy = _DummyApp()
+        dummy._sheet_window_running = False
+        dummy._sheet_window = _ForbiddenTkSheet(running=True)
+        self.assertTrue(converter.ClipperApp._has_active_background_tasks(dummy))
+
+        dummy._sheet_window = _ForbiddenTkSheet(running=False)
+        self.assertFalse(converter.ClipperApp._has_active_background_tasks(dummy))
+
+        dummy._sheet_window_running = True
+        self.assertTrue(converter.ClipperApp._has_active_background_tasks(dummy))
+
+        # --- #09: _bridge_check_live_url 具短期 TTL 快取且縮短探測逾時 ---
+        probe_calls: list[dict] = []
+        logged: list[str] = []
+
+        def _fake_probe(url: str, cookies_from_browser=None, timeout_sec: float = 20.0):
+            probe_calls.append({"url": url, "timeout_sec": timeout_sec})
+            return True, {"is_live": True}
+
+        dummy_live = _DummyApp()
+        dummy_live._active_live_records_snapshot = lambda: []
+        dummy_live._bridge_snapshot = {"browser": ""}
+        dummy_live._bridge_live_probe_lock = threading.Lock()
+        dummy_live._bridge_live_probe_cache = {}
+        dummy_live.log = lambda m: logged.append(m)
+
+        test_url = "https://www.youtube.com/watch?v=LIVE1234567"
+        with patch.object(converter, "probe_is_live_stream", side_effect=_fake_probe):
+            res1 = converter.ClipperApp._bridge_check_live_url(dummy_live, test_url)
+            res2 = converter.ClipperApp._bridge_check_live_url(dummy_live, test_url)
+            self.assertTrue(res1)
+            self.assertTrue(res2)
+            self.assertEqual(len(probe_calls), 1, "第二次應命中短期 TTL 快取，不重複拉起 yt-dlp")
+            self.assertLessEqual(float(probe_calls[0]["timeout_sec"]), 6.0)
+
+            # 模擬快取過期後應重新探測
+            for k in list(dummy_live._bridge_live_probe_cache.keys()):
+                dummy_live._bridge_live_probe_cache[k] = (time.monotonic() - 1.0, True)
+            res3 = converter.ClipperApp._bridge_check_live_url(dummy_live, test_url)
+            self.assertTrue(res3)
+            self.assertEqual(len(probe_calls), 2)
+
+    def test_mcp_server_s04_hardening_regression(self) -> None:
+        """驗證 vtpulse_mcp_server S04 修補：#10 繞過系統 Proxy、#11 封鎖 vod 保留字、#12 捕捉 OverflowError。"""
+        import os
+        import socket
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import local_bridge
+        import vtpulse_mcp_server as mcp_srv
+
+        # --- #10: 設定不可達 HTTP_PROXY 時，BridgeClient 仍直連 127.0.0.1 不受 Proxy 影響 ---
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s0:
+            s0.bind(("127.0.0.1", 0))
+            port = s0.getsockname()[1]
+        tok = "tok_mcp_proxy_bypass_12345"
+        bridge = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True, "version": "dev", "busy": False},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+        )
+        self.assertTrue(bridge.start(), bridge.last_error)
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg = Path(td) / "bridge_config.json"
+                cfg.write_text(json.dumps({"port": port, "token": tok}), encoding="utf-8")
+                with patch.dict(
+                    os.environ,
+                    {
+                        "HTTP_PROXY": "http://127.0.0.1:9",
+                        "http_proxy": "http://127.0.0.1:9",
+                        "ALL_PROXY": "http://127.0.0.1:9",
+                    },
+                    clear=False,
+                ):
+                    client = mcp_srv.BridgeClient(config_path=cfg, timeout_sec=3.0)
+                    status, data = client.request_json("GET", "/api/status")
+                self.assertEqual(status, 200)
+                self.assertTrue(data.get("ok"))
+        finally:
+            bridge.stop()
+
+        # --- #11: allow_stop=True 時，vtpulse_stop 必須封鎖 "vod"/"VOD" 批次停止保留字 ---
+        class _NeverCallBridge(mcp_srv.BridgeClient):
+            def request_json(self, method: str, path: str, payload=None):
+                raise AssertionError(f"不應呼叫橋接 {method} {path}")
+
+        server = mcp_srv.VTPulseMCPServer(_NeverCallBridge(), allow_stop=True)
+        for bad_key in ("vod", "VOD", " VoD "):
+            resp = server.handle_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": 11,
+                    "method": "tools/call",
+                    "params": {"name": "vtpulse_stop", "arguments": {"stream_key": bad_key}},
+                }
+            )
+            self.assertIsNotNone(resp)
+            self.assertEqual(resp["id"], 11)
+            self.assertTrue(resp["result"]["isError"])
+            self.assertIn("vod", resp["result"]["content"][0]["text"].lower())
+
+        # --- #12: _parse_finite_non_neg_float 捕捉 OverflowError，回傳 isError=True 且保留原始 id ---
+        resp_ovf = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 42,
+                "method": "tools/call",
+                "params": {
+                    "name": "vtpulse_send_range",
+                    "arguments": {
+                        "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                        "start_sec": 0,
+                        "end_sec": 10**400,
+                    },
+                },
+            }
+        )
+        self.assertIsNotNone(resp_ovf)
+        self.assertEqual(resp_ovf["id"], 42)
+        self.assertNotIn("error", resp_ovf)
+        self.assertTrue(resp_ovf["result"]["isError"])
+
+    def test_env_check_and_auth_cdp_s05_s07_regression(self) -> None:
+        """驗證 S05 (env_check.py #13-#15) 與 S07 (auth_cdp.py #16-#18) 六項修補回歸測試。"""
+        import os
+        import socket
+        import tempfile
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        import auth_cdp
+        import env_check
+        import local_bridge
+
+        # --- #13: sanitize_diagnostic_text 遮罩引號鍵值、JSON 鍵值與 hf_token ---
+        raw_diag = (
+            'token="my_secret_tok_123" '
+            '{"api_key": "json_secret_456", "hf_token": "hf_secret_789"} '
+            "hf_token=plain_hf_000 webhook_secret='wh_sec_999'"
+        )
+        masked = env_check.sanitize_diagnostic_text(raw_diag)
+        for leak in ("my_secret_tok_123", "json_secret_456", "hf_secret_789", "plain_hf_000", "wh_sec_999"):
+            self.assertNotIn(leak, masked, f"診斷遮罩外洩敏感值：{leak} -> {masked}")
+
+        # --- #14: download_standalone_yt_dlp 在 target_dir.mkdir() 失敗時應回傳 (False, msg) 不拋例外 ---
+        with tempfile.TemporaryDirectory() as td:
+            blocking_file = Path(td) / "not_a_dir"
+            blocking_file.write_text("x", encoding="utf-8")
+            with patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False):
+                ok_dl, msg_dl = env_check.download_standalone_yt_dlp(
+                    target_dir=blocking_file,
+                    local_only=False,
+                )
+            self.assertFalse(ok_dl)
+            self.assertTrue(bool(msg_dl))
+
+        # --- #15: EnvCheckDialog._run_item_action winget_ 互斥旗標阻擋連點 ---
+        class _DummyEnvDlg:
+            _installing_winget = True
+
+        winget_item = env_check.EnvCheckItem(
+            key="ffmpeg",
+            group=env_check.GROUP_REQUIRED,
+            title_key="env_check.item_ffmpeg",
+            status=env_check.STATUS_ERROR,
+            summary="missing",
+            action_kind="winget_ffmpeg",
+            action_target="Gyan.FFmpeg",
+        )
+        with patch.object(env_check.messagebox, "askyesno", side_effect=AssertionError("互斥鎖應阻擋重複觸發")):
+            env_check.EnvCheckDialog._run_item_action(_DummyEnvDlg(), winget_item)
+
+        # --- #16: auth_cdp._http_get_json 繞過系統 Proxy 直連 127.0.0.1 ---
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s0:
+            s0.bind(("127.0.0.1", 0))
+            port_cdp = s0.getsockname()[1]
+        srv_ping = local_bridge.LocalBridgeServer(
+            port=port_cdp,
+            token="tok_cdp_proxy_test",
+            get_status=lambda: {"connected": True, "version": "dev", "busy": False},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+        )
+        self.assertTrue(srv_ping.start(), srv_ping.last_error)
+        try:
+            with patch.dict(
+                os.environ,
+                {"HTTP_PROXY": "http://127.0.0.1:9", "http_proxy": "http://127.0.0.1:9"},
+                clear=False,
+            ):
+                ping_data = auth_cdp._http_get_json(f"http://127.0.0.1:{port_cdp}/api/ping", timeout=2.0)
+            self.assertTrue(ping_data.get("ok"))
+        finally:
+            srv_ping.stop()
+
+        # --- #17 & #18: 無頭瀏覽器輪詢中斷必然於 finally 回收，且逾時與快取使用 time.monotonic() ---
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.terminated = False
+                self.killed = False
+                self.waited = 0
+
+            def poll(self):
+                return None
+
+            def terminate(self) -> None:
+                self.terminated = True
+
+            def wait(self, timeout=None) -> int:
+                self.waited += 1
+                if self.waited == 1:
+                    raise TimeoutError("wait timeout")
+                return 0
+
+            def kill(self) -> None:
+                self.killed = True
+
+        fake_proc = _FakeProc()
+        with tempfile.TemporaryDirectory() as td:
+            prof_dir = Path(td) / "chrome_profile"
+            (prof_dir / "Default").mkdir(parents=True, exist_ok=True)
+            auth_cdp._CDP_COOKIE_CACHE.clear()
+            try:
+                with patch.object(auth_cdp, "find_chromium_executable", return_value=("Chrome", "chrome.exe")), \
+                     patch.object(auth_cdp, "get_cdp_profile_dir", return_value=prof_dir), \
+                     patch.object(auth_cdp, "_http_get_json", side_effect=OSError("not ready")), \
+                     patch.object(auth_cdp.subprocess, "Popen", return_value=fake_proc), \
+                     patch.object(auth_cdp.time, "sleep", side_effect=KeyboardInterrupt("abort poll")):
+                    with self.assertRaises(KeyboardInterrupt):
+                        auth_cdp.fetch_cdp_cookies(prefer="chrome", use_cache=False)
+                self.assertTrue(fake_proc.terminated)
+                self.assertTrue(fake_proc.killed)
+                self.assertGreaterEqual(fake_proc.waited, 2)
+
+                # 驗證快取 TTL 使用 time.monotonic()（即使 time.time() 劇烈跳動也不影響）
+                mono_now = time.monotonic()
+                auth_cdp._CDP_COOKIE_CACHE["chrome"] = (
+                    mono_now,
+                    "# Netscape HTTP Cookie File\n",
+                    {"youtube": True, "bilibili": False, "twitch": False},
+                    "Chrome",
+                )
+                with patch.object(auth_cdp.time, "time", return_value=0.0), \
+                     patch.object(auth_cdp.time, "monotonic", return_value=mono_now + 10.0):
+                    txt, st, lbl = auth_cdp.fetch_cdp_cookies(prefer="chrome", use_cache=True)
+                self.assertTrue(st["youtube"])
+                self.assertEqual(lbl, "Chrome")
+                self.assertIn("Netscape", txt)
+            finally:
+                auth_cdp._CDP_COOKIE_CACHE.clear()
+
+    def test_codex_toml_array_table_boundary_preserved_regression(self) -> None:
+        """驗證 #19：Codex config.toml 在 [mcp_servers.vtpulse] 後接 [[...]] 陣列錶時，更新與移除皆完整保留後續區段。"""
+        import tempfile
+        from pathlib import Path
+        import ui_dialogs
+
+        sample_toml = (
+            'model = "o3"\n\n'
+            "[mcp_servers.vtpulse]\n"
+            'command = "old_python.exe"\n'
+            'args = ["old.py"]\n\n'
+            "[[projects]]\n"
+            'name = "keep-me"\n'
+            'path = "D:\\\\work\\\\alpha"\n\n'
+            "[[mcp_servers.other]]\n"
+            'command = "npx"\n'
+        )
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "config.toml"
+            cfg.write_text(sample_toml, encoding="utf-8")
+
+            ok_up, msg_up = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                config_path=cfg,
+                allow_stop=False,
+            )
+            self.assertTrue(ok_up, msg_up)
+            updated = cfg.read_text(encoding="utf-8")
+            self.assertIn("[mcp_servers.vtpulse]", updated)
+            self.assertIn("[[projects]]", updated)
+            self.assertIn('name = "keep-me"', updated)
+            self.assertIn("[[mcp_servers.other]]", updated)
+            self.assertIn('command = "npx"', updated)
+            self.assertNotIn("old_python.exe", updated)
+
+            ok_rm, msg_rm = ui_dialogs.uninstall_vtpulse_mcp_from_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                config_path=cfg,
+            )
+            self.assertTrue(ok_rm, msg_rm)
+            removed = cfg.read_text(encoding="utf-8")
+            self.assertNotIn("[mcp_servers.vtpulse]", removed)
+            self.assertIn("[[projects]]", removed)
+            self.assertIn('name = "keep-me"', removed)
+            self.assertIn("[[mcp_servers.other]]", removed)
+            self.assertIn('command = "npx"', removed)
+
+    def test_bot_live_retry_finalize_multi_segment_block_and_stdin_close_regression(self) -> None:
+        """驗證 bot.py 三項修補：#20 公開重試手動停止直播必轉正 .mkv.part、#21 多段直播攔截、#22 關閉 stdin。"""
+        import io
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+
+        # --- #22: _finish_proc_safely 須同時關閉 stdin 與 stdout ---
+        class _FakeStream:
+            def __init__(self) -> None:
+                self.closed = False
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.stdin = _FakeStream()
+                self.stdout = _FakeStream()
+
+            def wait(self, timeout=None) -> int:
+                return 0
+
+            def poll(self):
+                return 0
+
+        fp = _FakeProc()
+        self.assertEqual(bot._finish_proc_safely(fp, wait_timeout=1.0), 0)
+        self.assertTrue(fp.stdin.closed)
+        self.assertTrue(fp.stdout.closed)
+
+        # --- #21: 多段合併 + is_live_hint=True 應立即拋出 LiveRangeBlockedError（不建暫存也不啟子行程） ---
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(bot.subprocess, "Popen", side_effect=AssertionError("直播多段下載不應啟動子行程")):
+                with self.assertRaises(bot.LiveRangeBlockedError):
+                    bot.download_generic_video(
+                        url="https://www.youtube.com/watch?v=LIVE_MULTI1",
+                        output_dir=Path(td),
+                        segments=[(30, 90), (150, 210)],
+                        is_live_hint=True,
+                    )
+
+        # --- #20: 帶登入憑證直播側錄首次失敗 -> 公開模式重試 -> 手動停止時須驗證並將 .mkv.part 轉正為 .mkv ---
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            ck_file = out_dir / "fake_ck.txt"
+            ck_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+            cancel_tok = bot.DownloadCancelToken()
+            call_count = {"n": 0}
+
+            class _FakeYtdlpProc:
+                def __init__(self, rc: int, lines: list) -> None:
+                    self.pid = 0
+                    self.stdin = _FakeStream()
+                    self.stdout = io.StringIO("\n".join(lines) + "\n")
+                    self._rc = rc
+                    self.returncode = rc
+
+                def poll(self):
+                    return self._rc
+
+                def wait(self, timeout=None) -> int:
+                    return self._rc
+
+            def _fake_popen(cmd, **_kw):
+                call_count["n"] += 1
+                if call_count["n"] == 1:
+                    # 第一次帶 cookies 失敗（非權限錯誤），觸發公開模式重試
+                    return _FakeYtdlpProc(1, ["ERROR: transient cookie error"])
+                # 第二次公開模式開錄並寫入 >512KB .mkv.part，接著模擬使用者手動停止
+                part_file = out_dir / "live_retry_test.mkv.part"
+                part_file.write_bytes(b"\x1a\x45\xdf\xa3" + (b"\x00" * (bot._LIVE_MIN_VALID_BYTES + 4096)))
+                cancel_tok.cancel()
+                return _FakeYtdlpProc(1, ["[download] Recording live..."])
+
+            with patch.object(bot.subprocess, "Popen", side_effect=_fake_popen), \
+                 patch.object(bot, "_probe_has_valid_media_streams", return_value=True):
+                res = bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=LIVE_RETRY1",
+                    output_dir=out_dir,
+                    cookies_path=ck_file,
+                    custom_filename="live_retry_test",
+                    is_live_hint=True,
+                    cancel_token=cancel_tok,
+                )
+            self.assertEqual(call_count["n"], 2)
+            saved_path = Path(res["file"])
+            self.assertEqual(saved_path.suffix.lower(), ".mkv")
+            self.assertTrue(saved_path.is_file())
+            self.assertFalse((out_dir / "live_retry_test.mkv.part").exists())
+
+    def test_parallel_live_stop_async_and_limit_no_empty_dir_regression(self) -> None:
+        """驗證 converter.py #23（停止直播於背景非阻塞派發 cancel）與 #24（滿 3 場／重複不殘留空資料夾）。"""
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+        from unittest.mock import patch
+        import converter
+
+        # --- #23: stop_vod_download 非阻塞立即返回，並於背景呼叫 token.cancel() ---
+        cancelled_evt = threading.Event()
+
+        class _SlowCancelToken:
+            def cancel(self) -> None:
+                time.sleep(0.25)
+                cancelled_evt.set()
+
+        class _DummyStopApp:
+            def __init__(self) -> None:
+                self._vod_cancel_token = None
+                self._logs: list[str] = []
+                self._after_called = threading.Event()
+                self._tok = _SlowCancelToken()
+
+            def _active_live_records_snapshot(self):
+                return [{"title": "Live 1", "url": "https://www.youtube.com/watch?v=LIVE0000001", "token": self._tok}]
+
+            def log(self, msg: str) -> None:
+                self._logs.append(msg)
+
+            def _sync_live_stop_buttons(self) -> None:
+                return
+
+            def after(self, _ms: int, fn) -> None:
+                self._after_called.set()
+
+        dummy_stop = _DummyStopApp()
+        t0 = time.monotonic()
+        converter.ClipperApp.stop_vod_download(dummy_stop)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.15, "stop_vod_download 不應在主執行緒同步阻塞等待 token.cancel()")
+        self.assertTrue(cancelled_evt.wait(timeout=2.0), "背景執行緒須實際完成 token.cancel()")
+        self.assertTrue(dummy_stop._after_called.wait(timeout=2.0), "完成後須經 after(0, ...) 同步 UI 按鈕")
+
+        # --- #24: 側錄池已滿 3 場或重複網址時，不可先建立空直播資料夾；建夾失敗須回滾名額 ---
+        with tempfile.TemporaryDirectory() as td:
+            live_root = Path(td)
+
+            class _DummyPoolApp:
+                MAX_CONCURRENT_LIVE_RECORDS = 3
+
+                def __init__(self) -> None:
+                    self._live_record_lock = threading.Lock()
+                    self._live_record_pool = {
+                        "j1": {"stream_key": "yt:AAA", "url": "https://www.youtube.com/watch?v=AAA", "title": "A"},
+                        "j2": {"stream_key": "yt:BBB", "url": "https://www.youtube.com/watch?v=BBB", "title": "B"},
+                        "j3": {"stream_key": "yt:CCC", "url": "https://www.youtube.com/watch?v=CCC", "title": "C"},
+                    }
+
+                def _live_record_output_dir(self) -> Path:
+                    return live_root
+
+            dummy_pool = _DummyPoolApp()
+            ok_full, msg_full = converter.ClipperApp._start_parallel_live_recording(
+                dummy_pool,
+                "https://www.youtube.com/watch?v=DDD",
+                quality="最高畫質 MP4（預設）",
+                browser=None,
+                title="Fourth Live",
+            )
+            self.assertFalse(ok_full)
+            self.assertIn("上限", msg_full)
+            self.assertEqual(list(live_root.iterdir()), [], "達 3 場上限被拒時不可在 downloads/ 殘留空資料夾")
+
+            # 騰出一個名額但模擬建資料夾失敗，確認池名額會回滾釋放
+            dummy_pool._live_record_pool.pop("j3")
+            with patch.object(converter.ClipperApp, "_live_record_stream_dir", side_effect=OSError("disk full")):
+                ok_err, _msg_err = converter.ClipperApp._start_parallel_live_recording(
+                    dummy_pool,
+                    "https://www.youtube.com/watch?v=EEE",
+                    quality="最高畫質 MP4（預設）",
+                    browser=None,
+                    title="Fail Dir Live",
+                )
+            self.assertFalse(ok_err)
+            self.assertEqual(len(dummy_pool._live_record_pool), 2, "建資料夾異常時須回滾釋放預佔的側錄池名額")
+
+    def test_media_ops_same_path_atomic_history_and_bounded_cache_regression(self) -> None:
+        """驗證 media_ops.py #28 同路徑攔截、#29 原子寫入 .clipper_history.json、#30 快取有界淘汰與執行緒安全。"""
+        import concurrent.futures
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import media_ops
+        from models import HighlightClip
+
+        # --- #28: extract_single_audio_track 同路徑自我覆蓋須立即拋出 ValueError 且保留原檔 ---
+        with tempfile.TemporaryDirectory() as td:
+            src_wav = Path(td) / "source.wav"
+            src_wav.write_bytes(b"RIFForiginal_wav_content")
+            with self.assertRaises(ValueError):
+                media_ops.extract_single_audio_track(src_wav, 0, src_wav)
+            self.assertEqual(src_wav.read_bytes(), b"RIFForiginal_wav_content")
+
+        # --- #29: save_skipped_history 走原子寫入，os.replace 失敗時清理 .tmp 且不損毀舊檔 ---
+        with tempfile.TemporaryDirectory() as td:
+            clip_dir = Path(td)
+            c1 = HighlightClip(is_highlight=False, start_time=10.0, end_time=20.0, peak_sec=15.0, title="intro", reason="skip")
+            c2 = HighlightClip(is_highlight=False, start_time=30.0, end_time=45.0, peak_sec=35.0, title="outro", reason="skip")
+            media_ops.save_skipped_history(clip_dir, [c1], merge_existing=False)
+            self.assertEqual(media_ops.load_skipped_history(clip_dir), [(10, 20)])
+
+            with patch.object(media_ops.os, "replace", side_effect=OSError("disk full")):
+                media_ops.save_skipped_history(clip_dir, [c2], merge_existing=True)
+            # 舊歷史必須完整保留且無殘留 .tmp
+            self.assertEqual(media_ops.load_skipped_history(clip_dir), [(10, 20)])
+            self.assertEqual(list(clip_dir.glob("*.tmp")), [])
+
+        # --- #30: _VIDEO_DURATION_CACHE / _MP4_TAGS_CACHE 受容量上限與鎖保護 ---
+        orig_limit = media_ops._MEDIA_META_CACHE_MAX_SIZE
+        orig_dur_cache = dict(media_ops._VIDEO_DURATION_CACHE)
+        orig_tag_cache = dict(media_ops._MP4_TAGS_CACHE)
+        try:
+            media_ops._MEDIA_META_CACHE_MAX_SIZE = 16
+            media_ops._VIDEO_DURATION_CACHE.clear()
+            media_ops._MP4_TAGS_CACHE.clear()
+
+            def _writer(idx: int) -> None:
+                media_ops._put_bounded_meta_cache(media_ops._VIDEO_DURATION_CACHE, (f"f{idx}", idx, idx), float(idx))
+                media_ops._put_bounded_meta_cache(media_ops._MP4_TAGS_CACHE, (f"f{idx}", idx, idx), {"title": f"t{idx}"})
+
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                list(pool.map(_writer, range(64)))
+
+            self.assertLessEqual(len(media_ops._VIDEO_DURATION_CACHE), 16)
+            self.assertLessEqual(len(media_ops._MP4_TAGS_CACHE), 16)
+        finally:
+            media_ops._MEDIA_META_CACHE_MAX_SIZE = orig_limit
+            with media_ops._MEDIA_META_CACHE_LOCK:
+                media_ops._VIDEO_DURATION_CACHE.clear()
+                media_ops._VIDEO_DURATION_CACHE.update(orig_dur_cache)
+                media_ops._MP4_TAGS_CACHE.clear()
+                media_ops._MP4_TAGS_CACHE.update(orig_tag_cache)
+
+    def test_llm_and_sheet_sync_timeout_and_secret_masking_regression(self) -> None:
+        """驗證 #31 fetch_gemini_models 逾時保護、#32 llm_client 錯誤遮罩金鑰、#33 sheet_sync 錯誤遮罩 webhook_secret。"""
+        import types
+        from unittest.mock import patch
+        import llm_client
+        import sheet_sync
+
+        # --- #31: fetch_gemini_models 應走 _build_genai_client_with_timeout 與 _run_with_daemon_timeout ---
+        captured: dict[str, object] = {}
+
+        class _DummyModel:
+            name = "models/gemini-3.5-flash-lite"
+            supported_actions = ["generateContent"]
+
+        class _DummyClient:
+            class models:
+                @staticmethod
+                def list():
+                    return [_DummyModel()]
+
+        fake_genai = types.SimpleNamespace(Client=lambda **kw: _DummyClient())
+        fake_google = types.SimpleNamespace(genai=fake_genai)
+
+        def _fake_build(mod, key, timeout_sec):
+            captured["client_timeout"] = timeout_sec
+            return _DummyClient()
+
+        def _fake_run(fn, timeout_sec, msg):
+            captured["daemon_timeout"] = timeout_sec
+            return fn()
+
+        with patch.dict("sys.modules", {"google": fake_google, "google.genai": fake_genai}), \
+             patch.object(llm_client, "assert_local_only_allowed", return_value=None), \
+             patch.object(llm_client, "_build_genai_client_with_timeout", side_effect=_fake_build), \
+             patch.object(llm_client, "_run_with_daemon_timeout", side_effect=_fake_run):
+            models = llm_client.fetch_gemini_models("AIzaFakeKey1234567890")
+        self.assertEqual(models, ["gemini-3.5-flash-lite"])
+        self.assertEqual(captured.get("client_timeout"), 15.0)
+        self.assertEqual(captured.get("daemon_timeout"), 15.0)
+
+        # --- #32: _call_openai_compat_chat 與 select_relevant_glossary_groups 例外不外洩自訂金鑰 ---
+        custom_secret = "my-custom-proxy-secret-98765"
+        with patch.object(llm_client, "assert_local_only_allowed", return_value=None), \
+             patch.object(llm_client.urllib.request, "urlopen", side_effect=RuntimeError(f"upstream failed: {custom_secret}")):
+            with self.assertRaises(RuntimeError) as ctx:
+                llm_client._call_openai_compat_chat(
+                    "http://127.0.0.1:11434/v1", custom_secret, "qwen2.5:14b", "sys", "usr"
+                )
+        self.assertNotIn(custom_secret, str(ctx.exception))
+        self.assertIn("***", str(ctx.exception))
+
+        logs: list[str] = []
+        groups = [{"name": "TestStreamer", "scope": "streamer", "enabled": True, "terms": "foo,bar"}]
+        with patch.object(llm_client, "_call_openai_compat_chat", side_effect=RuntimeError(f"bad key {custom_secret}")):
+            llm_client.select_relevant_glossary_groups(
+                groups,
+                title="Test",
+                provider="openai_compat",
+                base_url="http://127.0.0.1:11434/v1",
+                api_key=custom_secret,
+                use_ai=True,
+                log=logs.append,
+            )
+        joined_logs = "\n".join(logs)
+        self.assertNotIn(custom_secret, joined_logs)
+
+        # --- #33: sheet_sync 讀取與回寫錯誤訊息不得外洩 webhook_secret 明文 ---
+        wh_secret = "UltraSecretSheetToken_XYZ"
+        wh_url = "https://script.google.com/macros/s/AKfycbTestDeployId123/exec"
+        with patch.dict("os.environ", {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             patch.object(sheet_sync.urllib.request, "urlopen", side_effect=RuntimeError(f"boom {wh_secret}")):
+            with self.assertRaises(RuntimeError) as s_ctx:
+                sheet_sync.load_rows_from_apps_script_webhook(wh_url, webhook_secret=wh_secret)
+            self.assertNotIn(wh_secret, str(s_ctx.exception))
+            ok, msg = sheet_sync.push_rows_to_webhook(
+                wh_url,
+                [sheet_sync.SheetTaskRow(row_index=2, url="https://youtu.be/abc", time_range="00:10-00:20", timeline_col_idx=2)],
+                webhook_secret=wh_secret,
+            )
+            self.assertFalse(ok)
+            self.assertNotIn(wh_secret, msg)
+
+    def test_whisper_engine_cuda_cleanup_error_match_and_cache_release_regression(self) -> None:
+        """驗證 #34 install_cuda_runtime 子行程回收、#35 cublas64_ 跨版本偵測、#36 GGML/自訂後端前釋放常駐模型。"""
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        import whisper_engine
+
+        # --- #35: CUDA 11/12/13 cublas DLL 缺失皆須識別為 CUDA 載入失敗以觸發 CPU int8 降級 ---
+        self.assertTrue(whisper_engine.is_cuda_runtime_load_error(RuntimeError("Library cublas64_13.dll is not found")))
+        self.assertTrue(whisper_engine.is_cuda_runtime_load_error(RuntimeError("Library cublas64_11.dll cannot be loaded")))
+        self.assertFalse(whisper_engine.is_cuda_runtime_load_error(RuntimeError("invalid model weight format")))
+
+        # --- #34: install_cuda_runtime 例外時須關閉 stdout 並呼叫 _terminate_process_tree ---
+        closed = {"stdout": False}
+
+        class _BrokenStdout:
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                raise RuntimeError("stream interrupted")
+
+            def close(self):
+                closed["stdout"] = True
+
+        fake_proc = MagicMock()
+        fake_proc.stdout = _BrokenStdout()
+        fake_proc.poll.return_value = None
+
+        with tempfile.TemporaryDirectory() as td, \
+             patch.object(whisper_engine, "resolve_required_cuda_runtime_spec", return_value={"packages": ["nvidia-cublas-cu12"], "dll_names": []}), \
+             patch.object(whisper_engine.subprocess, "Popen", return_value=fake_proc), \
+             patch.object(whisper_engine, "_terminate_process_tree") as mock_term:
+            with self.assertRaises(RuntimeError):
+                whisper_engine.install_cuda_runtime(Path(td), local_only=False)
+            self.assertTrue(closed["stdout"])
+            mock_term.assert_called_once_with(fake_proc)
+
+        # --- #36: _transcribe_via_whisper_cpp 啟動前應呼叫 release_cached_whisper_models ---
+        with tempfile.TemporaryDirectory() as td:
+            wav_p = Path(td) / "a.wav"
+            cli_p = Path(td) / "whisper-cli.exe"
+            mdl_p = Path(td) / "ggml-small.bin"
+            wav_p.write_bytes(b"RIFF")
+            cli_p.write_bytes(b"MZ")
+            mdl_p.write_bytes(b"bin")
+            with patch.object(whisper_engine, "release_cached_whisper_models") as mock_rel, \
+                 patch.object(whisper_engine, "_make_ascii_temp_dir", side_effect=RuntimeError("stop_early")):
+                with self.assertRaises(RuntimeError):
+                    whisper_engine._transcribe_via_whisper_cpp(wav_p, cli_p, mdl_p)
+                mock_rel.assert_called_once()
+
+    def test_keyword_search_like_escape_rollback_and_vod_library_drag_close_regression(self) -> None:
+        """驗證 #37 SQLite LIKE 萬用字元跳脫、#38 增量索引解析異常回滾、#39 關閉取消焦點計時器與 ghost、#40 拖曳越界保護。"""
+        import tempfile
+        import types
+        from pathlib import Path
+        from unittest.mock import MagicMock, patch
+        import keyword_search
+        import ui_vod_library
+
+        # --- #37 & #38: SQLite LIKE 跳脫 %/_ 與解析失敗不刪舊索引 ---
+        with tempfile.TemporaryDirectory() as td:
+            db_p = Path(td) / "test_search.db"
+            sub_p = Path(td) / "sample.srt"
+            sub_p.write_text(
+                "1\n00:00:01,000 --> 00:00:03,000\n今天勝率 100% 超猛\n\n"
+                "2\n00:00:05,000 --> 00:00:07,000\n一般聊天沒有百分比\n",
+                encoding="utf-8",
+            )
+            conn = keyword_search._open_search_db(db_p)
+            try:
+                use_fts = keyword_search._check_fts5_trigram(conn)
+                fp_key = keyword_search._ensure_file_indexed(conn, sub_p, "影片字幕", use_fts)
+                # 搜尋 "%" 只應命中含字面 "%" 的第一句，不得當成萬用字元命中全部
+                rows_pct = keyword_search._query_indexed_files(conn, [fp_key], [["%"]], use_fts=use_fts)
+                self.assertEqual(len(rows_pct), 1)
+                self.assertIn("100%", rows_pct[0][3])
+
+                # 模擬檔案更新但解析階段拋出例外，既有索引必須保持完整（不應先 DELETE）
+                sub_p.write_text("1\n00:00:01,000 --> 00:00:02,000\nnew content\n", encoding="utf-8")
+                with patch.object(keyword_search, "_rust_core", None), \
+                     patch.object(keyword_search, "parse_subtitle_entries", side_effect=RuntimeError("parse fail")):
+                    with self.assertRaises(RuntimeError):
+                        keyword_search._ensure_file_indexed(conn, sub_p, "影片字幕", use_fts)
+                rows_after_fail = keyword_search._query_indexed_files(conn, [fp_key], [["100%"]], use_fts=use_fts)
+                self.assertEqual(len(rows_after_fail), 1)
+            finally:
+                conn.close()
+
+        # --- #39: _on_close 取消 _library_focus_refresh_id 並清理 drag ghost；_refresh_after_focus 拖曳中略過 ---
+        cancelled: list[str] = []
+        ghost_hidden = [False]
+        destroyed = [False]
+        refreshed = [False]
+        dummy_lib = types.SimpleNamespace(
+            _library_focus_refresh_id="after#42",
+            _vod_dragging=True,
+            _vod_drag_indices=[99],
+            _filtered_entries=[],
+            _vod_drag_start_xy=(0, 0),
+            app=types.SimpleNamespace(_library_window="self"),
+            after_cancel=lambda aid: cancelled.append(aid),
+            _hide_vod_drag_ghost=lambda: ghost_hidden.__setitem__(0, True),
+            _set_folder_drop_hover=lambda _iid: None,
+            configure=lambda **_kw: None,
+            destroy=lambda: destroyed.__setitem__(0, True),
+            winfo_exists=lambda: True,
+            refresh_library=lambda: refreshed.__setitem__(0, True),
+            _is_pointer_over_folder_tree=lambda _x, _y: True,
+            folder_tree=types.SimpleNamespace(
+                winfo_rootx=lambda: 0,
+                winfo_rooty=lambda: 0,
+                identify_row=lambda _y: "f_0",
+            ),
+        )
+        ui_vod_library.VodLibraryWindow._refresh_after_focus(dummy_lib)
+        self.assertFalse(refreshed[0], "拖曳期間焦點重刷應跳過以避免打斷拖曳索引")
+
+        # --- #40: _on_vod_drag_motion 遇過期越界索引須安全中止而非拋出 IndexError ---
+        ev = types.SimpleNamespace(x_root=50, y_root=50)
+        ui_vod_library.VodLibraryWindow._on_vod_drag_motion(dummy_lib, ev)
+        self.assertFalse(dummy_lib._vod_dragging)
+        self.assertEqual(dummy_lib._vod_drag_indices, [])
+
+        dummy_lib._library_focus_refresh_id = "after#42"
+        ui_vod_library.VodLibraryWindow._on_close(dummy_lib)
+        self.assertEqual(cancelled, ["after#42"])
+        self.assertTrue(ghost_hidden[0])
+        self.assertTrue(destroyed[0])
+        self.assertIsNone(dummy_lib.app._library_window)
+
+    def test_vocal_separator_pe_atomic_same_path_and_ui_float_regression(self) -> None:
+        """驗證 #41 uv.exe PE 驗證與暫存清理、#42 原子改名、#43 回封/混音同路徑攔截、#44 NaN/Inf 浮點防護。"""
+        import io
+        import tempfile
+        import zipfile
+        from pathlib import Path
+        from unittest.mock import patch
+        import ui_vocal_sep
+        import vocal_separator
+
+        # --- #41: _ensure_uv_exe 拒絕非 MZ 假執行檔並清理 .zip / .tmp ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr("uv.exe", b"NOT_PE_HEADER" + b"\x00" * 2048)
+            zip_bytes = buf.getvalue()
+
+            class _FakeResp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            with patch.object(vocal_separator, "SEP_BASE_DIR", base), \
+                 patch.object(vocal_separator, "_find_uv_exe", return_value=None), \
+                 patch.dict("os.environ", {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 patch.object(vocal_separator.urllib.request, "urlopen", return_value=_FakeResp(zip_bytes)):
+                with self.assertRaises(RuntimeError):
+                    vocal_separator._ensure_uv_exe()
+            self.assertFalse((base / "uv.zip").exists())
+            self.assertFalse((base / "uv.exe.tmp").exists())
+            self.assertFalse((base / "uv.exe").exists())
+
+        # --- #42: _rename_stem_friendly 使用 os.replace 原子覆蓋，失敗時保留舊目標檔 ---
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "song_(Vocals).wav"
+            dst = Path(td) / "song_人聲.wav"
+            src.write_bytes(b"new_vocals")
+            dst.write_bytes(b"old_vocals")
+            out_files = [src]
+            with patch.object(vocal_separator.os, "replace", side_effect=OSError("locked")):
+                res_p = vocal_separator._rename_stem_friendly(src, "song", "人聲", out_files)
+            self.assertEqual(res_p, src)
+            self.assertEqual(dst.read_bytes(), b"old_vocals")
+
+        # --- #43: _remux_video_with_audio 與 _mix_vocals_and_inst 攔截同路徑覆蓋 ---
+        with tempfile.TemporaryDirectory() as td:
+            vid = Path(td) / "clip.mp4"
+            aud = Path(td) / "v.wav"
+            inst = Path(td) / "i.wav"
+            vid.write_bytes(b"mp4")
+            aud.write_bytes(b"wav1")
+            inst.write_bytes(b"wav2")
+            with self.assertRaises(ValueError):
+                vocal_separator._remux_video_with_audio(vid, aud, vid)
+            with self.assertRaises(ValueError):
+                vocal_separator._mix_vocals_and_inst(aud, inst, aud, 0.0, -12.0)
+
+        # --- #44: VocalSeparatorTab._parse_float 阻擋 NaN / Inf ---
+        dummy_tab = object.__new__(ui_vocal_sep.VocalSeparatorTab)
+        self.assertEqual(dummy_tab._parse_float("nan", -12.0), -12.0)
+        self.assertEqual(dummy_tab._parse_float("inf", 0.0), 0.0)
+        self.assertEqual(dummy_tab._parse_float("-inf", 0.0), 0.0)
+        self.assertEqual(dummy_tab._parse_float(" -6.5 ", 0.0), -6.5)
+
+    def test_trim_qt_and_tk_atomic_result_exception_closure_and_cleanup_regression(self) -> None:
+        """驗證 #45 trim_qt app_icon 初始化、#46 原子寫入結果檔、#47 輸出例外閉包不爆 NameError、#48 關閉取消 _wave_wheel_job。"""
+        import ast
+        import tempfile
+        import threading
+        import types
+        from pathlib import Path
+        from unittest.mock import patch
+        import ui_trim_tk
+        from models import HighlightClip
+
+        # --- #45: trim_qt.main() 在 try 區塊前已初始化 app_icon = None ---
+        trim_qt_src = Path(r"D:\vtuber_clipper\trim_qt.py").read_text(encoding="utf-8")
+        self.assertIn("app_icon = None", trim_qt_src)
+        tree = ast.parse(trim_qt_src)
+        main_fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "main")
+        has_top_assign = any(
+            isinstance(stmt, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "app_icon" for t in stmt.targets)
+            for stmt in main_fn.body
+        )
+        self.assertTrue(has_top_assign, "trim_qt.main 必須在 try 之前初始化 app_icon")
+
+        # --- #46: trim_qt._save_result 使用 os.replace 原子替換 ---
+        self.assertIn("os.replace(str(tmp_path), str(self.result_path))", trim_qt_src)
+
+        # --- #47: ClipTrimDialog._apply_and_export 例外路徑延遲執行 after 回呼不得爆 NameError ---
+        scheduled: list = []
+        shown_err: list = []
+        done_ev = threading.Event()
+        with tempfile.TemporaryDirectory() as td:
+            vid = Path(td) / "demo.mp4"
+            vid.write_bytes(b"mp4")
+            clip = HighlightClip(is_highlight=True, start_time=1.0, end_time=5.0, peak_sec=3.0, title="t", reason="r")
+            dummy_dlg = types.SimpleNamespace(
+                _closed=False,
+                clip=clip,
+                clip_idx=0,
+                video_path=vid,
+                video_dur=60.0,
+                app=types.SimpleNamespace(
+                    _get_target_clip_dir=lambda: Path(td),
+                    _ensure_disk_space=lambda *_a, **_kw: True,
+                    accurate_cut_var=types.SimpleNamespace(get=lambda: False),
+                    log=lambda _m: None,
+                ),
+                _stop_playback=lambda: None,
+                _apply_to_clip=lambda: None,
+                winfo_exists=lambda: True,
+                after=lambda _ms, cb: (scheduled.append(cb), done_ev.set()),
+            )
+            with patch.object(ui_trim_tk, "estimate_clips_output_bytes", return_value=1024), \
+                 patch.object(ui_trim_tk, "cut_clip_lossless", side_effect=RuntimeError("ffmpeg disk error")), \
+                 patch.object(ui_trim_tk.messagebox, "showerror", side_effect=lambda title, msg, **_kw: shown_err.append(msg)):
+                ui_trim_tk.ClipTrimDialog._apply_and_export(dummy_dlg)
+                self.assertTrue(done_ev.wait(timeout=3.0))
+                self.assertEqual(len(scheduled), 1)
+                # 離開 except 區塊後於主執行緒呼叫回呼，不得出現 NameError
+                scheduled[0]()
+            self.assertEqual(shown_err, ["ffmpeg disk error"])
+
+        # --- #48: ClipTrimDialog._on_close 取消 _scrub_job 與 _wave_wheel_job ---
+        cancelled: list[str] = []
+        with tempfile.TemporaryDirectory() as td:
+            tmp_dir = Path(td) / "sub"
+            tmp_dir.mkdir()
+            dummy_close = types.SimpleNamespace(
+                _closed=False,
+                _scrub_job="scrub#1",
+                _wave_wheel_job="wave#2",
+                _tmp_dir=tmp_dir,
+                _stop_playback=lambda: None,
+                after_cancel=lambda jid: cancelled.append(jid),
+                destroy=lambda: None,
+            )
+            ui_trim_tk.ClipTrimDialog._on_close(dummy_close)
+            self.assertEqual(cancelled, ["scrub#1", "wave#2"])
+            self.assertIsNone(dummy_close._wave_wheel_job)
+            self.assertFalse(tmp_dir.exists())
 
 
 if __name__ == "__main__":

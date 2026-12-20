@@ -7,6 +7,20 @@
 
 ## 2026-12-20
 
+### 程式碼審查 #01–#48 修補與封盤
+- **審查總覽**：完成全專案多階段程式碼審查封盤，累計 48 項（嚴重度分布：HIGH 5 項、MEDIUM 36 項、LOW 7 項），共修補 46 項（HIGH 5／MEDIUM 36／LOW 5）；`#03`（停止回傳契約）與 `#07`（標記浮點參數邊界）經上下游原始碼核對判定已有防護、標記不修。全程維持 Python 3.9 語法下限與最小侵入原則。
+- **橋接（`local_bridge.py`、`converter.py`）**：為 HTTP Handler 補上 socket 逾時與連線異常回收，7 處 500 回應改回固定四語文案並遮罩日誌敏感資訊；修正 `/api/send_urls_batch` 全敗狀態碼、`request_seek` 鎖內讀取與 Windows 同埠防互踩；移除背景執行緒直觸 `_sheet_window.winfo_exists()` 並為直播探測補上短期 TTL 快取（`#01`、`#02`、`#04`–`#06`、`#08`、`#09`）。
+- **MCP（`vtpulse_mcp_server.py`、`ui_dialogs.py`）**：本機橋接請求改用 `ProxyHandler({})` 繞過系統代理、`vtpulse_stop` 封鎖 `"vod"` 批次停止保留字、數值解析補抓 `OverflowError`；修正 Codex TOML 解析讓 `[[...]]` 陣列錶標頭正確切斷區段邊界，避免更新或移除時誤刪後續設定（`#10`–`#12`、`#19`）。
+- **環境健檢與認證（`env_check.py`、`auth_cdp.py`）**：補強診斷報告敏感鍵值遮罩、下載目錄建立異常時還原 UI 與 WinGet 防連點鎖；本機 CDP 探測改繞過系統代理，無頭瀏覽器輪詢納入 `try...finally` 並補 `wait` 回收，逾時與 TTL 改用 `time.monotonic()`（`#13`–`#18`）。
+- **下載與側錄（`bot.py`、`converter.py`）**：補強直播側錄公開重試路徑手動停止時之 `.mkv.part` 轉正保護、多段直播攔截與子行程串流關閉；停止平行側錄改先銷毀對話框再於背景非阻塞派發取消，啟動側錄改先持鎖檢查重複與 3 場上限再建資料夾並於異常時回滾名額（`#20`–`#24`）。
+- **插件（`browser_extension/popup.js`、`browser_extension/content.js`）**：`persistRangeForTarget()` 補上序列化與焦點／自我寫入保護，避免手動輸入 IN／OUT 被 `storage.onChanged` 覆蓋；看台標記列改走佇列寫入並套用 50 筆上限裁切，放寬 `seekPollTimer` 支援 YouTube SPA 切換頁（`#25`–`#27`）。
+- **媒體與 LLM／試算表（`media_ops.py`、`llm_client.py`、`sheet_sync.py`）**：`extract_single_audio_track()` 攔截同路徑自我覆蓋、`.clipper_history.json` 改以同目錄暫存檔＋`os.replace()` 原子寫入、媒體中繼資料快取補上執行緒鎖與有界淘汰；`fetch_gemini_models()` 補上原生逾時與 daemon 逾時保護，強化 LLM 與試算表例外錯誤訊息的敏感資訊遮罩（`#28`–`#33`）。
+- **語音與字幕（`whisper_engine.py`）**：CUDA 執行期安裝補上子行程 `wait` 逾時與 `finally` 串流／行程回收，跨版本偵測 `cublas64_` 以支援 CUDA 11／12／13 自動降級 CPU int8；啟動 GGML 與自訂隔離後端前先釋放常駐模型以維持單模型駐留原則（`#34`–`#36`）。
+- **直播庫與搜尋（`keyword_search.py`、`ui_vod_library.py`）**：SQLite `LIKE` 查詢補上 `%`／`_` 萬用字元跳脫，增量索引改先完成解析再於同一交易內刪除重建並於異常時回滾；直播庫關閉時取消待執行焦點重刷計時器與拖曳殘影，並補上焦點重刷與拖曳索引越界保護（`#37`–`#40`）。
+- **人聲分離（`vocal_separator.py`、`ui_vocal_sep.py`）**：獨立工具下載解壓補上暫存清理、PE 標頭驗證與原子替換，成品改名改用 `os.replace()`，影片回封與混音補上同路徑自我覆蓋攔截；背景 `after(0, ...)` 補上視窗存在檢查、批次執行快照佇列，並過濾 `NaN`／`Inf` 浮點輸入（`#41`–`#44`）。
+- **剪裁器（`trim_qt.py`、`ui_trim_tk.py`）**：修正 `trim_qt.main()` 缺圖示檔時的未初始化變數錯誤並將結果 JSON 改為原子寫入；修正 Tkinter 剪裁單支輸出例外路徑之延遲閉包 `NameError`，關閉時取消滾輪波形重載計時器並補上播放子行程回收（`#45`–`#48`）。
+- **當時驗證數據**：全專案 Python 編譯 40 支、回歸 220 / 220（另含瀏覽器插件回歸 16 / 16）、GUI 煙霧 120 / 120、`pre_release_check.py` PASS；`cache/ui_crash.log` SHA-256 驗證前後一致。
+
 ### 階段三：精簡系統設定並收整 MCP 工具至「進階／選用整合（MCP）」子視窗
 - **精簡「系統設定」主視窗（`AppSettingsDialog`）**：移出原本直接暴露的 MCP JSON-RPC 連線設定與測試區塊，避免新手開啟系統設定看到技術欄位；於底部按鈕列與「🩺 環境健檢」同級新增低調入口 **「🧪 進階選用（MCP）」**。
 - **獨立「進階／選用整合（MCP）」子視窗（`AdvancedMcpDialog`）**：沿用 `_fit_dialog_to_content()` 與 `create_scrollable_frame()`（固定底部 footer＋可捲動內容區＋動態滾輪綁定），頂部標註「選配進階功能，一般使用者可略過」；內分：

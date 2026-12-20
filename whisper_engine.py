@@ -527,6 +527,7 @@ def install_cuda_runtime(
         progress_cb(0.0, t("cuda_runtime.install_start"))
     if log_cb:
         log_cb("$ " + " ".join(command))
+    proc: Optional[subprocess.Popen[str]] = None
     try:
         proc = subprocess.Popen(
             command, cwd=str(root), env=_sanitized_subprocess_env(),
@@ -546,11 +547,26 @@ def install_cuda_runtime(
                         match = re.search(r"(\d{1,3})%", line)
                         fraction = float(match.group(1)) if match else 0.0
                         progress_cb(min(95.0, fraction), line)
-        return_code = proc.wait()
+        try:
+            return_code = proc.wait(timeout=600)
+        except TypeError:
+            return_code = proc.wait()
     except Exception:
         if progress_cb:
             progress_cb(0.0, t("cuda_runtime.install_failed"))
         raise
+    finally:
+        if proc is not None:
+            try:
+                stdout_obj = getattr(proc, "stdout", None)
+                close_fn = getattr(stdout_obj, "close", None)
+                if callable(close_fn):
+                    close_fn()
+            except Exception:
+                pass
+            poll_fn = getattr(proc, "poll", None)
+            if callable(poll_fn) and poll_fn() is None:
+                _terminate_process_tree(proc)
     if return_code != 0:
         message = t("cuda_runtime.pip_failed")
         if last_line:
@@ -574,7 +590,7 @@ def is_cuda_runtime_load_error(exc: BaseException) -> bool:
     """Return true only for CUDA runtime/DLL load failures, not arbitrary model errors."""
     msg = str(exc).lower()
     markers = (
-        "cublas64_12.dll", "cublaslt", "cudnn", "libcudart", "cudart64",
+        "cublas64_", "cublaslt", "cudnn", "libcudart", "cudart64",
         "cuda_error", "cuda error", "cuda driver", "cuda runtime", "cannot load cuda",
         "failed to load cuda", "could not load cuda", "cuda dll", "no cuda device",
     )
@@ -2254,6 +2270,7 @@ def _transcribe_via_whisper_cpp(
     log: Optional[Callable[[str], None]] = None,
 ) -> List[SrtSegment]:
     """透過 Const-me/Whisper (DirectCompute 全顯卡 GPU) 或 whisper-cli.exe 執行本機 GGML .bin 模型（完全免疫中文路徑）"""
+    release_cached_whisper_models(log=log)
     td_path = _make_ascii_temp_dir(prefix="vt_wcpp_")
     try:
         is_constme = _is_constme_gpu_cli(cli_path)
@@ -2399,6 +2416,7 @@ def transcribe_media_to_segments(
                 raise RuntimeError(tr_log("使用者已中止轉錄。"))
             if progress_cb:
                 progress_cb(20.0, tr_log(f"使用自訂模型「{cm.name}」轉錄中..."))
+            release_cached_whisper_models(log=log)
             raw_list = transcribe_wav_with_custom_model(
                 cm,
                 wav_path,

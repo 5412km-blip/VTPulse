@@ -480,15 +480,30 @@ _VIDEO_DURATION_CACHE: dict[tuple[str, int, int], float] = {}
 
 _MP4_TAGS_CACHE: dict[tuple[str, int, int], dict[str, str]] = {}
 
+_MEDIA_META_CACHE_LOCK = threading.Lock()
+_MEDIA_META_CACHE_MAX_SIZE = 1024
+
 _WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
 
+
+def _put_bounded_meta_cache(cache: dict[Any, Any], key: Any, value: Any) -> None:
+    with _MEDIA_META_CACHE_LOCK:
+        if key in cache:
+            cache.pop(key, None)
+        while len(cache) >= _MEDIA_META_CACHE_MAX_SIZE:
+            cache.pop(next(iter(cache)), None)
+        cache[key] = value
+
+
 def get_video_duration(video_path: Path) -> Optional[float]:
-    """透過 ffprobe 取得影片總長度（秒），具備快取與 8 秒逾時保護，避免卡住主介面"""
+    """透過 ffprobe 取得影片總長度（秒），具備執行緒安全有界快取與 8 秒逾時保護，避免卡住主介面"""
     try:
         st = video_path.stat()
         ck = (str(video_path), int(st.st_mtime_ns), int(st.st_size))
-        if ck in _VIDEO_DURATION_CACHE:
-            return _VIDEO_DURATION_CACHE[ck]
+        with _MEDIA_META_CACHE_LOCK:
+            cached = _VIDEO_DURATION_CACHE.get(ck)
+        if cached is not None:
+            return cached
         proc = subprocess.run(
             [
                 get_ffprobe_bin(),
@@ -504,7 +519,7 @@ def get_video_duration(video_path: Path) -> Optional[float]:
             creationflags=_WIN_NO_WINDOW,
         )
         val = float(proc.stdout.strip())
-        _VIDEO_DURATION_CACHE[ck] = val
+        _put_bounded_meta_cache(_VIDEO_DURATION_CACHE, ck, val)
         return val
     except Exception:
         return None
@@ -670,10 +685,17 @@ def save_skipped_history(
                 seen.add(pair)
                 existing.append(pair)
         hist_path = clip_dir / CLIPPER_HISTORY_FILENAME
-        hist_path.write_text(
-            json.dumps({"skipped_intervals": [list(p) for p in existing]}, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        payload = json.dumps({"skipped_intervals": [list(p) for p in existing]}, ensure_ascii=False, indent=2)
+        tmp_path = hist_path.with_name(f"{hist_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp_path.write_text(payload, encoding="utf-8")
+            os.replace(str(tmp_path), str(hist_path))
+        except OSError:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     except Exception:
         pass
 
@@ -687,12 +709,14 @@ def clear_skipped_history(clip_dir: Path) -> None:
             pass
 
 def read_mp4_metadata_tags(mp4_path: Path) -> dict[str, str]:
-    """透過 ffprobe 讀取 MP4 既有 title / comment / description 中繼資料（具快取、6 秒逾時與無黑窗保護）"""
+    """透過 ffprobe 讀取 MP4 既有 title / comment / description 中繼資料（具執行緒安全有界快取、6 秒逾時與無黑窗保護）"""
     try:
         st = mp4_path.stat()
         ck = (str(mp4_path), int(st.st_mtime_ns), int(st.st_size))
-        if ck in _MP4_TAGS_CACHE:
-            return _MP4_TAGS_CACHE[ck]
+        with _MEDIA_META_CACHE_LOCK:
+            cached = _MP4_TAGS_CACHE.get(ck)
+        if cached is not None:
+            return dict(cached)
         proc = subprocess.run(
             [get_ffprobe_bin(), "-v", "error", "-show_entries", "format_tags", "-of", "json", str(mp4_path)],
             capture_output=True,
@@ -706,8 +730,8 @@ def read_mp4_metadata_tags(mp4_path: Path) -> dict[str, str]:
         tags = data.get("format", {}).get("tags", {})
         if isinstance(tags, dict):
             parsed = {str(k).lower(): str(v) for k, v in tags.items()}
-            _MP4_TAGS_CACHE[ck] = parsed
-            return parsed
+            _put_bounded_meta_cache(_MP4_TAGS_CACHE, ck, parsed)
+            return dict(parsed)
     except Exception:
         pass
     return {}
@@ -1246,13 +1270,15 @@ def extract_single_audio_track(
     src = Path(media_path)
     if not src.is_file():
         raise FileNotFoundError(tr_log(f"找不到來源檔案：{src}"))
+    dst = Path(output_path)
+    if _is_same_file_path(src, dst):
+        raise ValueError(tr_log(f"輸出音軌路徑與來源檔案相同（{dst.name}），已攔截以防止覆蓋原檔。"))
     tracks = probe_audio_tracks(src)
     if not tracks:
         raise RuntimeError(tr_log("檔案中未偵測到任何音訊軌道（可能為純畫面無音軌影片或檔案已損毀）。"))
     idx = max(0, int(audio_idx))
     if idx >= len(tracks):
         raise RuntimeError(tr_log(f"指定的音軌 {idx + 1} 不存在（此檔案僅包含 {len(tracks)} 條音訊軌道）。"))
-    dst = Path(output_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
         get_ffmpeg_bin(),

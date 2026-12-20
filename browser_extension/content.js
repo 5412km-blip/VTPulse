@@ -334,7 +334,7 @@
       }
       rangeStartCreatedAt = Date.now() / 1000;
       rangeLabel.textContent = _tC("bar_in_label", { time: clock(rangeStart) });
-      await saveRangePointForUrl(location.href, "in_sec", rangeStart, rangeStartCreatedAt);
+      await enqueueStorageOp(() => saveRangePointForUrl(location.href, "in_sec", rangeStart, rangeStartCreatedAt));
       showToast(_tC("bar_in_set", { time: clock(rangeStart) }));
     });
     outButton.addEventListener("click", async () => {
@@ -355,32 +355,37 @@
       if (detectPageIsLive()) {
         const outCreatedAt = Date.now() / 1000;
         const key = normalizeUrlKey(location.href);
-        const stored = await safeStorageGet({ clipperRangesByUrl: {} });
-        const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object" ? { ...stored.clipperRangesByUrl } : {};
-        const prev = map[key] && typeof map[key] === "object" ? { ...map[key] } : { ranges: [] };
-        const merged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: rangeStart, end_sec: end, note }]);
-        const next = { ...prev, in_sec: null, out_sec: null, ranges: merged, updated_at: Date.now() };
-        delete next.in_created_at;
-        map[key] = next;
-        await safeStorageSet({ clipperRangesByUrl: map });
+        const startSnapshot = rangeStart;
+        const merged = await enqueueStorageOp(async () => {
+          const stored = await safeStorageGet({ clipperRangesByUrl: {} });
+          const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object" ? { ...stored.clipperRangesByUrl } : {};
+          const prev = map[key] && typeof map[key] === "object" ? { ...map[key] } : { ranges: [] };
+          const nextMerged = mergeRanges([...(Array.isArray(prev.ranges) ? prev.ranges : []), { start_sec: startSnapshot, end_sec: end, note }]);
+          const next = { ...prev, in_sec: null, out_sec: null, ranges: nextMerged, updated_at: Date.now() };
+          delete next.in_created_at;
+          map[key] = next;
+          const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+          await safeStorageSet({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+          return nextMerged;
+        });
         const response = await send("bridge.add_marker", {
           url: location.href,
           title: document.title || "",
-          start_sec: rangeStart,
+          start_sec: startSnapshot,
           end_sec: end,
-          time_sec: rangeStart,
+          time_sec: startSnapshot,
           note,
           in_created_at: rangeStartCreatedAt || outCreatedAt,
           out_created_at: outCreatedAt
         });
-        rangeLabel.textContent = _tC("bar_range_label", { start: clock(rangeStart), end: clock(end) });
+        rangeLabel.textContent = _tC("bar_range_label", { start: clock(startSnapshot), end: clock(end) });
         input.value = "";
         rangeStart = null;
         rangeStartCreatedAt = null;
         showToast(_tC(response && response.ok ? "bar_live_marker_sent" : "bar_live_marker_offline", { count: merged.length }));
         return;
       }
-      saveRangePointForUrl(location.href, "out_sec", end);
+      await enqueueStorageOp(() => saveRangePointForUrl(location.href, "out_sec", end));
       const response = await send("bridge.send_range", {
         url: location.href,
         title: document.title || "",
@@ -774,11 +779,18 @@
     } catch (_err) {}
   }
 
-  // 已開啟的 YouTube 播放頁以短輪詢接收主程式的單頁跳轉；每頁同時只保留一個請求。
+  // 已開啟的支援平台播放頁以短輪詢接收主程式的單頁跳轉；每頁同時只保留一個請求。
   let seekPollPending = false;
   let seekPollTimer = null;
-  if (/youtube\.com$/.test(location.hostname) && location.pathname === "/watch" ||
-      /(?:twitch\.tv|bilibili\.com|x\.com|twitter\.com)$/.test(location.hostname)) {
+  function isSeekablePagePath() {
+    const h = (location.hostname || "").toLowerCase();
+    if (/youtube\.com$/.test(h)) {
+      const p = location.pathname || "";
+      return p === "/watch" || /^\/(?:live|shorts|embed)\//.test(p);
+    }
+    return /(?:twitch\.tv|bilibili\.com|x\.com|twitter\.com)$/.test(h);
+  }
+  if (/(?:youtube\.com|twitch\.tv|bilibili\.com|x\.com|twitter\.com)$/.test(location.hostname)) {
     seekPollTimer = setInterval(() => {
       if (!isExtensionContextAlive()) {
         if (seekPollTimer !== null) {
@@ -788,7 +800,7 @@
         seekPollPending = false;
         return;
       }
-      if (seekPollPending || document.visibilityState === "prerender") return;
+      if (seekPollPending || document.visibilityState === "prerender" || !isSeekablePagePath()) return;
       seekPollPending = true;
       try {
         chrome.runtime.sendMessage({ type: "bridge.poll_seek" })

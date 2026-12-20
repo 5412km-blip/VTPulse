@@ -112,7 +112,7 @@ def _parse_finite_non_neg_float(value: Any, field_name: str) -> Tuple[bool, floa
         return False, 0.0, f"欄位 {field_name} 必須為有效數字。"
     try:
         num = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return False, 0.0, f"欄位 {field_name} 必須為有效數字。"
     if not math.isfinite(num) or num < 0.0:
         return False, 0.0, f"欄位 {field_name} 不可為負數或非有限數值。"
@@ -139,6 +139,7 @@ class BridgeClient:
         self._cached_sig: Optional[Tuple[int, int]] = None
         self._cached_port: int = DEFAULT_BRIDGE_PORT
         self._cached_token: str = ""
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def load_config(self) -> Tuple[int, str]:
         """動態讀取最新 port 與 token；檔案異動時自動重讀。"""
@@ -192,7 +193,7 @@ class BridgeClient:
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
+            with self._opener.open(req, timeout=self.timeout_sec) as resp:
                 raw_body = resp.read(256 * 1024).decode("utf-8", errors="replace")
                 status = int(resp.status)
         except urllib.error.HTTPError as exc:
@@ -606,8 +607,10 @@ class VTPulseMCPServer:
                 return self._tool_err("stream_key 不可為空或超過長度上限。")
             if any(ord(ch) < 32 or ord(ch) == 127 for ch in stream_key):
                 return self._tool_err("stream_key 不可包含控制字元。")
-            if stream_key.lower() == "all" or "*" in stream_key or "?" in stream_key:
-                return self._tool_err("基於安全護欄，vtpulse_stop 僅允許停止單一明確 stream_key，禁止使用 all 或萬用字元。")
+            if stream_key.lower() in ("all", "vod") or "*" in stream_key or "?" in stream_key:
+                return self._tool_err(
+                    "基於安全護欄，vtpulse_stop 僅允許停止單一明確 stream_key，禁止使用 all、vod 或萬用字元。"
+                )
             try:
                 status, data = self.bridge.request_json("POST", "/api/stop", {"target": stream_key})
             except RuntimeError as exc:

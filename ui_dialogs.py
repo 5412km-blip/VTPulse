@@ -2347,21 +2347,22 @@ def build_codex_mcp_toml_block(
     ])
 
 
-_TOML_HEADER_RE = re.compile(r"^\s*\[([^\[\]]+)\]\s*(?:#.*)?$")
+_TOML_HEADER_RE = re.compile(r"^\s*(\[{1,2})\s*([^\[\]]+?)\s*(\]{1,2})\s*(?:#.*)?$")
 
 
 def _find_toml_section_spans(lines: List[str], section_name: str = "mcp_servers.vtpulse") -> List[Tuple[int, int]]:
-    """找出 TOML 中指定區段（含其子表 section_name.*）的起訖行索引 [(start, end), ...]。"""
+    """找出 TOML 中指定單層區段（含其子表 section_name.*）的起訖行索引 [(start, end), ...]，並以 [[...]] 正確切斷邊界。"""
     target_low = section_name.strip().lower()
     target_prefix = target_low + "."
-    headers: List[Tuple[int, str]] = []
+    headers: List[Tuple[int, str, bool]] = []
     for idx, line in enumerate(lines):
         m = _TOML_HEADER_RE.match(line)
-        if m:
-            headers.append((idx, m.group(1).strip().lower()))
+        if m and len(m.group(1)) == len(m.group(3)):
+            is_array_table = len(m.group(1)) == 2
+            headers.append((idx, m.group(2).strip().lower(), is_array_table))
     spans: List[Tuple[int, int]] = []
-    for pos, (start_idx, name) in enumerate(headers):
-        if name == target_low or name.startswith(target_prefix):
+    for pos, (start_idx, name, is_array_table) in enumerate(headers):
+        if (not is_array_table) and (name == target_low or name.startswith(target_prefix)):
             end_idx = headers[pos + 1][0] if (pos + 1 < len(headers)) else len(lines)
             spans.append((start_idx, end_idx))
     return spans

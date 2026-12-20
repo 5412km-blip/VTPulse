@@ -847,6 +847,9 @@ class ClipperApp(tk.Tk):
         self._settings_window: Optional[AppSettingsDialog] = None
         self._advanced_mcp_window: Optional[AdvancedMcpDialog] = None
         self._sheet_window: Optional[SheetBatchWindow] = None
+        self._sheet_window_running: bool = False
+        self._bridge_live_probe_lock = threading.Lock()
+        self._bridge_live_probe_cache: dict[str, tuple[float, bool]] = {}
         self.streamer_memory = StreamerMemoryStore()
         self.streamer_memory_enabled_var = tk.BooleanVar(value=True)
         self.skip_download_confirm_var = tk.BooleanVar(value=False)
@@ -2264,8 +2267,28 @@ class ClipperApp(tk.Tk):
         """檢查目前是否有任何進行中任務（統一委派至 ClipperApp._has_active_background_tasks）。"""
         return ClipperApp._has_active_background_tasks(self)
 
+    def _sync_sheet_window_running_state(self) -> bool:
+        """僅於 Tk 主執行緒同步表格批次視窗執行狀態至純 Python 旗標，供背景執行緒安全讀取。"""
+        sheet_win = getattr(self, "_sheet_window", None)
+        if sheet_win is None:
+            self._sheet_window_running = False
+            return False
+        try:
+            if not sheet_win.winfo_exists():
+                self._sheet_window = None
+                self._sheet_window_running = False
+                return False
+            running = bool(getattr(sheet_win, "_running", False))
+            self._sheet_window_running = running
+            return running
+        except tk.TclError:
+            self._sheet_window = None
+            self._sheet_window_running = False
+            return False
+
     def _sync_ui_language_lock(self) -> bool:
         """依目前背景任務狀態即時鎖定／解鎖語言切換下拉選單（有任務時設為 disabled，歸零後自動恢復）。"""
+        ClipperApp._sync_sheet_window_running_state(self)
         busy = self._has_any_active_background_task()
         cb = getattr(self, "ui_lang_cb", None)
         if cb is not None:
@@ -2770,8 +2793,6 @@ class ClipperApp(tk.Tk):
         直播側錄輸出目錄一律導向 downloads/（out_dir 參數僅保留相容，不再沿用 video_downloads/）。"""
         now_ts = time.time()
         skey = compute_stream_key(url, live_session_id=live_session_id, recorded_at=now_ts)
-        live_root = self._live_record_output_dir()
-        out_dir = ClipperApp._live_record_stream_dir(live_root, skey, title or url, now_ts)
         with self._live_record_lock:
             for existing in self._live_record_pool.values():
                 if (skey and existing.get("stream_key") == skey) or existing.get("url") == url:
@@ -2794,9 +2815,21 @@ class ClipperApp(tk.Tk):
                 "live_session_id": live_session_id.strip(),
                 "started_at": now_ts,
                 "token": token,
-                "out_dir": out_dir,
+                "out_dir": None,
             }
             active_cnt = len(self._live_record_pool)
+
+        try:
+            live_root = self._live_record_output_dir()
+            out_dir = ClipperApp._live_record_stream_dir(live_root, skey, title or url, now_ts)
+            with self._live_record_lock:
+                entry = self._live_record_pool.get(job_id)
+                if entry is not None:
+                    entry["out_dir"] = out_dir
+        except Exception as exc:
+            with self._live_record_lock:
+                self._live_record_pool.pop(job_id, None)
+            return False, f"無法建立直播側錄資料夾：{exc}"
 
         # 只要有直播側錄啟動，立即讓一般 VOD 暫停禮讓並保留斷點
         self._pause_active_vod_for_live(active_cnt)
@@ -2865,6 +2898,29 @@ class ClipperApp(tk.Tk):
         threading.Thread(target=_live_worker, name=f"VTPulseLiveRec-{job_id[:6]}", daemon=True).start()
         return True, f"已啟動平行直播側錄（目前同時側錄 {active_cnt} 場）。"
 
+    def _dispatch_cancel_tokens_async(self, tokens: Sequence[Any]) -> None:
+        """將耗時的優雅停止（最長等待 5s+2s）派發至背景執行緒平行執行，避免凍結 Tk 主執行緒。"""
+        valid_tokens = [tok for tok in tokens if tok is not None]
+        if not valid_tokens:
+            return
+        for idx, tok in enumerate(valid_tokens, start=1):
+            def _cancel_worker(target_tok: Any = tok) -> None:
+                try:
+                    target_tok.cancel()
+                except Exception:
+                    pass
+                try:
+                    if hasattr(self, "after") and hasattr(self, "_sync_live_stop_buttons"):
+                        self.after(0, self._sync_live_stop_buttons)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            threading.Thread(
+                target=_cancel_worker,
+                name=f"VTPulseStopCancel-{idx}",
+                daemon=True,
+            ).start()
+
     def _open_stop_live_records_dialog(self, active_items: List[dict[str, Any]]) -> None:
         """同時錄製 2 場以上直播時，彈出勾選視窗讓使用者選擇停止單場或全部。"""
         dlg = tk.Toplevel(self)
@@ -2906,14 +2962,14 @@ class ClipperApp(tk.Tk):
                 return
             for it in picked:
                 self.log(tr_log(f"[平行直播側錄] 正在優雅停止並存檔：{it.get('title') or it.get('url')}"))
-                it["token"].cancel()
             dlg.destroy()
+            ClipperApp._dispatch_cancel_tokens_async(self, [it.get("token") for it in picked])
 
         def _stop_all() -> None:
             for _v, it in vars_map:
                 self.log(tr_log(f"[平行直播側錄] 正在優雅停止並存檔：{it.get('title') or it.get('url')}"))
-                it["token"].cancel()
             dlg.destroy()
+            ClipperApp._dispatch_cancel_tokens_async(self, [it.get("token") for _v, it in vars_map])
 
         ttk.Button(btn_row, text="⏹ 僅結束並存檔勾選場次", command=_stop_selected, style="Primary.TButton").pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="⏹ 全部停止並存檔", command=_stop_all, style="Danger.TButton").pack(side="left", padx=(0, 6))
@@ -2926,13 +2982,16 @@ class ClipperApp(tk.Tk):
         if len(active_live) >= 2:
             self._open_stop_live_records_dialog(active_live)
             return
+        tokens_to_cancel: List[Any] = []
         if len(active_live) == 1:
             it = active_live[0]
             self.log(tr_log(f"[平行直播側錄] 正在優雅停止並存檔：{it.get('title') or it.get('url')}"))
-            it["token"].cancel()
+            tokens_to_cancel.append(it.get("token"))
         if self._vod_cancel_token is not None:
             self.log(tr_log("[停止下載] 正在中止直播下載並清理暫存檔..."))
-            self._vod_cancel_token.cancel()
+            tokens_to_cancel.append(self._vod_cancel_token)
+        if tokens_to_cancel:
+            ClipperApp._dispatch_cancel_tokens_async(self, tokens_to_cancel)
 
     def _refresh_generic_queue_tree(self) -> None:
         if not hasattr(self, "generic_queue_tree") or not self.generic_queue_tree.winfo_exists():
@@ -8711,6 +8770,7 @@ class ClipperApp(tk.Tk):
 
     def _refresh_bridge_snapshot(self, schedule_next: bool = True) -> None:
         """只在 Tk 主執行緒讀取 UI 狀態，供橋接伺服器的背景請求安全查詢。"""
+        ClipperApp._sync_sheet_window_running_state(self)
         current_url = self._current_vod_url.strip()
         has_live = bool(self._active_live_records_snapshot())
         busy = bool(
@@ -8952,27 +9012,51 @@ class ClipperApp(tk.Tk):
         }
 
     def _bridge_check_live_url(self, url: str) -> bool:
-        """後端二次防呆：檢查目標網址是否為進行中直播（供本機橋接攔截區間下載請求）。"""
+        """後端二次防呆：檢查目標網址是否為進行中直播（供本機橋接攔截區間下載請求；具短期 TTL 快取與縮短逾時）。"""
         u = str(url or "").strip()
         if not u:
             return False
         skey = compute_stream_key(u)
+        cache_key = skey or u
+        blocked_msg = (
+            "🔒 已攔截：進行中直播的時間軸尚未固定，不支援分段區間下載；"
+            "請先用「Alt+M」暫存時間點（關台後再批次下載），或改按「直接下載影片」進行整場側錄。"
+        )
         for it in self._active_live_records_snapshot():
             if (skey and str(it.get("stream_key") or "") == skey) or str(it.get("url") or "") == u:
-                msg = (
-                    "🔒 已攔截：進行中直播的時間軸尚未固定，不支援分段區間下載；"
-                    "請先用「Alt+M」暫存時間點（關台後再批次下載），或改按「直接下載影片」進行整場側錄。"
-                )
-                self.log(msg)
+                self.log(blocked_msg)
                 return True
+        now_mono = time.monotonic()
+        probe_lock = getattr(self, "_bridge_live_probe_lock", None)
+        probe_cache = getattr(self, "_bridge_live_probe_cache", None)
+        if probe_lock is not None and isinstance(probe_cache, dict):
+            with probe_lock:
+                cached = probe_cache.get(cache_key)
+                if cached is not None:
+                    expires_at, cached_live = cached
+                    if now_mono < expires_at:
+                        if cached_live:
+                            self.log(blocked_msg)
+                        return bool(cached_live)
+                    probe_cache.pop(cache_key, None)
         browser_sel = str(self._bridge_snapshot.get("browser") or "").strip() or None
-        is_live_now, _meta = probe_is_live_stream(u, cookies_from_browser=browser_sel)
-        if is_live_now:
-            msg = (
-                "🔒 已攔截：進行中直播的時間軸尚未固定，不支援分段區間下載；"
-                "請先用「Alt+M」暫存時間點（關台後再批次下載），或改按「直接下載影片」進行整場側錄。"
-            )
-            self.log(msg)
+        is_live_now, _meta = probe_is_live_stream(u, cookies_from_browser=browser_sel, timeout_sec=6.0)
+        is_live_bool = bool(is_live_now)
+        if probe_lock is not None and isinstance(probe_cache, dict):
+            ttl_sec = 15.0
+            exp = time.monotonic() + ttl_sec
+            with probe_lock:
+                if len(probe_cache) >= 128:
+                    cur_t = time.monotonic()
+                    stale_keys = [k for k, (t_exp, _v) in probe_cache.items() if t_exp <= cur_t]
+                    for k in stale_keys:
+                        probe_cache.pop(k, None)
+                    if len(probe_cache) >= 128:
+                        oldest_key = min(probe_cache, key=lambda k: probe_cache[k][0])
+                        probe_cache.pop(oldest_key, None)
+                probe_cache[cache_key] = (exp, is_live_bool)
+        if is_live_bool:
+            self.log(blocked_msg)
             return True
         return False
 
@@ -10214,13 +10298,11 @@ class ClipperApp(tk.Tk):
                 return True
         except Exception:
             pass
+        if bool(getattr(self, "_sheet_window_running", False)):
+            return True
         sheet_win = getattr(self, "_sheet_window", None)
-        if sheet_win is not None:
-            try:
-                if sheet_win.winfo_exists() and bool(getattr(sheet_win, "_running", False)):
-                    return True
-            except tk.TclError:
-                pass
+        if sheet_win is not None and bool(getattr(sheet_win, "_running", False)):
+            return True
         sep_tab = getattr(self, "vocal_sep_tab", None)
         if sep_tab is not None:
             try:
@@ -10283,6 +10365,7 @@ class ClipperApp(tk.Tk):
                 self._sheet_window._stop_batch()
             except Exception:
                 pass
+        self._sheet_window_running = False
         for tok in (self._vod_cancel_token, self._generic_cancel_token, self._media_cancel_token):
             if tok is not None:
                 try:
@@ -11200,7 +11283,20 @@ class ClipperApp(tk.Tk):
             self._sheet_window.lift()
             self._sheet_window.focus_force()
             return
-        self._sheet_window = SheetBatchWindow(self)
+        win = SheetBatchWindow(self)
+        self._sheet_window = win
+        self._sheet_window_running = bool(getattr(win, "_running", False))
+
+        def _on_sheet_destroy(event: Any, target_win: Any = win) -> None:
+            if getattr(event, "widget", None) is target_win:
+                self._sheet_window_running = False
+                if getattr(self, "_sheet_window", None) is target_win:
+                    self._sheet_window = None
+
+        try:
+            win.bind("<Destroy>", _on_sheet_destroy, add="+")
+        except Exception:
+            pass
 
     def _select_glossary_for_context(
         self,

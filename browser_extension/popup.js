@@ -816,35 +816,64 @@ async function addCurrentRangeToList() {
   showMessage(_t(merged ? "msg_added_to_list_merged" : "msg_added_to_list", { count: currentRangesList.length }), false);
 }
 
+let popupStorageQueue = Promise.resolve();
+let selfStorageWriteCount = 0;
+
+function enqueuePopupStorageOp(task) {
+  const run = popupStorageQueue.then(task, task);
+  popupStorageQueue = run.catch(() => {});
+  return run;
+}
+
 async function persistRangeForTarget() {
   const key = normalizeUrlKey(getTargetUrl());
   if (!key) return;
   const inParsed = parseTimeInput($("inTimeInput").value);
   const outParsed = parseTimeInput($("outTimeInput").value);
-  const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
-  const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
-    ? { ...stored.clipperRangesByUrl }
-    : {};
-  if (inParsed.empty && outParsed.empty && !currentRangesList.length) {
-    delete map[key];
-  } else {
-    map[key] = {
-      in_sec: inParsed.empty || inParsed.error ? null : Math.floor(inParsed.sec),
-      out_sec: outParsed.empty || outParsed.error ? null : Math.floor(outParsed.sec),
-      ranges: mergeRangesList(currentRangesList),
-      editing_idx: editingRangeIdx >= 0 && editingRangeIdx < currentRangesList.length ? editingRangeIdx : null,
-      updated_at: Date.now()
-    };
-  }
-  const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
-  await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+  const rangesSnap = mergeRangesList(currentRangesList);
+  const editIdxSnap = editingRangeIdx >= 0 && editingRangeIdx < rangesSnap.length ? editingRangeIdx : null;
+  await enqueuePopupStorageOp(async () => {
+    const stored = await chrome.storage.local.get({ clipperRangesByUrl: {} });
+    const map = stored.clipperRangesByUrl && typeof stored.clipperRangesByUrl === "object"
+      ? { ...stored.clipperRangesByUrl }
+      : {};
+    if (inParsed.empty && outParsed.empty && !rangesSnap.length) {
+      delete map[key];
+    } else {
+      map[key] = {
+        in_sec: inParsed.empty || inParsed.error ? null : Math.floor(inParsed.sec),
+        out_sec: outParsed.empty || outParsed.error ? null : Math.floor(outParsed.sec),
+        ranges: rangesSnap,
+        editing_idx: editIdxSnap,
+        updated_at: Date.now()
+      };
+    }
+    const entries = Object.entries(map).sort((a, b) => (b[1].updated_at || 0) - (a[1].updated_at || 0));
+    selfStorageWriteCount += 1;
+    try {
+      await chrome.storage.local.set({ clipperRangesByUrl: Object.fromEntries(entries.slice(0, 50)) });
+    } catch (err) {
+      selfStorageWriteCount = Math.max(0, selfStorageWriteCount - 1);
+      throw err;
+    } finally {
+      setTimeout(() => {
+        selfStorageWriteCount = Math.max(0, selfStorageWriteCount - 1);
+      }, 0);
+    }
+  });
 }
 
-async function restoreRangeForTarget() {
+async function restoreRangeForTarget(options = {}) {
+  const preserveFocused = Boolean(options && options.preserveFocusedInputs);
+  const inEl = $("inTimeInput");
+  const outEl = $("outTimeInput");
+  const activeEl = typeof document !== "undefined" ? document.activeElement : null;
+  const keepIn = preserveFocused && activeEl === inEl;
+  const keepOut = preserveFocused && activeEl === outEl;
   const key = normalizeUrlKey(getTargetUrl());
   if (!key) {
-    $("inTimeInput").value = "";
-    $("outTimeInput").value = "";
+    if (!keepIn && inEl) inEl.value = "";
+    if (!keepOut && outEl) outEl.value = "";
     currentRangesList = [];
     renderRangesList();
     updateRangeSummary();
@@ -854,8 +883,12 @@ async function restoreRangeForTarget() {
   const map = stored.clipperRangesByUrl || {};
   const rec = map[key];
   if (rec && typeof rec === "object") {
-    $("inTimeInput").value = rec.in_sec !== null && rec.in_sec !== undefined ? formatClock(rec.in_sec) : "";
-    $("outTimeInput").value = rec.out_sec !== null && rec.out_sec !== undefined ? formatClock(rec.out_sec) : "";
+    if (!keepIn && inEl) {
+      inEl.value = rec.in_sec !== null && rec.in_sec !== undefined ? formatClock(rec.in_sec) : "";
+    }
+    if (!keepOut && outEl) {
+      outEl.value = rec.out_sec !== null && rec.out_sec !== undefined ? formatClock(rec.out_sec) : "";
+    }
     currentRangesList = mergeRangesList(rec.ranges || []);
     editingRangeIdx = (
       rec.editing_idx !== null &&
@@ -865,8 +898,8 @@ async function restoreRangeForTarget() {
       rec.editing_idx < currentRangesList.length
     ) ? rec.editing_idx : -1;
   } else {
-    $("inTimeInput").value = "";
-    $("outTimeInput").value = "";
+    if (!keepIn && inEl) inEl.value = "";
+    if (!keepOut && outEl) outEl.value = "";
     currentRangesList = [];
     editingRangeIdx = -1;
   }
@@ -1312,7 +1345,11 @@ $("openSettings").addEventListener("click", openMainSettings);
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName === "local" && changes.clipperRangesByUrl) {
-      restoreRangeForTarget();
+      if (selfStorageWriteCount > 0) {
+        selfStorageWriteCount -= 1;
+        return;
+      }
+      restoreRangeForTarget({ preserveFocusedInputs: true });
     }
   });
 }

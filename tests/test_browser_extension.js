@@ -408,7 +408,192 @@ async function run() {
     assert.ok(contentSource.includes("async function safeStorageSet("), "content.js must guard chrome.storage.local.set");
   }
 
-  process.stdout.write("browser extension offline regression tests: 13 passed\n");
+  // --- #26: 看台標記列直播 OUT 須走 enqueueStorageOp 並裁切至 50 筆上限 ---
+  {
+    const seedMap = {};
+    for (let i = 0; i < 55; i += 1) {
+      seedMap[`https://www.youtube.com/watch?v=seed${i}`] = {
+        in_sec: null,
+        out_sec: null,
+        ranges: [{ start_sec: 1, end_sec: 5 }],
+        updated_at: 1000 + i,
+      };
+    }
+    const url = "https://www.youtube.com/watch?v=live-trim-50";
+    const env = makeEnvironment(url, 10, { clipperRangesByUrl: seedMap }, true, true);
+    env.keydown("m", { shiftKey: true });
+    await env.settle();
+    const bar = env.html.children.find((item) => item.id === "vtuber-clipper-marker-host");
+    await bar.shadowRoot.querySelector(".in").listeners.click();
+    env.video.currentTime = 25;
+    await bar.shadowRoot.querySelector(".out").listeners.click();
+    const savedKeys = Object.keys(env.storage.clipperRangesByUrl);
+    assert.strictEqual(savedKeys.length, 50, "Live marker bar storage write must trim clipperRangesByUrl to 50 entries");
+    assert.ok(env.storage.clipperRangesByUrl[url], "Newest live URL entry must be retained after 50-entry trim");
+  }
+
+  // --- #27: YouTube SPA 從首頁導航至 /live/ 或 /shorts/ 後 seekPollTimer 須自動送出 bridge.poll_seek ---
+  {
+    const intervals = [];
+    const polled = [];
+    const loc = { href: "https://www.youtube.com/", hostname: "www.youtube.com", pathname: "/" };
+    const ctx = {
+      chrome: {
+        runtime: {
+          id: "test-spa-seek",
+          lastError: null,
+          onMessage: { addListener() {} },
+          sendMessage(msg) {
+            if (msg && msg.type === "bridge.poll_seek") polled.push(loc.pathname);
+            return Promise.resolve({ ok: true });
+          },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}); },
+            async set() {},
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      document: {
+        title: "YT Home",
+        visibilityState: "visible",
+        documentElement: new FakeElement("html"),
+        addEventListener() {},
+        createElement(tag) { return new FakeElement(tag); },
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+      },
+      window: { VTPulseI18n: { setLang() {}, t: (k) => k } },
+      location: loc,
+      URL,
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Set,
+      Promise,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval(fn) { intervals.push(fn); return intervals.length; },
+      clearInterval() {},
+    };
+    vm.runInNewContext(contentSource, ctx);
+    assert.ok(intervals.length >= 1, "seekPollTimer must initialize on youtube.com home page");
+    const pollTick = intervals[intervals.length - 1];
+    pollTick();
+    await Promise.resolve();
+    assert.strictEqual(polled.length, 0, "Home page (/) must not emit bridge.poll_seek");
+
+    loc.pathname = "/live/abc12345678";
+    loc.href = "https://www.youtube.com/live/abc12345678";
+    pollTick();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(polled, ["/live/abc12345678"]);
+
+    loc.pathname = "/shorts/xyz12345678";
+    loc.href = "https://www.youtube.com/shorts/xyz12345678";
+    pollTick();
+    await new Promise((r) => setTimeout(r, 0));
+    assert.deepStrictEqual(polled, ["/live/abc12345678", "/shorts/xyz12345678"]);
+  }
+
+  // --- #25: popup.js 手動輸入 "01:" 觸發 persistRangeForTarget 時不可被自我 storage.onChanged 清空，且保留外部同步 ---
+  {
+    const popupSource = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.js"), "utf8");
+    const popupEls = new Map();
+    const getEl = (id) => {
+      if (!popupEls.has(id)) {
+        const el = new FakeElement(id.endsWith("Input") || id === "port" || id === "token" ? "INPUT" : "DIV");
+        el.id = id;
+        el.disabled = false;
+        popupEls.set(id, el);
+      }
+      return popupEls.get(id);
+    };
+    const popupStorage = { clipperRangesByUrl: {} };
+    const onChangedListeners = [];
+    const tabUrl = "https://www.youtube.com/watch?v=popup-edit";
+    const popupDoc = {
+      activeElement: null,
+      getElementById: getEl,
+      createElement: (tag) => new FakeElement(tag),
+      body: new FakeElement("body"),
+    };
+    const popupCtx = {
+      document: popupDoc,
+      window: { VTPulseI18n: { setLang: (l) => l, getLang: () => "zh-TW", normalizeLang: (l) => l, t: (k) => k, applyPopupDom() {} } },
+      navigator: { clipboard: { readText: async () => "" } },
+      chrome: {
+        runtime: {
+          getURL: (p) => p,
+          sendMessage: async () => ({ ok: true, connected: true, busy: false, active_lives: [], queued_count: 0 }),
+        },
+        tabs: {
+          query: async () => [{ id: 1, url: tabUrl, title: "Popup Test" }],
+          sendMessage: async () => ({ ok: true, isLive: false }),
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}, popupStorage); },
+            async set(values) {
+              Object.assign(popupStorage, values);
+              if (values.clipperRangesByUrl) {
+                for (const fn of onChangedListeners) {
+                  fn({ clipperRangesByUrl: { newValue: values.clipperRangesByUrl } }, "local");
+                }
+              }
+            },
+          },
+          onChanged: { addListener(fn) { onChangedListeners.push(fn); } },
+        },
+      },
+      fetch: async () => ({ ok: false }),
+      URL,
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval() {},
+    };
+    vm.runInNewContext(popupSource, popupCtx);
+    await new Promise((r) => setTimeout(r, 20));
+
+    const inInput = getEl("inTimeInput");
+    popupDoc.activeElement = inInput;
+    inInput.value = "01:";
+    inInput.listeners.input();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(inInput.value, "01:", "Self storage.onChanged must not wipe partially typed IN timecode");
+
+    // 模擬其他視窗寫入新區間清單，焦點中的 inTimeInput 仍須保留，而區間清單應同步更新
+    popupStorage.clipperRangesByUrl[tabUrl] = {
+      in_sec: null,
+      out_sec: null,
+      ranges: [{ start_sec: 10, end_sec: 25 }],
+      updated_at: Date.now(),
+    };
+    for (const fn of onChangedListeners) {
+      fn({ clipperRangesByUrl: { newValue: popupStorage.clipperRangesByUrl } }, "local");
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.strictEqual(inInput.value, "01:", "External storage.onChanged must preserve focused IN input");
+    assert.strictEqual(getEl("rangeListBox").children.length, 1, "External storage.onChanged must still sync range list");
+  }
+
+  process.stdout.write("browser extension offline regression tests: 16 passed\n");
 }
 
 run().catch((error) => {
