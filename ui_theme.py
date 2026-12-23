@@ -1245,15 +1245,19 @@ def center_window_on_parent(win: tk.Toplevel, parent: Optional[tk.Misc] = None) 
             return
         win.update_idletasks()
         work_left, work_top, work_right, work_bottom = get_screen_work_area(win)
+        work_w = max(1, work_right - work_left)
+        work_h = max(1, work_bottom - work_top)
+        limit_w = max(1, int(work_w * 0.92))
+        limit_h = max(1, int(work_h * 0.88))
         w = max(win.winfo_width(), win.winfo_reqwidth())
         h = max(win.winfo_height(), win.winfo_reqheight())
-        w = min(w, max(1, work_right - work_left - 24))
-        h = min(h, max(1, work_bottom - work_top - 24))
+        w = min(w, limit_w)
+        h = min(h, limit_h)
         if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
             parent_bounds = (parent.winfo_rootx(), parent.winfo_rooty(), parent.winfo_width(), parent.winfo_height())
         else:
             parent_bounds = None
-        _w, _h, px, py = calculate_centered_geometry(w, h, (work_left, work_top, work_right, work_bottom), parent_bounds)
+        w, h, px, py = calculate_centered_geometry(w, h, (work_left, work_top, work_right, work_bottom), parent_bounds)
         win.geometry(f"{w}x{h}+{px}+{py}")
     except Exception:
         pass
@@ -1370,6 +1374,63 @@ def create_scrollable_frame(parent: tk.Misc) -> Tuple[ttk.Frame, ttk.Frame, tk.C
     outer.bind("<Destroy>", lambda event: _unbind_wheel() if event.widget is outer else None, add="+")
     canvas.bind("<Destroy>", lambda _event: _unbind_wheel(), add="+")
     return outer, content, canvas, scrollbar
+
+
+def create_scrollable_readonly_text(
+    parent: tk.Misc,
+    text: str,
+    *,
+    min_lines: int = 5,
+    max_lines: int = 16,
+    width: int = 76,
+    wrap: str = "word",
+    font: Any = FONT_BODY,
+) -> Tuple[ttk.Frame, tk.Text, ttk.Scrollbar]:
+    """建立含垂直捲軸、自動換行與元件區域滑鼠滾輪支援的唯讀 Text 清單容器（不綁全域 bind_all，無事件洩漏）。"""
+    outer = ttk.Frame(parent)
+    raw = str(text or "")
+    est_lines = 0
+    for ln in raw.splitlines() or [""]:
+        est_lines += max(1, (len(ln) + max(1, width - 8) - 1) // max(1, width - 8))
+    visible_lines = max(min_lines, min(max_lines, est_lines + 1))
+
+    txt = tk.Text(
+        outer,
+        width=width,
+        height=visible_lines,
+        wrap=wrap,
+        font=font,
+        relief="flat",
+        borderwidth=1,
+        highlightthickness=1,
+    )
+    sb = ttk.Scrollbar(outer, orient="vertical", command=txt.yview)
+    txt.configure(yscrollcommand=sb.set)
+    txt.pack(side="left", fill="both", expand=True)
+    sb.pack(side="right", fill="y")
+
+    txt.insert("1.0", raw)
+    txt.configure(state="disabled")
+
+    def _on_wheel(event: tk.Event) -> Optional[str]:
+        try:
+            if not txt.winfo_exists():
+                return None
+            if getattr(event, "num", None) == 4:
+                units = -3
+            elif getattr(event, "num", None) == 5:
+                units = 3
+            else:
+                units = int(-getattr(event, "delta", 0) / 120)
+            if units:
+                txt.yview_scroll(units, "units")
+        except tk.TclError:
+            return None
+        return "break"
+
+    for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+        txt.bind(seq, _on_wheel, add="+")
+    return outer, txt, sb
 
 
 def style_toplevel_window(win: tk.Toplevel, project_root: Optional[Path] = None) -> None:

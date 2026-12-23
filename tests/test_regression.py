@@ -11719,6 +11719,1079 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                     bot.download_image_or_gif("https://www.twitch.tv/daoyiti", out_dir)
             self.assertEqual(list(out_dir.iterdir()), [])
 
+    def test_live_record_then_one_click_merges_into_single_vod_card(self) -> None:
+        """驗證先直播側錄、結束後再跑同場一條龍，本機直播庫只產出 1 張卡片且完整保留分段、VOD 與切片。"""
+        import hashlib
+        import media_ops
+
+        yt_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            dl_root = root / "downloads"
+            clips_root = root / "clips"
+            dl_root.mkdir()
+            clips_root.mkdir()
+
+            # 1. 直播側錄：建立專屬側錄資料夾與 .mkv 分段，登記至 external_records
+            skey = media_ops.compute_stream_key(yt_url, recorded_at=1766480000.0)
+            live_dir = dl_root / "1223_晚間雜談_live"
+            live_dir.mkdir()
+            digest = hashlib.sha256(skey.encode("utf-8")).hexdigest()[:16]
+            (live_dir / ".vtpulse_live_stream").write_text(digest, encoding="ascii")
+            live_mkv = live_dir / "1223_晚間雜談_seg1.mkv"
+            live_mkv.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 512)
+
+            external_records: dict = {}
+            ext_key, is_new, seg_cnt = media_ops.register_stream_recording_to_library(
+                external_records,
+                live_mkv,
+                yt_url,
+                title="晚間雜談",
+                uploader="TestVT",
+                kind="live_record",
+                recorded_at=1766480000.0,
+                duration_sec=1800.0,
+            )
+            self.assertTrue(is_new)
+            self.assertEqual(seg_cnt, 1)
+
+            # 2. 關台後對同場直播跑一條龍：下載完整 VOD 至另一個 downloads/<title>/ 並切出精華
+            vod_folder = "20261223_晚間雜談"
+            vod_dir = dl_root / vod_folder
+            vod_dir.mkdir()
+            vod_mp4 = vod_dir / "晚間雜談.mp4"
+            vod_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 512)
+            (vod_dir / "晚間雜談.info.json").write_text(
+                json.dumps({"title": "晚間雜談", "uploader": "TestVT", "webpage_url": yt_url}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            vod_clip_dir = clips_root / vod_folder
+            vod_clip_dir.mkdir()
+            clip_mp4 = vod_clip_dir / "01_(000100-000200)爆笑精華.mp4"
+            clip_mp4.write_bytes(b"\x00\x00\x00\x18ftypmp42" + b"\x00" * 256)
+
+            # 2a. 模擬歷史已分裂狀態（尚未經過寫入端登記）：彙整端仍必須自動收斂為 1 張卡片
+            entries_hist = media_ops.scan_local_vod_library(
+                dl_root, clips_root, external_records=external_records
+            )
+            self.assertEqual(len(entries_hist), 1, f"同場側錄與一條龍不應出現兩張卡片：{[e.folder_name for e in entries_hist]}")
+            card_hist = entries_hist[0]
+            seg_paths_hist = {Path(str(s["path"])).resolve() for s in card_hist.segments}
+            self.assertIn(live_mkv.resolve(), seg_paths_hist)
+            self.assertIn(vod_mp4.resolve(), seg_paths_hist)
+            self.assertEqual([c.name for c in card_hist.clip_files], [clip_mp4.name])
+
+            # 2b. 寫入端對齊：一條龍下載完成後歸併至同 stream_key，仍維持 1 筆登記且保留原 .mkv 分段
+            ext_key2, is_new2, seg_cnt2 = media_ops.register_stream_recording_to_library(
+                external_records,
+                vod_mp4,
+                yt_url,
+                title="晚間雜談",
+                uploader="TestVT",
+                kind="vod_download",
+                recorded_at=1766490000.0,
+                duration_sec=3600.0,
+            )
+            self.assertFalse(is_new2)
+            self.assertEqual(ext_key2, ext_key)
+            self.assertEqual(seg_cnt2, 2)
+            self.assertTrue(live_mkv.is_file(), "歸併不可刪除或覆蓋既有 .mkv 側錄檔")
+
+            entries_after = media_ops.scan_local_vod_library(
+                dl_root, clips_root, external_records=external_records
+            )
+            self.assertEqual(len(entries_after), 1)
+            seg_paths_after = {Path(str(s["path"])).resolve() for s in entries_after[0].segments}
+            self.assertIn(live_mkv.resolve(), seg_paths_after)
+            self.assertIn(vod_mp4.resolve(), seg_paths_after)
+            self.assertEqual([c.name for c in entries_after[0].clip_files], [clip_mp4.name])
+
+    def test_local_trim_preview_launch_lock_single_instance_and_recovery(self) -> None:
+        """驗證剪裁預覽防重入鎖（連點 5 次僅啟動 1 次）、同片段聚焦、切片段取代舊實例與異常解鎖。"""
+        from unittest.mock import patch
+        import converter
+        from models import HighlightClip
+
+        class _FakeVar:
+            def __init__(self, v: str = "") -> None:
+                self._v = v
+
+            def get(self) -> str:
+                return self._v
+
+            def set(self, v: str) -> None:
+                self._v = str(v)
+
+        class _FakeBtn:
+            def __init__(self) -> None:
+                self.state = "normal"
+
+            def winfo_exists(self) -> bool:
+                return True
+
+            def configure(self, **kw: object) -> None:
+                if "state" in kw:
+                    self.state = str(kw["state"])
+
+        class _FakeProc:
+            def __init__(self, pid: int) -> None:
+                self.pid = pid
+                self._alive = True
+                self.terminated = False
+
+            def poll(self):
+                return None if self._alive else 0
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self._alive = False
+
+            def wait(self, timeout=None) -> int:
+                self._alive = False
+                return 0
+
+            def kill(self) -> None:
+                self._alive = False
+
+        class _DummyTrimHost:
+            _make_local_trim_key = staticmethod(converter.ClipperApp._make_local_trim_key)
+            _set_trim_launch_busy = converter.ClipperApp._set_trim_launch_busy
+            _close_active_local_trim_instance = converter.ClipperApp._close_active_local_trim_instance
+            open_local_trim_preview = converter.ClipperApp.open_local_trim_preview
+
+            def __init__(self) -> None:
+                self.clips = [
+                    HighlightClip(start_time=10.0, end_time=40.0, title="精華一", reason="", is_highlight=True, peak_sec=20.0),
+                    HighlightClip(start_time=100.0, end_time=140.0, title="精華二", reason="", is_highlight=True, peak_sec=120.0),
+                ]
+                self._selected_clip_idx = 0
+                self.status_var = _FakeVar("待命")
+                self.trim_btn = _FakeBtn()
+                self.cursor = ""
+                self._trim_launch_in_progress = False
+                self._trim_last_launch_ts = 0.0
+                self._trim_launch_timeout_id = None
+                self._trim_ready_poll_id = None
+                self._active_qt_trim_proc = None
+                self._active_qt_trim_key = None
+                self._replaced_qt_trim_pids = set()
+                self._active_tk_trim_dialog = None
+                self._active_tk_trim_key = None
+                self.launch_calls: list[int] = []
+                self.focus_pids: list[int] = []
+
+            def winfo_exists(self) -> bool:
+                return True
+
+            def configure(self, **kw: object) -> None:
+                if "cursor" in kw:
+                    self.cursor = str(kw["cursor"])
+
+            def update_idletasks(self) -> None:
+                pass
+
+            def after_cancel(self, _tid: object) -> None:
+                pass
+
+            def _focus_process_window(self, pid: int) -> bool:
+                self.focus_pids.append(pid)
+                return True
+
+            def _launch_qt_trim_dialog(self, clip_idx, video_path, **kw) -> bool:
+                self.launch_calls.append(clip_idx)
+                p = _FakeProc(pid=4000 + len(self.launch_calls))
+                self._active_qt_trim_proc = p
+                self._active_qt_trim_key = kw.get("target_key")
+                return True
+
+        host = _DummyTrimHost()
+        vid = Path("D:/fake/stream.mp4")
+
+        # 1. 啟動中連點 5 次：只會啟動 1 次，且按鈕與游標立即進入忙碌狀態
+        results = [host.open_local_trim_preview(0, vid) for _ in range(5)]
+        self.assertEqual(results, [True, False, False, False, False])
+        self.assertEqual(host.launch_calls, [0])
+        self.assertTrue(host._trim_launch_in_progress)
+        self.assertEqual(host.trim_btn.state, "disabled")
+        self.assertEqual(host.cursor, "watch")
+
+        # 2. 啟動就緒解鎖後，點同一片段：直接聚焦既有 PID，不開第 2 個視窗
+        host._set_trim_launch_busy(False)
+        self.assertFalse(host._trim_launch_in_progress)
+        self.assertEqual(host.trim_btn.state, "normal")
+        self.assertEqual(host.cursor, "")
+        host._trim_last_launch_ts -= 2.0
+        first_proc = host._active_qt_trim_proc
+        self.assertTrue(host.open_local_trim_preview(0, vid))
+        self.assertEqual(host.launch_calls, [0])
+        self.assertEqual(host.focus_pids, [first_proc.pid])
+
+        # 3. 切換不同片段：先終止舊實例並標記 replaced，再啟動新片段
+        host._trim_last_launch_ts -= 2.0
+        self.assertTrue(host.open_local_trim_preview(1, vid))
+        self.assertTrue(first_proc.terminated)
+        self.assertIn(first_proc.pid, host._replaced_qt_trim_pids)
+        self.assertEqual(host.launch_calls, [0, 1])
+
+        # 4. 啟動失敗（Qt 回傳 False 且 Tk 備援拋例外）：try...finally 必須保底釋放鎖、游標與按鈕
+        host._set_trim_launch_busy(False)
+        host._close_active_local_trim_instance()
+        host._trim_last_launch_ts -= 2.0
+        host._launch_qt_trim_dialog = lambda *a, **kw: False
+        with patch.object(converter, "ClipTrimDialog", side_effect=RuntimeError("tk boom")):
+            with self.assertRaises(RuntimeError):
+                host.open_local_trim_preview(0, vid)
+        self.assertFalse(host._trim_launch_in_progress)
+        self.assertEqual(host.trim_btn.state, "normal")
+        self.assertEqual(host.cursor, "")
+
+    def test_streamlink_executable_priority_and_version_flags(self) -> None:
+        """驗證 find_streamlink_executable() 優先順序與 7.5.0+ 不傳 --twitch-disable-ads、不用低延遲旗標。"""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe_root = root / "bin" / "streamlink" / "streamlink.exe"
+            exe_sub = root / "bin" / "streamlink" / "bin" / "streamlink.exe"
+            exe_root.parent.mkdir(parents=True, exist_ok=True)
+            exe_root.write_bytes(b"MZ")
+
+            with patch.dict(os.environ, {"VTCLIP_STREAMLINK_BIN": ""}, clear=False), \
+                 patch("bot.shutil.which", return_value=r"C:\Program Files\Streamlink\bin\streamlink.exe"):
+                # 1. 有 bin/streamlink/streamlink.exe 時優先於 PATH
+                self.assertEqual(bot.find_streamlink_executable(root), str(exe_root))
+                # 2. 有 bin/streamlink/bin/streamlink.exe 時優先於 bin/streamlink/streamlink.exe
+                exe_sub.parent.mkdir(parents=True, exist_ok=True)
+                exe_sub.write_bytes(b"MZ")
+                self.assertEqual(bot.find_streamlink_executable(root), str(exe_sub))
+                # 3. 兩者皆無時退回 PATH
+                exe_sub.unlink()
+                exe_root.unlink()
+                self.assertEqual(
+                    bot.find_streamlink_executable(root),
+                    r"C:\Program Files\Streamlink\bin\streamlink.exe",
+                )
+
+        # 版本解析與廣告旗標規則
+        self.assertEqual(bot.parse_streamlink_version("streamlink 7.5.0"), (7, 5, 0))
+        self.assertEqual(bot.parse_streamlink_version("streamlink 8.1.2+12.gabcdef"), (8, 1, 2))
+        self.assertFalse(bot.streamlink_needs_disable_ads_flag((7, 5, 0)))
+        self.assertFalse(bot.streamlink_needs_disable_ads_flag((8, 0, 0)))
+        self.assertFalse(bot.streamlink_needs_disable_ads_flag(None))
+        self.assertTrue(bot.streamlink_needs_disable_ads_flag((7, 4, 9)))
+
+        cmd_new = bot.build_streamlink_twitch_cmd("streamlink.exe", "https://www.twitch.tv/testchan", (7, 5, 0))
+        self.assertNotIn("--twitch-disable-ads", cmd_new)
+        self.assertNotIn("--twitch-low-latency", cmd_new)
+        self.assertIn("--stdout", cmd_new)
+
+        cmd_old = bot.build_streamlink_twitch_cmd("streamlink.exe", "https://www.twitch.tv/testchan", (7, 4, 0))
+        self.assertIn("--twitch-disable-ads", cmd_old)
+        self.assertNotIn("--twitch-low-latency", cmd_old)
+
+    def test_twitch_live_streamlink_pipeline_graceful_stop_and_ytdlp_fallback(self) -> None:
+        """驗證 Twitch 進行中直播優先走 Streamlink+FFmpeg 管線、優雅停止轉正 .mkv.part 與失敗退回 yt-dlp。"""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            part_path = out_dir / "tw_live.mkv.part"
+            logs: list[str] = []
+
+            class _FakeStream:
+                def __init__(self, lines: list[bytes]) -> None:
+                    self._lines = list(lines)
+
+                def __iter__(self):
+                    return iter(self._lines)
+
+                def close(self) -> None:
+                    pass
+
+            class _FakeProc:
+                def __init__(self, *, stderr_lines: Optional[list[bytes]] = None, on_wait=None, rc: int = 0) -> None:
+                    self.pid = 99999
+                    self.stdout = _FakeStream([])
+                    self.stderr = _FakeStream(stderr_lines or [])
+                    self.stdin = None
+                    self._rc = rc
+                    self._done = False
+                    self._on_wait = on_wait
+
+                def poll(self):
+                    return self._rc if self._done else None
+
+                def wait(self, timeout=None):
+                    if self._on_wait is not None:
+                        self._on_wait()
+                    self._done = True
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self._done = True
+
+                def kill(self) -> None:
+                    self._done = True
+
+            # 1. 成功錄製 ＋ 廣告濾除日誌 ＋ 優雅停止轉正 .mkv.part -> .mkv
+            def _write_valid_mkv() -> None:
+                part_path.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * (600 * 1024))
+
+            sl_proc = _FakeProc(
+                stderr_lines=[
+                    b"[plugins.twitch][info] Filtering out segments and pausing stream output\n",
+                    b"[plugins.twitch][info] Resuming stream output\n",
+                ],
+                rc=0,
+            )
+            ff_proc = _FakeProc(on_wait=_write_valid_mkv, rc=0)
+            popen_calls: list[list[str]] = []
+
+            def _fake_popen(cmd, *a, **kw):
+                popen_calls.append(list(cmd))
+                return sl_proc if len(popen_calls) == 1 else ff_proc
+
+            token = bot.DownloadCancelToken()
+            with patch("bot.subprocess.Popen", side_effect=_fake_popen), \
+                 patch("bot.get_streamlink_version", return_value=("7.5.0", (7, 5, 0))), \
+                 patch("bot.get_ffmpeg_bin", return_value="ffmpeg.exe"), \
+                 patch("bot._probe_has_valid_media_streams", return_value=True):
+                rc, _err, saved = bot.record_twitch_live_with_streamlink(
+                    "https://www.twitch.tv/testchan",
+                    part_path,
+                    streamlink_bin="bin/streamlink/bin/streamlink.exe",
+                    cancel_token=token,
+                    log=logs.append,
+                )
+
+            self.assertEqual(rc, 0)
+            self.assertIsNotNone(saved)
+            self.assertEqual(saved.suffix, ".mkv")
+            self.assertTrue(saved.is_file())
+            self.assertFalse(part_path.exists())
+            self.assertIn("-f", popen_calls[1])
+            self.assertIn("matroska", popen_calls[1])
+            self.assertTrue(any("廣告" in m or "ad" in m.lower() for m in logs))
+
+            # 2. Streamlink 開錄前失敗 -> 自動無縫退回 yt-dlp
+            fallback_logs: list[str] = []
+            ytdlp_called = []
+
+            class _FakeYtdlpProc:
+                def __init__(self, target_file: Path) -> None:
+                    self.pid = 88888
+                    self.stdin = None
+                    self.returncode = 0
+                    target_file.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * (600 * 1024))
+                    self.stdout = iter([f"{target_file}\n"])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            yt_out = out_dir / "tw_fallback.mkv"
+
+            def _fake_yt_popen(cmd, *a, **kw):
+                ytdlp_called.append(list(cmd))
+                return _FakeYtdlpProc(yt_out)
+
+            with patch("bot.find_streamlink_executable", return_value="bin/streamlink/bin/streamlink.exe"), \
+                 patch("bot.record_twitch_live_with_streamlink", return_value=(1, "error: No playable streams found", None)), \
+                 patch("bot.subprocess.Popen", side_effect=_fake_yt_popen), \
+                 patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch("bot._get_js_runtime_args", return_value=[]):
+                res = bot.download_generic_video(
+                    url="https://www.twitch.tv/testchan",
+                    output_dir=out_dir,
+                    is_live_hint=True,
+                    prefer_streamlink_twitch=True,
+                    log=fallback_logs.append,
+                )
+
+            self.assertEqual(len(ytdlp_called), 1)
+            self.assertEqual(Path(res["file"]), yt_out)
+            self.assertTrue(any("yt-dlp" in m for m in fallback_logs))
+
+    def test_env_check_streamlink_local_only_and_zip_slip_guard(self) -> None:
+        """驗證 env_check Streamlink 下載受僅本機模式阻擋，且 ZIP 解壓嚴格攔截 Zip Slip 路徑穿越。"""
+        from unittest.mock import patch
+        import env_check
+        import zipfile
+
+        # 1. 僅本機模式禁止連網下載
+        with patch("env_check.urllib.request.urlopen", side_effect=AssertionError("僅本機模式不可連網")):
+            ok1, msg1 = env_check.download_standalone_streamlink(local_only=True)
+            self.assertFalse(ok1)
+            self.assertTrue(bool(msg1.strip()))
+
+            with patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}, clear=False):
+                ok2, _msg2 = env_check.download_standalone_streamlink(local_only=False)
+                self.assertFalse(ok2)
+
+        # 2. Zip Slip 路徑穿越防護
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dest = base / "extract_here"
+            bad_zip = base / "bad.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escaped.txt", "pwned")
+            with self.assertRaises(ValueError):
+                env_check._safe_extract_zip_no_slip(bad_zip, dest)
+            self.assertFalse((base / "escaped.txt").exists())
+
+            abs_zip = base / "abs.zip"
+            with zipfile.ZipFile(abs_zip, "w") as zf:
+                zf.writestr("C:/Windows/evil.txt", "pwned")
+            with self.assertRaises(ValueError):
+                env_check._safe_extract_zip_no_slip(abs_zip, dest)
+
+            good_zip = base / "good.zip"
+            with zipfile.ZipFile(good_zip, "w") as zf:
+                zf.writestr("streamlink-7.5.0/bin/streamlink.exe", b"MZ")
+            env_check._safe_extract_zip_no_slip(good_zip, dest)
+            self.assertTrue((dest / "streamlink-7.5.0" / "bin" / "streamlink.exe").is_file())
+
+    def test_youtube_sponsorblock_flag_only_on_non_live_vod(self) -> None:
+        """驗證 YouTube VOD 開啟 SponsorBlock 才加入旗標，關閉或進行中直播不誤加。"""
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            captured_cmds: list[list[str]] = []
+
+            class _FakeProc:
+                def __init__(self, target_file: Path) -> None:
+                    self.pid = 77777
+                    self.stdin = None
+                    self.returncode = 0
+                    target_file.write_bytes(b"\x00" * (600 * 1024))
+                    self.stdout = iter([f"{target_file}\n"])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def _make_popen(target_file: Path):
+                def _fp(cmd, *a, **kw):
+                    captured_cmds.append(list(cmd))
+                    return _FakeProc(target_file)
+                return _fp
+
+            # Case A: YouTube VOD + youtube_sponsorblock=True -> 必須加上 --sponsorblock-remove
+            f_a = out_dir / "vod_sb_on.mp4"
+            with patch("bot.subprocess.Popen", side_effect=_make_popen(f_a)), \
+                 patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch("bot._get_js_runtime_args", return_value=[]):
+                bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    output_dir=out_dir,
+                    is_live_hint=False,
+                    youtube_sponsorblock=True,
+                )
+            self.assertIn("--sponsorblock-remove", captured_cmds[-1])
+            self.assertIn("sponsor,selfpromo,interaction", captured_cmds[-1])
+
+            # Case B: YouTube VOD + youtube_sponsorblock=False -> 不加 --sponsorblock-remove
+            f_b = out_dir / "vod_sb_off.mp4"
+            with patch("bot.subprocess.Popen", side_effect=_make_popen(f_b)), \
+                 patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch("bot._get_js_runtime_args", return_value=[]):
+                bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    output_dir=out_dir,
+                    is_live_hint=False,
+                    youtube_sponsorblock=False,
+                )
+            self.assertNotIn("--sponsorblock-remove", captured_cmds[-1])
+
+            # Case C: YouTube 進行中直播 + youtube_sponsorblock=True -> 嚴禁誤加 --sponsorblock-remove
+            f_c = out_dir / "yt_live.mkv"
+            with patch("bot.subprocess.Popen", side_effect=_make_popen(f_c)), \
+                 patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch("bot._get_js_runtime_args", return_value=[]):
+                bot.download_generic_video(
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    output_dir=out_dir,
+                    is_live_hint=True,
+                    youtube_sponsorblock=True,
+                )
+            self.assertNotIn("--sponsorblock-remove", captured_cmds[-1])
+
+    def test_vod_permanent_delete_clears_merged_folders_chat_drafts_and_search_index(self) -> None:
+        """模擬同場直播含側錄目錄＋VOD 目錄（含 .live_chat.json）＋clips＋草稿＋搜尋索引的永久刪除與 0 位元組彈幕防護。"""
+        import shutil
+        import ui_vod_library
+        import keyword_search
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dl_root = base / "downloads"
+            clips_root = base / "clips"
+            live_dir = dl_root / "stream_live_01"
+            vod_dir = dl_root / "stream_vod_01"
+            other_dir = dl_root / "other_vod_99"
+            clip_dir = clips_root / "stream_live_01"
+            for d in (live_dir, vod_dir, other_dir, clip_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            (live_dir / ".vtpulse_live_stream").write_text("1", encoding="utf-8")
+            live_mkv = live_dir / "stream_live_01.mkv"
+            live_mkv.write_bytes(b"live_data")
+
+            vod_mp4 = vod_dir / "stream_vod_01.mp4"
+            vod_mp4.write_bytes(b"vod_data")
+            vod_chat = vod_dir / "stream_vod_01.live_chat.json"
+            vod_chat.write_text('{"replayChatItemAction":{}}\n', encoding="utf-8")
+            vod_info = vod_dir / "stream_vod_01.info.json"
+            vod_info.write_text(
+                json.dumps({"id": "VID_DEL_TEST_1", "webpage_url": "https://www.youtube.com/watch?v=VID_DEL_TEST_1", "title": "Test Stream"}),
+                encoding="utf-8",
+            )
+            (clip_dir / "01_clip.mp4").write_bytes(b"clip")
+
+            # 其他場次不可受影響
+            other_mp4 = other_dir / "other_vod_99.mp4"
+            other_mp4.write_bytes(b"other_vod")
+
+            # 建立草稿檔與搜尋索引
+            draft_file = base / "clips_drafts.json"
+            draft_file.write_text(
+                json.dumps({
+                    "last_vod_key": "stream_live_01",
+                    "drafts": {
+                        "stream_live_01": {"vod_folder": "stream_live_01", "video_path": str(live_mkv), "chat_path": str(vod_chat), "clips": []},
+                        "other_vod_99": {"vod_folder": "other_vod_99", "video_path": str(other_mp4), "chat_path": "", "clips": []},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            db_path = base / "search_index.db"
+            conn = keyword_search._open_search_db(db_path)
+            with conn:
+                conn.execute(
+                    "INSERT INTO indexed_files(file_path, mtime, size, source_type) VALUES(?, 1.0, 10, '觀眾留言')",
+                    (str(vod_chat.resolve()),),
+                )
+                conn.execute(
+                    "INSERT INTO entries(file_path, source_type, time_sec, author, text) VALUES(?, '觀眾留言', 1.0, 'u', 'hello')",
+                    (str(vod_chat.resolve()),),
+                )
+                conn.execute(
+                    "INSERT INTO indexed_files(file_path, mtime, size, source_type) VALUES(?, 1.0, 10, '影片字幕')",
+                    (str(other_mp4.resolve()),),
+                )
+            conn.close()
+
+            entry = LocalVodEntry(
+                folder_name="stream_live_01",
+                title="Test Stream",
+                video_path=live_mkv,
+                chat_path=vod_chat,
+                clip_dir=clip_dir,
+                clip_files=[clip_dir / "01_clip.mp4"],
+                mtime=1700000000.0,
+                info_path=vod_info,
+                segments=[
+                    {"path": str(live_mkv), "kind": "live_record"},
+                    {"path": str(vod_mp4), "kind": "vod"},
+                ],
+            )
+
+            targets = ui_vod_library.collect_managed_vod_delete_targets([entry], dl_root, "all", clips_base=clips_root)
+            resolved_targets = {p.resolve() for p in targets}
+            self.assertIn(live_dir.resolve(), resolved_targets)
+            self.assertIn(vod_dir.resolve(), resolved_targets)
+            self.assertIn(clip_dir.resolve(), resolved_targets)
+            self.assertNotIn(dl_root.resolve(), resolved_targets)
+            self.assertNotIn(clips_root.resolve(), resolved_targets)
+            self.assertNotIn(other_dir.resolve(), resolved_targets)
+
+            # 實際刪除目標
+            for tp in targets:
+                if tp.is_dir():
+                    shutil.rmtree(tp)
+                elif tp.is_file():
+                    tp.unlink()
+
+            self.assertFalse(live_dir.exists())
+            self.assertFalse(vod_dir.exists())
+            self.assertFalse(vod_chat.exists())
+            self.assertFalse(clip_dir.exists())
+            self.assertTrue(dl_root.is_dir())
+            self.assertTrue(other_dir.is_dir())
+            self.assertTrue(other_mp4.is_file())
+
+            # 刪除後重檢彈幕存在狀態必須回傳 None
+            self.assertIsNone(bot.find_existing_downloaded_vod(dl_root, "https://www.youtube.com/watch?v=VID_DEL_TEST_1"))
+
+            # 驗證 _cleanup_deleted_vod_metadata 清理草稿、config 中繼與 search_index.db
+            class _MiniApp:
+                _load_clips_drafts_store = converter.ClipperApp._load_clips_drafts_store
+                _save_clips_drafts_store = converter.ClipperApp._save_clips_drafts_store
+                _cleanup_deleted_vod_metadata = converter.ClipperApp._cleanup_deleted_vod_metadata
+
+                def __init__(self) -> None:
+                    self.vod_group_map = {"stream_live_01": "主播", "other_vod_99": "主播"}
+                    self.vod_library_overrides = {"stream_live_01": {"note": "x"}}
+                    self.vod_tags_map = {"stream_live_01": {"streamers": ["A"], "tags": []}}
+                    self.saved_cfg = 0
+
+                def _get_clips_draft_file(self) -> Path:
+                    return draft_file
+
+                def _save_config(self) -> None:
+                    self.saved_cfg += 1
+
+                def log(self, _m: str) -> None:
+                    pass
+
+            mini = _MiniApp()
+            stats = mini._cleanup_deleted_vod_metadata(["stream_live_01", "stream_vod_01"], targets, search_db_path=db_path)
+            self.assertEqual(stats["drafts_removed"], 1)
+            self.assertEqual(stats["index_removed"], 1)
+            self.assertNotIn("stream_live_01", mini.vod_group_map)
+            self.assertIn("other_vod_99", mini.vod_group_map)
+            store_after = json.loads(draft_file.read_text(encoding="utf-8"))
+            self.assertNotIn("stream_live_01", store_after["drafts"])
+            self.assertIn("other_vod_99", store_after["drafts"])
+            self.assertEqual(store_after["last_vod_key"], "")
+
+            # 0 位元組空彈幕檔絕不可被誤判為「彈幕已存在」
+            zero_dir = dl_root / "zero_chat_vod"
+            zero_dir.mkdir(parents=True, exist_ok=True)
+            (zero_dir / "zero_chat_vod.live_chat.json").write_bytes(b"")
+            (zero_dir / "zero_chat_vod.info.json").write_text(
+                json.dumps({"id": "VID_ZERO_CHAT", "webpage_url": "https://www.youtube.com/watch?v=VID_ZERO_CHAT"}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(bot.find_existing_downloaded_vod(dl_root, "https://www.youtube.com/watch?v=VID_ZERO_CHAT"))
+
+    def test_vod_delete_permission_error_reports_remaining_paths(self) -> None:
+        """驗證刪除遇 PermissionError 時絕不靜默吞錯，會以專用失敗彈窗回報殘留路徑。"""
+        from unittest.mock import patch
+        import ui_vod_library
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dl_root = base / "downloads"
+            clips_root = base / "clips"
+            locked_dir = dl_root / "locked_vod"
+            locked_dir.mkdir(parents=True, exist_ok=True)
+            (locked_dir / "locked_vod.mp4").write_bytes(b"abc")
+
+            entry = LocalVodEntry(
+                folder_name="locked_vod",
+                title="Locked VOD",
+                video_path=locked_dir / "locked_vod.mp4",
+                chat_path=None,
+                clip_dir=clips_root / "locked_vod",
+                clip_files=[],
+                mtime=1700000000.0,
+            )
+            reported_failures: list[str] = []
+
+            class _DummyLib:
+                _delete_selected_vods = ui_vod_library.VodLibraryWindow._delete_selected_vods
+
+                def __init__(self) -> None:
+                    self.app = type("_A", (), {
+                        "out_dir_var": type("_V", (), {"get": lambda _s: str(clips_root)})(),
+                        "vod_group_map": {},
+                        "vod_library_overrides": {},
+                        "_save_config": lambda _s: None,
+                        "log": lambda _s, _m: None,
+                    })()
+
+                def _get_selected_vod_entries(self):
+                    return [entry]
+
+                def _ask_fitted_confirmation(self, *a, **kw) -> bool:
+                    return True
+
+                def refresh_library(self) -> None:
+                    pass
+
+                def _show_delete_failed_dialog(self, failed_items, ok_cnt=0) -> None:
+                    reported_failures.extend(failed_items)
+
+            lib = _DummyLib()
+            with patch("ui_vod_library.Path.__file__", create=True), \
+                 patch.object(ui_vod_library, "collect_managed_vod_delete_targets", return_value=[locked_dir]), \
+                 patch("ui_vod_library.shutil.rmtree", side_effect=PermissionError("file in use")):
+                lib._delete_selected_vods("all")
+
+            self.assertEqual(len(reported_failures), 1)
+            self.assertIn("locked_vod", reported_failures[0])
+
+    def test_tab4_tab5_history_external_delete_sync_prunes_memory_and_json(self) -> None:
+        """驗證分頁 4 影片歷史與分頁 5 圖片歷史在實體檔案被外部刪除後，同步檢查立即清除記憶體、清單與 download_history.json。"""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            vid_dir = base / "video_downloads"
+            img_dir = base / "image_downloads"
+            vid_dir.mkdir(parents=True, exist_ok=True)
+            img_dir.mkdir(parents=True, exist_ok=True)
+            hist_file = base / "download_history.json"
+
+            v_keep = vid_dir / "keep.mp4"
+            v_del = vid_dir / "gone.mp4"
+            i_keep = img_dir / "keep.png"
+            i_del = img_dir / "gone.png"
+            for f in (v_keep, v_del, i_keep, i_del):
+                f.write_bytes(b"data")
+
+            class _FakeTree:
+                def __init__(self) -> None:
+                    self.rows: dict[str, tuple] = {}
+
+                def get_children(self):
+                    return list(self.rows.keys())
+
+                def delete(self, iid: str) -> None:
+                    self.rows.pop(iid, None)
+
+                def insert(self, _p: str, _idx: str, iid: str, values: tuple) -> None:
+                    self.rows[iid] = values
+
+            class _FakeVar:
+                def __init__(self, v: str) -> None:
+                    self._v = v
+
+                def get(self) -> str:
+                    return self._v
+
+            class _FakeApp:
+                _sync_folder_history = converter.ClipperApp._sync_folder_history
+                _save_download_history = converter.ClipperApp._save_download_history
+                _clear_media_preview_if_needed = converter.ClipperApp._clear_media_preview_if_needed
+                sync_tab_histories_and_prune_missing = converter.ClipperApp.sync_tab_histories_and_prune_missing
+
+                def __init__(self) -> None:
+                    self.generic_out_dir_var = _FakeVar(str(vid_dir))
+                    self.media_out_dir_var = _FakeVar(str(img_dir))
+                    self.generic_tree = _FakeTree()
+                    self.media_tree = _FakeTree()
+                    self._generic_dl_history = []
+                    self._media_dl_history = []
+                    self._url_map_by_path = {
+                        str(v_del.resolve()).lower(): "https://example.com/v_del",
+                        str(i_del.resolve()).lower(): "https://example.com/i_del",
+                    }
+                    self._folder_sig_cache = {}
+                    self._media_preview_path = i_del
+                    self._media_preview_photo = object()
+
+                def log(self, _m: str) -> None:
+                    pass
+
+            fake_app = _FakeApp()
+            with patch.object(converter, "DOWNLOAD_HISTORY_PATH", hist_file):
+                fake_app.sync_tab_histories_and_prune_missing()
+                self.assertEqual(len(fake_app._generic_dl_history), 2)
+                self.assertEqual(len(fake_app._media_dl_history), 2)
+
+                # 模擬在 Windows 檔案總管手動刪除各 1 個檔案
+                v_del.unlink()
+                i_del.unlink()
+
+                res = fake_app.sync_tab_histories_and_prune_missing()
+                self.assertTrue(res["generic_pruned"])
+                self.assertTrue(res["media_pruned"])
+                self.assertEqual([p.name for _s, _u, p in fake_app._generic_dl_history], ["keep.mp4"])
+                self.assertEqual([p.name for _s, _u, p in fake_app._media_dl_history], ["keep.png"])
+                self.assertIsNone(fake_app._media_preview_path)
+                self.assertIsNone(fake_app._media_preview_photo)
+                self.assertNotIn(str(v_del.resolve()).lower(), fake_app._url_map_by_path)
+                self.assertNotIn(str(i_del.resolve()).lower(), fake_app._url_map_by_path)
+
+                saved = json.loads(hist_file.read_text(encoding="utf-8"))
+                self.assertEqual([Path(it["file"]).name for it in saved["generic"]], ["keep.mp4"])
+                self.assertEqual([Path(it["file"]).name for it in saved["media"]], ["keep.png"])
+
+    def test_live_recording_preserved_when_downloading_full_vod_same_and_cross_folder(self) -> None:
+        """驗證同資料夾與跨資料夾下載完整原片／補下載時，既有側錄 .mkv 絕不被覆寫刪除，且雙檔並列於單一直播庫卡片。"""
+        from unittest.mock import patch
+        import media_ops
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dl_root = base / "downloads"
+            clips_root = base / "clips"
+            dl_root.mkdir(parents=True, exist_ok=True)
+            clips_root.mkdir(parents=True, exist_ok=True)
+
+            vod_url = "https://www.youtube.com/watch?v=LIVEKEEP123"
+            live_bytes = b"ORIGINAL_LIVE_MKV_CONTENT_DO_NOT_OVERWRITE_" * 64
+            vod_bytes_1 = b"FULL_VOD_MKV_OR_MP4_NEW_DOWNLOAD_DATA_" * 64
+
+            # === 情境 A：同資料夾同名撞檔（原有側錄 <folder>.mkv ＋ 後續下載同網址完整原片） ===
+            same_dir = dl_root / "MyLiveStream"
+            same_dir.mkdir(parents=True, exist_ok=True)
+            orig_live_same = same_dir / "MyLiveStream.mkv"
+            orig_live_same.write_bytes(live_bytes)
+            (same_dir / "MyLiveStream.info.json").write_text(
+                json.dumps({"id": "LIVEKEEP123", "webpage_url": vod_url, "title": "MyLiveStream", "upload_date": "20261224"}),
+                encoding="utf-8",
+            )
+
+            # 1) download_vod_assets 下載同網址 .mkv（刻意模擬與既有側錄同名 .mkv）：必須加 _vod 後綴絕不覆寫
+            class _FakeYtdlpMkv:
+                def __init__(self, out_dir: Path, prefix: str) -> None:
+                    self.pid = 55551
+                    self.stdin = None
+                    self.returncode = 0
+                    (out_dir / f"{prefix}.mkv").write_bytes(vod_bytes_1)
+                    (out_dir / f"{prefix}.info.json").write_text(
+                        json.dumps({"id": "LIVEKEEP123", "webpage_url": vod_url, "title": "MyLiveStream", "upload_date": "20261224"}),
+                        encoding="utf-8",
+                    )
+                    self.stdout = iter(["[download] 100%\n"])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def _fake_popen_same(cmd, *a, **kw):
+                out_tpl = cmd[cmd.index("-o") + 1]
+                p_obj = Path(out_tpl)
+                pfx = p_obj.name.split(".%(ext)s")[0]
+                return _FakeYtdlpMkv(p_obj.parent, pfx)
+
+            with patch("bot.subprocess.Popen", side_effect=_fake_popen_same), \
+                 patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch("bot._get_js_runtime_args", return_value=[]):
+                res_same = bot.download_vod_assets(
+                    url=vod_url,
+                    output_dir=dl_root,
+                    prefix="_dl_same01",
+                    download_video=True,
+                    download_chat=False,
+                    is_live_hint=False,
+                )
+
+            # 原側錄檔完整保留且內容位元組分毫不差
+            self.assertTrue(orig_live_same.is_file())
+            self.assertEqual(orig_live_same.read_bytes(), live_bytes)
+            # 新下載原片以不覆蓋的唯一檔名存檔
+            new_vod_same = Path(res_same["video"])
+            self.assertTrue(new_vod_same.is_file())
+            self.assertNotEqual(new_vod_same.resolve(), orig_live_same.resolve())
+            self.assertEqual(new_vod_same.read_bytes(), vod_bytes_1)
+            self.assertIn("_vod", new_vod_same.stem)
+
+            # scan_local_vod_library 掃描同資料夾：必須產出 1 張卡片且同時列出原側錄與新原片 2 個分段
+            entries_same = media_ops.scan_local_vod_library(dl_root, clips_root)
+            self.assertEqual(len(entries_same), 1)
+            seg_paths_same = {Path(str(s["path"])).resolve() for s in entries_same[0].segments}
+            self.assertIn(orig_live_same.resolve(), seg_paths_same)
+            self.assertIn(new_vod_same.resolve(), seg_paths_same)
+
+            # === 情境 B：跨資料夾（側錄於 downloads/20261224_stream_live/ *_live_*.mkv ＋ 完整 VOD 下載於 downloads/CrossVod/） ===
+            cross_dl_root = base / "downloads_cross"
+            cross_dl_root.mkdir(parents=True, exist_ok=True)
+            cross_url = "https://www.youtube.com/watch?v=CROSSVOD456"
+            live_dir = cross_dl_root / "20261224_CrossStream_abc123"
+            live_dir.mkdir(parents=True, exist_ok=True)
+            (live_dir / ".vtpulse_live_stream").write_text("deadbeef12345678", encoding="utf-8")
+            orig_live_cross = live_dir / "CrossStream_live_abc123.mkv"
+            orig_live_cross.write_bytes(live_bytes)
+
+            ext_records: dict[str, dict] = {}
+            media_ops.register_stream_recording_to_library(
+                ext_records,
+                orig_live_cross,
+                cross_url,
+                title="CrossStream",
+                uploader="TestVT",
+                kind="live_record",
+                recorded_at=1700000000.0,
+            )
+
+            class _FakeYtdlpMp4:
+                def __init__(self, out_dir: Path, prefix: str) -> None:
+                    self.pid = 55552
+                    self.stdin = None
+                    self.returncode = 0
+                    (out_dir / f"{prefix}.mp4").write_bytes(vod_bytes_1)
+                    (out_dir / f"{prefix}.info.json").write_text(
+                        json.dumps({"id": "CROSSVOD456", "webpage_url": cross_url, "title": "CrossStream", "uploader": "TestVT", "upload_date": "20261224"}),
+                        encoding="utf-8",
+                    )
+                    self.stdout = iter(["[download] 100%\n"])
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            def _fake_popen_cross(cmd, *a, **kw):
+                out_tpl = cmd[cmd.index("-o") + 1]
+                p_obj = Path(out_tpl)
+                pfx = p_obj.name.split(".%(ext)s")[0]
+                return _FakeYtdlpMp4(p_obj.parent, pfx)
+
+            with patch("bot.subprocess.Popen", side_effect=_fake_popen_cross), \
+                 patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch("bot._get_js_runtime_args", return_value=[]):
+                res_cross = bot.download_vod_assets(
+                    url=cross_url,
+                    output_dir=cross_dl_root,
+                    prefix="_dl_cross01",
+                    download_video=True,
+                    download_chat=False,
+                    is_live_hint=False,
+                )
+
+            new_vod_cross = Path(res_cross["video"])
+            self.assertTrue(orig_live_cross.is_file())
+            self.assertEqual(orig_live_cross.read_bytes(), live_bytes)
+            self.assertTrue(new_vod_cross.is_file())
+            self.assertEqual(new_vod_cross.read_bytes(), vod_bytes_1)
+
+            entries_cross = media_ops.scan_local_vod_library(
+                cross_dl_root,
+                clips_root,
+                external_records=ext_records,
+            )
+            self.assertEqual(len(entries_cross), 1)
+            seg_paths_cross = {Path(str(s["path"])).resolve() for s in entries_cross[0].segments}
+            self.assertIn(orig_live_cross.resolve(), seg_paths_cross)
+            self.assertIn(new_vod_cross.resolve(), seg_paths_cross)
+
+    def test_twitch_ad_cut_tracker_and_ffmetadata_chapters(self) -> None:
+        """驗證片頭＋多段片中廣告時間碼扣抵不漂移，以及 FFMETADATA1 單調遞增無重疊格式。"""
+        tracker = bot.TwitchAdCutTracker()
+        # t=100.0：尚未有正片資料即觸發片頭廣告（Pre-roll），持續 30 秒至 t=130.0 開始正片
+        tracker.on_ad_pause(100.0, wall_time="20:00:00", has_video_data=False)
+        ev0 = tracker.on_ad_resume(130.0)
+        self.assertIsNotNone(ev0)
+        self.assertTrue(ev0["is_preroll"])
+        self.assertEqual(ev0["video_sec"], 0.0)
+        self.assertEqual(ev0["skipped_sec"], 30)
+        self.assertEqual(tracker.stream_data_start_monotonic, 130.0)
+        self.assertEqual(tracker.accumulated_paused_sec, 0.0)
+
+        # 正片播 600 秒（10 分鐘）後於 t=730.0 進入第 1 次片中廣告，持續 60 秒至 t=790.0
+        tracker.on_ad_pause(730.0, wall_time="20:10:30", has_video_data=True)
+        ev1 = tracker.on_ad_resume(790.0)
+        self.assertFalse(ev1["is_preroll"])
+        self.assertAlmostEqual(ev1["video_sec"], 600.0, places=2)
+        self.assertEqual(ev1["skipped_sec"], 60)
+        self.assertEqual(tracker.accumulated_paused_sec, 60.0)
+
+        # 正片再播 900 秒（總成片 1500 秒）後於 t=1690.0 進入第 2 次片中廣告，使用者在廣告第 45 秒（t=1735.0）按停止
+        tracker.on_ad_pause(1690.0, wall_time="20:26:30", has_video_data=True)
+        all_cuts = tracker.finalize(1735.0)
+        self.assertEqual(len(all_cuts), 3)
+        # 驗證第 2 次片中廣告扣抵了前一次 60 秒廣告（而非錯誤地算成 1560 秒）
+        self.assertAlmostEqual(all_cuts[2]["video_sec"], 1500.0, places=2)
+        self.assertEqual(all_cuts[2]["skipped_sec"], 45)
+
+        # 驗證 build_ffmetadata_ad_chapters() 格式、單調遞增與無重疊
+        meta_txt = bot.build_ffmetadata_ad_chapters(all_cuts, total_duration_sec=1800.0)
+        self.assertTrue(meta_txt.startswith(";FFMETADATA1"))
+        self.assertIn("TIMEBASE=1/1000", meta_txt)
+        starts = [int(m.group(1)) for m in re.finditer(r"^START=(\d+)$", meta_txt, re.MULTILINE)]
+        ends = [int(m.group(1)) for m in re.finditer(r"^END=(\d+)$", meta_txt, re.MULTILINE)]
+        self.assertEqual(starts, [0, 600000, 1500000])
+        self.assertEqual(ends, [600000, 1500000, 1800000])
+        for i in range(len(starts)):
+            self.assertLess(starts[i], ends[i])
+            if i + 1 < len(starts):
+                self.assertEqual(ends[i], starts[i + 1])
+
+        # 無片頭廣告時自動補上 0 秒「正片開始」章節
+        meta_no_pre = bot.build_ffmetadata_ad_chapters(all_cuts[1:], total_duration_sec=1800.0)
+        starts_np = [int(m.group(1)) for m in re.finditer(r"^START=(\d+)$", meta_no_pre, re.MULTILINE)]
+        self.assertEqual(starts_np, [0, 600000, 1500000])
+        self.assertEqual(bot.build_ffmetadata_ad_chapters([], total_duration_sec=1800.0), "")
+
+    def test_inject_mkv_ad_cut_chapters_success_failure_and_empty(self) -> None:
+        """驗證 inject_mkv_ad_cut_chapters() 成功替換＋寫出 _ad_cuts.txt、失敗不損原檔、空清單不重封裝。"""
+        from unittest.mock import patch
+
+        sample_cuts = [
+            {"video_sec": 0.0, "skipped_sec": 30, "wall_time": "20:00:00", "is_preroll": True},
+            {"video_sec": 825.0, "skipped_sec": 60, "wall_time": "20:14:15", "is_preroll": False},
+        ]
+        orig_bytes = b"\x1a\x45\xdf\xa3" + b"O" * (600 * 1024)
+        new_bytes = b"\x1a\x45\xdf\xa3" + b"N" * (620 * 1024)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            mkv = d / "twitch_live_01.mkv"
+            mkv.write_bytes(orig_bytes)
+
+            # 1. 空清單：不呼叫 FFmpeg、不產生 _ad_cuts.txt
+            with patch("bot.subprocess.run", side_effect=AssertionError("無廣告不應呼叫 FFmpeg")):
+                ok_empty, txt_empty = bot.inject_mkv_ad_cut_chapters(mkv, [], total_duration_sec=1200.0)
+            self.assertFalse(ok_empty)
+            self.assertIsNone(txt_empty)
+            self.assertFalse((d / "twitch_live_01_ad_cuts.txt").exists())
+
+            # 2. FFmpeg 失敗：原始 MKV 完好無損、不殘留暫存檔與 _ad_cuts.txt
+            class _FailRes:
+                returncode = 1
+                stdout = ""
+                stderr = "ffmpeg error"
+
+            with patch("bot.subprocess.run", return_value=_FailRes()), \
+                 patch("bot.get_ffmpeg_bin", return_value="ffmpeg.exe"):
+                ok_fail, txt_fail = bot.inject_mkv_ad_cut_chapters(mkv, sample_cuts, total_duration_sec=1200.0)
+            self.assertFalse(ok_fail)
+            self.assertIsNone(txt_fail)
+            self.assertEqual(mkv.read_bytes(), orig_bytes)
+            self.assertFalse((d / "twitch_live_01_ad_cuts.txt").exists())
+            self.assertEqual([p.name for p in d.iterdir()], ["twitch_live_01.mkv"])
+
+            # 3. 成功：驗證 FFmpeg 參數包含 -map 0 -map_metadata 0 -map_chapters 1 -c copy，安全替換原檔並產出 _ad_cuts.txt
+            seen_cmds: list[list[str]] = []
+            logs: list[str] = []
+
+            class _OkRes:
+                returncode = 0
+                stdout = ""
+                stderr = ""
+
+            def _fake_run(cmd, *a, **kw):
+                seen_cmds.append(list(cmd))
+                Path(cmd[-1]).write_bytes(new_bytes)
+                return _OkRes()
+
+            with patch("bot.subprocess.run", side_effect=_fake_run), \
+                 patch("bot.get_ffmpeg_bin", return_value="ffmpeg.exe"), \
+                 patch("bot._probe_has_valid_media_streams", return_value=True):
+                ok_win, txt_win = bot.inject_mkv_ad_cut_chapters(
+                    mkv,
+                    sample_cuts,
+                    total_duration_sec=1200.0,
+                    log=logs.append,
+                )
+
+            self.assertTrue(ok_win)
+            self.assertEqual(mkv.read_bytes(), new_bytes)
+            self.assertIsNotNone(txt_win)
+            self.assertTrue(txt_win.is_file())
+            self.assertEqual(txt_win.name, "twitch_live_01_ad_cuts.txt")
+            txt_content = txt_win.read_text(encoding="utf-8")
+            self.assertIn("00:13:45", txt_content)
+            self.assertIn("20:14:15", txt_content)
+            self.assertIn("60", txt_content)
+            self.assertEqual(len(seen_cmds), 1)
+            for flag in ("-map", "0", "-map_metadata", "-map_chapters", "1", "-c", "copy"):
+                self.assertIn(flag, seen_cmds[0])
+            # 確認無任何暫存檔殘留
+            self.assertEqual(sorted(p.name for p in d.iterdir()), ["twitch_live_01.mkv", "twitch_live_01_ad_cuts.txt"])
+            self.assertTrue(len(logs) >= 1)
+
 
 if __name__ == "__main__":
     unittest.main()

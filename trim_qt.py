@@ -1281,6 +1281,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     except Exception:
         pass
     win.show()
+    ready_file_str = str(job.get("ready_file") or "").strip()
+    if ready_file_str:
+        try:
+            Path(ready_file_str).write_text("ready", encoding="ascii")
+        except OSError:
+            pass
     if "--auto-close-ms" in args:
         idx = args.index("--auto-close-ms")
         ms = int(args[idx + 1]) if idx + 1 < len(args) else 300

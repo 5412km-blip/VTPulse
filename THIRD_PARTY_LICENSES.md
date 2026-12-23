@@ -43,6 +43,12 @@
 - **原始專案**：https://github.com/libsdl-org/SDL
 - **授權條款**：**zlib License**
 
+### 5. Streamlink（選配 Twitch 直播側錄去廣告引擎）
+- **對應檔案**：`bin/streamlink/bin/streamlink.exe`（或 `bin/streamlink/` 官方可攜式目錄）
+- **原始專案**：https://github.com/streamlink/streamlink （Windows 可攜式發行版：https://github.com/streamlink/windows-builds）
+- **授權條款**：**BSD 2-Clause License**
+- **合規說明**：本專案僅透過外部子行程呼叫使用者自行下載或由環境健檢單鍵下載之官方原封不動可攜式發行檔，未修改其原始碼，亦不內嵌於 Git 原始碼庫。
+
 ---
 
 ## 三、外部相依套件與系統工具（未隨附於程式碼庫，由使用者端環境安裝）

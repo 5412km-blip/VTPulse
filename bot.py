@@ -42,7 +42,7 @@ def _win_no_window_kwargs() -> dict:
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
 
 try:
     import rust_core  # type: ignore[import-not-found]
@@ -594,6 +594,51 @@ def _probe_has_valid_media_streams(media_path: Path) -> bool:
         return False
 
 
+_VIDEO_MEDIA_EXTS = frozenset({".mp4", ".mkv", ".ts", ".mov", ".webm", ".flv", ".m4v"})
+
+
+def _is_protected_live_recording_file(path: Path) -> bool:
+    """判斷是否為應絕對保護的既有直播側錄檔（嚴禁在下載原片或暫存清理時刪除或覆寫）。"""
+    try:
+        if path.suffix.lower() not in _VIDEO_MEDIA_EXTS:
+            return False
+        if "_live_" in path.stem.lower():
+            return True
+        if path.suffix.lower() in (".mkv", ".ts"):
+            return True
+        if (path.parent / ".vtpulse_live_stream").is_file():
+            return True
+    except OSError:
+        return False
+    return False
+
+
+def _resolve_non_overwriting_video_target(
+    target_dir: Path,
+    desired_stem: str,
+    suffix: str,
+    *,
+    suffix_tag: str = "_vod",
+) -> Path:
+    """
+    產生絕不覆蓋既有影片／側錄檔的唯一輸出路徑：
+    - 若 target_dir/<desired_stem><suffix> 不存在，直接使用。
+    - 若已存在同名檔案，改用 <desired_stem>_vod<suffix> 或遞增序號，嚴禁覆寫既有檔案。
+    """
+    cand = target_dir / f"{desired_stem}{suffix}"
+    if not cand.exists():
+        return cand
+    tagged = target_dir / f"{desired_stem}{suffix_tag}{suffix}"
+    if not tagged.exists():
+        return tagged
+    idx = 2
+    while True:
+        numbered = target_dir / f"{desired_stem}{suffix_tag}_{idx}{suffix}"
+        if not numbered.exists():
+            return numbered
+        idx += 1
+
+
 def _cleanup_invalid_live_part_files(candidates: List[Path], extra_files: Optional[List[Path]] = None) -> None:
     """僅在確認完全沒有大於 512 KB 的有效錄影檔後，才清理 0 位元組或無效殘留的 .part／.ytdl 檔。"""
     targets: List[Path] = list(candidates)
@@ -946,15 +991,22 @@ def find_existing_downloaded_vod(download_dir: str | Path, url: str) -> Optional
         if not matched:
             continue
 
-        video_file = next(sub.glob("*.mp4"), None)
-        chat_file = (
-            next(sub.glob("*.live_chat.json"), None)
-            or next(sub.glob("*.twitch_chat.jsonl"), None)
-            or next(sub.glob("*.danmaku.xml"), None)
-            or next(sub.glob("*.xml"), None)
+        def _nonempty_file(p: Optional[Path]) -> bool:
+            try:
+                return bool(p and p.is_file() and p.stat().st_size > 0)
+            except OSError:
+                return False
+
+        video_file = next((p for p in sub.glob("*.mp4") if _nonempty_file(p)), None)
+        chat_candidates = (
+            list(sub.glob("*.live_chat.json"))
+            + list(sub.glob("*.twitch_chat.jsonl"))
+            + list(sub.glob("*.danmaku.xml"))
+            + list(sub.glob("*.xml"))
         )
-        has_video = bool(video_file and video_file.is_file())
-        has_chat = bool(chat_file and chat_file.is_file())
+        chat_file = next((p for p in chat_candidates if _nonempty_file(p)), None)
+        has_video = _nonempty_file(video_file)
+        has_chat = _nonempty_file(chat_file)
         if not has_video and not has_chat:
             continue
 
@@ -1522,6 +1574,588 @@ def get_ffprobe_bin() -> str:
         Path(r"C:\ffmpeg\bin\ffprobe.exe"),
     ])
     return _resolve_tool_bin("ffprobe", "VTCLIP_FFPROBE_BIN", extras)
+
+
+_STREAMLINK_VER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
+
+
+def find_streamlink_executable(project_root: Optional[Path] = None) -> Optional[str]:
+    """
+    尋找隔離版或系統版 Streamlink 執行檔：
+    1. 優先查找專案隔離目錄 bin/streamlink/bin/streamlink.exe 與 bin/streamlink/streamlink.exe
+    2. 其次才查找系統 PATH 中的 streamlink
+    """
+    env_override = os.environ.get("VTCLIP_STREAMLINK_BIN", "").strip()
+    if env_override:
+        p_env = Path(env_override)
+        if p_env.is_file():
+            return str(p_env)
+
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    exe_names = ("streamlink.exe", "streamlink") if os.name == "nt" else ("streamlink",)
+    candidates: List[Path] = []
+    for name in exe_names:
+        candidates.append(root / "bin" / "streamlink" / "bin" / name)
+        candidates.append(root / "bin" / "streamlink" / name)
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return str(cand)
+        except OSError:
+            continue
+
+    which_path = shutil.which("streamlink")
+    if which_path:
+        return which_path
+    return None
+
+
+def parse_streamlink_version(version_output: str) -> Optional[Tuple[int, int, int]]:
+    """解析 streamlink --version 輸出為 (major, minor, patch) 版本元組。"""
+    s = str(version_output or "").strip()
+    if not s:
+        return None
+    m = _STREAMLINK_VER_RE.search(s)
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+
+
+def get_streamlink_version(
+    streamlink_bin: Optional[str] = None,
+    timeout_sec: float = 4.0,
+) -> Tuple[str, Optional[Tuple[int, int, int]]]:
+    """輕量查詢 Streamlink 版本（帶 CREATE_NO_WINDOW、UTF-8 環境變數與短逾時）。"""
+    exe = streamlink_bin or find_streamlink_executable()
+    if not exe:
+        return "", None
+    c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    try:
+        proc = subprocess.run(
+            [exe, "--version"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            env=env,
+            creationflags=c_flags,
+        )
+        raw = (proc.stdout or proc.stderr or "").strip()
+        first_line = next((ln.strip() for ln in raw.splitlines() if ln.strip()), "")
+        parsed = parse_streamlink_version(first_line)
+        ver_str = f"{parsed[0]}.{parsed[1]}.{parsed[2]}" if parsed else first_line
+        return ver_str, parsed
+    except Exception:
+        return "", None
+
+
+def streamlink_needs_disable_ads_flag(version_tuple: Optional[Tuple[int, int, int]]) -> bool:
+    """
+    Streamlink 7.5.0 以上版本已預設強制啟用 Twitch 廣告過濾並棄用 --twitch-disable-ads。
+    僅在偵測到明確舊版 (< 7.5.0) 時才補上 --twitch-disable-ads。
+    """
+    if version_tuple is None:
+        return False
+    return tuple(version_tuple[:3]) < (7, 5, 0)
+
+
+def is_twitch_live_channel_url(url: str) -> bool:
+    """判斷網址是否為 Twitch 頻道直播網址（排除 VOD 與 Clip）。"""
+    u = str(url or "").strip()
+    if not u or is_twitch_vod_url(u):
+        return False
+    if "/clip/" in u.lower() or "clips.twitch.tv" in u.lower():
+        return False
+    return bool(extract_twitch_channel_name(u))
+
+
+def is_youtube_url(url: str) -> bool:
+    """判斷網址是否屬於 YouTube（含 youtube.com / youtu.be）。"""
+    low = str(url or "").strip().lower()
+    return ("youtube.com/" in low) or ("youtu.be/" in low)
+
+
+def build_streamlink_twitch_cmd(
+    streamlink_bin: str,
+    url: str,
+    version_tuple: Optional[Tuple[int, int, int]] = None,
+) -> List[str]:
+    """
+    組合 Twitch 直播側錄用的 Streamlink 指令：
+    - 7.5.0+ 已預設強制啟用廣告過濾並棄用 --twitch-disable-ads，故僅 < 7.5.0 才附帶該旗標。
+    - 不使用 --twitch-low-latency，避免 mid-roll 廣告插播時停滯或濾除不完全。
+    """
+    cmd: List[str] = [str(streamlink_bin)]
+    if streamlink_needs_disable_ads_flag(version_tuple):
+        cmd.append("--twitch-disable-ads")
+    cmd.extend([
+        str(url),
+        "best",
+        "--stdout",
+        "--retry-streams", "5",
+        "--retry-max", "5",
+    ])
+    return cmd
+
+
+class TwitchAdCutTracker:
+    """
+    精準追蹤 Twitch 直播去廣告側錄的「影片相對時間碼」（避免牆上時間與成片時間漂移）：
+    - 片頭廣告（Pre-roll）：尚未寫入正片資料時標記 video_sec=0.0，且片頭等待時間不計入正片起點。
+    - 片中廣告（Mid-roll）：扣抵累計的廣告暫停總秒數 accumulated_paused_sec，確保後續切點不偏移。
+    """
+
+    def __init__(self) -> None:
+        self.stream_data_start_monotonic: Optional[float] = None
+        self.accumulated_paused_sec: float = 0.0
+        self._active_pause: Optional[dict[str, Any]] = None
+        self.ad_cuts: List[dict[str, Any]] = []
+
+    def mark_stream_data_started(self, now_monotonic: float) -> None:
+        """記錄首次有正片串流資料寫入管線的基準時間點（片頭廣告暫停期間不提前鎖定）。"""
+        if self.stream_data_start_monotonic is None and self._active_pause is None:
+            self.stream_data_start_monotonic = float(now_monotonic)
+
+    def on_ad_pause(
+        self,
+        now_monotonic: float,
+        wall_time: Optional[str] = None,
+        *,
+        has_video_data: Optional[bool] = None,
+    ) -> None:
+        """偵測到 Streamlink 濾除廣告並暫停輸出時呼叫。"""
+        if self._active_pause is not None:
+            return
+        now_f = float(now_monotonic)
+        if has_video_data is True and self.stream_data_start_monotonic is None:
+            self.stream_data_start_monotonic = now_f
+        is_preroll = (self.stream_data_start_monotonic is None) and (not bool(has_video_data))
+        if is_preroll:
+            video_sec = 0.0
+        else:
+            base = self.stream_data_start_monotonic if self.stream_data_start_monotonic is not None else now_f
+            video_sec = max(0.0, (now_f - base) - self.accumulated_paused_sec)
+        self._active_pause = {
+            "pause_monotonic": now_f,
+            "video_sec": round(video_sec, 3),
+            "wall_time": str(wall_time or time.strftime("%H:%M:%S")),
+            "is_preroll": bool(is_preroll),
+        }
+
+    def on_ad_resume(self, now_monotonic: float) -> Optional[dict[str, Any]]:
+        """偵測到 Streamlink 恢復正片輸出（或使用者於廣告期間按停止）時結算該次跳接點。"""
+        now_f = float(now_monotonic)
+        if self._active_pause is None:
+            if self.stream_data_start_monotonic is None:
+                self.stream_data_start_monotonic = now_f
+            return None
+        cur = self._active_pause
+        self._active_pause = None
+        skipped_sec = max(1, int(round(max(0.0, now_f - float(cur["pause_monotonic"])))))
+        is_preroll = bool(cur["is_preroll"])
+        if is_preroll:
+            # 片頭廣告結束當下才作為正片起點，避免片頭等待秒數造成後續所有片中廣告時間碼偏移
+            self.stream_data_start_monotonic = now_f
+        else:
+            self.accumulated_paused_sec += float(skipped_sec)
+        event: dict[str, Any] = {
+            "video_sec": float(cur["video_sec"]),
+            "skipped_sec": int(skipped_sec),
+            "wall_time": str(cur["wall_time"]),
+            "is_preroll": is_preroll,
+        }
+        self.ad_cuts.append(event)
+        return event
+
+    def finalize(self, now_monotonic: float) -> List[dict[str, Any]]:
+        """錄製結束時結算可能尚未結束的廣告暫停，回傳完整跳接事件清單。"""
+        if self._active_pause is not None:
+            self.on_ad_resume(now_monotonic)
+        return list(self.ad_cuts)
+
+
+def _escape_ffmetadata_value(text: str) -> str:
+    """依 FFmpeg FFMETADATA1 規格跳脫特殊字元（\\、=、;、#、換行）。"""
+    s = str(text or "")
+    s = s.replace("\\", "\\\\")
+    s = s.replace("=", "\\=").replace(";", "\\;").replace("#", "\\#")
+    s = s.replace("\r", "").replace("\n", "\\\n")
+    return s
+
+
+def build_ffmetadata_ad_chapters(
+    ad_cuts: Sequence[dict[str, Any]],
+    total_duration_sec: float = 0.0,
+) -> str:
+    """
+    依廣告跳接事件產生標準 FFMETADATA1（TIMEBASE=1/1000）章節清單：
+    - 若 ad_cuts 為空則回傳空字串。
+    - 確保章節 START 嚴格單調遞增、無重疊且每段 END 銜接下一段 START 或影片總長。
+    """
+    if not ad_cuts:
+        return ""
+    from i18n import t as _t
+
+    preroll_events = [ev for ev in ad_cuts if bool(ev.get("is_preroll")) or float(ev.get("video_sec") or 0.0) <= 0.0]
+    midroll_events = [ev for ev in ad_cuts if not (bool(ev.get("is_preroll")) or float(ev.get("video_sec") or 0.0) <= 0.0)]
+    midroll_events.sort(key=lambda ev: float(ev.get("video_sec") or 0.0))
+
+    chapters: List[Tuple[int, str]] = []
+    if preroll_events:
+        preroll_total_sec = sum(max(1, int(ev.get("skipped_sec") or 1)) for ev in preroll_events)
+        chapters.append((0, _t("ad_cuts.chapter_preroll", sec=preroll_total_sec)))
+    else:
+        chapters.append((0, _t("ad_cuts.chapter_main_start")))
+
+    for idx, ev in enumerate(midroll_events, start=1):
+        raw_ms = int(round(max(0.0, float(ev.get("video_sec") or 0.0)) * 1000.0))
+        prev_ms = chapters[-1][0]
+        start_ms = max(prev_ms + 1000, raw_ms)
+        skipped_s = max(1, int(ev.get("skipped_sec") or 1))
+        chapters.append((start_ms, _t("ad_cuts.chapter_midroll", index=idx, sec=skipped_s)))
+
+    total_ms = max(
+        chapters[-1][0] + 1000,
+        int(round(max(0.0, float(total_duration_sec or 0.0)) * 1000.0)),
+    )
+
+    lines: List[str] = [";FFMETADATA1"]
+    for i, (start_ms, title) in enumerate(chapters):
+        end_ms = chapters[i + 1][0] if (i + 1 < len(chapters)) else total_ms
+        if end_ms <= start_ms:
+            end_ms = start_ms + 1000
+        lines.extend([
+            "",
+            "[CHAPTER]",
+            "TIMEBASE=1/1000",
+            f"START={start_ms}",
+            f"END={end_ms}",
+            f"title={_escape_ffmetadata_value(title)}",
+        ])
+    return "\n".join(lines) + "\n"
+
+
+def format_ad_cuts_report(mkv_name: str, ad_cuts: Sequence[dict[str, Any]]) -> str:
+    """產生同資料夾 <stem>_ad_cuts.txt 的 UTF-8 廣告跳接文字紀錄。"""
+    from i18n import t as _t
+
+    total_skipped = sum(max(1, int(ev.get("skipped_sec") or 1)) for ev in ad_cuts)
+    lines: List[str] = [
+        _t("ad_cuts.txt_header_file", name=mkv_name),
+        _t("ad_cuts.txt_header_summary", count=len(ad_cuts), total_sec=total_skipped),
+        "-" * 60,
+    ]
+    for idx, ev in enumerate(ad_cuts, start=1):
+        v_sec = max(0, int(round(float(ev.get("video_sec") or 0.0))))
+        skipped_s = max(1, int(ev.get("skipped_sec") or 1))
+        wall = str(ev.get("wall_time") or "--:--:--")
+        is_pre = bool(ev.get("is_preroll"))
+        line_key = "ad_cuts.txt_line_preroll" if is_pre else "ad_cuts.txt_line_midroll"
+        lines.append(
+            _t(
+                line_key,
+                index=idx,
+                video_time=format_seconds(v_sec),
+                wall_time=wall,
+                sec=skipped_s,
+            )
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _probe_media_duration_sec(media_path: Path, timeout_sec: float = 10.0) -> float:
+    """以 ffprobe 取得影片總長度（秒），失敗時安全回傳 0.0。"""
+    if not media_path.is_file():
+        return 0.0
+    try:
+        fp_bin = get_ffprobe_bin()
+        res = subprocess.run(
+            [
+                fp_bin,
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(media_path),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_sec,
+            **_win_no_window_kwargs(),
+        )
+        if res.returncode == 0:
+            raw = (res.stdout or "").strip()
+            if raw:
+                val = float(raw)
+                if val > 0:
+                    return val
+    except Exception:
+        pass
+    return 0.0
+
+
+def inject_mkv_ad_cut_chapters(
+    mkv_path: Path,
+    ad_cuts: Sequence[dict[str, Any]],
+    *,
+    total_duration_sec: Optional[float] = None,
+    log: Optional[Callable[[str], None]] = None,
+) -> Tuple[bool, Optional[Path]]:
+    """
+    將廣告跳接點無損寫入 MKV 章節（FFmpeg -c copy）並於同目錄產出 <stem>_ad_cuts.txt：
+    - 若 ad_cuts 為空，直接略過不做任何重封裝，也不產出文字檔。
+    - 零損壞安全替換：暫存檔須 >512 KB 且通過 _probe_has_valid_media_streams() 才以 os.replace() 替換原檔；
+      若失敗則清除暫存檔並完整保留原始 MKV。
+    """
+    if not ad_cuts or not mkv_path.is_file():
+        return False, None
+
+    dur_sec = (
+        float(total_duration_sec)
+        if total_duration_sec is not None
+        else _probe_media_duration_sec(mkv_path)
+    )
+    ffmeta_text = build_ffmetadata_ad_chapters(ad_cuts, total_duration_sec=dur_sec)
+    if not ffmeta_text:
+        return False, None
+
+    parent_dir = mkv_path.parent
+    stem = mkv_path.stem
+    meta_tmp = parent_dir / f".{stem}_{uuid.uuid4().hex[:6]}.ffmetadata.tmp"
+    tmp_mkv = parent_dir / f".{stem}_{uuid.uuid4().hex[:6]}_chapters.mkv"
+    txt_path = parent_dir / f"{stem}_ad_cuts.txt"
+
+    injected_ok = False
+    try:
+        meta_tmp.write_text(ffmeta_text, encoding="utf-8")
+        ff_bin = get_ffmpeg_bin()
+        cmd = [
+            ff_bin,
+            "-hide_banner",
+            "-loglevel", "warning",
+            "-y",
+            "-i", str(mkv_path),
+            "-i", str(meta_tmp),
+            "-map", "0",
+            "-map_metadata", "0",
+            "-map_chapters", "1",
+            "-c", "copy",
+            str(tmp_mkv),
+        ]
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120.0,
+            **_win_no_window_kwargs(),
+        )
+        if (
+            proc.returncode == 0
+            and tmp_mkv.is_file()
+            and tmp_mkv.stat().st_size > _LIVE_MIN_VALID_BYTES
+            and _probe_has_valid_media_streams(tmp_mkv)
+        ):
+            os.replace(str(tmp_mkv), str(mkv_path))
+            injected_ok = True
+    except Exception:
+        injected_ok = False
+    finally:
+        try:
+            meta_tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if tmp_mkv.exists():
+            try:
+                tmp_mkv.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    if not injected_ok:
+        return False, None
+
+    try:
+        txt_path.write_text(format_ad_cuts_report(mkv_path.name, ad_cuts), encoding="utf-8")
+    except OSError:
+        txt_path = None  # type: ignore[assignment]
+
+    if log:
+        from i18n import t as _t
+        log(
+            _t(
+                "log.twitch_ad_chapters_written",
+                count=len(ad_cuts),
+                txt_name=(txt_path.name if txt_path is not None else ""),
+            )
+        )
+    return True, txt_path
+
+
+def record_twitch_live_with_streamlink(
+    url: str,
+    target_part_path: Path,
+    *,
+    streamlink_bin: Optional[str] = None,
+    cancel_token: Optional[DownloadCancelToken] = None,
+    log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> Tuple[int, str, Optional[Path]]:
+    """
+    使用 Streamlink 濾除 Twitch 廣告並透過 stdout 管線串接 FFmpeg 寫入抗損毀 .mkv.part：
+    - 嚴格套用 CREATE_NO_WINDOW、PYTHONUTF8=1、PYTHONIOENCODING=utf-8。
+    - 監看 Streamlink stderr 並精準追蹤廣告跳接的影片相對時間碼，輸出四語廣告濾除／恢復提示。
+    - 收到停止訊號時先停 Streamlink 供流、再等待 FFmpeg 最多 5 秒完成 MKV 封尾，絕不先刪暫存檔。
+    - 若有廣告跳接，於轉正後無損寫入 MKV 章節並產出同目錄 <stem>_ad_cuts.txt。
+    - 回傳 (returncode, combined_stderr, finalized_mkv_path_or_None)。
+    """
+    sl_bin = streamlink_bin or find_streamlink_executable()
+    if not sl_bin:
+        return 1, "streamlink not found", None
+    ff_bin = get_ffmpeg_bin()
+    ver_str, ver_tuple = get_streamlink_version(sl_bin)
+    sl_cmd = build_streamlink_twitch_cmd(sl_bin, url, version_tuple=ver_tuple)
+    target_part_path.parent.mkdir(parents=True, exist_ok=True)
+    ff_cmd = [
+        ff_bin,
+        "-hide_banner",
+        "-loglevel", "warning",
+        "-y",
+        "-i", "pipe:0",
+        "-c", "copy",
+        "-f", "matroska",
+        str(target_part_path),
+    ]
+
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    popen_kw = _live_popen_kwargs()
+
+    if log:
+        from i18n import t as _t
+        log(_t("log.streamlink_twitch_start", version=ver_str or "OK"))
+
+    sl_proc: Optional[subprocess.Popen] = None
+    ff_proc: Optional[subprocess.Popen] = None
+    stderr_lines: List[str] = []
+    ad_tracker = TwitchAdCutTracker()
+
+    def _has_written_video_data() -> bool:
+        try:
+            return target_part_path.is_file() and target_part_path.stat().st_size > 4096
+        except OSError:
+            return False
+
+    try:
+        sl_proc = subprocess.Popen(
+            sl_cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            **popen_kw,
+        )
+        ff_proc = subprocess.Popen(
+            ff_cmd,
+            stdin=sl_proc.stdout,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            env=env,
+            **popen_kw,
+        )
+        # 關閉父行程對 sl_proc.stdout 的參照，確保 ff_proc 結束時管線正確關閉
+        if sl_proc.stdout is not None:
+            try:
+                sl_proc.stdout.close()
+            except Exception:
+                pass
+        if cancel_token is not None:
+            cancel_token.set_graceful_live(True)
+            cancel_token.register_proc(sl_proc)
+            cancel_token.register_proc(ff_proc)
+
+        if progress_cb:
+            progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
+
+        assert sl_proc.stderr is not None
+        for raw_bytes in sl_proc.stderr:
+            if cancel_token is not None and cancel_token.is_cancelled():
+                break
+            if isinstance(raw_bytes, bytes):
+                line = raw_bytes.decode("utf-8", errors="replace").strip()
+            else:
+                line = str(raw_bytes).strip()
+            if not line:
+                continue
+            stderr_lines.append(line)
+            now_mono = time.monotonic()
+            has_data = _has_written_video_data()
+            if has_data:
+                ad_tracker.mark_stream_data_started(now_mono)
+            low_line = line.lower()
+            if "filtering out segments" in low_line or "pausing stream output" in low_line:
+                ad_tracker.on_ad_pause(now_mono, has_video_data=has_data)
+                if log:
+                    from i18n import t as _t
+                    log(_t("log.twitch_ad_filtering"))
+                if progress_cb:
+                    from i18n import t as _t
+                    progress_cb(50.0, _t("log.twitch_ad_filtering_short"))
+            elif "resuming stream output" in low_line:
+                ad_tracker.on_ad_resume(now_mono)
+                if log:
+                    from i18n import t as _t
+                    log(_t("log.twitch_ad_resumed"))
+                if progress_cb:
+                    progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
+
+        # 先停止 Streamlink 供流，讓 FFmpeg 收到 pipe EOF 自然寫完 MKV 檔尾
+        if sl_proc.poll() is None:
+            DownloadCancelToken._kill_proc(sl_proc, graceful=True)
+        _finish_proc_safely(sl_proc, wait_timeout=5.0)
+
+        # 等待 FFmpeg 最多 5 秒完成 MKV 檔尾封裝
+        if ff_proc.poll() is None:
+            try:
+                ff_proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                DownloadCancelToken._kill_proc(ff_proc, graceful=True)
+        _finish_proc_safely(ff_proc, wait_timeout=3.0)
+    except Exception as exc:
+        if sl_proc is not None and sl_proc.poll() is None:
+            DownloadCancelToken._kill_proc(sl_proc, graceful=False)
+        if ff_proc is not None and ff_proc.poll() is None:
+            DownloadCancelToken._kill_proc(ff_proc, graceful=False)
+        if sl_proc is not None:
+            _finish_proc_safely(sl_proc, wait_timeout=3.0)
+        if ff_proc is not None:
+            _finish_proc_safely(ff_proc, wait_timeout=3.0)
+        stderr_lines.append(str(exc))
+    finally:
+        if cancel_token is not None:
+            if sl_proc is not None:
+                cancel_token.unregister_proc(sl_proc)
+            if ff_proc is not None:
+                cancel_token.unregister_proc(ff_proc)
+
+    # 嚴禁先刪暫存檔！先檢查 >512KB 且經 ffprobe 驗收有效影音串流後將 .mkv.part 轉正為 .mkv
+    saved_mkv = _finalize_live_recorded_part_file([target_part_path], log=log)
+    combined_err = "\n".join(stderr_lines)
+    if saved_mkv is not None and saved_mkv.is_file() and saved_mkv.stat().st_size > _LIVE_MIN_VALID_BYTES:
+        recorded_cuts = ad_tracker.finalize(time.monotonic())
+        if recorded_cuts:
+            inject_mkv_ad_cut_chapters(saved_mkv, recorded_cuts, log=log)
+        return 0, combined_err, saved_mkv
+
+    # 若未寫入任何有效影片（開錄前失敗或未滿 512KB），清理無效殘留檔並回報失敗以便呼叫端退回 yt-dlp
+    _cleanup_invalid_live_part_files([target_part_path])
+    sl_rc = sl_proc.returncode if (sl_proc is not None and sl_proc.returncode is not None) else 1
+    return (sl_rc if sl_rc != 0 else 1), combined_err, None
 
 
 _BEST_H264_ENCODER_CACHE: Optional[Tuple[str, List[str], str]] = None
@@ -2228,9 +2862,15 @@ def download_missing_vod_assets(
 
                 dl_mp4 = next(folder_path.glob(f"{tmp_prefix}*.mp4"), None)
                 if dl_mp4 and dl_mp4.is_file():
-                    if target_mp4.is_file():
-                        target_mp4.unlink()
-                    dl_mp4.replace(target_mp4)
+                    # 嚴禁刪除或覆寫資料夾內既有影片／側錄檔；若目標已存在則自動產生不覆蓋的唯一檔名
+                    final_target = _resolve_non_overwriting_video_target(
+                        folder_path,
+                        folder_name,
+                        dl_mp4.suffix or ".mp4",
+                        suffix_tag="_vod",
+                    )
+                    dl_mp4.replace(final_target)
+                    target_mp4 = final_target
 
             if target_mp4.is_file() and target_mp4.stat().st_size > 0:
                 result["video"] = target_mp4
@@ -2978,6 +3618,8 @@ def _cleanup_new_entries(root_dir: Path, before_paths: set[Path]) -> int:
     for p in all_now:
         if p in before_paths:
             continue
+        if _is_protected_live_recording_file(p):
+            continue
         try:
             if p.is_file() or p.is_symlink():
                 p.unlink()
@@ -3128,6 +3770,8 @@ def download_vod_assets(
     end_sec: Optional[int] = None,
     is_live_hint: Optional[bool] = None,
     live_from_start: bool = False,
+    prefer_streamlink_twitch: bool = True,
+    youtube_sponsorblock: bool = False,
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -3213,6 +3857,8 @@ def download_vod_assets(
                     if section_arg:
                         # 使用無損串流裁切（不加 --force-keyframes-at-cuts），避免 CPU 重編碼過慢導致遠端音軌逾時中斷
                         cmd.extend(["--download-sections", section_arg])
+                    if youtube_sponsorblock and (not is_live_stream) and is_youtube_url(url):
+                        cmd.extend(["--sponsorblock-remove", "sponsor,selfpromo,interaction"])
             else:
                 cmd.append("--skip-download")
             if use_auth:
@@ -3294,10 +3940,38 @@ def download_vod_assets(
                 download_video = False  # 影片已抓好未靜音原檔，yt-dlp 只需補抓 .info.json 與字幕
 
         want_from_start = bool((live_record_mode and live_from_start) or live_range_mode)
-        returncode, combined_output = _run_yt_dlp(use_auth=has_auth, use_live_from_start=want_from_start)
+        streamlink_handled = False
+        returncode = 1
+        combined_output = ""
+        if live_record_mode and prefer_streamlink_twitch and is_twitch_live_channel_url(url):
+            sl_exe = find_streamlink_executable()
+            if sl_exe:
+                sl_part = out_dir / f"{prefix}.mkv.part"
+                sl_rc, sl_err, sl_saved = record_twitch_live_with_streamlink(
+                    url=url,
+                    target_part_path=sl_part,
+                    streamlink_bin=sl_exe,
+                    cancel_token=cancel_token,
+                    log=log,
+                    progress_cb=progress_cb,
+                )
+                if sl_saved is not None and sl_saved.is_file():
+                    returncode = 0
+                    combined_output = sl_err
+                    streamlink_handled = True
+                elif cancel_token is not None and cancel_token.is_cancelled():
+                    raise DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
+                else:
+                    if log:
+                        from i18n import t as _t
+                        reason = (sl_err.strip().splitlines()[-1][:160] if sl_err.strip() else f"exit={sl_rc}")
+                        log(_t("log.streamlink_fallback_ytdlp", reason=reason))
+
+        if not streamlink_handled:
+            returncode, combined_output = _run_yt_dlp(use_auth=has_auth, use_live_from_start=want_from_start)
 
         # 若直播側錄開啟 --live-from-start 失敗（且非使用者停止），自動退回從當前進度錄製
-        if live_record_mode and live_from_start and returncode != 0 and not (cancel_token and cancel_token.is_cancelled()):
+        if (not streamlink_handled) and live_record_mode and live_from_start and returncode != 0 and not (cancel_token and cancel_token.is_cancelled()):
             if log:
                 log(tr_log("[直播側錄] 此直播不支援從開台起點錄製（--live-from-start），自動改從目前進度開始錄製..."))
             returncode, combined_output = _run_yt_dlp(use_auth=has_auth, use_live_from_start=False)
@@ -3310,7 +3984,12 @@ def download_vod_assets(
 
         live_stopped_saved = False
         if cancel_token is not None and cancel_token.is_cancelled():
-            if live_record_mode or cancel_token.is_graceful_live:
+            if streamlink_handled and sl_saved is not None and sl_saved.is_file():
+                live_stopped_saved = True
+                returncode = 0
+                if log:
+                    log(tr_log(f"⏹ 已手動停止直播側錄，影片已安全存檔：{sl_saved.name}"))
+            elif live_record_mode or cancel_token.is_graceful_live:
                 # 嚴禁在檢查與還原 .mkv.part 前清除暫存檔！先檢查 >512KB 且具有效影音串流之檔案並轉正
                 recorded_cands = sorted(
                     [p for p in out_dir.glob(f"{prefix}*") if p.is_file() and p.name.lower().endswith((".mkv", ".ts", ".mp4", ".mkv.part", ".ts.part", ".mp4.part"))],
@@ -3334,7 +4013,7 @@ def download_vod_assets(
             else:
                 for leftover in list(out_dir.glob(f"{prefix}*")):
                     try:
-                        if leftover.is_file():
+                        if leftover.is_file() and not _is_protected_live_recording_file(leftover):
                             leftover.unlink()
                     except Exception:
                         pass
@@ -3395,11 +4074,21 @@ def download_vod_assets(
                 leftover.unlink()
             except OSError:
                 pass
-    chat_file = (
-        next(out_dir.glob(f"{prefix}*.live_chat.json"), None)
-        or next(out_dir.glob(f"{prefix}*.danmaku.xml"), None)
-        or next(out_dir.glob(f"{prefix}*.xml"), None)
+    raw_chat_candidates = (
+        list(out_dir.glob(f"{prefix}*.live_chat.json"))
+        + list(out_dir.glob(f"{prefix}*.danmaku.xml"))
+        + list(out_dir.glob(f"{prefix}*.xml"))
     )
+    chat_file = None
+    for cf in raw_chat_candidates:
+        try:
+            if cf.is_file() and cf.stat().st_size > 0:
+                chat_file = cf
+                break
+            elif cf.is_file() and cf.stat().st_size == 0:
+                cf.unlink(missing_ok=True)
+        except OSError:
+            continue
 
     sub_candidates = list(out_dir.glob(f"{prefix}*.vtt")) + list(out_dir.glob(f"{prefix}*.srt"))
     _lang_priority = ("zh-Hant", "zh-TW", "zh-Hans", "zh", "ja", "en")
@@ -3447,7 +4136,7 @@ def download_vod_assets(
     target_dir.mkdir(parents=True, exist_ok=True)
     file_stem = folder_name
 
-    def _move_and_rename(path: Optional[Path]) -> Optional[Path]:
+    def _move_and_rename(path: Optional[Path], *, protect_existing_video: bool = False) -> Optional[Path]:
         if not path or not path.is_file():
             return path
         if path.name.startswith(prefix):
@@ -3457,6 +4146,14 @@ def download_vod_assets(
         target = target_dir / f"{file_stem}{suffix_part}"
         if target == path:
             return path
+        if protect_existing_video and target.exists():
+            # 同資料夾已存在同名影片／側錄檔時，嚴禁覆寫，自動加上唯一不覆蓋後綴
+            target = _resolve_non_overwriting_video_target(
+                target_dir,
+                file_stem,
+                suffix_part,
+                suffix_tag="_vod",
+            )
         try:
             path.replace(target)
             return target
@@ -3465,7 +4162,7 @@ def download_vod_assets(
                 log(tr_log(f"[警告] 無法將 {path.name} 移動至 {target}：{exc}"))
             return path
 
-    video_file = _move_and_rename(video_file)
+    video_file = _move_and_rename(video_file, protect_existing_video=True)
     chat_file = _move_and_rename(chat_file)
     sub_file = _move_and_rename(sub_file)
     info_file = _move_and_rename(info_file)
@@ -3856,6 +4553,8 @@ def download_generic_video(
     custom_filename: str = "",
     is_live_hint: Optional[bool] = None,
     live_from_start: bool = False,
+    prefer_streamlink_twitch: bool = True,
+    youtube_sponsorblock: bool = False,
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -3908,6 +4607,8 @@ def download_generic_video(
                     allow_playlist=False,
                     custom_filename=f"seg_{idx_s:02d}",
                     is_live_hint=is_live_hint,
+                    prefer_streamlink_twitch=prefer_streamlink_twitch,
+                    youtube_sponsorblock=youtube_sponsorblock,
                     cancel_token=cancel_token,
                     log=log,
                     progress_cb=_seg_prog,
@@ -4099,6 +4800,8 @@ def download_generic_video(
             if section_arg:
                 # 採無損串流裁切（移除 --force-keyframes-at-cuts），速度提升 5~10 倍且避免重編碼拖慢導致音軌中斷
                 cmd.extend(["--download-sections", section_arg])
+            if youtube_sponsorblock and (not is_live_stream) and is_youtube_url(url):
+                cmd.extend(["--sponsorblock-remove", "sponsor,selfpromo,interaction"])
             if use_auth:
                 if eff_browser:
                     cmd.extend(["--cookies-from-browser", eff_browser])
@@ -4171,9 +4874,40 @@ def download_generic_video(
                 else ("準備下載清單／頻道..." if allow_playlist else "準備下載影片...")),
             )
         want_from_start = bool((live_record_mode and live_from_start) or live_range_mode)
-        rc, out_txt, saved_list = _run_dl(use_auth=has_auth, use_live_from_start=want_from_start)
+        streamlink_handled = False
+        rc = 1
+        out_txt = ""
+        saved_list: List[Path] = []
+        if live_record_mode and prefer_streamlink_twitch and is_twitch_live_channel_url(url):
+            sl_exe = find_streamlink_executable()
+            if sl_exe:
+                sl_stem = expected_live_stem or f"twitch_live_{uuid.uuid4().hex[:6]}"
+                sl_part = out_dir / f"{sl_stem}.mkv.part"
+                sl_rc, sl_err, sl_saved = record_twitch_live_with_streamlink(
+                    url=url,
+                    target_part_path=sl_part,
+                    streamlink_bin=sl_exe,
+                    cancel_token=cancel_token,
+                    log=log,
+                    progress_cb=progress_cb,
+                )
+                if sl_saved is not None and sl_saved.is_file():
+                    rc = 0
+                    out_txt = sl_err
+                    saved_list = [sl_saved]
+                    streamlink_handled = True
+                elif cancel_token is not None and cancel_token.is_cancelled():
+                    raise DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
+                else:
+                    if log:
+                        from i18n import t as _t
+                        reason = (sl_err.strip().splitlines()[-1][:160] if sl_err.strip() else f"exit={sl_rc}")
+                        log(_t("log.streamlink_fallback_ytdlp", reason=reason))
 
-        if live_record_mode and live_from_start and rc != 0 and not saved_list and not (cancel_token and cancel_token.is_cancelled()):
+        if not streamlink_handled:
+            rc, out_txt, saved_list = _run_dl(use_auth=has_auth, use_live_from_start=want_from_start)
+
+        if (not streamlink_handled) and live_record_mode and live_from_start and rc != 0 and not saved_list and not (cancel_token and cancel_token.is_cancelled()):
             if log:
                 log(tr_log("[直播側錄] 此直播不支援從開台起點錄製（--live-from-start），自動改從目前進度開始錄製..."))
             rc, out_txt, saved_list = _run_dl(use_auth=has_auth, use_live_from_start=False)
@@ -4211,7 +4945,12 @@ def download_generic_video(
 
         live_stopped_saved = False
         if cancel_token is not None and cancel_token.is_cancelled():
-            if live_record_mode or cancel_token.is_graceful_live:
+            if streamlink_handled and saved_list:
+                live_stopped_saved = True
+                rc = 0
+                if log:
+                    log(tr_log(f"⏹ 已手動停止直播側錄，影片已安全存檔：{saved_list[-1].name}"))
+            elif live_record_mode or cancel_token.is_graceful_live:
                 saved_live = _finalize_or_raise_on_live_cancel()
                 saved_list = [saved_live]
                 live_stopped_saved = True

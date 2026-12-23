@@ -972,6 +972,8 @@ def format_vod_segment_label(idx: int, seg: Mapping[str, Any]) -> str:
 
     if kind == "merged":
         return f"🔗 完整無損合併檔（{hhmm} 合併，{dur_txt}）"
+    if kind == "vod_download":
+        return f"📥 完整 VOD 下載（{hhmm} 下載，{dur_txt}）"
     if kind == "range_clip" or (s_sec is not None and e_sec is not None):
         if s_sec is not None and e_sec is not None:
             rng_txt = f"{format_seconds(float(s_sec))} - {format_seconds(float(e_sec))}"
@@ -1043,6 +1045,13 @@ def register_stream_recording_to_library(
         if existing_vp and _norm_file_key(Path(existing_vp)) == norm_path:
             matched_key = str(k)
             break
+        existing_segs = rec.get("segments")
+        if isinstance(existing_segs, list) and any(
+            isinstance(s, Mapping) and str(s.get("path") or "").strip() and _norm_file_key(Path(str(s["path"]))) == norm_path
+            for s in existing_segs
+        ):
+            matched_key = str(k)
+            break
 
     if matched_key is not None:
         rec = external_records[matched_key]
@@ -1072,7 +1081,7 @@ def register_stream_recording_to_library(
             rec["custom_title"] = title.strip()
         if not str(rec.get("custom_uploader") or "").strip() and uploader.strip():
             rec["custom_uploader"] = uploader.strip()
-        if kind == "merged" or not str(rec.get("video_path") or "").strip():
+        if kind in ("merged", "vod_download") or not str(rec.get("video_path") or "").strip():
             rec["video_path"] = str(resolved)
         rec["added_at"] = max(float(rec.get("added_at") or 0.0), now_ts)
         return matched_key, False, len(rec["segments"])
@@ -1482,15 +1491,25 @@ def scan_local_vod_library(
     external_video_paths: set[str] = set()
     for raw_record in external_records.values():
         if isinstance(raw_record, Mapping):
+            cand_paths: List[str] = []
             vp_str = str(raw_record.get("video_path") or "").strip()
             if vp_str:
+                cand_paths.append(vp_str)
+            raw_segs = raw_record.get("segments")
+            if isinstance(raw_segs, list):
+                for s_item in raw_segs:
+                    if isinstance(s_item, Mapping):
+                        sp_str = str(s_item.get("path") or "").strip()
+                        if sp_str:
+                            cand_paths.append(sp_str)
+            for cp_str in cand_paths:
                 try:
-                    vp_obj = Path(vp_str)
-                    if _is_non_live_download_asset(vp_obj, raw_record):
+                    cp_obj = Path(cp_str)
+                    if _is_non_live_download_asset(cp_obj, raw_record):
                         continue
-                    external_video_paths.add(str(vp_obj.resolve()).lower())
+                    external_video_paths.add(str(cp_obj.resolve()).lower())
                 except OSError:
-                    external_video_paths.add(vp_str.lower())
+                    external_video_paths.add(cp_str.lower())
 
     stale_live_records: List[str] = []
     for folder_name, raw_record in list(external_records.items()):
@@ -1518,7 +1537,36 @@ def scan_local_vod_library(
             continue
 
         clip_dir = clips_base_dir / key
-        clip_files = sorted(clip_dir.glob("*.mp4")) if clip_dir.is_dir() else []
+        cand_clip_dirs: List[Path] = [clip_dir]
+        try:
+            dl_root_resolved = downloads_dir.resolve()
+        except OSError:
+            dl_root_resolved = downloads_dir
+        media_parents: List[Path] = [video_path.parent]
+        for seg in segs:
+            raw_sp = str(seg.get("path") or "").strip() if isinstance(seg, Mapping) else ""
+            if raw_sp:
+                media_parents.append(Path(raw_sp).parent)
+        for mp in media_parents:
+            try:
+                mp_res = mp.resolve()
+                if mp_res.parent == dl_root_resolved and mp_res.name:
+                    alt_cd = clips_base_dir / mp_res.name
+                    if alt_cd not in cand_clip_dirs:
+                        cand_clip_dirs.append(alt_cd)
+            except (OSError, RuntimeError):
+                continue
+        clip_files_map: dict[str, Path] = {}
+        chosen_clip_dir = clip_dir
+        for cd in cand_clip_dirs:
+            if cd.is_dir():
+                found_cfs = sorted(cd.glob("*.mp4"))
+                if found_cfs and (not chosen_clip_dir.is_dir() or not list(chosen_clip_dir.glob("*.mp4"))):
+                    chosen_clip_dir = cd
+                for cf in found_cfs:
+                    clip_files_map[_norm_file_key(cf)] = cf
+        clip_dir = chosen_clip_dir
+        clip_files = sorted(clip_files_map.values(), key=lambda p: p.name.casefold())
         if registered_live and not explicit_import:
             existing_segs = []
             for seg in segs:
@@ -1660,6 +1708,7 @@ def scan_local_vod_library(
         mtime = 0.0
         size_bytes = 0
 
+        video_files: List[Path] = []
         if dl_dir.is_dir():
             video_files = sorted(
                 p for p in dl_dir.iterdir()
@@ -1669,14 +1718,33 @@ def scan_local_vod_library(
                 p for p in dl_dir.iterdir()
                 if p.is_file() and p.suffix.lower() in (".mp3", ".m4a", ".wav", ".opus")
             )
-            media_file = video_files[0] if video_files else (audio_files[0] if audio_files else None)
-            if media_file:
-                try:
-                    resolved_media = str(media_file.resolve()).lower()
-                except OSError:
-                    resolved_media = str(media_file).lower()
-                if resolved_media in external_video_paths:
+            # 僅當該資料夾內「所有」影片皆已登記於 external_video_paths 時才略過；
+            # 若同資料夾同時存在已登記側錄檔與新下載完整原片，必須保留以便後續歸併為同一卡片的雙分段。
+            if video_files:
+                all_in_ext = True
+                for vf in video_files:
+                    try:
+                        rv = str(vf.resolve()).lower()
+                    except OSError:
+                        rv = str(vf).lower()
+                    if rv not in external_video_paths:
+                        all_in_ext = False
+                        break
+                if all_in_ext:
                     continue
+                # 優先選完整 .mp4 作為主影片，其餘（如側錄 .mkv）全數保留於 segments
+                mp4_primary = next((vf for vf in video_files if vf.suffix.lower() == ".mp4" and "_live_" not in vf.stem.lower()), None)
+                media_file = mp4_primary or video_files[0]
+            else:
+                media_file = audio_files[0] if audio_files else None
+                if media_file:
+                    try:
+                        resolved_media = str(media_file.resolve()).lower()
+                    except OSError:
+                        resolved_media = str(media_file).lower()
+                    if resolved_media in external_video_paths:
+                        continue
+            if media_file:
                 video_path = media_file
                 try:
                     st = video_path.stat()
@@ -1690,6 +1758,8 @@ def scan_local_vod_library(
                     chat_path = found_chat
                     break
             info_path = next(dl_dir.glob("*.info.json"), None)
+            disk_source_url = ""
+            disk_stream_key = ""
             if info_path and info_path.is_file():
                 try:
                     info_data = json.loads(info_path.read_text(encoding="utf-8", errors="ignore"))
@@ -1697,8 +1767,17 @@ def scan_local_vod_library(
                         if str(info_data.get("title", "")).strip():
                             title = str(info_data["title"]).strip()
                         uploader = str(info_data.get("uploader") or info_data.get("channel") or "").strip()
+                        disk_source_url = str(
+                            info_data.get("webpage_url") or info_data.get("original_url") or ""
+                        ).strip()
+                        if disk_source_url:
+                            disk_stream_key = compute_stream_key(disk_source_url, recorded_at=mtime or None)
                 except Exception:
                     pass
+        else:
+            info_path = None
+            disk_source_url = ""
+            disk_stream_key = ""
 
         override = entry_overrides.get(fname, {})
         if isinstance(override, Mapping):
@@ -1717,6 +1796,41 @@ def scan_local_vod_library(
         if video_path is None and not clip_files:
             continue
 
+        disk_segs: List[dict[str, Any]] = []
+        has_live_marker = bool(dl_dir.is_dir() and (dl_dir / ".vtpulse_live_stream").is_file())
+        if video_files:
+            for vf in video_files:
+                if not vf.is_file():
+                    continue
+                try:
+                    vf_mt = vf.stat().st_mtime
+                except OSError:
+                    vf_mt = mtime
+                is_live_seg = (
+                    ("_live_" in vf.stem.lower())
+                    or (vf.suffix.lower() in (".mkv", ".ts"))
+                    or (has_live_marker and vf.suffix.lower() != ".mp4")
+                )
+                disk_segs.append({
+                    "path": str(vf),
+                    "kind": "live_record" if is_live_seg else "vod_download",
+                    "recorded_at": vf_mt,
+                    "duration_sec": 0.0,
+                    "start_sec": None,
+                    "end_sec": None,
+                    "label": "",
+                })
+        elif video_path is not None and video_path.is_file():
+            disk_segs = [{
+                "path": str(video_path),
+                "kind": "vod_download",
+                "recorded_at": mtime,
+                "duration_sec": 0.0,
+                "start_sec": None,
+                "end_sec": None,
+                "label": "",
+            }]
+
         entries.append(
             LocalVodEntry(
                 folder_name=fname,
@@ -1729,11 +1843,175 @@ def scan_local_vod_library(
                 size_bytes=size_bytes,
                 uploader=uploader,
                 note=note,
+                info_path=info_path,
+                stream_key=disk_stream_key,
+                source_url=disk_source_url,
+                segments=disk_segs,
             )
         )
 
+    entries = _merge_duplicate_vod_entries(entries, downloads_dir=downloads_dir)
     entries.sort(key=lambda e: e.mtime, reverse=True)
     return entries
+
+
+def _entry_media_file_keys(entry: LocalVodEntry) -> set[str]:
+    keys: set[str] = set()
+    if entry.video_path is not None:
+        keys.add(_norm_file_key(entry.video_path))
+    for seg in entry.segments or []:
+        if isinstance(seg, Mapping):
+            raw_p = str(seg.get("path") or "").strip()
+            if raw_p:
+                keys.add(_norm_file_key(Path(raw_p)))
+    return keys
+
+
+def _entry_live_marker_digests(entry: LocalVodEntry, downloads_dir: Path) -> set[str]:
+    digests: set[str] = set()
+    if entry.stream_key:
+        digests.add(hashlib.sha256(entry.stream_key.strip().encode("utf-8", errors="ignore")).hexdigest()[:16])
+    cand_dirs: List[Path] = []
+    if entry.folder_name:
+        cand_dirs.append(downloads_dir / entry.folder_name)
+    if entry.video_path is not None:
+        cand_dirs.append(entry.video_path.parent)
+    for seg in entry.segments or []:
+        if isinstance(seg, Mapping) and str(seg.get("path") or "").strip():
+            cand_dirs.append(Path(str(seg["path"])).parent)
+    for d in cand_dirs:
+        try:
+            marker = d / ".vtpulse_live_stream"
+            if marker.is_file():
+                val = marker.read_text(encoding="ascii", errors="ignore").strip()
+                if val:
+                    digests.add(val)
+        except OSError:
+            continue
+    return digests
+
+
+def _merge_two_vod_entries(base: LocalVodEntry, other: LocalVodEntry) -> LocalVodEntry:
+    """將同場直播的兩筆 LocalVodEntry 安全合併為單一卡片，保留所有分段、原片、彈幕與切片。"""
+    merged_clips_map: dict[str, Path] = {}
+    for cf in list(base.clip_files or []) + list(other.clip_files or []):
+        merged_clips_map[_norm_file_key(cf)] = cf
+    merged_clips = sorted(merged_clips_map.values(), key=lambda p: p.name.casefold())
+
+    raw_segs: List[dict[str, Any]] = []
+    for ent in (base, other):
+        if ent.segments:
+            raw_segs.extend(ent.segments)
+        elif ent.video_path is not None and ent.video_path.is_file():
+            raw_segs.append({
+                "path": str(ent.video_path),
+                "kind": "live_record" if ent.is_external else "vod_download",
+                "recorded_at": ent.mtime,
+                "duration_sec": 0.0,
+                "start_sec": None,
+                "end_sec": None,
+                "label": "",
+            })
+        if ent.video_path is not None and ent.video_path.is_file():
+            vp_key = _norm_file_key(ent.video_path)
+            if not any(
+                isinstance(s, Mapping) and str(s.get("path") or "").strip() and _norm_file_key(Path(str(s["path"]))) == vp_key
+                for s in raw_segs
+            ):
+                raw_segs.append({
+                    "path": str(ent.video_path),
+                    "kind": "live_record" if ent.is_external else "vod_download",
+                    "recorded_at": ent.mtime,
+                    "duration_sec": 0.0,
+                    "start_sec": None,
+                    "end_sec": None,
+                    "label": "",
+                })
+    merged_segs = normalize_vod_segments(raw_segs)
+
+    base_vp_ok = bool(base.video_path and base.video_path.is_file())
+    other_vp_ok = bool(other.video_path and other.video_path.is_file())
+    chosen_vp = base.video_path
+    if not base_vp_ok and other_vp_ok:
+        chosen_vp = other.video_path
+    elif base_vp_ok and other_vp_ok and base.video_path is not None and other.video_path is not None:
+        # 若另一筆為完整下載的 .mp4（例如一條龍 VOD）而原筆為 .mkv 側錄，優先以完整 .mp4 為主影片，.mkv 完整保留於 segments
+        if base.video_path.suffix.lower() == ".mkv" and other.video_path.suffix.lower() == ".mp4":
+            chosen_vp = other.video_path
+
+    chosen_clip_dir = base.clip_dir
+    if (not base.clip_files and other.clip_files) or (not base.clip_dir.is_dir() and other.clip_dir.is_dir()):
+        chosen_clip_dir = other.clip_dir
+
+    chosen_title = base.title
+    if (not chosen_title or chosen_title == base.folder_name) and other.title:
+        chosen_title = other.title
+
+    return LocalVodEntry(
+        folder_name=base.folder_name,
+        title=chosen_title,
+        video_path=chosen_vp,
+        chat_path=base.chat_path if (base.chat_path and base.chat_path.is_file()) else (other.chat_path or base.chat_path),
+        clip_dir=chosen_clip_dir,
+        clip_files=merged_clips,
+        mtime=max(float(base.mtime or 0.0), float(other.mtime or 0.0)),
+        size_bytes=max(int(base.size_bytes or 0), int(other.size_bytes or 0)),
+        uploader=base.uploader or other.uploader,
+        is_external=base.is_external,
+        note=base.note or other.note,
+        subtitle_path=base.subtitle_path if (base.subtitle_path and base.subtitle_path.is_file()) else (other.subtitle_path or base.subtitle_path),
+        info_path=base.info_path if (base.info_path and base.info_path.is_file()) else (other.info_path or base.info_path),
+        stream_key=base.stream_key or other.stream_key,
+        source_url=base.source_url or other.source_url,
+        segments=merged_segs,
+    )
+
+
+def _merge_duplicate_vod_entries(
+    entries: List[LocalVodEntry],
+    *,
+    downloads_dir: Path,
+) -> List[LocalVodEntry]:
+    """彙整端去重合併：將具備相同正規化 stream_key、重疊實體媒體檔或同側錄標記的重複項目收斂為單一卡片。"""
+    merged: List[LocalVodEntry] = []
+    stream_key_index: dict[str, int] = {}
+    file_key_index: dict[str, int] = {}
+    marker_index: dict[str, int] = {}
+
+    def _register_indices(idx: int, ent: LocalVodEntry) -> None:
+        sk = str(ent.stream_key or "").strip().casefold()
+        if sk:
+            stream_key_index[sk] = idx
+        for fk in _entry_media_file_keys(ent):
+            file_key_index[fk] = idx
+        for md in _entry_live_marker_digests(ent, downloads_dir):
+            marker_index[md] = idx
+
+    for ent in entries:
+        target_idx: Optional[int] = None
+        sk = str(ent.stream_key or "").strip().casefold()
+        if sk and sk in stream_key_index:
+            target_idx = stream_key_index[sk]
+        if target_idx is None:
+            for fk in _entry_media_file_keys(ent):
+                if fk in file_key_index:
+                    target_idx = file_key_index[fk]
+                    break
+        if target_idx is None:
+            for md in _entry_live_marker_digests(ent, downloads_dir):
+                if md in marker_index:
+                    target_idx = marker_index[md]
+                    break
+
+        if target_idx is None:
+            new_idx = len(merged)
+            merged.append(ent)
+            _register_indices(new_idx, ent)
+        else:
+            merged[target_idx] = _merge_two_vod_entries(merged[target_idx], ent)
+            _register_indices(target_idx, merged[target_idx])
+
+    return merged
 
 def _hhmmss_to_sec(hhmmss: str) -> int:
     return int(hhmmss[0:2]) * 3600 + int(hhmmss[2:4]) * 60 + int(hhmmss[4:6])

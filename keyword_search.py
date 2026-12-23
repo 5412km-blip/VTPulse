@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -58,6 +59,69 @@ def _open_search_db(db_path: Optional[Path] = None) -> sqlite3.Connection:
             "author, text, content='entries', content_rowid='id', tokenize='trigram')"
         )
     return conn
+
+
+def prune_missing_indexed_files(
+    db_path: Optional[Path] = None,
+    deleted_paths: Optional[Sequence[Path]] = None,
+) -> int:
+    """清理 search_index.db 中已不存在或位於指定已刪除路徑底下的失效索引列，回傳清除的檔案數。"""
+    target_db = Path(db_path) if db_path is not None else DEFAULT_SEARCH_INDEX_DB
+    if not target_db.is_file():
+        return 0
+    del_norm: List[str] = []
+    for raw in deleted_paths or ():
+        try:
+            del_norm.append(os.path.normcase(str(Path(raw).resolve())))
+        except OSError:
+            del_norm.append(os.path.normcase(str(Path(raw))))
+
+    def _under_deleted(fp_str: str) -> bool:
+        if not del_norm:
+            return False
+        norm_fp = os.path.normcase(fp_str)
+        for dp in del_norm:
+            if norm_fp == dp or norm_fp.startswith(dp + os.sep):
+                return True
+        return False
+
+    conn = _open_search_db(target_db)
+    removed = 0
+    try:
+        use_fts = _check_fts5_trigram(conn)
+        rows = conn.execute("SELECT file_path FROM indexed_files").fetchall()
+        stale_keys: List[str] = []
+        for (fp_key,) in rows:
+            fp_s = str(fp_key or "").strip()
+            if not fp_s:
+                continue
+            if _under_deleted(fp_s) or not Path(fp_s).is_file():
+                stale_keys.append(fp_s)
+        if not stale_keys:
+            return 0
+        with conn:
+            for fp_key in stale_keys:
+                if use_fts:
+                    old_rows = conn.execute(
+                        "SELECT id, author, text FROM entries WHERE file_path = ?",
+                        (fp_key,),
+                    ).fetchall()
+                    for rid, auth, txt in old_rows:
+                        try:
+                            conn.execute(
+                                "INSERT INTO entries_fts(entries_fts, rowid, author, text) VALUES('delete', ?, ?, ?)",
+                                (rid, auth, txt),
+                            )
+                        except sqlite3.Error:
+                            pass
+                conn.execute("DELETE FROM entries WHERE file_path = ?", (fp_key,))
+                conn.execute("DELETE FROM indexed_files WHERE file_path = ?", (fp_key,))
+                removed += 1
+    except sqlite3.Error:
+        return removed
+    finally:
+        conn.close()
+    return removed
 
 
 def _ensure_file_indexed(

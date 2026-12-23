@@ -5,6 +5,19 @@
 
 ---
 
+## 2026-12-24
+
+### 直播庫防覆寫與徹底清理、全專案彈窗防擠出、Twitch 去廣告側錄與章節標記、剪裁預覽防連點
+- **本機直播庫開啟資料夾（`ui_vod_library.py`）**：主清單工具列與關聯分段右鍵選單支援透過 `explorer /select,` 直接開啟素材、精華與分段資料夾並精準選取檔案。
+- **側錄檔保護與同場歸併修復（`bot.py`、`converter.py`、`media_ops.py`、`ui_vod_library.py`）**：修復「先直播側錄 → 結束後一條龍」重複建卡，並建立側錄檔保護與不覆蓋唯一輸出檔名機制，確保下載完整原片或補載原片時絕不覆寫或刪除既有 `*_live_*.mkv`，原片、側錄檔與多段區間檔完整並存並歸併於同一張直播庫卡片。
+- **剪裁預覽防連點與單實例喚醒（`converter.py`、`ui_keyword_search.py`、`trim_qt.py`）**：候選清單與關鍵字搜尋剪裁預覽補上啟動鎖、600ms 去抖動、單實例前景喚醒與即時載入回饋，避免連點重複開啟多個預覽視窗。
+- **全專案彈窗「固定底列優先 ＋ 長內容可捲動」總體檢（`ui_theme.py`、`ui_vod_library.py`、`ui_dialogs.py`、`converter.py`、`env_check.py`、`ui_tags_groups.py`、`ui_glossary.py`、`ui_sheet_batch.py`、`ui_keyword_search.py`、`ui_trim_tk.py`）**：強化工作區高度夾限（88% 高、92% 寬）與 20+ 彈窗固定底列佈局，包含多筆長路徑「第二次確認永久刪除」等動態視窗全面改為可捲動清單，確保按鈕永不被擠出可視區。
+- **Twitch 免費帳號去廣告側錄、MKV 章節標記與 SponsorBlock（`bot.py`、`env_check.py`、`ui_dialogs.py`、`converter.py`、`THIRD_PARTY_LICENSES.md`）**：隔離整合 `bin/streamlink/` ＋ FFmpeg 無損 `.mkv.part` 管線（支援優雅停止轉正、版本自適應旗標與開錄失敗無縫退回 `yt-dlp`）、環境健檢官方單鍵下載（含 SHA-256 驗證、防 Zip Slip 與僅本機模式攔截）、精準影片時間碼追蹤與無損 MKV 廣告跳接章節寫入（同步輸出 `_ad_cuts.txt`），以及系統設定選配 YouTube VOD SponsorBlock 開關。
+- **永久刪除徹底清理與媒體存在狀態即時同步（`ui_vod_library.py`、`media_ops.py`、`converter.py`、`bot.py`、`keyword_search.py`）**：永久刪除整場直播時連同所有分段受管目錄、`.live_chat.json` 與關聯 `clips/` 一併清理並同步清除草稿與搜尋索引（遇 `PermissionError` 明確回報殘留路徑、不靜默吞錯），並修正 0 位元組空彈幕檔不誤判為已存在；程式內刪除或外部檔案總管刪除後，透過 `<FocusIn>` 去抖動與分頁切換即時同步直播庫、分頁 1、分頁 4 影片歷史及分頁 5 圖片／GIF 歷史與預覽區。
+- **當時驗證數據**：主程式四語各 1,045 個 Key 對齊；全專案 Python 編譯 40 支、回歸 238 / 238、GUI 煙霧 126 / 126、`pre_release_check.py` PASS、`git diff --check` 通過；`cache/ui_crash.log` 與 `config.json` 驗證前後 SHA-256 雜湊完全一致。
+
+---
+
 ## 2026-12-23
 
 ### 系統設定防呆、內嵌影片／封面下載、右鍵精簡與 Twitch 頭像／Logo 過濾修復

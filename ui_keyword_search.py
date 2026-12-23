@@ -1463,25 +1463,35 @@ class KeywordSearchWindow(tk.Toplevel):
         local_path = hit.video_path if hit.video_path and hit.video_path.is_file() else None
         video_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".flv", ".avi", ".mpg", ".mpeg", ".m2ts"}
         if local_path and local_path.suffix.lower() in video_exts:
-            if self.app._launch_qt_trim_dialog(
+            if hasattr(self.app, "open_local_trim_preview"):
+                self.app.open_local_trim_preview(
+                    -1, local_path, initial_playhead_sec=hit.time_sec,
+                    clip_override=clip, on_apply=commit_preview, prefer_qt=True,
+                )
+            elif not self.app._launch_qt_trim_dialog(
                 -1, local_path, initial_playhead_sec=hit.time_sec,
                 clip_override=clip, on_apply=commit_preview,
             ):
-                return
-            ClipTrimDialog(
-                self.app, -1, initial_playhead_sec=hit.time_sec,
-                clip_override=clip, on_apply=commit_preview, video_path=local_path,
-            )
+                ClipTrimDialog(
+                    self.app, -1, initial_playhead_sec=hit.time_sec,
+                    clip_override=clip, on_apply=commit_preview, video_path=local_path,
+                )
         elif hit.vod_url:
             self.app._open_cloud_clip_trim_dialog(
                 -1, hit.vod_url, open_browser_now=True,
                 pending_clip=clip, on_apply=commit_preview,
             )
         elif local_path and local_path.is_file():
-            ClipTrimDialog(
-                self.app, -1, initial_playhead_sec=hit.time_sec,
-                clip_override=clip, on_apply=commit_preview, video_path=local_path,
-            )
+            if hasattr(self.app, "open_local_trim_preview"):
+                self.app.open_local_trim_preview(
+                    -1, local_path, initial_playhead_sec=hit.time_sec,
+                    clip_override=clip, on_apply=commit_preview, prefer_qt=False,
+                )
+            else:
+                ClipTrimDialog(
+                    self.app, -1, initial_playhead_sec=hit.time_sec,
+                    clip_override=clip, on_apply=commit_preview, video_path=local_path,
+                )
         else:
             messagebox.showwarning(tr_log("提示"), tr_log("找不到可預覽的本機素材或來源網址。"), parent=self)
 

@@ -178,7 +178,7 @@ class BatchQueueWindow(tk.Toplevel):
 
         input_frame = ttk.LabelFrame(self, text="新增直播網址（每行一個 YouTube 網址，支援 # 註解行）")
 
-        input_frame.pack(fill="x", padx=10, pady=(8, 4))
+        input_frame.pack(side="top", fill="x", padx=10, pady=(8, 4))
 
 
 
@@ -230,9 +230,13 @@ class BatchQueueWindow(tk.Toplevel):
 
 
 
+        ctrl_bar = ttk.Frame(self)
+
+        ctrl_bar.pack(side="bottom", fill="x", padx=10, pady=(4, 10))
+
         list_frame = ttk.LabelFrame(self, text="排程佇列清單（可個別指定每支直播的情境預設與拆歌模式）")
 
-        list_frame.pack(fill="both", expand=True, padx=10, pady=4)
+        list_frame.pack(side="top", fill="both", expand=True, padx=10, pady=4)
 
 
 
@@ -342,10 +346,6 @@ class BatchQueueWindow(tk.Toplevel):
         ttk.Button(preset_bar, text="套用到選取項目", command=self._apply_preset_to_selected).pack(side="left")
 
 
-
-        ctrl_bar = ttk.Frame(self)
-
-        ctrl_bar.pack(fill="x", padx=10, pady=(4, 10))
 
         ttk.Button(ctrl_bar, text="移除選取", command=self._remove_selected).pack(side="left", padx=3)
 
@@ -1117,19 +1117,20 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         dlg.title(tr_text("新增主播記憶"))
 
-        dlg.geometry("320x120")
-
         dlg.transient(self)
 
         dlg.grab_set()
 
-        ttk.Label(dlg, text="請輸入主播名稱（例如：熙歌145、露恰可愛）：").pack(anchor="w", padx=12, pady=(12, 4))
+        btn_row = ttk.Frame(dlg)
+        btn_row.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
+
+        ttk.Label(dlg, text="請輸入主播名稱（例如：熙歌145、露恰可愛）：").pack(side="top", anchor="w", padx=12, pady=(12, 4))
 
         name_var = tk.StringVar(value=self.app._get_current_streamer_name())
 
         ent = ttk.Entry(dlg, textvariable=name_var)
 
-        ent.pack(fill="x", padx=12, pady=(0, 10))
+        ent.pack(side="top", fill="x", padx=12, pady=(0, 6))
 
         ent.focus_set()
 
@@ -1151,7 +1152,12 @@ class StreamerMemoryDialog(tk.Toplevel):
 
 
 
-        ttk.Button(dlg, text="確定", command=_ok).pack(side="right", padx=12, pady=(0, 8))
+        ttk.Button(btn_row, text="確定", command=_ok).pack(side="right")
+        ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side="right", padx=(0, 6))
+        ent.bind("<Return>", lambda _e: _ok())
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        if hasattr(self.app, "_fit_dialog_to_content"):
+            self.app._fit_dialog_to_content(dlg, min_w=340, max_w=520, min_h=130, max_h=220)
 
 
 
@@ -1327,6 +1333,14 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.background_run_var = tk.BooleanVar(value=bool(app.background_run_var.get()))
 
+        self.prefer_streamlink_twitch_var = tk.BooleanVar(
+            value=bool(getattr(app, "prefer_streamlink_twitch_var", tk.BooleanVar(value=True)).get())
+        )
+
+        self.youtube_sponsorblock_var = tk.BooleanVar(
+            value=bool(getattr(app, "youtube_sponsorblock_var", tk.BooleanVar(value=False)).get())
+        )
+
         self.plugin_stream_mode_var = tk.StringVar(
 
             value=app.BRIDGE_STREAM_MODE_LABELS.get(app.bridge_stream_mode_var.get(), app.BRIDGE_STREAM_MODE_LABELS["full_analyze"])
@@ -1481,57 +1495,16 @@ class AppSettingsDialog(tk.Toplevel):
 
     def _build_ui(self) -> None:
 
-        # 設定項目會隨功能增加；使用可捲動內容區，避免螢幕較小時下方設定被裁掉。
+        # 底部動作列先固定（Fixed Footer First），確保螢幕縮放或設定項目增加時按鈕永遠可見。
+        btn_bar = ttk.Frame(self)
+        self._settings_button_bar = btn_bar
+        btn_bar.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
 
-        body = ttk.Frame(self)
-
-        body.pack(fill="both", expand=True)
-
-        self._settings_canvas = tk.Canvas(body, highlightthickness=0, borderwidth=0)
-
-        scrollbar = ttk.Scrollbar(body, orient="vertical", command=self._settings_canvas.yview)
-
-        self._settings_canvas.configure(yscrollcommand=scrollbar.set)
-
-        self._settings_canvas.pack(side="left", fill="both", expand=True)
-
-        scrollbar.pack(side="right", fill="y")
-
-        content = ttk.Frame(self._settings_canvas)
-
+        # 設定項目會隨功能增加；使用共用可捲動內容區（含 Enter/Leave/Destroy 滾輪安全清理）。
+        scroll_outer, content, canvas, _scrollbar = create_scrollable_frame(self)
+        self._settings_canvas = canvas
         self._settings_content = content
-
-        self._settings_canvas_window = self._settings_canvas.create_window(
-
-            (0, 0), window=content, anchor="nw"
-
-        )
-
-        content.bind(
-
-            "<Configure>",
-
-            lambda _event: self._settings_canvas.configure(
-
-                scrollregion=self._settings_canvas.bbox("all")
-
-            ),
-
-        )
-
-        self._settings_canvas.bind(
-
-            "<Configure>",
-
-            lambda event: self._settings_canvas.itemconfigure(
-
-                self._settings_canvas_window, width=event.width
-
-            ),
-
-        )
-
-        self.bind("<MouseWheel>", self._on_settings_mousewheel, add="+")
+        scroll_outer.pack(side="top", fill="both", expand=True)
 
 
 
@@ -1560,6 +1533,26 @@ class AppSettingsDialog(tk.Toplevel):
             variable=self.background_run_var,
 
             command=self._on_background_run_changed,
+
+        ).pack(anchor="w", padx=10, pady=(0, 6))
+
+        ttk.Checkbutton(
+
+            dl_frame,
+
+            text=t("settings.prefer_streamlink_twitch"),
+
+            variable=self.prefer_streamlink_twitch_var,
+
+        ).pack(anchor="w", padx=10, pady=(0, 6))
+
+        ttk.Checkbutton(
+
+            dl_frame,
+
+            text=t("settings.youtube_sponsorblock"),
+
+            variable=self.youtube_sponsorblock_var,
 
         ).pack(anchor="w", padx=10, pady=(0, 6))
 
@@ -1919,10 +1912,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         pref_frame.columnconfigure(1, weight=1)
 
-        # 底部動作列
-        btn_bar = ttk.Frame(self)
-        self._settings_button_bar = btn_bar
-        btn_bar.pack(fill="x", padx=12, pady=(4, 10))
+        # 填充底部動作列按鈕（btn_bar 已於頂部優先 pack(side="bottom") 固定）
         self.save_btn = ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close, state="disabled")
         self.save_btn.pack(side="left")
         ttk.Button(btn_bar, text=t("env_check.open_btn"), command=self.app.open_env_check_dialog).pack(side="left", padx=(8, 0))
@@ -1963,6 +1953,8 @@ class AppSettingsDialog(tk.Toplevel):
         return {
             "show_confirm": self.show_confirm_var,
             "background_run": self.background_run_var,
+            "prefer_streamlink_twitch": self.prefer_streamlink_twitch_var,
+            "youtube_sponsorblock": self.youtube_sponsorblock_var,
             "plugin_stream_mode": self.plugin_stream_mode_var,
             "plugin_quality": self.plugin_quality_var,
             "auto_group_enabled": self.auto_group_enabled_var,
@@ -2140,6 +2132,12 @@ class AppSettingsDialog(tk.Toplevel):
         self.app.skip_download_confirm_var.set(not bool(self.show_confirm_var.get()))
 
         self.app.background_run_var.set(bool(self.background_run_var.get()))
+
+        if hasattr(self.app, "prefer_streamlink_twitch_var"):
+            self.app.prefer_streamlink_twitch_var.set(bool(self.prefer_streamlink_twitch_var.get()))
+
+        if hasattr(self.app, "youtube_sponsorblock_var"):
+            self.app.youtube_sponsorblock_var.set(bool(self.youtube_sponsorblock_var.get()))
 
         mode_lookup = {label: key for key, label in self.app.BRIDGE_STREAM_MODE_LABELS.items()}
 

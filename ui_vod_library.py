@@ -25,7 +25,7 @@ import hashlib
 import copy
 
 import tkinter as tk
-from ui_theme import enable_drag_multi_select
+from ui_theme import create_scrollable_readonly_text, enable_drag_multi_select
 from ui_tags_groups import (
     _FolderTreeDragHelper,
     VodGroupManagerDialog,
@@ -123,13 +123,71 @@ def folder_selection_matches_groups(
     return any(vod_group_matches_filter(value, key) for value in values for key in custom_keys)
 
 
+_PROTECTED_ROOT_NAMES = frozenset({"downloads", "clips", "video_downloads", "image_downloads"})
+
+
+def _is_safe_managed_subdir(candidate: Path, managed_root: Path) -> bool:
+    """驗證 candidate 確為 managed_root 底下的直屬受管子資料夾（絕不誤刪根目錄或外部任意資料夾）。"""
+    try:
+        root_res = Path(managed_root).resolve()
+        cand_res = Path(candidate).resolve()
+    except (OSError, RuntimeError):
+        return False
+    if cand_res == root_res:
+        return False
+    if cand_res.parent != root_res:
+        return False
+    if cand_res.name.lower() in _PROTECTED_ROOT_NAMES and cand_res.parent == root_res.parent:
+        return False
+    return True
+
+
+def _collect_entry_managed_download_subfolders(entry: LocalVodEntry, downloads_root: Path) -> List[Path]:
+    """收集同一場（含多段歸併側錄＋VOD）直播在 downloads/ 下全部受管子資料夾，確保連同彈幕與伴隨檔徹底清除。"""
+    root = Path(downloads_root).resolve()
+    folders: dict[str, Path] = {}
+
+    def _add_if_safe_dir(folder: Optional[Path]) -> None:
+        if folder is None:
+            return
+        try:
+            res = folder.resolve()
+        except (OSError, RuntimeError):
+            return
+        if res.is_dir() and _is_safe_managed_subdir(res, root):
+            folders[str(res).casefold()] = res
+
+    folder_name = str(getattr(entry, "folder_name", "") or "").strip()
+    if folder_name:
+        _add_if_safe_dir(root / folder_name)
+
+    asset_paths: List[Path] = []
+    for attr in ("video_path", "chat_path", "subtitle_path", "info_path"):
+        p = getattr(entry, attr, None)
+        if p is not None:
+            asset_paths.append(Path(p))
+    for seg in getattr(entry, "segments", None) or []:
+        raw_p = seg.get("path") if isinstance(seg, dict) else ""
+        if raw_p:
+            asset_paths.append(Path(str(raw_p)))
+
+    for ap in asset_paths:
+        try:
+            parent = ap.resolve().parent
+        except (OSError, RuntimeError):
+            continue
+        _add_if_safe_dir(parent)
+    return list(folders.values())
+
+
 def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> List[Path]:
     """只回傳登記分段所屬、且具側錄標記的 downloads 直屬子資料夾。"""
     root = Path(downloads_root).resolve()
     paths: List[Path] = []
-    if entry.video_path:
-        paths.append(Path(entry.video_path))
-    for segment in entry.segments or []:
+    vp = getattr(entry, "video_path", None)
+    if vp:
+        paths.append(Path(vp))
+    for segment in getattr(entry, "segments", None) or []:
         raw_path = segment.get("path") if isinstance(segment, dict) else ""
         if raw_path:
             paths.append(Path(str(raw_path)))
@@ -144,6 +202,97 @@ def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> L
         except (OSError, RuntimeError):
             continue
     return list(folders.values())
+
+
+def collect_managed_vod_delete_targets(
+    entries: Sequence[LocalVodEntry],
+    downloads_dir: Path,
+    mode: str,
+    clips_base: Optional[Path] = None,
+) -> List[Path]:
+    """
+    依刪除模式安全收集受管刪除目標：
+    - 嚴格保護 downloads/、clips/、video_downloads/、image_downloads/ 根目錄本身。
+    - 嚴格保護外部匯入影片所在的任意外部資料夾，不整夾刪除。
+    - mode == 'all' / 'downloads_all' 會完整收集同場歸併之側錄目錄與 VOD 目錄（含 .live_chat.json 等全部伴隨檔）。
+    """
+    dl_root = Path(downloads_dir).resolve()
+    cb_root = Path(clips_base).resolve() if clips_base is not None else (dl_root.parent / "clips").resolve()
+    seen: dict[str, Path] = {}
+
+    def _add_target(p: Path) -> None:
+        try:
+            key = str(p.resolve()).casefold()
+        except (OSError, RuntimeError):
+            key = str(p).casefold()
+        if key not in seen:
+            seen[key] = p
+
+    def _is_inside_downloads(p: Path) -> bool:
+        try:
+            p.resolve().relative_to(dl_root)
+            return p.resolve() != dl_root
+        except (OSError, RuntimeError, ValueError):
+            return False
+
+    for e in entries:
+        if e.is_external and mode != "clips_only":
+            continue
+        managed_dl_folders = _collect_entry_managed_download_subfolders(e, dl_root)
+        segment_paths = [
+            Path(str(seg.get("path")))
+            for seg in (e.segments or [])
+            if isinstance(seg, dict) and str(seg.get("path") or "").strip()
+        ]
+        safe_clip_dirs: List[Path] = []
+        if e.clip_dir and e.clip_dir.is_dir() and _is_safe_managed_subdir(e.clip_dir, cb_root):
+            safe_clip_dirs.append(e.clip_dir)
+        for sub_dl in managed_dl_folders:
+            cand_clip = cb_root / sub_dl.name
+            if cand_clip.is_dir() and _is_safe_managed_subdir(cand_clip, cb_root):
+                safe_clip_dirs.append(cand_clip)
+
+        if mode == "video_only":
+            if e.video_path and e.video_path.is_file() and _is_inside_downloads(e.video_path):
+                _add_target(e.video_path)
+            for sp in segment_paths:
+                if sp.is_file() and _is_inside_downloads(sp):
+                    _add_target(sp)
+        elif mode == "video_and_chat":
+            if e.video_path and e.video_path.is_file() and _is_inside_downloads(e.video_path):
+                _add_target(e.video_path)
+            for sp in segment_paths:
+                if sp.is_file() and _is_inside_downloads(sp):
+                    _add_target(sp)
+            if e.chat_path and e.chat_path.is_file() and _is_inside_downloads(e.chat_path):
+                _add_target(e.chat_path)
+            for folder in managed_dl_folders:
+                for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
+                    for fp in folder.glob(pat):
+                        if fp.is_file():
+                            _add_target(fp)
+        elif mode == "downloads_all":
+            for folder in managed_dl_folders:
+                _add_target(folder)
+            for sp in segment_paths:
+                if sp.is_file() and _is_inside_downloads(sp):
+                    if not any(sp.resolve().parent == f.resolve() for f in managed_dl_folders):
+                        _add_target(sp)
+        elif mode == "clips_only":
+            for cd in safe_clip_dirs:
+                _add_target(cd)
+        else:
+            # mode == "all": 徹底刪除 downloads/ 全部受管關聯資料夾（含彈幕、info.json、字幕等）與 clips/ 精華資料夾
+            for folder in managed_dl_folders:
+                _add_target(folder)
+            for sp in segment_paths:
+                if sp.is_file() and _is_inside_downloads(sp):
+                    if not any(sp.resolve().parent == f.resolve() for f in managed_dl_folders):
+                        _add_target(sp)
+            for cd in safe_clip_dirs:
+                _add_target(cd)
+
+    return list(seen.values())
 
 
 class VodLibraryWindow(tk.Toplevel):
@@ -553,6 +702,21 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.btn_load_segment.pack(side="left", padx=(0, 6))
 
+        self.btn_open_segment_dir = ttk.Button(
+
+            seg_ctrl,
+
+            text=t("vod_lib.btn_open_segment_folder"),
+
+            command=self._open_selected_segment_folder,
+
+            state="disabled",
+
+        )
+        self.btn_open_segment_dir._vtp_i18n_key = "vod_lib.btn_open_segment_folder"
+
+        self.btn_open_segment_dir.pack(side="left", padx=(0, 6))
+
         self.btn_merge_segments = ttk.Button(
 
             seg_ctrl,
@@ -608,6 +772,8 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.seg_tree.bind("<Double-1>", lambda _e: self._load_selected_segment_to_main())
 
+        self.seg_tree.bind("<Button-3>", self._on_segment_right_click)
+
         self._current_segments: List[dict[str, Any]] = []
 
         self._merging_segments: bool = False
@@ -636,11 +802,13 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.btn_play_vod.pack(side="left", padx=(0, 6))
 
-        self.btn_open_clip_dir = ttk.Button(btn_bar, text="開啟切片資料夾", command=self._open_clip_folder)
+        self.btn_open_clip_dir = ttk.Button(btn_bar, text=t("vod_lib.btn_open_clip_folder"), command=self._open_clip_folder)
+        self.btn_open_clip_dir._vtp_i18n_key = "vod_lib.btn_open_clip_folder"
 
         self.btn_open_clip_dir.pack(side="left", padx=(0, 6))
 
-        self.btn_open_vod_dir = ttk.Button(btn_bar, text="開啟原片資料夾", command=self._open_vod_folder)
+        self.btn_open_vod_dir = ttk.Button(btn_bar, text=t("vod_lib.btn_open_source_folder"), command=self._open_vod_folder)
+        self.btn_open_vod_dir._vtp_i18n_key = "vod_lib.btn_open_source_folder"
 
         self.btn_open_vod_dir.pack(side="left", padx=(0, 6))
 
@@ -1089,6 +1257,10 @@ class VodLibraryWindow(tk.Toplevel):
 
         box.pack(fill="both", expand=True)
 
+        btn_f = ttk.Frame(box)
+
+        btn_f.pack(side="bottom", fill="x", pady=(10, 0))
+
         loc_txt = f"母資料夾：{parent_key}" if parent_key else "位置：最頂層"
 
         ttk.Label(box, text=loc_txt, foreground="#1d4ed8", font=("Microsoft JhengHei UI", 9, "bold")).pack(anchor="w", pady=(0, 6))
@@ -1107,7 +1279,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         ent_kw = ttk.Entry(box, textvariable=kw_v, width=34)
 
-        ent_kw.pack(fill="x", pady=(2, 10))
+        ent_kw.pack(fill="x", pady=(2, 0))
 
 
 
@@ -1187,10 +1359,6 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-        btn_f = ttk.Frame(box)
-
-        btn_f.pack(fill="x")
-
         ttk.Button(btn_f, text="＋ 新增", command=_submit).pack(side="left")
 
         ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
@@ -1257,6 +1425,10 @@ class VodLibraryWindow(tk.Toplevel):
 
         box.pack(fill="both", expand=True)
 
+        btn_f = ttk.Frame(box)
+
+        btn_f.pack(side="bottom", fill="x", pady=(10, 0))
+
         ttk.Label(box, text=f"目前名稱：{old_key}", foreground="#555").pack(anchor="w", pady=(0, 6))
 
         name_v = tk.StringVar(value=old_name)
@@ -1265,7 +1437,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         ent = ttk.Entry(box, textvariable=name_v, width=34)
 
-        ent.pack(fill="x", pady=(2, 10))
+        ent.pack(fill="x", pady=(2, 0))
 
 
 
@@ -1314,10 +1486,6 @@ class VodLibraryWindow(tk.Toplevel):
             self._apply_filter()
 
 
-
-        btn_f = ttk.Frame(box)
-
-        btn_f.pack(fill="x")
 
         ttk.Button(btn_f, text="✓ 確定改名", command=_submit).pack(side="left")
 
@@ -1912,37 +2080,34 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-    def _ask_fitted_confirmation(self, title: str, message: str, confirm_key: str = "common.ok") -> bool:
-
-        answer = [False]
-
+    def _build_fitted_confirmation_dialog(
+        self,
+        title: str,
+        message: str,
+        confirm_key: str = "common.ok",
+        *,
+        header_text: str = "",
+        detail_text: str = "",
+        on_finish: Optional[Callable[[bool], None]] = None,
+    ) -> tk.Toplevel:
+        """建立固定底列優先（Fixed Footer First）且長內容自動轉為可捲動唯讀 Text 的確認彈窗。"""
         dlg = tk.Toplevel(self)
-
         dlg.title(title)
-
         dlg.transient(self)
-
         dlg.grab_set()
 
         box = ttk.Frame(dlg, padding=12)
-
         box.pack(fill="both", expand=True)
 
-        ttk.Label(box, text=message, justify="left", wraplength=760).pack(anchor="w", fill="x", pady=(0, 12))
-
+        # 1. 優先固定底部按鈕列，確保任何內容長度都不會把按鈕擠出視窗
         buttons = ttk.Frame(box)
-
-        buttons.pack(fill="x")
-
-
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
 
         def _finish(value: bool) -> None:
-
-            answer[0] = value
-
-            dlg.destroy()
-
-
+            if on_finish is not None:
+                on_finish(value)
+            if dlg.winfo_exists():
+                dlg.destroy()
 
         confirm_button = ttk.Button(buttons, text=t(confirm_key), command=lambda: _finish(True))
         confirm_button._vtp_i18n_key = confirm_key
@@ -1952,15 +2117,118 @@ class VodLibraryWindow(tk.Toplevel):
         cancel_button._vtp_i18n_key = "common.cancel"
         cancel_button.pack(side="right")
 
-        dlg.bind("<Escape>", lambda _event: _finish(False))
+        # 2. 中間內容區：若指定 detail_text 或訊息行數／長度較長，自動改用頂部摘要 + 捲動唯讀 Text
+        eff_header = str(header_text or "").strip()
+        eff_detail = str(detail_text or "").strip()
+        raw_msg = str(message or "").strip()
+        use_scrollable = bool(eff_detail) or (raw_msg.count("\n") >= 5) or (len(raw_msg) >= 260)
 
+        scroll_text_widget: Optional[tk.Text] = None
+        if use_scrollable:
+            if not eff_detail:
+                if "\n\n" in raw_msg:
+                    first_part, rest_part = raw_msg.split("\n\n", 1)
+                    eff_header = eff_header or first_part.strip()
+                    eff_detail = rest_part.strip()
+                else:
+                    eff_detail = raw_msg
+            if eff_header:
+                ttk.Label(
+                    box,
+                    text=eff_header,
+                    justify="left",
+                    wraplength=760,
+                    font=("Microsoft JhengHei UI", 9, "bold"),
+                ).pack(side="top", anchor="w", fill="x", pady=(0, 8))
+            scroll_outer, scroll_text_widget, _sb = create_scrollable_readonly_text(
+                box,
+                eff_detail,
+                min_lines=5,
+                max_lines=16,
+                width=82,
+            )
+            scroll_outer.pack(side="top", fill="both", expand=True)
+        else:
+            ttk.Label(box, text=raw_msg, justify="left", wraplength=760).pack(
+                side="top", anchor="w", fill="x", pady=(0, 4)
+            )
+
+        dlg._vtp_footer = buttons
+        dlg._vtp_confirm_btn = confirm_button
+        dlg._vtp_cancel_btn = cancel_button
+        dlg._vtp_scroll_text = scroll_text_widget
+
+        dlg.bind("<Escape>", lambda _event: _finish(False))
         dlg.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
 
         self.app._fit_dialog_to_content(dlg, min_w=500, max_w=820, min_h=170, max_h=600)
+        return dlg
 
+    def _ask_fitted_confirmation(
+        self,
+        title: str,
+        message: str,
+        confirm_key: str = "common.ok",
+        *,
+        header_text: str = "",
+        detail_text: str = "",
+    ) -> bool:
+        answer = [False]
+
+        def _on_finish(value: bool) -> None:
+            answer[0] = value
+
+        dlg = self._build_fitted_confirmation_dialog(
+            title,
+            message,
+            confirm_key=confirm_key,
+            header_text=header_text,
+            detail_text=detail_text,
+            on_finish=_on_finish,
+        )
         self.wait_window(dlg)
-
         return answer[0]
+
+    def _show_delete_failed_dialog(self, failed_items: Sequence[str], ok_cnt: int = 0) -> None:
+        """刪除遇檔案占用或權限錯誤時，以固定底列＋可捲動唯讀 Text 明確列出所有殘留路徑，絕不靜默吞錯。"""
+        if not failed_items:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title(t("vod_lib.delete_failed_title"))
+        dlg.transient(self)
+        dlg.grab_set()
+
+        box = ttk.Frame(dlg, padding=12)
+        box.pack(fill="both", expand=True)
+
+        buttons = ttk.Frame(box)
+        buttons.pack(side="bottom", fill="x", pady=(10, 0))
+        ok_btn = ttk.Button(buttons, text=t("common.ok"), command=dlg.destroy)
+        ok_btn._vtp_i18n_key = "common.ok"
+        ok_btn.pack(side="right")
+
+        header = t("vod_lib.delete_failed_header", ok=ok_cnt, failed=len(failed_items))
+        ttk.Label(
+            box,
+            text=header,
+            justify="left",
+            wraplength=760,
+            font=("Microsoft JhengHei UI", 9, "bold"),
+        ).pack(side="top", anchor="w", fill="x", pady=(0, 8))
+
+        scroll_outer, _txt, _sb = create_scrollable_readonly_text(
+            box,
+            "\n".join(failed_items),
+            min_lines=5,
+            max_lines=16,
+            width=82,
+        )
+        scroll_outer.pack(side="top", fill="both", expand=True)
+
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.protocol("WM_DELETE_WINDOW", dlg.destroy)
+        self.app._fit_dialog_to_content(dlg, min_w=520, max_w=820, min_h=200, max_h=600)
+        self.wait_window(dlg)
 
 
 
@@ -2162,6 +2430,10 @@ class VodLibraryWindow(tk.Toplevel):
 
         box.pack(fill="both", expand=True)
 
+        buttons = ttk.Frame(box)
+
+        buttons.pack(side="bottom", fill="x", pady=(8, 0))
+
         title_var = tk.StringVar(value=str((external or current_override).get("custom_title") or entry.title))
 
         uploader_var = tk.StringVar(value=str((external or current_override).get("custom_uploader") or entry.uploader))
@@ -2178,13 +2450,9 @@ class VodLibraryWindow(tk.Toplevel):
 
         note_text = tk.Text(box, width=64, height=5, wrap="word")
 
-        note_text.pack(fill="both", expand=True, pady=(2, 8))
+        note_text.pack(fill="both", expand=True, pady=(2, 0))
 
         note_text.insert("1.0", str((external or current_override).get("note") or entry.note))
-
-        buttons = ttk.Frame(box)
-
-        buttons.pack(fill="x")
 
 
 
@@ -2290,7 +2558,7 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        names = "\n".join(f"• {entry.title}" for entry in entries[:8])
+        names = "\n".join(f"• {entry.title}" for entry in entries)
 
         if not self._ask_fitted_confirmation(
 
@@ -2298,6 +2566,8 @@ class VodLibraryWindow(tk.Toplevel):
 
             f"只會從直播庫移除索引，外部原始影片與切片都會保留。\n\n{names}",
             confirm_key="lib.confirm_remove_record",
+            header_text=t("vod_lib.remove_external_header", count=len(entries)),
+            detail_text=names,
 
         ):
 
@@ -2350,6 +2620,8 @@ class VodLibraryWindow(tk.Toplevel):
 
             "這些檔案將無法復原。請確認外部原始影片完整路徑與切片資料夾：\n\n" + "\n\n".join(detail_lines),
             confirm_key="lib.confirm_delete",
+            header_text=t("vod_lib.delete_confirm_header", count=len(entries)),
+            detail_text="\n\n".join(detail_lines),
 
         ):
 
@@ -2357,55 +2629,54 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-        removed_keys: List[str] = []
+        # 刪除前若分頁 1 正載入這些外部影片，先安全卸載釋放檔案控制碼
+        pre_targets: List[Path] = []
+        for entry in entries:
+            if entry.video_path:
+                pre_targets.append(entry.video_path)
+            if entry.clip_dir:
+                pre_targets.append(entry.clip_dir)
+        if hasattr(self.app, "_unload_media_for_deleted_targets"):
+            self.app._unload_media_for_deleted_targets(pre_targets, [e.folder_name for e in entries])
 
+        removed_keys: List[str] = []
+        deleted_paths: List[Path] = []
         failed: List[str] = []
 
         for entry in entries:
-
+            entry_failed = False
             try:
-
                 if entry.video_path and entry.video_path.is_file():
-
                     entry.video_path.unlink()
-
+                    deleted_paths.append(entry.video_path)
                     self.app.log(tr_log(f"[外部直播刪除] 已刪除原始影片：{entry.video_path}"))
-
+            except OSError as exc:
+                entry_failed = True
+                failed.append(f"{entry.video_path}（{exc}）")
+            try:
                 if entry.clip_dir.is_dir():
-
                     shutil.rmtree(entry.clip_dir)
-
+                    deleted_paths.append(entry.clip_dir)
                     self.app.log(tr_log(f"[外部直播刪除] 已刪除切片資料夾：{entry.clip_dir}"))
-
+            except OSError as exc:
+                entry_failed = True
+                failed.append(f"{entry.clip_dir}（{exc}）")
+            if not entry_failed:
                 removed_keys.append(entry.folder_name)
 
-            except OSError as exc:
-
-                failed.append(f"{entry.title}：{exc}")
-
-        for key in removed_keys:
-
-            self.app.external_vod_records.pop(key, None)
-
-            self.app.vod_group_map.pop(key, None)
-
-        if removed_keys:
-
-            self.app._save_config()
+        if removed_keys or deleted_paths:
+            if hasattr(self.app, "_cleanup_deleted_vod_metadata"):
+                self.app._cleanup_deleted_vod_metadata(removed_keys, deleted_paths, remove_external=True)
+            else:
+                for key in removed_keys:
+                    self.app.external_vod_records.pop(key, None)
+                    self.app.vod_group_map.pop(key, None)
+                self.app._save_config()
 
         self.refresh_library()
 
         if failed:
-
-            messagebox.showwarning(
-
-                tr_log("部分刪除失敗"),
-
-                tr_log("無法刪除的項目已保留其建檔與分類紀錄：\n" + "\n".join(failed[:5])),
-
-                parent=self,
-
-            )
+            self._show_delete_failed_dialog(failed, ok_cnt=len(deleted_paths))
 
 
 
@@ -2541,6 +2812,20 @@ class VodLibraryWindow(tk.Toplevel):
 
         menu.add_separator()
 
+        menu.add_command(
+            label=t("vod_lib.menu_open_source_folder"),
+            command=self._open_vod_folder,
+            state="normal" if len(entries) == 1 else "disabled",
+        )
+
+        menu.add_command(
+            label=t("vod_lib.menu_open_clip_folder"),
+            command=self._open_clip_folder,
+            state="normal" if (len(entries) == 1 and has_any_clips) else "disabled",
+        )
+
+        menu.add_separator()
+
         external_entries = [entry for entry in entries if entry.is_external]
 
         if len(entries) == 1 and len(external_entries) == 1 and (not external_entries[0].video_path or not external_entries[0].video_path.is_file()):
@@ -2668,176 +2953,87 @@ class VodLibraryWindow(tk.Toplevel):
             return
 
         downloads_dir = Path(__file__).resolve().parent / "downloads"
-
-        targets: List[Path] = []
-
-        for e in entries:
-
-            dl_folder = downloads_dir / e.folder_name
-            try:
-                safe_dl_folder = (
-                    dl_folder.resolve().parent == downloads_dir.resolve()
-                    and dl_folder.resolve() != downloads_dir.resolve()
-                )
-            except (OSError, RuntimeError):
-                safe_dl_folder = False
-            live_subfolders = _registered_live_subfolders(e, downloads_dir)
-            segment_paths = [
-                Path(str(seg.get("path")))
-                for seg in (e.segments or [])
-                if isinstance(seg, dict) and str(seg.get("path") or "").strip()
-            ]
-
-            if mode == "video_only":
-
-                if e.video_path and e.video_path.is_file():
-
-                    targets.append(e.video_path)
-                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
-
-            elif mode == "video_and_chat":
-
-                if e.video_path and e.video_path.is_file():
-
-                    targets.append(e.video_path)
-                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
-
-                if e.chat_path and e.chat_path.is_file():
-
-                    targets.append(e.chat_path)
-
-                if safe_dl_folder and dl_folder.is_dir():
-
-                    for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
-
-                        for fp in dl_folder.glob(pat):
-
-                            if fp.is_file() and fp not in targets:
-
-                                targets.append(fp)
-                for folder in live_subfolders:
-                    for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
-                        for fp in folder.glob(pat):
-                            if fp.is_file() and fp not in targets:
-                                targets.append(fp)
-
-            elif mode == "downloads_all":
-
-                if safe_dl_folder and dl_folder.is_dir():
-
-                    targets.append(dl_folder)
-                targets.extend(live_subfolders)
-                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
-
-            elif mode == "clips_only":
-
-                if e.clip_dir.is_dir():
-
-                    targets.append(e.clip_dir)
-
-            else:
-
-                if safe_dl_folder and dl_folder.is_dir():
-
-                    targets.append(dl_folder)
-                targets.extend(live_subfolders)
-                targets.extend(path for path in segment_paths if path.is_file() and path not in targets)
-
-                if e.clip_dir.is_dir():
-
-                    targets.append(e.clip_dir)
-
-
+        clips_base = Path(self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
+        targets = collect_managed_vod_delete_targets(entries, downloads_dir, mode, clips_base=clips_base)
 
         if not targets:
-
             messagebox.showinfo(tr_log("提示"), tr_log("所選直播沒有可刪除的對應檔案。"), parent=self)
-
             return
 
-
-
         mode_title = {
-
             "video_only": "僅刪除原始影片（保留彈幕與切片）",
-
             "video_and_chat": "刪除影片＋彈幕（保留所有切片與主播資訊）",
-
             "downloads_all": "將剩餘下載檔案全數刪除（清空 downloads/，僅保留切片）",
-
             "clips_only": "僅刪除所有切片資料夾（保留原片）",
-
             "all": "永久刪除整場直播（原片＋彈幕＋所有切片）",
-
         }[mode]
 
-        preview = "\n".join(f"• {e.title}" for e in entries[:8])
-
-        if len(entries) > 8:
-
-            preview += f"\n... 以及其他 {len(entries) - 8} 場"
+        if mode in ("all", "downloads_all"):
+            detail_blocks: List[str] = [f"• {e.title}" for e in entries]
+            detail_blocks.append("")
+            detail_blocks.append(t("vod_lib.delete_targets_section"))
+            detail_blocks.extend(f"  - {p}" for p in targets)
+            detail_txt = "\n".join(detail_blocks)
+        else:
+            detail_txt = "\n".join(f"• {e.title}" for e in entries)
 
         if not self._ask_fitted_confirmation(
             tr_log(f"確認{mode_title}"),
-            tr_log(f"確定要執行「{mode_title}」嗎？（此動作無法復原）\n\n目標直播（共 {len(entries)} 場）：\n{preview}"),
+            tr_log(f"確定要執行「{mode_title}」嗎？（此動作無法復原）\n\n目標直播（共 {len(entries)} 場）：\n{detail_txt}"),
             confirm_key="lib.confirm_delete",
+            header_text=tr_log(f"確定要執行「{mode_title}」嗎？（共選取 {len(entries)} 筆，此動作無法復原）"),
+            detail_text=detail_txt,
         ):
-
             return
 
-
+        # 刪除前若分頁 1 正載入這些直播，先安全卸載釋放控制碼並避免關閉時回寫舊草稿
+        folder_names = [e.folder_name for e in entries]
+        if hasattr(self.app, "_unload_media_for_deleted_targets"):
+            self.app._unload_media_for_deleted_targets(targets, folder_names)
 
         ok_cnt = 0
-
+        deleted_paths: List[Path] = []
         failed: List[str] = []
 
-        for t in targets:
-
+        for target_p in targets:
             try:
-
-                if t.is_dir():
-
-                    shutil.rmtree(t)
-
-                elif t.is_file():
-
-                    t.unlink()
-
+                if target_p.is_dir():
+                    shutil.rmtree(target_p)
+                elif target_p.is_file():
+                    target_p.unlink()
+                else:
+                    continue
                 ok_cnt += 1
-
-                self.app.log(tr_log(f"[直播庫刪除] 已刪除：{t}"))
-
+                deleted_paths.append(target_p)
+                self.app.log(tr_log(f"[直播庫刪除] 已刪除：{target_p}"))
             except Exception as exc:
-
-                failed.append(f"{t.name}（{exc}）")
-
-
+                failed.append(f"{target_p}（{exc}）")
 
         if mode == "all":
-
-            for e in entries:
-
-                self.app.vod_group_map.pop(e.folder_name, None)
-
-                self.app.vod_library_overrides.pop(e.folder_name, None)
-
-            self.app._save_config()
-
-
+            # 僅針對沒有殘留受管目錄的場次清除中繼資料、草稿與搜尋索引
+            all_deleted_folder_names = [
+                e.folder_name
+                for e in entries
+                if not any(p.exists() for p in _collect_entry_managed_download_subfolders(e, downloads_dir))
+            ]
+            # 同時納入已刪除子資料夾名稱（涵蓋合併卡片的多個資料夾鍵）
+            extra_names = [p.name for p in deleted_paths if p.parent.resolve() == downloads_dir.resolve()]
+            cleanup_names = list(dict.fromkeys(all_deleted_folder_names + extra_names))
+            if hasattr(self.app, "_cleanup_deleted_vod_metadata"):
+                self.app._cleanup_deleted_vod_metadata(cleanup_names, deleted_paths, remove_external=False)
+            else:
+                for fname in cleanup_names:
+                    self.app.vod_group_map.pop(fname, None)
+                    self.app.vod_library_overrides.pop(fname, None)
+                self.app._save_config()
+        elif deleted_paths and hasattr(self.app, "_cleanup_deleted_vod_metadata"):
+            # 即使只刪影片／彈幕，也順手清除搜尋索引中已不存在檔案的失效列
+            self.app._cleanup_deleted_vod_metadata([], deleted_paths, remove_external=False)
 
         self.refresh_library()
 
         if failed:
-
-            messagebox.showwarning(
-
-                tr_log("部分刪除失敗"),
-
-                tr_log(f"已完成 {ok_cnt} 項，另有 {len(failed)} 項無法刪除（可能正被播放器開啟中）：\n" + "\n".join(failed[:5])),
-
-                parent=self,
-
-            )
+            self._show_delete_failed_dialog(failed, ok_cnt=ok_cnt)
 
 
 
@@ -3254,6 +3450,11 @@ class VodLibraryWindow(tk.Toplevel):
 
                 self.clip_tree.delete(item)
 
+            self._render_segment_tree_for_entry(None)
+
+            if hasattr(self, "clip_header_var"):
+                self.clip_header_var.set("")
+
             self._sync_library_buttons()
 
 
@@ -3262,31 +3463,40 @@ class VodLibraryWindow(tk.Toplevel):
 
         """依目前所選舊直播是否具備原片／下載資料夾／切片，自動鎖定無法使用的按鈕"""
 
-        entry = self._current_entry
+        selected = self._get_selected_vod_entries()
+
+        entry = self._current_entry if len(selected) <= 1 else None
 
         has_vod = bool(entry and entry.video_path and entry.video_path.is_file())
 
-        has_vod_dir = bool(
-
-            entry
-
-            and (
-
-                has_vod
-
-                or (entry.chat_path and entry.chat_path.is_file())
-
-                or (entry.is_external and entry.video_path is not None and entry.video_path.parent.is_dir())
-
-                or (Path(__file__).resolve().parent / "downloads" / entry.folder_name).is_dir()
-
+        has_seg_file = bool(
+            entry and any(
+                Path(str(s.get("path") or "")).is_file()
+                for s in (entry.segments or [])
+                if isinstance(s, dict) and str(s.get("path") or "").strip()
             )
+        )
 
+        has_vod_dir = bool(
+            entry
+            and (
+                has_vod
+                or has_seg_file
+                or (entry.chat_path and entry.chat_path.is_file())
+                or entry.is_external
+                or (Path(__file__).resolve().parent / "downloads" / entry.folder_name).is_dir()
+            )
         )
 
         has_clips = bool(entry and entry.clip_files)
 
-        has_clip_dir = bool(entry and entry.clip_dir.is_dir())
+        has_clip_dir = bool(
+            entry
+            and (
+                entry.clip_dir.is_dir()
+                or any(cf.is_file() for cf in (entry.clip_files or []))
+            )
+        )
 
         self.btn_play_vod.configure(state="normal" if has_vod else "disabled")
 
@@ -3313,6 +3523,10 @@ class VodLibraryWindow(tk.Toplevel):
         if hasattr(self, "btn_load_segment"):
 
             self.btn_load_segment.configure(state="normal" if segs else "disabled")
+
+        if hasattr(self, "btn_open_segment_dir"):
+
+            self.btn_open_segment_dir.configure(state="normal" if segs else "disabled")
 
         if hasattr(self, "btn_merge_segments"):
 
@@ -3377,6 +3591,100 @@ class VodLibraryWindow(tk.Toplevel):
             self.seg_tree.selection_set("0")
 
 
+
+    def _on_segment_right_click(self, event: tk.Event) -> None:
+
+        if not hasattr(self, "seg_tree"):
+
+            return
+
+        row = self.seg_tree.identify_row(event.y)
+
+        if not row:
+
+            return
+
+        if row not in self.seg_tree.selection():
+
+            self.seg_tree.selection_set(row)
+
+        sel = self.seg_tree.selection()
+
+        menu = tk.Menu(self, tearoff=0)
+
+        menu.add_command(
+            label=t("vod_lib.menu_load_segment"),
+            command=self._load_selected_segment_to_main,
+            state="normal" if len(sel) == 1 else "disabled",
+        )
+
+        menu.add_command(
+            label=t("vod_lib.menu_open_segment_folder"),
+            command=self._open_selected_segment_folder,
+            state="normal" if len(sel) == 1 else "disabled",
+        )
+
+        try:
+
+            menu.tk_popup(event.x_root, event.y_root)
+
+        finally:
+
+            menu.grab_release()
+
+    def _open_selected_segment_folder(self) -> None:
+
+        if self._current_entry is None:
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.select_vod_first"), parent=self)
+
+            return
+
+        sel = self.seg_tree.selection() if hasattr(self, "seg_tree") else ()
+
+        if not sel:
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.select_segment_first"), parent=self)
+
+            return
+
+        if len(sel) > 1:
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.open_folder_single_only"), parent=self)
+
+            return
+
+        try:
+
+            idx = int(sel[0])
+
+        except (TypeError, ValueError):
+
+            return
+
+        if not (0 <= idx < len(self._current_segments)):
+
+            return
+
+        seg = self._current_segments[idx]
+
+        raw_p = str(seg.get("path") or "").strip()
+
+        if not raw_p:
+
+            messagebox.showwarning(tr_log("檔案遺失"), t("vod_lib.segment_file_missing", path=""), parent=self)
+
+            return
+
+        seg_path = Path(raw_p)
+
+        if not seg_path.is_file():
+
+            messagebox.showwarning(tr_log("檔案遺失"), t("vod_lib.segment_file_missing", path=str(seg_path)), parent=self)
+
+            return
+
+        self._reveal_in_file_manager(seg_path, fallback_dir=seg_path.parent)
 
     def _load_selected_segment_to_main(self) -> None:
 
@@ -3687,17 +3995,65 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
+    def _reveal_in_file_manager(self, target_file: Optional[Path], fallback_dir: Optional[Path] = None) -> bool:
+
+        """安全開啟檔案總管；Windows 若檔案存在優先以 explorer /select 反白該檔，否則開啟資料夾。"""
+
+        try:
+
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+
+            if target_file is not None and target_file.is_file():
+
+                resolved = target_file.resolve()
+
+                if os.name == "nt":
+
+                    subprocess.Popen(["explorer", "/select,", str(resolved)], creationflags=no_win)
+
+                else:
+
+                    subprocess.Popen(["xdg-open", str(resolved.parent)])
+
+                return True
+
+            if fallback_dir is not None and fallback_dir.is_dir():
+
+                resolved_dir = fallback_dir.resolve()
+
+                if os.name == "nt":
+
+                    subprocess.Popen(["explorer", str(resolved_dir)], creationflags=no_win)
+
+                else:
+
+                    subprocess.Popen(["xdg-open", str(resolved_dir)])
+
+                return True
+
+        except Exception as exc:
+
+            show_target = target_file or fallback_dir or ""
+
+            messagebox.showerror(tr_log("開啟失敗"), tr_log(f"無法開啟：{show_target}\n{exc}"), parent=self)
+
+            return True
+
+        return False
+
     def _open_with_os(self, target: Path) -> None:
 
         try:
 
             resolved = target.resolve()
 
+            no_win = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+
             if os.name == "nt":
 
                 if resolved.is_dir():
 
-                    subprocess.Popen(["explorer", str(resolved)])
+                    subprocess.Popen(["explorer", str(resolved)], creationflags=no_win)
 
                 else:
 
@@ -3767,29 +4123,89 @@ class VodLibraryWindow(tk.Toplevel):
 
     def _open_clip_folder(self) -> None:
 
-        if not self._current_entry:
+        selected = self._get_selected_vod_entries()
+
+        if len(selected) > 1:
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.open_folder_single_only"), parent=self)
 
             return
 
-        if self._current_entry.clip_dir.is_dir():
+        entry = selected[0] if selected else self._current_entry
 
-            self._open_with_os(self._current_entry.clip_dir)
+        if not entry:
 
-        else:
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.select_vod_first"), parent=self)
 
-            messagebox.showinfo(tr_log("提示"), tr_log("這場直播目前尚未產生精華切片資料夾。"), parent=self)
+            return
 
+        first_clip = next((cf for cf in (entry.clip_files or []) if cf.is_file()), None)
 
+        clip_dir = entry.clip_dir if entry.clip_dir.is_dir() else (first_clip.parent if first_clip else None)
+
+        if not self._reveal_in_file_manager(first_clip, fallback_dir=clip_dir):
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.no_clip_folder"), parent=self)
 
     def _open_vod_folder(self) -> None:
 
-        if not self._current_entry or not self._current_entry.video_path:
+        selected = self._get_selected_vod_entries()
 
-            messagebox.showinfo(tr_log("提示"), tr_log("這場紀錄目前沒有對應的原片資料夾。"), parent=self)
+        if len(selected) > 1:
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.open_folder_single_only"), parent=self)
 
             return
 
-        self._open_with_os(self._current_entry.video_path.parent)
+        entry = selected[0] if selected else self._current_entry
+
+        if not entry:
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.select_vod_first"), parent=self)
+
+            return
+
+        target_file: Optional[Path] = None
+
+        if entry.video_path is not None and entry.video_path.is_file():
+
+            target_file = entry.video_path
+
+        if target_file is None:
+
+            for seg in entry.segments or []:
+
+                raw_p = str(seg.get("path") or "").strip() if isinstance(seg, dict) else ""
+
+                if raw_p and Path(raw_p).is_file():
+
+                    target_file = Path(raw_p)
+
+                    break
+
+        if target_file is None and entry.chat_path is not None and entry.chat_path.is_file():
+
+            target_file = entry.chat_path
+
+        if target_file is not None:
+
+            self._reveal_in_file_manager(target_file, fallback_dir=target_file.parent)
+
+            return
+
+        if entry.is_external:
+
+            messagebox.showwarning(tr_log("提示"), t("vod_lib.external_source_offline"), parent=self)
+
+            return
+
+        dl_dir = Path(__file__).resolve().parent / "downloads" / entry.folder_name
+
+        fallback_dir = dl_dir if dl_dir.is_dir() else (entry.video_path.parent if entry.video_path and entry.video_path.parent.is_dir() else None)
+
+        if not self._reveal_in_file_manager(None, fallback_dir=fallback_dir):
+
+            messagebox.showinfo(tr_log("提示"), t("vod_lib.no_source_folder"), parent=self)
 
 
 

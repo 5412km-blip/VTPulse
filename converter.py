@@ -562,6 +562,7 @@ from ui_theme import (
     set_windows_app_user_model_id,
     style_toplevel_window,
     create_scrollable_frame,
+    create_scrollable_readonly_text,
 )
 
 BRIDGE_STREAM_MODE_LABELS = {
@@ -780,6 +781,15 @@ class ClipperApp(tk.Tk):
         self.batch_jobs: List[BatchJob] = []
         self._batch_window: Optional[BatchQueueWindow] = None
         self._library_window: Optional[VodLibraryWindow] = None
+        self._trim_launch_in_progress: bool = False
+        self._trim_last_launch_ts: float = 0.0
+        self._trim_launch_timeout_id: Optional[str] = None
+        self._trim_ready_poll_id: Optional[str] = None
+        self._active_qt_trim_proc: Optional[subprocess.Popen] = None
+        self._active_qt_trim_key: Optional[tuple[Any, ...]] = None
+        self._replaced_qt_trim_pids: set[int] = set()
+        self._active_tk_trim_dialog: Optional[ClipTrimDialog] = None
+        self._active_tk_trim_key: Optional[tuple[Any, ...]] = None
         self._search_window: Optional[KeywordSearchWindow] = None
         self._batch_stop_event = threading.Event()
         self._batch_running = False
@@ -858,6 +868,8 @@ class ClipperApp(tk.Tk):
         self.streamer_memory = StreamerMemoryStore()
         self.streamer_memory_enabled_var = tk.BooleanVar(value=True)
         self.skip_download_confirm_var = tk.BooleanVar(value=False)
+        self.prefer_streamlink_twitch_var = tk.BooleanVar(value=True)
+        self.youtube_sponsorblock_var = tk.BooleanVar(value=False)
         self.mcp_enabled_var = tk.BooleanVar(value=False)
         self.mcp_transport_var = tk.StringVar(value="http")
         self.mcp_endpoint_var = tk.StringVar(value="http://127.0.0.1:8000/mcp")
@@ -1032,12 +1044,20 @@ class ClipperApp(tk.Tk):
             pass
 
     def _on_notebook_tab_changed(self, _event: Any = None) -> None:
-        """切換至非首屏分頁時，按需觸發該分頁的延遲初始化（如人聲分離隔離環境探測）。"""
+        """切換分頁時按需觸發延遲初始化，並即時同步分頁 1／4／5 的實體檔案存在狀態。"""
+        if getattr(self, "_shutdown_started", False):
+            return
         try:
             sel = str(self.notebook.select() or "")
             if sel == str(getattr(self, "vocal_sep_tab", "")):
                 if hasattr(self, "vocal_sep_tab") and hasattr(self.vocal_sep_tab, "ensure_env_status_loaded"):
                     self.vocal_sep_tab.ensure_env_status_loaded()
+            elif sel == str(getattr(self, "_dl_tab", "")):
+                self._sync_folder_history("generic", force=False)
+            elif sel == str(getattr(self, "_media_tab", "")):
+                self._sync_folder_history("media", force=False)
+            elif sel == str(getattr(self, "_vod_tab", "")):
+                self._check_loaded_media_existence()
         except Exception:
             pass
 
@@ -1180,6 +1200,7 @@ class ClipperApp(tk.Tk):
         self._vod_tab = vod_tab
         self._srt_tab = srt_tab
         self._dl_tab = dl_tab
+        self._vod_tab = vod_tab
         self._media_tab = media_tab
         self.notebook.add(vod_tab, text=tr_text("  🎬 直播精華剪輯  "))
         self.notebook.add(self.vocal_sep_tab, text=tr_text("  🎙️ 人聲 / 背景分離  "))
@@ -1187,8 +1208,6 @@ class ClipperApp(tk.Tk):
         self.notebook.add(dl_tab, text=tr_text("  📥 全平台純下載影片  "))
         self.notebook.add(media_tab, text=tr_text("  🖼️ 圖片 / GIF 下載  "))
         self.notebook.bind("<<NotebookTabChanged>>", self._on_notebook_tab_changed, add="+")
-        self.notebook.bind("<<NotebookTabChanged>>", lambda _e: self._auto_refresh_histories())
-        self.bind("<FocusIn>", lambda e: self._auto_refresh_histories() if e.widget is self else None)
 
         # ========================================
         # 分頁 1：🎬 直播精華剪輯
@@ -1951,23 +1970,68 @@ class ClipperApp(tk.Tk):
         self._sync_folder_history("generic")
         self._sync_folder_history("media")
 
-    def _auto_refresh_histories(self) -> None:
-        """視窗切回焦點或切換分頁時自動同步目前分頁的磁碟資料夾（1 秒節流），避免非相關分頁重複掃碟卡頓"""
-        now = time.time()
-        if now - self._last_folder_sync_ts < 1.0:
+    def _auto_refresh_histories(self, *, debounce_sec: float = 0.9) -> None:
+        """視窗切回焦點或切換分頁時自動同步目前分頁的磁碟資料夾（具節流），避免非相關分頁重複掃碟卡頓"""
+        if getattr(self, "_shutdown_started", False):
+            return
+        try:
+            if self.state() == "withdrawn":
+                return
+        except tk.TclError:
+            return
+        now = time.monotonic()
+        if debounce_sec > 0 and (now - self._last_folder_sync_ts) < debounce_sec:
             return
         self._last_folder_sync_ts = now
         try:
-            sel_id = self.notebook.select()
+            sel_id = str(self.notebook.select() or "")
         except Exception:
             sel_id = ""
         if sel_id == str(getattr(self, "_dl_tab", "")):
             self._sync_folder_history("generic", force=False)
         elif sel_id == str(getattr(self, "_media_tab", "")):
             self._sync_folder_history("media", force=False)
+        elif sel_id == str(getattr(self, "_vod_tab", "")):
+            self._check_loaded_media_existence()
 
-    def _sync_folder_history(self, tab: str, force: bool = True) -> None:
-        """掃描指定分頁的儲存位置資料夾，列出所有下載過的檔案與大量下載資料夾，並對應原始連結"""
+    def _clear_media_preview_if_needed(self, deleted_paths: Optional[Sequence[Path]] = None) -> None:
+        """釋放分頁 5 圖片預覽區參照（避免 Windows 檔案鎖定或殘留已刪圖片縮圖）。"""
+        cur_preview = getattr(self, "_media_preview_path", None)
+        if cur_preview is None and not hasattr(self, "media_preview_label"):
+            return
+        should_clear = False
+        if cur_preview is not None:
+            cur_p = Path(cur_preview)
+            if not cur_p.is_file():
+                should_clear = True
+            elif deleted_paths:
+                try:
+                    cur_norm = os.path.normcase(str(cur_p.resolve()))
+                except OSError:
+                    cur_norm = os.path.normcase(str(cur_p))
+                for dp in deleted_paths:
+                    try:
+                        dp_norm = os.path.normcase(str(Path(dp).resolve()))
+                    except OSError:
+                        dp_norm = os.path.normcase(str(dp))
+                    if cur_norm == dp_norm or cur_norm.startswith(dp_norm + os.sep):
+                        should_clear = True
+                        break
+        elif deleted_paths is None:
+            should_clear = True
+        if should_clear:
+            self._media_preview_path = None
+            self._media_preview_photo = None
+            lbl = getattr(self, "media_preview_label", None)
+            if lbl is not None:
+                try:
+                    if lbl.winfo_exists():
+                        lbl.configure(image="", text="")
+                except tk.TclError:
+                    pass
+
+    def _sync_folder_history(self, tab: str, force: bool = True) -> bool:
+        """掃描指定分頁的儲存位置資料夾，即時反映新增／外部刪除，並將失效紀錄同步自 download_history.json 清除。"""
         if tab == "generic":
             out_dir = Path(self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads"))
             tree = self.generic_tree
@@ -1977,8 +2041,17 @@ class ClipperApp(tk.Tk):
             tree = self.media_tree
             hist_list = self._media_dl_history
 
+        prev_keys: set[str] = set()
+        for s_old, _u_old, p_old in hist_list:
+            if s_old != "_deleted" and p_old and str(p_old) not in ("", "."):
+                try:
+                    prev_keys.add(str(Path(p_old).resolve()).lower())
+                except OSError:
+                    prev_keys.add(str(p_old).lower())
+
         entries: List[tuple[float, str, str, Path]] = []
         sig_items: List[tuple[str, int]] = []
+        cur_keys: set[str] = set()
         if out_dir.is_dir():
             try:
                 base_resolved = str(out_dir.resolve()).lower()
@@ -1996,6 +2069,7 @@ class ClipperApp(tk.Tk):
                         except OSError:
                             mtime = 0.0
                         norm = os.path.join(base_resolved, name.lower())
+                        cur_keys.add(norm)
                         url = self._url_map_by_path.get(norm, "")
                         p = Path(de.path)
                         if de.is_dir(follow_symlinks=False):
@@ -2013,10 +2087,16 @@ class ClipperApp(tk.Tk):
             except OSError:
                 pass
 
+        removed_keys = prev_keys - cur_keys
         sig = tuple(sorted(sig_items))
-        if not force and self._folder_sig_cache.get(tab) == sig:
-            return
+        if not force and not removed_keys and self._folder_sig_cache.get(tab) == sig:
+            if tab == "media":
+                self._clear_media_preview_if_needed()
+            return False
         self._folder_sig_cache[tab] = sig
+
+        for rk in removed_keys:
+            self._url_map_by_path.pop(rk, None)
 
         entries.sort(key=lambda x: x[0], reverse=True)
         hist_list.clear()
@@ -2027,6 +2107,36 @@ class ClipperApp(tk.Tk):
             hist_list.append((status, url, p))
             disp_name = f"📁 {p.name}" if p.is_dir() else p.name
             tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp_name, url or "（本機既有檔案）", "⋮"))
+
+        if tab == "media":
+            self._clear_media_preview_if_needed()
+        if removed_keys:
+            self._save_download_history()
+        return bool(removed_keys)
+
+    def sync_tab_histories_and_prune_missing(self) -> dict[str, bool]:
+        """一次同步分頁 4 影片歷史與分頁 5 圖片歷史（含預覽釋放與持久化清除失效紀錄）。"""
+        gen_changed = self._sync_folder_history("generic", force=True)
+        med_changed = self._sync_folder_history("media", force=True)
+        return {"generic_pruned": gen_changed, "media_pruned": med_changed}
+
+    def _check_loaded_media_existence(self) -> bool:
+        """檢查分頁 1 目前載入的本機影片／彈幕是否已遭外部刪除，若已消失則即時更新狀態提示。"""
+        v_raw = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+        c_raw = self.chat_var.get().strip() if hasattr(self, "chat_var") else ""
+        missing_parts: List[str] = []
+        if v_raw and not Path(v_raw).is_file():
+            missing_parts.append(t("tab1.asset_video_missing"))
+        if c_raw and not Path(c_raw).is_file():
+            missing_parts.append(t("tab1.asset_chat_missing"))
+        if missing_parts:
+            notice = t("tab1.loaded_media_missing_notice", items="、".join(missing_parts))
+            if hasattr(self, "asset_status_var"):
+                self.asset_status_var.set(notice)
+            if hasattr(self, "status_var"):
+                self.status_var.set(notice)
+            return True
+        return False
 
     def _save_download_history(self) -> None:
         try:
@@ -2140,10 +2250,12 @@ class ClipperApp(tk.Tk):
             if key in deleted_set:
                 idx = int(iid)
                 self._generic_dl_history[idx] = ("_deleted", "", Path())
+                self._url_map_by_path.pop(key, None)
                 if self.generic_tree.exists(iid):
                     self.generic_tree.delete(iid)
                 changed = True
         if changed:
+            self._folder_sig_cache.pop("generic", None)
             self._save_download_history()
 
     def _on_generic_tree_click(self, event: tk.Event) -> Optional[str]:
@@ -2847,6 +2959,9 @@ class ClipperApp(tk.Tk):
         except (tk.TclError, RuntimeError):
             pass
 
+        snap_prefer_sl = bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True
+        snap_yt_sb = bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False
+
         def _live_worker() -> None:
             try:
                 safe_live_base = sanitize_filename(disp_title)[:48]
@@ -2859,6 +2974,8 @@ class ClipperApp(tk.Tk):
                     custom_filename=live_custom_name,
                     is_live_hint=True,
                     live_from_start=live_from_start,
+                    prefer_streamlink_twitch=snap_prefer_sl,
+                    youtube_sponsorblock=snap_yt_sb,
                     cancel_token=token,
                     log=self.log_generic,
                 )
@@ -2937,12 +3054,19 @@ class ClipperApp(tk.Tk):
 
         wrap = ttk.Frame(dlg, padding=14)
         wrap.pack(fill="both", expand=True)
+
+        btn_row = ttk.Frame(wrap)
+        btn_row.pack(side="bottom", fill="x", pady=(12, 0))
+
         ttk.Label(
             wrap,
             text=f"目前同時有 {len(active_items)} 場直播正在平行側錄，請勾選要結束並優雅存檔的場次：",
             style="SectionTitle.TLabel",
             wraplength=540,
-        ).pack(anchor="w", pady=(0, 8))
+        ).pack(side="top", anchor="w", pady=(0, 8))
+
+        scroll_outer, list_inner, _list_canvas, _list_sb = create_scrollable_frame(wrap)
+        scroll_outer.pack(side="top", fill="both", expand=True)
 
         vars_map: List[tuple[tk.BooleanVar, dict[str, Any]]] = []
         now_ts = time.time()
@@ -2954,13 +3078,10 @@ class ClipperApp(tk.Tk):
             if len(title_txt) > 54:
                 title_txt = title_txt[:54] + "…"
             ttk.Checkbutton(
-                wrap,
+                list_inner,
                 text=f"#{idx}  {title_txt}（已錄 {format_seconds(elapsed)}）",
                 variable=var,
             ).pack(anchor="w", pady=3)
-
-        btn_row = ttk.Frame(wrap)
-        btn_row.pack(fill="x", pady=(12, 0))
 
         def _stop_selected() -> None:
             picked = [it for v, it in vars_map if v.get()]
@@ -2982,7 +3103,9 @@ class ClipperApp(tk.Tk):
         ttk.Button(btn_row, text="⏹ 全部停止並存檔", command=_stop_all, style="Danger.TButton").pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side="right")
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
-        self._fit_dialog_to_content(dlg, min_w=460, max_w=640, min_h=180, max_h=420)
+        dlg.update_idletasks()
+        _list_canvas.configure(height=min(280, max(72, list_inner.winfo_reqheight() + 6)))
+        self._fit_dialog_to_content(dlg, min_w=460, max_w=640, min_h=180, max_h=460)
 
     def stop_vod_download(self) -> None:
         active_live = self._active_live_records_snapshot()
@@ -3972,6 +4095,8 @@ class ClipperApp(tk.Tk):
             return
         self._generic_dl_running = True
         snap_live_from_start = bool(self.live_from_start_var.get()) if hasattr(self, "live_from_start_var") else False
+        self._snap_prefer_streamlink_twitch = bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True
+        self._snap_youtube_sponsorblock = bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False
         snap_default_browser = self._get_selected_browser()
         self.generic_stop_btn.configure(state="normal")
         self.generic_dl_btn.configure(text=tr_text("★ 加入下載佇列"))
@@ -4128,6 +4253,8 @@ class ClipperApp(tk.Tk):
                             allow_playlist=task.allow_playlist,
                             custom_filename=task.custom_name,
                             live_from_start=snap_live_from_start,
+                            prefer_streamlink_twitch=bool(getattr(self, "_snap_prefer_streamlink_twitch", True)),
+                            youtube_sponsorblock=bool(getattr(self, "_snap_youtube_sponsorblock", False)),
                             cancel_token=token,
                             log=self.log_generic,
                             progress_cb=lambda p, s: self._set_generic_progress(p, s),
@@ -4454,7 +4581,10 @@ class ClipperApp(tk.Tk):
         items = self._get_selected_media_entries()
         if not items:
             return
-        deleted_set = {str(p.resolve()).lower() for p in self._action_delete_paths([it[3] for it in items], self.log_media)}
+        target_paths = [it[3] for it in items]
+        # 刪除前先釋放預覽元件對圖片的參照，避免 Windows 檔案鎖定或殘留舊縮圖
+        self._clear_media_preview_if_needed(target_paths)
+        deleted_set = {str(p.resolve()).lower() for p in self._action_delete_paths(target_paths, self.log_media)}
         if not deleted_set:
             return
         changed = False
@@ -4466,11 +4596,14 @@ class ClipperApp(tk.Tk):
             if key in deleted_set:
                 idx = int(iid)
                 self._media_dl_history[idx] = ("_deleted", "", Path())
+                self._url_map_by_path.pop(key, None)
                 if self.media_tree.exists(iid):
                     self.media_tree.delete(iid)
                 changed = True
         if changed:
+            self._folder_sig_cache.pop("media", None)
             self._save_download_history()
+            self._clear_media_preview_if_needed()
 
     def _on_media_tree_click(self, event: tk.Event) -> Optional[str]:
         col = self.media_tree.identify_column(event.x)
@@ -5118,16 +5251,16 @@ class ClipperApp(tk.Tk):
         win = tk.Toplevel(self)
         win.title(t("cuda_runtime.progress_title"))
         win.transient(self)
+        close_btn = ttk.Button(win, text=t("common.close"), state="disabled", command=win.destroy)
+        close_btn.pack(side="bottom", anchor="e", padx=14, pady=(0, 10))
         status_var = tk.StringVar(value=t("cuda_runtime.install_start"))
         ttk.Label(win, textvariable=status_var, wraplength=540, justify="left").pack(
-            fill="x", padx=14, pady=(14, 6)
+            side="top", fill="x", padx=14, pady=(14, 6)
         )
         progress = ttk.Progressbar(win, maximum=100.0, mode="determinate")
-        progress.pack(fill="x", padx=14, pady=5)
+        progress.pack(side="top", fill="x", padx=14, pady=5)
         output = scrolledtext.ScrolledText(win, height=9, width=76, state="disabled", font=("Consolas", 8))
-        output.pack(fill="both", expand=True, padx=14, pady=6)
-        close_btn = ttk.Button(win, text=t("common.close"), state="disabled", command=win.destroy)
-        close_btn.pack(anchor="e", padx=14, pady=(0, 10))
+        output.pack(side="top", fill="both", expand=True, padx=14, pady=6)
         win.protocol("WM_DELETE_WINDOW", lambda: None)
         self._fit_dialog_to_content(win, min_w=520, max_w=760, min_h=300, max_h=520)
 
@@ -5356,14 +5489,18 @@ class ClipperApp(tk.Tk):
         dlg.transient(self)
         dlg.grab_set()
 
+        footer = ttk.Frame(dlg)
+        footer.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        ttk.Button(footer, text="關閉", command=dlg.destroy).pack(side="right")
+
         ttk.Label(
             dlg,
             text="依你的直播類型一秒挑選（點右側即可直接套用）：",
             font=("Microsoft JhengHei UI", 10, "bold"),
-        ).pack(anchor="w", padx=14, pady=(12, 8))
+        ).pack(side="top", anchor="w", padx=14, pady=(12, 8))
 
-        box = ttk.Frame(dlg)
-        box.pack(fill="both", expand=True, padx=14, pady=(0, 8))
+        scroll_outer, box, guide_canvas, _guide_sb = create_scrollable_frame(dlg)
+        scroll_outer.pack(side="top", fill="both", expand=True, padx=14, pady=(0, 4))
 
         guides = [
             (
@@ -5425,8 +5562,9 @@ class ClipperApp(tk.Tk):
             ttk.Label(row, text=reason, foreground="#333", wraplength=280, justify="left").pack(side="left", fill="x", expand=True, padx=(0, 8))
             ttk.Button(row, text="套用", width=6, command=lambda ek=eng_k, ms=mdl_s: _apply(ek, ms)).pack(side="right")
 
-        ttk.Button(dlg, text="關閉", command=dlg.destroy).pack(anchor="e", padx=14, pady=(0, 10))
-        self._fit_dialog_to_content(dlg, min_w=760, min_h=330)
+        dlg.update_idletasks()
+        guide_canvas.configure(width=730, height=min(420, max(240, box.winfo_reqheight() + 8)))
+        self._fit_dialog_to_content(dlg, min_w=760, max_w=900, min_h=330, max_h=560)
 
     def _on_srt_engine_selected(self, _event: object = None) -> None:
         eng_key = ENGINE_LABEL_TO_KEY.get(self.srt_engine_lbl_var.get(), ENGINE_AUTO)
@@ -5460,11 +5598,14 @@ class ClipperApp(tk.Tk):
         cancel_evt = threading.Event()
         installing = [False]
 
+        btn_row = ttk.Frame(dlg)
+        btn_row.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+
         ttk.Label(
             dlg,
             text=t("cohere.install_repair_title"),
             font=("Microsoft JhengHei UI", 11, "bold"),
-        ).pack(anchor="w", padx=16, pady=(14, 6))
+        ).pack(side="top", anchor="w", padx=16, pady=(14, 6))
 
         ttk.Label(
             dlg,
@@ -5583,8 +5724,6 @@ class ClipperApp(tk.Tk):
 
         dlg.protocol("WM_DELETE_WINDOW", _on_close)
 
-        btn_row = ttk.Frame(dlg)
-        btn_row.pack(fill="x", padx=16, pady=(0, 12))
         install_btn = ttk.Button(btn_row, text="⬇ 一鍵自動安裝（隔離環境＋下載模型）", command=_start_auto_install)
         install_btn.pack(side="left", padx=(0, 6))
         cancel_btn = ttk.Button(
@@ -5614,11 +5753,14 @@ class ClipperApp(tk.Tk):
         action_btns: List[ttk.Button] = []
         models_dir = Path(__file__).resolve().parent / "models"
 
+        bot_row = ttk.Frame(dlg)
+        bot_row.pack(side="bottom", fill="x", padx=14, pady=(6, 12))
+
         ttk.Label(
             dlg,
             text="一鍵下載官方 GGML 模型（AMD 顯卡／Intel 內顯下載完自動啟用 DirectCompute GPU 加速）：",
             font=("Microsoft JhengHei UI", 10, "bold"),
-        ).pack(anchor="w", padx=14, pady=(12, 4))
+        ).pack(side="top", anchor="w", padx=14, pady=(12, 4))
 
         url_row = ttk.Frame(dlg)
         url_row.pack(fill="x", padx=14, pady=(0, 8))
@@ -5740,8 +5882,6 @@ class ClipperApp(tk.Tk):
             justify="left",
         ).pack(anchor="w", padx=14, pady=(0, 8))
 
-        bot_row = ttk.Frame(dlg)
-        bot_row.pack(fill="x", padx=14, pady=(0, 12))
         cancel_btn = ttk.Button(
             bot_row,
             text="⏹ 取消下載",
@@ -6464,6 +6604,10 @@ class ClipperApp(tk.Tk):
                 self.auto_group_streamer_root_var.set(str(data["auto_group_streamer_root"]).strip())
             if "skip_download_confirm" in data:
                 self.skip_download_confirm_var.set(bool(data["skip_download_confirm"]))
+            if "prefer_streamlink_twitch" in data and hasattr(self, "prefer_streamlink_twitch_var"):
+                self.prefer_streamlink_twitch_var.set(bool(data["prefer_streamlink_twitch"]))
+            if "youtube_sponsorblock" in data and hasattr(self, "youtube_sponsorblock_var"):
+                self.youtube_sponsorblock_var.set(bool(data["youtube_sponsorblock"]))
             if "streamer_memory_enabled" in data:
                 self.streamer_memory_enabled_var.set(bool(data["streamer_memory_enabled"]))
             if "srt_engine" in data and str(data["srt_engine"]) in ENGINE_KEY_TO_LABEL:
@@ -6680,6 +6824,16 @@ class ClipperApp(tk.Tk):
                 "auto_group_create_streamer": bool(self.auto_group_create_streamer_var.get()),
                 "auto_group_streamer_root": self.auto_group_streamer_root_var.get().strip() or "主播",
                 "skip_download_confirm": bool(self.skip_download_confirm_var.get()),
+                "prefer_streamlink_twitch": (
+                    bool(self.prefer_streamlink_twitch_var.get())
+                    if getattr(self, "prefer_streamlink_twitch_var", None) is not None
+                    else True
+                ),
+                "youtube_sponsorblock": (
+                    bool(self.youtube_sponsorblock_var.get())
+                    if getattr(self, "youtube_sponsorblock_var", None) is not None
+                    else False
+                ),
                 "streamer_memory_enabled": bool(self.streamer_memory_enabled_var.get()),
                 "srt_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.srt_engine_lbl_var.get()), ENGINE_AUTO),
                 "tab1_asr_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.tab1_asr_engine_lbl_var.get()), ENGINE_AUTO),
@@ -7529,14 +7683,28 @@ class ClipperApp(tk.Tk):
             self._restoring_draft = False
 
     def _on_main_focus_in(self, event: tk.Event) -> None:
-        """切回主視窗前景時自動同步：若使用者剛在資料夾刪除了已切出的 Clip，立刻自精華清單移除"""
-        if event.widget is not self:
+        """切回主視窗前景時自動同步（900ms 去抖動）：剪輯清單、分頁 1 載入狀態、分頁 4/5 歷史與本機直播庫。"""
+        if event.widget is not self or getattr(self, "_shutdown_started", False):
+            return
+        try:
+            if self.state() == "withdrawn":
+                return
+        except tk.TclError:
             return
         now = time.monotonic()
-        if now - self._last_clip_prune_ts < 1.5:
+        if now - self._last_clip_prune_ts < 0.9:
             return
         self._last_clip_prune_ts = now
         self._prune_deleted_exported_clips()
+        self._check_loaded_media_existence()
+        self._auto_refresh_histories(debounce_sec=0.0)
+        lib_win = getattr(self, "_library_window", None)
+        if lib_win is not None:
+            try:
+                if lib_win.winfo_exists() and hasattr(lib_win, "_queue_focus_refresh"):
+                    lib_win._queue_focus_refresh()
+            except tk.TclError:
+                pass
 
     def _prune_deleted_exported_clips(self) -> int:
         """移除『已切出過實體檔案（source_clip_path 非空）但磁碟上已被刪除』的幽靈切片"""
@@ -7767,6 +7935,129 @@ class ClipperApp(tk.Tk):
         self.status_var.set(notice)
         self.log(notice)
         return True
+
+    def _unload_media_for_deleted_targets(
+        self,
+        targets: Sequence[Path],
+        folder_names: Sequence[str] = (),
+    ) -> bool:
+        """若分頁 1 目前載入的素材屬於即將刪除的目標，先安全卸載釋放控制碼並避免回寫舊草稿。"""
+        norm_targets: List[str] = []
+        for tp in targets:
+            try:
+                norm_targets.append(os.path.normcase(str(Path(tp).resolve())))
+            except OSError:
+                norm_targets.append(os.path.normcase(str(tp)))
+        folder_set = {str(fn).strip() for fn in folder_names if str(fn).strip()}
+
+        def _matches_target(raw_path: str) -> bool:
+            s = str(raw_path or "").strip()
+            if not s:
+                return False
+            try:
+                np = os.path.normcase(str(Path(s).resolve()))
+            except OSError:
+                np = os.path.normcase(s)
+            return any(np == nt or np.startswith(nt + os.sep) for nt in norm_targets)
+
+        cur_folder = str(getattr(self, "_current_vod_folder", "") or "").strip()
+        hit = (
+            (cur_folder in folder_set)
+            or _matches_target(self.video_var.get() if hasattr(self, "video_var") else "")
+            or _matches_target(self.chat_var.get() if hasattr(self, "chat_var") else "")
+            or _matches_target(self.sub_var.get() if hasattr(self, "sub_var") else "")
+        )
+        if not hit:
+            return False
+        return self._clear_loaded_media()
+
+    def _cleanup_deleted_vod_metadata(
+        self,
+        folder_names: Sequence[str],
+        deleted_paths: Sequence[Path],
+        *,
+        remove_external: bool = False,
+        search_db_path: Optional[Path] = None,
+    ) -> dict[str, int]:
+        """永久刪除直播後同步清理 config 中繼鍵、cache/clips_drafts.json 對應草稿與 search_index.db 失效索引。"""
+        folder_set = {str(fn).strip() for fn in folder_names if str(fn).strip()}
+        norm_deleted: List[str] = []
+        for dp in deleted_paths:
+            try:
+                norm_deleted.append(os.path.normcase(str(Path(dp).resolve())))
+            except OSError:
+                norm_deleted.append(os.path.normcase(str(dp)))
+
+        def _path_is_deleted(raw_p: str) -> bool:
+            s = str(raw_p or "").strip()
+            if not s:
+                return False
+            try:
+                np = os.path.normcase(str(Path(s).resolve()))
+            except OSError:
+                np = os.path.normcase(s)
+            return any(np == nd or np.startswith(nd + os.sep) for nd in norm_deleted)
+
+        # 1. 清理 config.json 中繼資料鍵
+        cfg_changed = False
+        for fname in folder_set:
+            if hasattr(self, "vod_group_map") and fname in self.vod_group_map:
+                self.vod_group_map.pop(fname, None)
+                cfg_changed = True
+            if hasattr(self, "vod_library_overrides") and fname in self.vod_library_overrides:
+                self.vod_library_overrides.pop(fname, None)
+                cfg_changed = True
+            if hasattr(self, "vod_tags_map") and fname in self.vod_tags_map:
+                self.vod_tags_map.pop(fname, None)
+                cfg_changed = True
+            if remove_external and hasattr(self, "external_vod_records") and fname in self.external_vod_records:
+                self.external_vod_records.pop(fname, None)
+                cfg_changed = True
+        if cfg_changed and hasattr(self, "_save_config"):
+            self._save_config()
+
+        # 2. 清理 cache/clips_drafts.json 中對應已刪除場次的草稿（不影響其他場次）
+        drafts_removed = 0
+        try:
+            store = self._load_clips_drafts_store()
+            drafts = store.get("drafts")
+            if isinstance(drafts, dict) and drafts:
+                drop_keys: List[str] = []
+                for dk, dv in drafts.items():
+                    base_dk = str(dk).split("::", 1)[0].strip()
+                    vf = str(dv.get("vod_folder") or "").strip() if isinstance(dv, dict) else ""
+                    vp = str(dv.get("video_path") or "").strip() if isinstance(dv, dict) else ""
+                    cp = str(dv.get("chat_path") or "").strip() if isinstance(dv, dict) else ""
+                    if (
+                        (base_dk in folder_set)
+                        or (vf in folder_set)
+                        or _path_is_deleted(vp)
+                        or _path_is_deleted(cp)
+                    ):
+                        drop_keys.append(dk)
+                if drop_keys:
+                    for dk in drop_keys:
+                        drafts.pop(dk, None)
+                        drafts_removed += 1
+                    if store.get("last_vod_key") in drop_keys:
+                        store["last_vod_key"] = ""
+                    store["drafts"] = drafts
+                    self._save_clips_drafts_store(store)
+        except Exception:
+            pass
+
+        # 3. 清理 search_index.db 中已不存在檔案的失效索引列
+        index_removed = 0
+        try:
+            from keyword_search import prune_missing_indexed_files
+            index_removed = prune_missing_indexed_files(
+                db_path=search_db_path,
+                deleted_paths=list(deleted_paths),
+            )
+        except Exception:
+            pass
+
+        return {"drafts_removed": drafts_removed, "index_removed": index_removed}
 
     def _delete_selected_clip_files(self) -> None:
         """永久刪除所選候選項目對應的已切出 .mp4 實體檔案，並同步從清單移除"""
@@ -8179,6 +8470,267 @@ class ClipperApp(tk.Tk):
 
             threading.Thread(target=_export_worker, daemon=True).start()
 
+    @staticmethod
+    def _focus_process_window(pid: int) -> bool:
+        """在 Windows 安全將指定 PID 的可見主視窗喚醒至前景。"""
+        if os.name != "nt" or not pid:
+            return False
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            found_hwnd: List[int] = []
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                win_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) == int(pid):
+                    found_hwnd.append(int(hwnd))
+                    return False
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+            if not found_hwnd:
+                return False
+            hwnd = found_hwnd[0]
+            try:
+                allow_any_process_foreground_window()
+            except Exception:
+                pass
+            if user32.IsIconic(hwnd):
+                user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(hwnd)
+            return True
+        except Exception:
+            return False
+
+    @staticmethod
+    def _make_local_trim_key(
+        video_path: Path,
+        clip_idx: int,
+        clip: HighlightClip,
+        pending_preview: bool,
+    ) -> tuple[Any, ...]:
+        try:
+            norm_vp = os.path.normcase(str(video_path.resolve())).casefold()
+        except OSError:
+            norm_vp = os.path.normcase(str(video_path)).casefold()
+        return (
+            norm_vp,
+            int(clip_idx),
+            round(float(clip.start_time), 2),
+            round(float(clip.end_time), 2),
+            bool(pending_preview),
+        )
+
+    def _set_trim_launch_busy(
+        self,
+        busy: bool,
+        *,
+        status_text: Optional[str] = None,
+        trigger_widgets: Sequence[Any] = (),
+    ) -> None:
+        """統一管理剪裁預覽啟動中的鎖定狀態、游標、按鈕防連點與狀態列回饋。"""
+        self._trim_launch_in_progress = bool(busy)
+        if not busy:
+            for attr in ("_trim_launch_timeout_id", "_trim_ready_poll_id"):
+                tid = getattr(self, attr, None)
+                if tid is not None:
+                    setattr(self, attr, None)
+                    try:
+                        self.after_cancel(tid)
+                    except (tk.TclError, RuntimeError):
+                        pass
+        try:
+            if hasattr(self, "winfo_exists") and self.winfo_exists():
+                self.configure(cursor="watch" if busy else "")
+        except (tk.TclError, RuntimeError):
+            pass
+        widgets: List[Any] = []
+        if hasattr(self, "trim_btn") and self.trim_btn is not None:
+            widgets.append(self.trim_btn)
+        for w in trigger_widgets:
+            if w is not None and w not in widgets:
+                widgets.append(w)
+        for w in widgets:
+            try:
+                if hasattr(w, "winfo_exists") and not w.winfo_exists():
+                    continue
+                if busy:
+                    w.configure(state="disabled")
+                else:
+                    if w is getattr(self, "trim_btn", None):
+                        can_trim = bool(
+                            getattr(self, "_selected_clip_idx", None) is not None
+                            and 0 <= int(self._selected_clip_idx) < len(getattr(self, "clips", []))
+                        )
+                        w.configure(state="normal" if can_trim else "disabled")
+                    else:
+                        w.configure(state="normal")
+            except (tk.TclError, RuntimeError, AttributeError):
+                pass
+        if hasattr(self, "status_var") and self.status_var is not None:
+            try:
+                if status_text is not None:
+                    self.status_var.set(status_text)
+                elif not busy:
+                    cur_s = str(self.status_var.get() or "")
+                    if cur_s in (t("trim.opening_status"), t("trim.already_opening_status")):
+                        self.status_var.set(tr_log("待命"))
+            except (tk.TclError, RuntimeError):
+                pass
+
+    def _close_active_local_trim_instance(self) -> None:
+        """切換不同候選片段前，安全關閉既有開啟中的本機剪裁預覽視窗或子程序（確保單實例）。"""
+        proc = getattr(self, "_active_qt_trim_proc", None)
+        if proc is not None:
+            self._active_qt_trim_proc = None
+            self._active_qt_trim_key = None
+            try:
+                if proc.poll() is None:
+                    pid = getattr(proc, "pid", None)
+                    if pid is not None:
+                        self._replaced_qt_trim_pids.add(int(pid))
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=0.8)
+                    except Exception:
+                        try:
+                            proc.kill()
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+        tk_dlg = getattr(self, "_active_tk_trim_dialog", None)
+        if tk_dlg is not None:
+            self._active_tk_trim_dialog = None
+            self._active_tk_trim_key = None
+            try:
+                if tk_dlg.winfo_exists():
+                    if hasattr(tk_dlg, "_on_close"):
+                        tk_dlg._on_close()
+                    else:
+                        tk_dlg.destroy()
+            except Exception:
+                pass
+
+    def open_local_trim_preview(
+        self,
+        clip_idx: int,
+        video_path: Path,
+        *,
+        initial_playhead_sec: Optional[float] = None,
+        clip_override: Optional[HighlightClip] = None,
+        on_apply: Optional[Callable[[HighlightClip], None]] = None,
+        prefer_qt: bool = True,
+        debounce_sec: float = 0.6,
+        trigger_widgets: Sequence[Any] = (),
+    ) -> bool:
+        """
+        三層防重開與即時回饋之本機剪裁預覽統一入口：
+        1. 啟動防重入鎖（Launch Lock）＋ 短去抖動（預設 600ms）。
+        2. 單實例視窗控制：同片段帶到前景聚焦；不同片段先安全關閉舊實例再開新視窗。
+        3. 即時忙碌游標、狀態列提示、停用觸發按鈕與 try...finally／逾時保底解鎖。
+        """
+        clip = clip_override if clip_override is not None else self.clips[clip_idx]
+        target_key = self._make_local_trim_key(video_path, clip_idx, clip, on_apply is not None)
+
+        now_ts = time.monotonic()
+        if getattr(self, "_trim_launch_in_progress", False) or (
+            (now_ts - float(getattr(self, "_trim_last_launch_ts", 0.0))) < float(debounce_sec)
+        ):
+            if hasattr(self, "status_var") and self.status_var is not None:
+                try:
+                    self.status_var.set(t("trim.already_opening_status"))
+                except (tk.TclError, RuntimeError):
+                    pass
+            return False
+
+        # 檢查既有活躍中的 Qt 子程序
+        proc = getattr(self, "_active_qt_trim_proc", None)
+        if proc is not None:
+            if proc.poll() is None:
+                if getattr(self, "_active_qt_trim_key", None) == target_key:
+                    self._focus_process_window(int(getattr(proc, "pid", 0) or 0))
+                    if hasattr(self, "status_var") and self.status_var is not None:
+                        try:
+                            self.status_var.set(t("trim.focused_existing_status"))
+                        except (tk.TclError, RuntimeError):
+                            pass
+                    return True
+                self._close_active_local_trim_instance()
+            else:
+                self._active_qt_trim_proc = None
+                self._active_qt_trim_key = None
+
+        # 檢查既有活躍中的 Tkinter 備援剪裁視窗
+        tk_dlg = getattr(self, "_active_tk_trim_dialog", None)
+        if tk_dlg is not None:
+            dlg_alive = False
+            try:
+                dlg_alive = bool(tk_dlg.winfo_exists())
+            except Exception:
+                dlg_alive = False
+            if dlg_alive:
+                if getattr(self, "_active_tk_trim_key", None) == target_key:
+                    try:
+                        tk_dlg.deiconify()
+                        tk_dlg.lift()
+                        tk_dlg.focus_force()
+                    except Exception:
+                        pass
+                    if hasattr(self, "status_var") and self.status_var is not None:
+                        try:
+                            self.status_var.set(t("trim.focused_existing_status"))
+                        except (tk.TclError, RuntimeError):
+                            pass
+                    return True
+                self._close_active_local_trim_instance()
+            else:
+                self._active_tk_trim_dialog = None
+                self._active_tk_trim_key = None
+
+        self._trim_last_launch_ts = now_ts
+        self._set_trim_launch_busy(True, status_text=t("trim.opening_status"), trigger_widgets=trigger_widgets)
+        try:
+            if hasattr(self, "update_idletasks"):
+                self.update_idletasks()
+        except (tk.TclError, RuntimeError):
+            pass
+
+        keep_busy_for_qt = False
+        try:
+            if prefer_qt:
+                if self._launch_qt_trim_dialog(
+                    clip_idx,
+                    video_path,
+                    initial_playhead_sec=initial_playhead_sec,
+                    clip_override=clip_override,
+                    on_apply=on_apply,
+                    target_key=target_key,
+                    trigger_widgets=trigger_widgets,
+                ):
+                    keep_busy_for_qt = True
+                    return True
+            dlg = ClipTrimDialog(
+                self,
+                clip_idx,
+                initial_playhead_sec=initial_playhead_sec,
+                clip_override=clip_override,
+                on_apply=on_apply,
+                video_path=video_path,
+            )
+            self._active_tk_trim_dialog = dlg
+            self._active_tk_trim_key = target_key
+            return True
+        finally:
+            if not keep_busy_for_qt:
+                self._set_trim_launch_busy(False, trigger_widgets=trigger_widgets)
+
     def _launch_qt_trim_dialog(
         self,
         clip_idx: int,
@@ -8186,6 +8738,8 @@ class ClipperApp(tk.Tk):
         initial_playhead_sec: Optional[float] = None,
         clip_override: Optional[HighlightClip] = None,
         on_apply: Optional[Callable[[HighlightClip], None]] = None,
+        target_key: Optional[tuple[Any, ...]] = None,
+        trigger_widgets: Sequence[Any] = (),
     ) -> bool:
         """嘗試以獨立子進程啟動 PySide6 60fps 硬體加速剪裁視窗；若環境無 PySide6 則回傳 False"""
         import importlib.util
@@ -8198,10 +8752,13 @@ class ClipperApp(tk.Tk):
         if not pending_preview:
             self._push_clip_undo()
         clip = clip_override if clip_override is not None else self.clips[clip_idx]
+        if target_key is None:
+            target_key = ClipperApp._make_local_trim_key(video_path, clip_idx, clip, pending_preview)
         video_dur = get_video_duration(video_path) or max(float(clip.end_time) + 120.0, 300.0)
         tmp_dir = Path(tempfile.mkdtemp(prefix="vtclip_qt_trim_"))
         job_path = tmp_dir / "job.json"
         res_path = tmp_dir / "result.json"
+        ready_path = tmp_dir / "ready"
         start_sec, end_sec, playhead_sec, was_clamped = clamp_trim_range(
             clip.start_time, clip.end_time, initial_playhead_sec, video_dur
         )
@@ -8218,6 +8775,7 @@ class ClipperApp(tk.Tk):
             "shortcut_preset": self.trim_shortcut_preset,
             "custom_shortcuts": dict(self.trim_custom_shortcuts),
             "accurate_cut": bool(self.accurate_cut_var.get()) if hasattr(self, "accurate_cut_var") else False,
+            "ready_file": str(ready_path),
         }
         job_data["playhead_sec"] = playhead_sec
         if was_clamped:
@@ -8240,36 +8798,79 @@ class ClipperApp(tk.Tk):
             self.log(tr_log(f"[60fps 剪裁] 啟動 PySide6 視窗失敗，自動退回內建預覽：{exc}"))
             return False
 
+        self._active_qt_trim_proc = proc
+        self._active_qt_trim_key = target_key
+
+        def _unlock_busy_safe() -> None:
+            if hasattr(self, "_set_trim_launch_busy"):
+                self._set_trim_launch_busy(False, trigger_widgets=trigger_widgets)
+
+        def _poll_qt_ready() -> None:
+            self._trim_ready_poll_id = None
+            if not getattr(self, "_trim_launch_in_progress", False):
+                return
+            if ready_path.is_file() or proc.poll() is not None:
+                _unlock_busy_safe()
+                return
+            try:
+                self._trim_ready_poll_id = self.after(100, _poll_qt_ready)
+            except (tk.TclError, RuntimeError, AttributeError):
+                _unlock_busy_safe()
+
+        try:
+            self._trim_ready_poll_id = self.after(100, _poll_qt_ready)
+            self._trim_launch_timeout_id = self.after(
+                5000,
+                _unlock_busy_safe,
+            )
+        except (tk.TclError, RuntimeError, AttributeError):
+            _unlock_busy_safe()
+
         self.log(tr_log("[60fps 剪裁] 已啟動 PySide6 硬體加速搜尋預覽。" if pending_preview else
                          f"[60fps 剪裁] 已啟動 PySide6 硬體加速剪裁視窗（第 {clip_idx + 1:02d} 支精華）。"))
 
         def _wait_worker() -> None:
             try:
                 rc = proc.wait()
+                was_replaced = False
+                pid_val = getattr(proc, "pid", None)
+                if pid_val is not None and int(pid_val) in getattr(self, "_replaced_qt_trim_pids", set()):
+                    self._replaced_qt_trim_pids.discard(int(pid_val))
+                    was_replaced = True
                 payload: Optional[Dict[str, Any]] = None
                 if res_path.is_file():
                     try:
                         payload = json.loads(res_path.read_text(encoding="utf-8"))
                     except Exception:
                         payload = None
+
+                def _cleanup_on_ui() -> None:
+                    if getattr(self, "_active_qt_trim_proc", None) is proc:
+                        self._active_qt_trim_proc = None
+                        self._active_qt_trim_key = None
+                    if not was_replaced:
+                        _unlock_busy_safe()
+
                 if payload is not None:
-                    self.after(
-                        0,
-                        lambda p=payload, c=clip_override, cb=on_apply: self._apply_qt_trim_result(
+                    def _apply_and_cleanup(p=payload, c=clip_override, cb=on_apply) -> None:
+                        _cleanup_on_ui()
+                        self._apply_qt_trim_result(
                             clip_idx, video_path, video_dur, p, pending_clip=c, on_apply=cb
-                        ),
-                    )
-                elif rc != 0:
-                    self.after(
-                        0,
-                        lambda: (
-                            self.log(tr_log(f"[60fps 剪裁] Qt 視窗異常結束（exit={rc}），自動退回內建剪裁視窗。")),
-                            ClipTrimDialog(
-                                self, clip_idx, initial_playhead_sec=initial_playhead_sec,
-                                clip_override=clip_override, on_apply=on_apply, video_path=video_path,
-                            ),
-                        ),
-                    )
+                        )
+                    self.after(0, _apply_and_cleanup)
+                elif rc != 0 and not was_replaced:
+                    def _fallback_tk() -> None:
+                        _cleanup_on_ui()
+                        self.log(tr_log(f"[60fps 剪裁] Qt 視窗異常結束（exit={rc}），自動退回內建剪裁視窗。"))
+                        dlg = ClipTrimDialog(
+                            self, clip_idx, initial_playhead_sec=initial_playhead_sec,
+                            clip_override=clip_override, on_apply=on_apply, video_path=video_path,
+                        )
+                        self._active_tk_trim_dialog = dlg
+                        self._active_tk_trim_key = target_key
+                    self.after(0, _fallback_tk)
+                else:
+                    self.after(0, _cleanup_on_ui)
             finally:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
@@ -8324,9 +8925,7 @@ class ClipperApp(tk.Tk):
         has_local_audio = bool(video_path.is_file() and video_path.suffix.lower() in _audio_exts)
 
         if has_local_video:
-            if self._launch_qt_trim_dialog(self._selected_clip_idx, video_path):
-                return
-            ClipTrimDialog(self, self._selected_clip_idx)
+            self.open_local_trim_preview(self._selected_clip_idx, video_path, prefer_qt=True)
             return
 
         # 未下載原直播（包含免載模式僅存純音訊檔）或原直播後來被刪掉 → 優先於瀏覽器空降該直播時間點並置頂開啟 IN / OUT 微調
@@ -8336,9 +8935,7 @@ class ClipperApp(tk.Tk):
             return
 
         if has_local_audio:
-            if self._launch_qt_trim_dialog(self._selected_clip_idx, video_path):
-                return
-            ClipTrimDialog(self, self._selected_clip_idx)
+            self.open_local_trim_preview(self._selected_clip_idx, video_path, prefer_qt=True)
             return
 
         messagebox.showerror(tr_log("錯誤"), tr_log("找不到對應的本機直播影片，也無法還原來源網址，無法開啟試聽預覽！"))
@@ -9305,7 +9902,13 @@ class ClipperApp(tk.Tk):
         enabled_var = tk.BooleanVar(value=self.bridge_enabled_var.get())
         port_var = tk.StringVar(value=self.bridge_port_var.get())
         status_var = tk.StringVar()
-        box = ttk.Frame(win, padding=14)
+        footer = ttk.Frame(win)
+        footer.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
+        ttk.Button(footer, text="關閉", command=win.destroy).pack(side="right")
+
+        scroll_outer, scroll_inner, bridge_canvas, _bridge_sb = create_scrollable_frame(win)
+        scroll_outer.pack(side="top", fill="both", expand=True)
+        box = ttk.Frame(scroll_inner, padding=14)
         box.pack(fill="both", expand=True)
         ttk.Label(box, text="瀏覽器插件本機橋接", font=("Microsoft JhengHei UI", 12, "bold")).pack(anchor="w")
         ttk.Label(box, textvariable=status_var, foreground="#1769aa", wraplength=520, justify="left").pack(anchor="w", pady=(7, 10))
@@ -9379,6 +9982,13 @@ class ClipperApp(tk.Tk):
         buttons.pack(fill="x")
         ttk.Button(buttons, text="套用進階設定", command=_apply).pack(side="right")
 
+        def _sync_bridge_canvas() -> None:
+            win.update_idletasks()
+            bridge_canvas.configure(
+                width=580,
+                height=min(480, max(240, scroll_inner.winfo_reqheight() + 8)),
+            )
+
         def _toggle_advanced() -> None:
             if advanced.winfo_manager():
                 advanced.pack_forget()
@@ -9386,12 +9996,13 @@ class ClipperApp(tk.Tk):
             else:
                 advanced.pack(fill="x", pady=(2, 8))
                 advanced_toggle.configure(text=tr_text("進階設定 ▾"))
-            self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=520)
+            _sync_bridge_canvas()
+            self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=600)
 
         advanced_toggle.configure(command=_toggle_advanced)
-        ttk.Button(box, text="關閉", command=win.destroy).pack(anchor="e", pady=(4, 0))
         win.protocol("WM_DELETE_WINDOW", win.destroy)
-        self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=520)
+        _sync_bridge_canvas()
+        self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=600)
         status_var.set(self._bridge_status_text())
 
         def _update_status() -> None:
@@ -9511,9 +10122,14 @@ class ClipperApp(tk.Tk):
         win.title(title)
         win.transient(self)
         win.grab_set()
-        ttk.Label(win, text=message, justify="left", wraplength=540).pack(anchor="w", padx=16, pady=(16, 12))
         buttons = ttk.Frame(win)
-        buttons.pack(fill="x", padx=16, pady=(0, 14))
+        buttons.pack(side="bottom", fill="x", padx=16, pady=(6, 14))
+        raw_msg = str(message or "").strip()
+        if raw_msg.count("\n") >= 5 or len(raw_msg) >= 260:
+            scroll_outer, _txt, _sb = create_scrollable_readonly_text(win, raw_msg, min_lines=5, max_lines=14, width=64)
+            scroll_outer.pack(side="top", fill="both", expand=True, padx=16, pady=(16, 6))
+        else:
+            ttk.Label(win, text=raw_msg, justify="left", wraplength=540).pack(side="top", anchor="w", padx=16, pady=(16, 10))
 
         def _yes() -> None:
             win.destroy()
@@ -10524,13 +11140,13 @@ class ClipperApp(tk.Tk):
         else:
             win.attributes("-topmost", True)
         win.grab_set()
+        buttons = ttk.Frame(win)
+        buttons.pack(side="bottom", fill="x", padx=16, pady=(6, 14))
         ttk.Label(
             win,
             text="目前仍有下載或分析工作正在執行。完全結束會停止這些工作並中斷插件連線，確定要結束嗎？",
             wraplength=500, justify="left",
-        ).pack(anchor="w", padx=16, pady=(16, 12))
-        buttons = ttk.Frame(win)
-        buttons.pack(fill="x", padx=16, pady=(0, 14))
+        ).pack(side="top", anchor="w", padx=16, pady=(16, 10))
         ttk.Button(buttons, text="取消", command=win.destroy).pack(side="right", padx=(6, 0))
         ttk.Button(buttons, text="完全結束程式", command=lambda: (win.destroy(), self._shutdown_and_exit())).pack(side="right")
         win.protocol("WM_DELETE_WINDOW", win.destroy)
@@ -10692,6 +11308,29 @@ class ClipperApp(tk.Tk):
         except RuntimeError:
             pass
         return key
+
+    def _has_matching_stream_library_record(self, source_url: str, *, recorded_at: Optional[float] = None) -> bool:
+        """檢查本機直播庫登記表是否已存在同 stream_key 的既有場次（例如先直播側錄、結束後再跑一條龍）。"""
+        skey = compute_stream_key(source_url, recorded_at=recorded_at)
+        if not skey:
+            return False
+        skey_low = skey.casefold()
+        records = getattr(self, "external_vod_records", None)
+        if not isinstance(records, dict):
+            return False
+        for rec in list(records.values()):
+            if not isinstance(rec, dict):
+                continue
+            rec_sk = str(rec.get("stream_key") or "").strip()
+            if not rec_sk and rec.get("source_url"):
+                try:
+                    rec_ts = float(rec.get("added_at") or recorded_at or time.time())
+                except (TypeError, ValueError):
+                    rec_ts = recorded_at or time.time()
+                rec_sk = compute_stream_key(str(rec.get("source_url")), recorded_at=rec_ts)
+            if rec_sk and rec_sk.casefold() == skey_low:
+                return True
+        return False
 
     def _register_stream_file_to_library(
         self,
@@ -12974,6 +13613,8 @@ class ClipperApp(tk.Tk):
             end_sec=end_sec,
             is_live_hint=probe_is_live,
             live_from_start=bool(self.live_from_start_var.get()) if hasattr(self, "live_from_start_var") else False,
+            prefer_streamlink_twitch=bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True,
+            youtube_sponsorblock=bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False,
             cancel_token=self._vod_cancel_token if not self._batch_running else None,
             log=self.log,
             progress_cb=self.set_progress if use_progress else None,
@@ -13133,6 +13774,9 @@ class ClipperApp(tk.Tk):
         wrap = ttk.Frame(dlg, padding=12)
         wrap.pack(fill="both", expand=True)
 
+        btn_bar = ttk.Frame(wrap)
+        btn_bar.pack(side="bottom", fill="x", pady=(8, 0))
+
         ttk.Label(
             wrap,
             text="可檢視、新增或對任一列按右鍵／雙擊修改 IN 與 OUT 時間（自動排序並合併重疊區間）：",
@@ -13276,8 +13920,6 @@ class ClipperApp(tk.Tk):
         tree.bind("<Control-a>", lambda _e: (tree.selection_set(tree.get_children()), "break")[1])
         tree.bind("<Control-A>", lambda _e: (tree.selection_set(tree.get_children()), "break")[1])
 
-        btn_bar = ttk.Frame(wrap)
-        btn_bar.pack(fill="x")
         ttk.Button(btn_bar, text="✏️ 修改選取", command=_edit_selected).pack(side="left", padx=(0, 6))
         ttk.Button(btn_bar, text="🗑 刪除選取", command=_delete_selected).pack(side="left", padx=(0, 6))
         ttk.Button(btn_bar, text="🧹 清空全部", command=lambda: (self._clear_vod_ranges(), _refresh_tree())).pack(side="left", padx=(0, 6))
@@ -13371,17 +14013,28 @@ class ClipperApp(tk.Tk):
             self._last_download_video_only = bool(assets.get("_video_only"))
             self._apply_downloaded_assets_to_ui(url, assets, update_url=background, background=background)
             saved_vid = assets.get("video")
-            if saved_vid and Path(saved_vid).is_file() and (assets.get("is_live") or assets.get("live_stopped_saved")):
-                self._register_stream_file_to_library(
-                    Path(saved_vid),
-                    url,
-                    title=str(assets.get("title") or "").strip(),
-                    uploader=str(assets.get("uploader") or "").strip(),
-                    kind="live_record",
-                    recorded_at=dl_start_ts,
-                )
-                if assets.get("live_stopped_saved"):
-                    self.log(tr_log("⏹ 已手動停止直播側錄，影片已安全存檔並自動歸入本機直播庫"))
+            if saved_vid and Path(saved_vid).is_file():
+                if assets.get("is_live") or assets.get("live_stopped_saved"):
+                    self._register_stream_file_to_library(
+                        Path(saved_vid),
+                        url,
+                        title=str(assets.get("title") or "").strip(),
+                        uploader=str(assets.get("uploader") or "").strip(),
+                        kind="live_record",
+                        recorded_at=dl_start_ts,
+                    )
+                    if assets.get("live_stopped_saved"):
+                        self.log(tr_log("⏹ 已手動停止直播側錄，影片已安全存檔並自動歸入本機直播庫"))
+                elif self._has_matching_stream_library_record(url, recorded_at=dl_start_ts):
+                    # 若同一場直播先前已有側錄／歸庫紀錄，自動將新下載的完整 VOD 歸併至同一張直播庫卡片（不覆蓋既有 .mkv 分段）
+                    self._register_stream_file_to_library(
+                        Path(saved_vid),
+                        url,
+                        title=str(assets.get("title") or "").strip(),
+                        uploader=str(assets.get("uploader") or "").strip(),
+                        kind="vod_download",
+                        recorded_at=dl_start_ts,
+                    )
             return bool(assets.get("chat") or assets.get("video"))
         except LiveRangeBlockedError as exc:
             self._last_download_cancelled = True

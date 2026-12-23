@@ -227,11 +227,15 @@ class ShortcutConfigDialog(tk.Toplevel):
 
 
 
+        bottom = ttk.Frame(self)
+
+        bottom.pack(side="bottom", fill="x", padx=12, pady=(8, 10))
+
         # 可捲動動作清單
 
         list_wrap = ttk.Frame(self)
 
-        list_wrap.pack(fill="both", expand=True, padx=12, pady=2)
+        list_wrap.pack(side="top", fill="both", expand=True, padx=12, pady=2)
 
         canvas = tk.Canvas(list_wrap, highlightthickness=0)
 
@@ -317,10 +321,6 @@ class ShortcutConfigDialog(tk.Toplevel):
             self._row_btns[act_id] = btn
 
 
-
-        bottom = ttk.Frame(self)
-
-        bottom.pack(fill="x", padx=12, pady=(8, 10))
 
         self.save_btn = ttk.Button(bottom, text="✓ 儲存並套用（切換為自訂）", command=self._save_and_close, state="disabled")
         self.save_btn.pack(side="left")
@@ -2715,6 +2715,11 @@ class ClipTrimDialog(tk.Toplevel):
             self._wave_wheel_job = None
 
         shutil.rmtree(self._tmp_dir, ignore_errors=True)
+
+        owner_app = getattr(self, "app", None)
+        if owner_app is not None and getattr(owner_app, "_active_tk_trim_dialog", None) is self:
+            owner_app._active_tk_trim_dialog = None
+            owner_app._active_tk_trim_key = None
 
         self.destroy()
 

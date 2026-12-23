@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from ui_theme import enable_drag_multi_select
+from ui_theme import create_scrollable_readonly_text, enable_drag_multi_select
 from i18n import tr_log, t
 from i18n import tr_text
 
@@ -559,6 +559,17 @@ def _confirm_similar_tag_dialog(
 
     box = ttk.Frame(dlg, padding=14)
     box.pack(fill="both", expand=True)
+
+    def _pick(val: str) -> None:
+        result["choice"] = val
+        dlg.destroy()
+
+    btn_row = ttk.Frame(box)
+    btn_row.pack(side="bottom", fill="x", pady=(12, 0))
+    ttk.Button(btn_row, text=f"✅ 直接套用「{existing_name}」", command=lambda: _pick("use_existing")).pack(side="left", padx=(0, 6))
+    ttk.Button(btn_row, text=f"＋ 仍要建立「{new_name}」", command=lambda: _pick("create_new")).pack(side="left", padx=(0, 6))
+    ttk.Button(btn_row, text="取消", command=lambda: _pick("cancel")).pack(side="right")
+
     pct = int(round(min(1.0, max(0.0, score)) * 100))
     ttk.Label(
         box,
@@ -569,17 +580,7 @@ def _confirm_similar_tag_dialog(
         ),
         justify="left",
         wraplength=420,
-    ).pack(anchor="w", pady=(0, 12))
-
-    def _pick(val: str) -> None:
-        result["choice"] = val
-        dlg.destroy()
-
-    btn_row = ttk.Frame(box)
-    btn_row.pack(fill="x")
-    ttk.Button(btn_row, text=f"✅ 直接套用「{existing_name}」", command=lambda: _pick("use_existing")).pack(side="left", padx=(0, 6))
-    ttk.Button(btn_row, text=f"＋ 仍要建立「{new_name}」", command=lambda: _pick("create_new")).pack(side="left", padx=(0, 6))
-    ttk.Button(btn_row, text="取消", command=lambda: _pick("cancel")).pack(side="right")
+    ).pack(side="top", anchor="w")
 
     dlg.bind("<Escape>", lambda _e: _pick("cancel"))
     if hasattr(app, "_fit_dialog_to_content"):
@@ -589,7 +590,7 @@ def _confirm_similar_tag_dialog(
 
 
 def _ask_group_delete_confirmation(parent: tk.Misc, app: Any, title: str, message: str) -> bool:
-    """使用專屬分類刪除確認 Key，避免共用短字串被反向翻譯誤配。"""
+    """使用專屬分類刪除確認 Key，固定底列優先並對長清單自動啟用捲動檢視。"""
     answer = {"value": False}
     dlg = tk.Toplevel(parent)
     dlg.title(title)
@@ -597,23 +598,31 @@ def _ask_group_delete_confirmation(parent: tk.Misc, app: Any, title: str, messag
     dlg.grab_set()
     box = ttk.Frame(dlg, padding=14)
     box.pack(fill="both", expand=True)
-    ttk.Label(box, text=message, justify="left", wraplength=620).pack(anchor="w", fill="x", pady=(0, 14))
-    buttons = ttk.Frame(box)
-    buttons.pack(fill="x")
 
     def _finish(value: bool) -> None:
         answer["value"] = value
         dlg.destroy()
 
+    buttons = ttk.Frame(box)
+    buttons.pack(side="bottom", fill="x", pady=(12, 0))
     confirm = ttk.Button(buttons, text=t("groups.confirm_delete"), command=lambda: _finish(True))
     confirm._vtp_i18n_key = "groups.confirm_delete"
     confirm.pack(side="right", padx=(6, 0))
     cancel = ttk.Button(buttons, text=t("common.cancel"), command=lambda: _finish(False))
     cancel._vtp_i18n_key = "common.cancel"
     cancel.pack(side="right")
+
+    raw_msg = str(message or "").strip()
+    if raw_msg.count("\n") >= 5 or len(raw_msg) >= 260:
+        scroll_outer, _txt, _sb = create_scrollable_readonly_text(box, raw_msg, min_lines=5, max_lines=14, width=68)
+        scroll_outer.pack(side="top", fill="both", expand=True)
+    else:
+        ttk.Label(box, text=raw_msg, justify="left", wraplength=620).pack(side="top", anchor="w", fill="x")
+
     dlg.bind("<Escape>", lambda _event: _finish(False))
+    dlg.protocol("WM_DELETE_WINDOW", lambda: _finish(False))
     if hasattr(app, "_fit_dialog_to_content"):
-        app._fit_dialog_to_content(dlg, min_w=440, max_w=720, min_h=150, max_h=420)
+        app._fit_dialog_to_content(dlg, min_w=440, max_w=720, min_h=150, max_h=480)
     dlg.wait_window()
     return bool(answer["value"])
 
@@ -986,11 +995,13 @@ class VodGroupManagerDialog(tk.Toplevel):
         dlg.grab_set()
         box = ttk.Frame(dlg, padding=12)
         box.pack(fill="both", expand=True)
+        btn_f = ttk.Frame(box)
+        btn_f.pack(side="bottom", fill="x", pady=(10, 0))
         ttk.Label(box, text=f"目前名稱：{old_key}", foreground="#555").pack(anchor="w", pady=(0, 6))
         name_v = tk.StringVar(value=old_name)
         ttk.Label(box, text="新資料夾名稱：").pack(anchor="w")
         ent = ttk.Entry(box, textvariable=name_v, width=34)
-        ent.pack(fill="x", pady=(2, 10))
+        ent.pack(fill="x", pady=(2, 0))
 
         def _submit(_e: object = None) -> None:
             new_name = name_v.get().strip()
@@ -1014,8 +1025,6 @@ class VodGroupManagerDialog(tk.Toplevel):
             self._sync_parent(select_idx=idx)
             self.name_var.set(new_name)
 
-        btn_f = ttk.Frame(box)
-        btn_f.pack(fill="x")
         ttk.Button(btn_f, text="✓ 確定改名", command=_submit).pack(side="left")
         ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
         ent.bind("<Return>", _submit)
@@ -1035,6 +1044,8 @@ class VodGroupManagerDialog(tk.Toplevel):
 
         box = ttk.Frame(dlg, padding=12)
         box.pack(fill="both", expand=True)
+        btn_f = ttk.Frame(box)
+        btn_f.pack(side="bottom", fill="x", pady=(10, 0))
         loc_txt = f"母資料夾：{parent_key}" if parent_key else "位置：最頂層"
         ttk.Label(box, text=loc_txt, foreground="#1d4ed8", font=("Microsoft JhengHei UI", 9, "bold")).pack(anchor="w", pady=(0, 6))
 
@@ -1045,7 +1056,7 @@ class VodGroupManagerDialog(tk.Toplevel):
         ent_name.pack(fill="x", pady=(2, 6))
         ttk.Label(box, text="自動匹配關鍵字（選填，逗號分隔）：").pack(anchor="w")
         ent_kw = ttk.Entry(box, textvariable=kw_v, width=36)
-        ent_kw.pack(fill="x", pady=(2, 10))
+        ent_kw.pack(fill="x", pady=(2, 0))
 
         def _submit(_e: object = None) -> None:
             nm = name_v.get().strip()
@@ -1093,8 +1104,6 @@ class VodGroupManagerDialog(tk.Toplevel):
             dlg.destroy()
             self._sync_parent(select_idx=ins_idx)
 
-        btn_f = ttk.Frame(box)
-        btn_f.pack(fill="x")
         ttk.Button(btn_f, text="＋ 新增", command=_submit).pack(side="left")
         ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
         ent_name.bind("<Return>", _submit)

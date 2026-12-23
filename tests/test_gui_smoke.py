@@ -861,16 +861,250 @@ def run_gui_smoke() -> int:
                     st_dlg.show_confirm_var.set(orig_confirm)
                     app.update_idletasks()
                     relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+
+                    # 驗證新增的 Streamlink 與 SponsorBlock 兩個開關也完整納入 Dirty State 快照比對與底部按鈕可見
+                    orig_sl = bool(st_dlg.prefer_streamlink_twitch_var.get())
+                    orig_sb = bool(st_dlg.youtube_sponsorblock_var.get())
+                    st_dlg.prefer_streamlink_twitch_var.set(not orig_sl)
+                    app.update_idletasks()
+                    sl_dirty = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
+                    st_dlg.prefer_streamlink_twitch_var.set(orig_sl)
+                    app.update_idletasks()
+                    sl_relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    st_dlg.youtube_sponsorblock_var.set(not orig_sb)
+                    app.update_idletasks()
+                    sb_dirty = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
+                    st_dlg.youtube_sponsorblock_var.set(orig_sb)
+                    app.update_idletasks()
+                    sb_relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    st_footer_ok = (
+                        st_dlg.save_btn.winfo_ismapped()
+                        and st_dlg.cancel_btn.winfo_ismapped()
+                        and st_dlg.save_btn.winfo_rooty() + st_dlg.save_btn.winfo_height() <= st_dlg.winfo_rooty() + st_dlg.winfo_height()
+                        and st_dlg.cancel_btn.winfo_rooty() + st_dlg.cancel_btn.winfo_height() <= st_dlg.winfo_rooty() + st_dlg.winfo_height()
+                    )
+
                     with mock.patch("ui_dialogs.messagebox.askyesno", side_effect=AssertionError("無變更不應彈出確認視窗")):
                         st_dlg._request_close()
                     closed_cleanly = not st_dlg.winfo_exists()
                     _check(
-                        "系統設定 Dirty State（未改鎖定→修改亮起→改回再鎖定）與離開防呆",
-                        init_disabled and dirty_enabled and stayed_open and relocked and closed_cleanly,
-                        f"init={init_disabled}, dirty={dirty_enabled}, stayed={stayed_open}, relocked={relocked}, closed={closed_cleanly}",
+                        "系統設定 Dirty State（含 Streamlink／SponsorBlock 快照與底部按鈕可見）與離開防呆",
+                        init_disabled and dirty_enabled and stayed_open and relocked and sl_dirty and sl_relocked and sb_dirty and sb_relocked and st_footer_ok and closed_cleanly,
+                        f"init={init_disabled}, dirty={dirty_enabled}, stayed={stayed_open}, relocked={relocked}, sl={sl_dirty}/{sl_relocked}, sb={sb_dirty}/{sb_relocked}, footer={st_footer_ok}, closed={closed_cleanly}",
                     )
                 else:
                     _check("系統設定 Dirty State（未改鎖定→修改亮起→改回再鎖定）與離開防呆", False, "無法開啟 AppSettingsDialog")
+
+                # 額外驗證：直播庫「開啟資料夾」按鈕／選單四語對齊與候選剪裁預覽防連點恢復
+                import json as _json
+                required_new_keys = [
+                    "vod_lib.btn_open_source_folder",
+                    "vod_lib.btn_open_clip_folder",
+                    "vod_lib.btn_open_segment_folder",
+                    "vod_lib.menu_open_source_folder",
+                    "vod_lib.menu_open_clip_folder",
+                    "vod_lib.menu_load_segment",
+                    "vod_lib.menu_open_segment_folder",
+                    "vod_lib.select_vod_first",
+                    "vod_lib.open_folder_single_only",
+                    "vod_lib.external_source_offline",
+                    "vod_lib.no_source_folder",
+                    "vod_lib.no_clip_folder",
+                    "vod_lib.select_segment_first",
+                    "vod_lib.segment_file_missing",
+                    "trim.opening_status",
+                    "trim.already_opening_status",
+                    "trim.focused_existing_status",
+                    "vod_lib.delete_confirm_header",
+                    "vod_lib.remove_external_header",
+                    "settings.prefer_streamlink_twitch",
+                    "settings.youtube_sponsorblock",
+                    "env_check.item_streamlink",
+                    "env_check.btn_download_streamlink",
+                    "env_check.streamlink_dl_local_only",
+                    "log.streamlink_twitch_start",
+                    "log.twitch_ad_filtering",
+                    "log.twitch_ad_resumed",
+                    "log.streamlink_fallback_ytdlp",
+                    "vod_lib.delete_targets_section",
+                    "vod_lib.delete_failed_title",
+                    "vod_lib.delete_failed_header",
+                    "tab1.asset_video_missing",
+                    "tab1.asset_chat_missing",
+                    "tab1.loaded_media_missing_notice",
+                    "ad_cuts.chapter_main_start",
+                    "ad_cuts.chapter_preroll",
+                    "ad_cuts.chapter_midroll",
+                    "ad_cuts.txt_header_file",
+                    "ad_cuts.txt_header_summary",
+                    "ad_cuts.txt_line_preroll",
+                    "ad_cuts.txt_line_midroll",
+                    "log.twitch_ad_chapters_written",
+                ]
+                _proj_root = Path(__file__).resolve().parent.parent
+                locale_dicts = {
+                    lc: _json.loads((_proj_root / "locales" / f"{lc}.json").read_text(encoding="utf-8"))
+                    for lc in ("zh-TW", "en", "ja", "ko")
+                }
+                i18n_aligned = all(
+                    bool(str(locale_dicts[lc].get(k) or "").strip())
+                    for lc in ("zh-TW", "en", "ja", "ko")
+                    for k in required_new_keys
+                )
+                app.open_vod_library_window()
+                app.update_idletasks()
+                lib_win = getattr(app, "_library_window", None)
+                has_lib_btns = bool(
+                    lib_win is not None
+                    and lib_win.winfo_exists()
+                    and hasattr(lib_win, "btn_open_vod_dir")
+                    and hasattr(lib_win, "btn_open_clip_dir")
+                    and hasattr(lib_win, "btn_open_segment_dir")
+                    and hasattr(lib_win, "_on_segment_right_click")
+                )
+                if lib_win is not None and lib_win.winfo_exists():
+                    # 彈窗防按鈕擠出回歸測試：15 筆超長中文路徑傳入「第二次確認永久刪除」
+                    long_details = "\n\n".join(
+                        f"直播：第 {i:02d} 場超長標題測試直播歌回雜談馬拉松特別企劃完整實況錄影檔\n"
+                        f"原始影片：D:\\超長路徑測試資料夾\\VTuber直播側錄歸檔\\2026_12_23_第{i:02d}場超長中文檔名實況錄影原始檔.mkv\n"
+                        f"切片資料夾：D:\\vtuber_clipper\\clips\\2026_12_23_第{i:02d}場超長中文檔名實況錄影精華切片資料夾"
+                        for i in range(1, 16)
+                    )
+                    confirm_dlg = lib_win._build_fitted_confirmation_dialog(
+                        "第二次確認永久刪除",
+                        long_details,
+                        confirm_key="lib.confirm_delete",
+                        header_text=i18n.t("vod_lib.delete_confirm_header", count=15),
+                        detail_text=long_details,
+                    )
+                    confirm_dlg.update_idletasks()
+                    confirm_dlg.update()
+                    work_left, work_top, work_right, work_bottom = converter.get_screen_work_area(confirm_dlg)
+                    work_h = max(1, work_bottom - work_top)
+                    dlg_top = confirm_dlg.winfo_rooty()
+                    dlg_h = confirm_dlg.winfo_height()
+                    c_btn = getattr(confirm_dlg, "_vtp_confirm_btn", None)
+                    x_btn = getattr(confirm_dlg, "_vtp_cancel_btn", None)
+                    s_txt = getattr(confirm_dlg, "_vtp_scroll_text", None)
+                    btn_in_view = bool(
+                        c_btn is not None
+                        and x_btn is not None
+                        and c_btn.winfo_ismapped()
+                        and x_btn.winfo_ismapped()
+                        and (c_btn.winfo_rooty() + c_btn.winfo_height()) <= (dlg_top + dlg_h)
+                        and (x_btn.winfo_rooty() + x_btn.winfo_height()) <= (dlg_top + dlg_h)
+                    )
+                    has_scroll_text = bool(s_txt is not None and s_txt.winfo_ismapped())
+                    height_clamped = dlg_h <= int(work_h * 0.88) + 2
+                    confirm_dlg.destroy()
+                    _check(
+                        "15 筆超長路徑「第二次確認永久刪除」按鈕永不被擠出且具捲動容器",
+                        height_clamped and btn_in_view and has_scroll_text,
+                        f"dlg_h={dlg_h}, work_h={work_h}, btn_in_view={btn_in_view}, has_scroll_text={has_scroll_text}",
+                    )
+                    # 驗證直播庫空白篩選時底部詳情與分段面板立即清空無殘留
+                    lib_win.search_var.set("__nonexistent_vod_smoke_filter_xyz__")
+                    lib_win._apply_filter()
+                    app.update_idletasks()
+                    empty_panel_ok = (
+                        len(lib_win.vod_tree.get_children()) == 0
+                        and len(lib_win.clip_tree.get_children()) == 0
+                        and len(getattr(lib_win, "_current_segments", [])) == 0
+                    )
+                    lib_win.search_var.set("")
+                    _check(
+                        "本機直播庫清空後底部詳情／分段／切片面板即時清空",
+                        empty_panel_ok,
+                        f"vods={len(lib_win.vod_tree.get_children())}, clips={len(lib_win.clip_tree.get_children())}, segs={len(getattr(lib_win, '_current_segments', []))}",
+                    )
+                    lib_win._on_close()
+                    app.update_idletasks()
+
+                # 驗證分頁 4 / 分頁 5 外部刪除即時同步與預覽參照釋放（離線暫存目錄，不動本機歷史檔）
+                import tempfile as _tf
+                orig_gen_dir = app.generic_out_dir_var.get()
+                orig_med_dir = app.media_out_dir_var.get()
+                orig_gen_hist = list(app._generic_dl_history)
+                orig_med_hist = list(app._media_dl_history)
+                orig_url_map = dict(app._url_map_by_path)
+                try:
+                    with _tf.TemporaryDirectory() as _td:
+                        td_p = Path(_td)
+                        td_v = td_p / "v"
+                        td_i = td_p / "i"
+                        td_v.mkdir()
+                        td_i.mkdir()
+                        vf = td_v / "smoke_vid.mp4"
+                        imf = td_i / "smoke_img.png"
+                        vf.write_bytes(b"v")
+                        imf.write_bytes(b"i")
+                        app.generic_out_dir_var.set(str(td_v))
+                        app.media_out_dir_var.set(str(td_i))
+                        with mock.patch.object(converter, "DOWNLOAD_HISTORY_PATH", td_p / "hist.json"):
+                            app.sync_tab_histories_and_prune_missing()
+                            app._media_preview_path = imf
+                            app._media_preview_photo = object()
+                            vf.unlink()
+                            imf.unlink()
+                            sync_res = app.sync_tab_histories_and_prune_missing()
+                            app.update_idletasks()
+                        ui_synced_ok = (
+                            sync_res["generic_pruned"]
+                            and sync_res["media_pruned"]
+                            and len(app.generic_tree.get_children()) == 0
+                            and len(app.media_tree.get_children()) == 0
+                            and app._media_preview_path is None
+                            and app._media_preview_photo is None
+                        )
+                        _check(
+                            "分頁 4／分頁 5 外部刪除即時同步並清空清單與圖片預覽",
+                            ui_synced_ok,
+                            f"sync_res={sync_res}, gen_rows={len(app.generic_tree.get_children())}, med_rows={len(app.media_tree.get_children())}",
+                        )
+                finally:
+                    app.generic_out_dir_var.set(orig_gen_dir)
+                    app.media_out_dir_var.set(orig_med_dir)
+                    app._generic_dl_history = orig_gen_hist
+                    app._media_dl_history = orig_med_hist
+                    app._url_map_by_path = orig_url_map
+                    app._folder_sig_cache.clear()
+                _check(
+                    "直播庫開啟資料夾按鈕／分段右鍵與四語語系對齊",
+                    i18n_aligned and has_lib_btns,
+                    f"i18n_aligned={i18n_aligned}, has_lib_btns={has_lib_btns}",
+                )
+
+                # 候選剪裁預覽防連點與狀態恢復
+                from models import HighlightClip
+                orig_clips = list(app.clips)
+                orig_sel_idx = app._selected_clip_idx
+                try:
+                    app.clips = [HighlightClip(start_time=5.0, end_time=25.0, title="煙霧測試精華", reason="", is_highlight=True, peak_sec=15.0)]
+                    app._selected_clip_idx = 0
+                    app._trim_launch_in_progress = False
+                    app._trim_last_launch_ts = 0.0
+                    launch_cnt = [0]
+
+                    def _fake_qt_launch(*_a, **_kw):
+                        launch_cnt[0] += 1
+                        return True
+
+                    with mock.patch.object(app, "_launch_qt_trim_dialog", side_effect=_fake_qt_launch):
+                        r1 = app.open_local_trim_preview(0, Path("D:/fake/smoke.mp4"))
+                        r2 = app.open_local_trim_preview(0, Path("D:/fake/smoke.mp4"))
+                        r3 = app.open_local_trim_preview(0, Path("D:/fake/smoke.mp4"))
+                    busy_locked = bool(r1 and (not r2) and (not r3) and launch_cnt[0] == 1 and app._trim_launch_in_progress)
+                    app._set_trim_launch_busy(False)
+                    recovered = (not app._trim_launch_in_progress) and (str(app.cget("cursor") or "") == "")
+                    _check(
+                        "候選剪裁預覽防連點鎖定與狀態恢復",
+                        busy_locked and recovered,
+                        f"busy_locked={busy_locked}, recovered={recovered}, calls={launch_cnt[0]}",
+                    )
+                finally:
+                    app.clips = orig_clips
+                    app._selected_clip_idx = orig_sel_idx
+                    app._set_trim_launch_busy(False)
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
             app.after(50, finish_smoke)

@@ -942,6 +942,10 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         box.pack(fill="both", expand=True)
 
+        btn_f = ttk.Frame(box)
+
+        btn_f.pack(side="bottom", fill="x", pady=(10, 0))
+
         ttk.Label(box, text=f"目前名稱：{old_key}", foreground="#555").pack(anchor="w", pady=(0, 6))
 
         name_v = tk.StringVar(value=old_name)
@@ -950,7 +954,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         ent = ttk.Entry(box, textvariable=name_v, width=34)
 
-        ent.pack(fill="x", pady=(2, 10))
+        ent.pack(fill="x", pady=(2, 0))
 
 
 
@@ -1006,10 +1010,6 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
 
 
-        btn_f = ttk.Frame(box)
-
-        btn_f.pack(fill="x")
-
         ttk.Button(btn_f, text="✓ 確定改名", command=_submit).pack(side="left")
 
         ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
@@ -1047,6 +1047,10 @@ class WhisperGlossaryDialog(tk.Toplevel):
         box = ttk.Frame(dlg, padding=12)
 
         box.pack(fill="both", expand=True)
+
+        btn_f = ttk.Frame(box)
+
+        btn_f.pack(side="bottom", fill="x", pady=(8, 0))
 
         loc_txt = f"母資料夾：{parent_key}" if parent_key else "位置：最頂層"
 
@@ -1183,10 +1187,6 @@ class WhisperGlossaryDialog(tk.Toplevel):
             self._refresh_list(select_idx=ins_idx)
 
 
-
-        btn_f = ttk.Frame(box)
-
-        btn_f.pack(fill="x")
 
         ttk.Button(btn_f, text="＋ 新增", command=_submit).pack(side="left")
 

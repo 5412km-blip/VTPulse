@@ -677,13 +677,15 @@ class SheetBatchWindow(tk.Toplevel):
 
         frm = ttk.Frame(dlg, padding=14)
         frm.pack(fill="both", expand=True)
+        btn_row = ttk.Frame(frm)
+        btn_row.pack(side="bottom", fill="x", pady=(10, 0))
         ttk.Label(
             frm,
             text="幫這張表單取一個好記的名稱（下拉選單會顯示此名稱，不用記長網址）：",
         ).pack(anchor="w", pady=(0, 6))
         name_var = tk.StringVar(value=cur_name)
         ent = ttk.Entry(frm, textvariable=name_var, width=42)
-        ent.pack(fill="x", pady=(0, 10))
+        ent.pack(fill="x", pady=(0, 0))
         ent.selection_range(0, "end")
         ent.focus_set()
 
@@ -706,17 +708,13 @@ class SheetBatchWindow(tk.Toplevel):
             self.status_var.set(tr_log(f"已將表單命名為「{clean}」（含網址、Webhook、下載模式與進度）。"))
             dlg.destroy()
 
-        btn_row = ttk.Frame(frm)
-        btn_row.pack(fill="x")
         ttk.Button(btn_row, text="確定保存", command=_confirm).pack(side="right", padx=(6, 0))
         ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side="right")
 
         ent.bind("<Return>", _confirm)
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
-        dlg.update_idletasks()
-        px = self.winfo_rootx() + max(20, (self.winfo_width() - dlg.winfo_width()) // 2)
-        py = self.winfo_rooty() + max(20, (self.winfo_height() - dlg.winfo_height()) // 2)
-        dlg.geometry(f"+{px}+{py}")
+        if hasattr(self.app, "_fit_dialog_to_content"):
+            self.app._fit_dialog_to_content(dlg, min_w=420, max_w=600, min_h=145, max_h=240)
 
     def _delete_active_profile(self) -> None:
         if self._running:
@@ -1155,6 +1153,9 @@ class SheetBatchWindow(tk.Toplevel):
         dlg.transient(self)
         dlg.grab_set()
 
+        btn_row = ttk.Frame(dlg)
+        btn_row.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
+
         info_top = ttk.Frame(dlg)
         info_top.pack(fill="x", padx=12, pady=(10, 4))
         ttk.Label(
@@ -1177,12 +1178,9 @@ class SheetBatchWindow(tk.Toplevel):
 
         ttk.Label(dlg, text="摘要 / 錯誤詳情 / 輸出路徑（唯讀參考）：").pack(anchor="w", padx=12, pady=(2, 2))
         note_box = scrolledtext.ScrolledText(dlg, height=4, font=("Consolas", 9))
-        note_box.pack(fill="x", padx=12, pady=(0, 8))
+        note_box.pack(fill="x", padx=12, pady=(0, 4))
         note_box.insert("1.0", f"摘要：{r.summary or '（無）'}\n輸出檔案：{r.output_file or '（無）'}")
         note_box.configure(state="disabled")
-
-        btn_row = ttk.Frame(dlg)
-        btn_row.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
 
         def _apply_edit() -> None:
             new_title = title_var.get().strip()

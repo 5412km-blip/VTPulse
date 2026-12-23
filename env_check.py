@@ -17,6 +17,7 @@ from tkinter import messagebox, ttk
 import urllib.error
 import urllib.request
 import webbrowser
+import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -59,6 +60,8 @@ _SENSITIVE_ENV_NAMES = {
 _URL_YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/latest"
 _URL_YTDLP_OFFICIAL_EXE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
 _URL_YTDLP_OFFICIAL_SHA256 = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/SHA2-256SUMS"
+_URL_STREAMLINK_RELEASES = "https://github.com/streamlink/windows-builds/releases/latest"
+_URL_STREAMLINK_API_LATEST = "https://api.github.com/repos/streamlink/windows-builds/releases/latest"
 _URL_FFMPEG_BUILDS = "https://www.gyan.dev/ffmpeg/builds/"
 _URL_NODEJS = "https://nodejs.org/"
 _URL_DENO = "https://deno.com/"
@@ -266,6 +269,175 @@ def download_standalone_yt_dlp(
         except OSError:
             pass
         return False, t("env_check.ytdlp_dl_failed", error=str(exc)[:180])
+
+
+def _safe_extract_zip_no_slip(zip_path: Path, dest_dir: Path) -> None:
+    """安全解壓 ZIP 並嚴格防範 Zip Slip 路徑穿越（禁止絕對路徑、磁碟機代號與 .. 越界）。"""
+    dest_root = Path(dest_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            raw_name = str(info.filename or "")
+            if not raw_name:
+                continue
+            norm_posix = raw_name.replace("\\", "/")
+            if norm_posix.startswith("/") or ":" in norm_posix.split("/")[0]:
+                raise ValueError(f"Unsafe zip entry path: {raw_name}")
+            parts = [p for p in norm_posix.split("/") if p and p != "."]
+            if any(p == ".." for p in parts):
+                raise ValueError(f"Zip Slip path traversal detected: {raw_name}")
+            target_path = (dest_root / Path(*parts)).resolve() if parts else dest_root
+            try:
+                target_path.relative_to(dest_root)
+            except ValueError as exc:
+                raise ValueError(f"Zip Slip target escapes destination: {raw_name}") from exc
+            if info.is_dir() or raw_name.endswith(("/", "\\")):
+                target_path.mkdir(parents=True, exist_ok=True)
+            else:
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                with zf.open(info, "r") as src, target_path.open("wb") as dst:
+                    shutil.copyfileobj(src, dst)
+
+
+def _select_streamlink_portable_asset(release_data: Dict[str, Any]) -> Tuple[str, str, str]:
+    """從 streamlink/windows-builds Release JSON 挑選 x86_64 可攜式 ZIP，回傳 (name, url, expected_sha256)。"""
+    assets = release_data.get("assets")
+    if not isinstance(assets, list):
+        return "", "", ""
+    picked: Optional[Dict[str, Any]] = None
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        name = str(asset.get("name") or "").strip()
+        dl_url = str(asset.get("browser_download_url") or "").strip()
+        low = name.lower()
+        if low.endswith("x86_64.zip") and dl_url.startswith("https://"):
+            picked = asset
+            break
+    if picked is None:
+        return "", "", ""
+    name = str(picked.get("name") or "").strip()
+    dl_url = str(picked.get("browser_download_url") or "").strip()
+    expected_sha = ""
+    digest_raw = str(picked.get("digest") or "").strip()
+    m_dig = re.match(r"^sha256:([0-9a-fA-F]{64})$", digest_raw, re.IGNORECASE)
+    if m_dig:
+        expected_sha = m_dig.group(1).lower()
+    if not expected_sha:
+        body_txt = str(release_data.get("body") or "")
+        expected_sha = _parse_ytdlp_sha256_sums(body_txt, name)
+    return name, dl_url, expected_sha
+
+
+def download_standalone_streamlink(
+    target_dir: Optional[Path] = None,
+    *,
+    progress_cb: Optional[Callable[[str], None]] = None,
+    local_only: Optional[bool] = None,
+    timeout_sec: float = 90.0,
+) -> Tuple[bool, str]:
+    """
+    從官方 streamlink/windows-builds 下載最新穩定版 Windows x86_64 可攜式 ZIP 至 bin/streamlink/：
+    - 嚴格遵守「🔒 僅本機模式（VTCLIP_LOCAL_ONLY_PRIVACY=1）」。
+    - 若 Release 提供 SHA-256 摘要則強制驗證；解壓一律防範 Zip Slip 路徑穿越。
+    - 驗證內含 streamlink.exe 後才替換至 bin/streamlink/，完全不污染主 .venv。
+    """
+    eff_local_only = (
+        bool(local_only) if local_only is not None else False
+    ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+    if eff_local_only:
+        return False, t("env_check.streamlink_dl_local_only")
+
+    import json as _json
+
+    dest_dir = Path(target_dir) if target_dir is not None else (Path(__file__).resolve().parent / "bin" / "streamlink")
+    parent_dir = dest_dir.parent
+    tmp_zip = parent_dir / f".streamlink_dl_{os.getpid()}.zip.tmp"
+    stage_dir = parent_dir / f".streamlink_stage_{os.getpid()}"
+    backup_dir = parent_dir / f".streamlink_bak_{os.getpid()}"
+    headers = {
+        "User-Agent": "VTPulse/2.0 (Windows; Python urllib)",
+        "Accept": "application/vnd.github+json",
+    }
+    try:
+        parent_dir.mkdir(parents=True, exist_ok=True)
+        if progress_cb:
+            progress_cb(t("env_check.streamlink_dl_fetching_meta"))
+        meta_req = urllib.request.Request(_URL_STREAMLINK_API_LATEST, headers=headers, method="GET")
+        with urllib.request.urlopen(meta_req, timeout=timeout_sec) as resp:
+            release_data = _json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
+        if not isinstance(release_data, dict):
+            return False, t("env_check.streamlink_dl_asset_missing")
+
+        asset_name, dl_url, expected_sha = _select_streamlink_portable_asset(release_data)
+        if not dl_url:
+            return False, t("env_check.streamlink_dl_asset_missing")
+
+        if progress_cb:
+            progress_cb(t("env_check.streamlink_dl_downloading", name=asset_name))
+        dl_req = urllib.request.Request(dl_url, headers={"User-Agent": headers["User-Agent"]}, method="GET")
+        hasher = hashlib.sha256()
+        total_written = 0
+        with urllib.request.urlopen(dl_req, timeout=timeout_sec) as resp, tmp_zip.open("wb") as fp:
+            while True:
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                fp.write(chunk)
+                hasher.update(chunk)
+                total_written += len(chunk)
+
+        if total_written < 1024 * 64:
+            return False, t("env_check.streamlink_dl_invalid_zip")
+
+        if progress_cb:
+            progress_cb(t("env_check.streamlink_dl_verifying"))
+        if expected_sha and hasher.hexdigest().lower() != expected_sha:
+            return False, t("env_check.streamlink_dl_sha_mismatch")
+
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        _safe_extract_zip_no_slip(tmp_zip, stage_dir)
+
+        # 若可攜式 ZIP 內包有一層版本資料夾（如 streamlink-7.x.x-py313-x86_64/），自動展平至 bin/streamlink/
+        top_entries = list(stage_dir.iterdir())
+        effective_root = stage_dir
+        if len(top_entries) == 1 and top_entries[0].is_dir():
+            effective_root = top_entries[0]
+
+        found_exe = (
+            (effective_root / "bin" / "streamlink.exe").is_file()
+            or (effective_root / "streamlink.exe").is_file()
+        )
+        if not found_exe:
+            return False, t("env_check.streamlink_dl_exe_missing")
+
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        had_old = dest_dir.exists()
+        if had_old:
+            os.replace(str(dest_dir), str(backup_dir))
+        try:
+            os.replace(str(effective_root), str(dest_dir))
+        except Exception:
+            if had_old and backup_dir.exists() and not dest_dir.exists():
+                try:
+                    os.replace(str(backup_dir), str(dest_dir))
+                except OSError:
+                    pass
+            raise
+        if backup_dir.exists():
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        return True, t("env_check.streamlink_dl_success")
+    except Exception as exc:
+        return False, t("env_check.streamlink_dl_failed", error=str(exc)[:180])
+    finally:
+        try:
+            tmp_zip.unlink(missing_ok=True)
+        except OSError:
+            pass
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
 
 
 def _sanitized_probe_env() -> Dict[str, str]:
@@ -696,6 +868,37 @@ def collect_env_health_report(
         )
     )
 
+    # 9.5 Streamlink（選配：Twitch 進行中直播側錄去廣告引擎）
+    sl_exe = bot.find_streamlink_executable(root)
+    if sl_exe:
+        sl_ver, _sl_tuple = bot.get_streamlink_version(sl_exe)
+        items.append(
+            EnvCheckItem(
+                key="streamlink",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_streamlink",
+                status=STATUS_OK,
+                summary=t("env_check.streamlink_ok", version=sl_ver or "OK"),
+                detail=t("env_check.streamlink_ok_detail", path=sl_exe),
+                version=sl_ver or "installed",
+            )
+        )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="streamlink",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_streamlink",
+                status=STATUS_WARN,
+                summary=t("env_check.streamlink_missing"),
+                detail=t("env_check.streamlink_missing_hint"),
+                version="not installed",
+                action_kind="download_streamlink",
+                action_label_key="env_check.btn_download_streamlink",
+                action_target=_URL_STREAMLINK_RELEASES,
+            )
+        )
+
     # 10. 設定就緒摘要（AI 模型後端與 Google 試算表同步狀態，不含任何金鑰或網址）
     prov = (llm_provider or "gemini").strip().lower()
     if prov in ("openai_compat", "openai", "ollama"):
@@ -772,6 +975,7 @@ class EnvCheckDialog(tk.Toplevel):
         self._report: Optional[EnvCheckReport] = preloaded_report
         self._scanning = False
         self._downloading_ytdlp = False
+        self._downloading_streamlink = False
         self._installing_winget = False
         self._checking_update = False
         self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
@@ -1126,6 +1330,59 @@ class EnvCheckDialog(tk.Toplevel):
                     self._downloading_ytdlp = False
 
             threading.Thread(target=_dl_worker, daemon=True, name="vtp-ytdlp-dl").start()
+            return
+        if item.action_kind == "download_streamlink":
+            if self._downloading_streamlink:
+                return
+            self._downloading_streamlink = True
+            local_only_now = bool(getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get())
+            self.rescan_btn.configure(state="disabled")
+            self.header_status_var.set(t("env_check.streamlink_dl_fetching_meta"))
+
+            def _sl_progress(msg: str) -> None:
+                def _ui_prog() -> None:
+                    if self.winfo_exists():
+                        self.header_status_var.set(msg)
+
+                try:
+                    self.after(0, _ui_prog)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            def _sl_worker() -> None:
+                try:
+                    ok, msg = download_standalone_streamlink(
+                        target_dir=Path(__file__).resolve().parent / "bin" / "streamlink",
+                        progress_cb=_sl_progress,
+                        local_only=local_only_now,
+                    )
+                except Exception as exc:
+                    ok, msg = False, t("env_check.streamlink_dl_failed", error=str(exc)[:180])
+
+                def _sl_done() -> None:
+                    self._downloading_streamlink = False
+                    if not self.winfo_exists():
+                        return
+                    self.rescan_btn.configure(state="normal")
+                    if ok:
+                        refresh_windows_process_path()
+                        messagebox.showinfo(t("env_check.streamlink_dl_done_title"), msg, parent=self)
+                        self._start_scan()
+                    else:
+                        self.header_status_var.set(msg)
+                        if item.action_target and messagebox.askyesno(
+                            t("env_check.streamlink_dl_fail_title"),
+                            t("env_check.streamlink_dl_fail_fallback_msg", error=msg),
+                            parent=self,
+                        ):
+                            webbrowser.open(item.action_target)
+
+                try:
+                    self.after(0, _sl_done)
+                except (tk.TclError, RuntimeError):
+                    self._downloading_streamlink = False
+
+            threading.Thread(target=_sl_worker, daemon=True, name="vtp-streamlink-dl").start()
             return
         if item.action_kind == "open_url" and item.action_target:
             webbrowser.open(item.action_target)
