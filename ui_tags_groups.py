@@ -1427,8 +1427,16 @@ class VodTagsEditDialog(tk.Toplevel):
         # 先固定底部操作列與提示列，確保視窗在任何尺寸或語言下底部按鈕皆完整可見
         btn_bar = ttk.Frame(self)
         btn_bar.pack(side="bottom", fill="x", padx=12, pady=(6, 10))
-        ttk.Button(btn_bar, text=tr_text("取消"), command=self.destroy).pack(side="right")
-        ttk.Button(btn_bar, text=tr_text("✓ 確定保存"), command=self._save, style="Primary.TButton").pack(side="right", padx=(0, 6))
+        self.cancel_btn = ttk.Button(btn_bar, text=tr_text("取消"), command=self._request_close)
+        self.cancel_btn.pack(side="right")
+        self.save_btn = ttk.Button(
+            btn_bar,
+            text=tr_text("✓ 確定保存"),
+            command=self._save,
+            style="Primary.TButton",
+            state="disabled",
+        )
+        self.save_btn.pack(side="right", padx=(0, 6))
 
         ttk.Label(
             self,
@@ -1495,6 +1503,7 @@ class VodTagsEditDialog(tk.Toplevel):
                 nv = not bool(v.get())
                 v.set(nv)
                 tv.set(iid, "chk", "☑" if nv else "☐")
+                self._update_dirty_state()
 
             def _on_press(ev: tk.Event) -> Optional[str]:
                 row = tv.identify_row(ev.y)
@@ -1633,6 +1642,7 @@ class VodTagsEditDialog(tk.Toplevel):
                         added = True
                 if added:
                     extra_var.set("")
+                    self._update_dirty_state()
                 return "break"
 
             ent.bind("<Return>", _quick_add)
@@ -1672,9 +1682,43 @@ class VodTagsEditDialog(tk.Toplevel):
             self.app.delete_game_tag_everywhere,
         )
 
-        self.bind("<Escape>", lambda _e: self.destroy())
+        self._initial_snapshot = self._capture_snapshot()
+        self.apply_scope_var.trace_add("write", self._update_dirty_state)
+        self.extra_streamers_var.trace_add("write", self._update_dirty_state)
+        self.extra_tags_var.trace_add("write", self._update_dirty_state)
+        self._update_dirty_state()
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
+        self.bind("<Escape>", self._request_close)
         if hasattr(self.app, "_fit_dialog_to_content"):
             self.app._fit_dialog_to_content(self, min_w=740, max_w=920, min_h=520, max_h=680)
+
+    def _capture_snapshot(self) -> tuple[Any, ...]:
+        streamers = tuple(sorted(k for k, v in self.streamer_vars.items() if bool(v.get())))
+        tags = tuple(sorted(k for k, v in self.tag_vars.items() if bool(v.get())))
+        return (
+            streamers,
+            tags,
+            self.extra_streamers_var.get().strip(),
+            self.extra_tags_var.get().strip(),
+            self.apply_scope_var.get(),
+        )
+
+    def _is_dirty(self) -> bool:
+        return self._capture_snapshot() != self._initial_snapshot
+
+    def _update_dirty_state(self, *_args: object) -> None:
+        if hasattr(self, "save_btn") and self.save_btn.winfo_exists():
+            self.save_btn.configure(state="normal" if self._is_dirty() else "disabled")
+
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_dirty():
+            if not messagebox.askyesno(
+                t("dialog.unsaved_title"),
+                t("dialog.unsaved_discard_msg"),
+                parent=self,
+            ):
+                return
+        self.destroy()
 
     def _split_extras(self, raw: str) -> List[str]:
         s = (raw or "").replace("，", ",").replace("、", ",")

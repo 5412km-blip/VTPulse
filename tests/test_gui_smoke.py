@@ -840,6 +840,37 @@ def run_gui_smoke() -> int:
                 app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS["zh-TW"])
                 app._apply_ui_language(save=False, force=True)
                 app.update()
+
+                # 驗證任務一：系統設定「未改鎖定 → 修改亮起 → 改回原值再鎖定」與 X／取消／Esc 離開防呆
+                app.open_settings_dialog()
+                app.update_idletasks()
+                app.update()
+                st_dlg = getattr(app, "_settings_window", None)
+                if st_dlg is not None and st_dlg.winfo_exists():
+                    init_disabled = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    orig_confirm = bool(st_dlg.show_confirm_var.get())
+                    st_dlg.show_confirm_var.set(not orig_confirm)
+                    app.update_idletasks()
+                    dirty_enabled = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
+                    # 有未儲存變更時按取消／X／Esc：拒絕放棄則留在視窗
+                    ask_calls: list[str] = []
+                    with mock.patch("ui_dialogs.messagebox.askyesno", side_effect=lambda title, msg, **kw: (ask_calls.append(title), False)[1]):
+                        st_dlg._request_close()
+                    stayed_open = st_dlg.winfo_exists() and len(ask_calls) == 1
+                    # 改回原值後自動重新鎖定儲存按鈕，且直接關閉不再詢問
+                    st_dlg.show_confirm_var.set(orig_confirm)
+                    app.update_idletasks()
+                    relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    with mock.patch("ui_dialogs.messagebox.askyesno", side_effect=AssertionError("無變更不應彈出確認視窗")):
+                        st_dlg._request_close()
+                    closed_cleanly = not st_dlg.winfo_exists()
+                    _check(
+                        "系統設定 Dirty State（未改鎖定→修改亮起→改回再鎖定）與離開防呆",
+                        init_disabled and dirty_enabled and stayed_open and relocked and closed_cleanly,
+                        f"init={init_disabled}, dirty={dirty_enabled}, stayed={stayed_open}, relocked={relocked}, closed={closed_cleanly}",
+                    )
+                else:
+                    _check("系統設定 Dirty State（未改鎖定→修改亮起→改回再鎖定）與離開防呆", False, "無法開啟 AppSettingsDialog")
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
             app.after(50, finish_smoke)

@@ -85,9 +85,9 @@
       bridge_resp_err: "主程式回應錯誤（{status}）。",
       no_pairing_info: "尚未取得主程式配對資訊。",
       launch_timeout: "等待 VTPulse 主程式啟動逾時；若瀏覽器上方彈出「開啟 VTPulse」確認框，請點選允許並勾選記住選擇。",
-      menu_load_stream: "VTPulse：🎬 直播一條龍",
-      menu_download_video: "VTPulse：⬇️ 直接下載影片",
-      menu_download_media: "VTPulse：🖼️ 直接下載圖片／GIF",
+      menu_load_stream: "🎬 直播一條龍",
+      menu_download_video: "⬇️ 直接下載影片",
+      menu_download_media: "🖼️ 直接下載圖片／GIF",
       no_app_reply: "沒有收到主程式回覆。",
       err_need_in_out_keys: "請先按 Alt＋I 設定 IN 點、Alt＋O 設定 OUT 點。",
       err_out_gt_in_add: "OUT 必須大於 IN，不可反著加入清單。",
@@ -169,7 +169,16 @@
       msg_ranges_cleared: "已清除此網址的 IN / OUT 時間點與區間清單。",
       err_invalid_port_token: "請輸入有效埠號與 Token。",
       msg_manual_saved: "已改用手動連線設定。",
-      msg_auto_restored: "已恢復自動配對。"
+      msg_auto_restored: "已恢復自動配對。",
+      err_target_is_image: "偵測到目標為圖片或頭像，請改用「下載圖片／GIF」功能。",
+      menu_download_thumbnail: "🖼️ 下載影片封面圖片",
+      btn_download_thumbnail: "🖼️ 下載影片封面",
+      card_detected_media: "🎞️ 偵測到的頁面媒體",
+      btn_unlock_right_click: "🔓 解除本頁右鍵鎖",
+      msg_unlock_right_click_ok: "已嘗試解除本頁右鍵鎖定（重整頁面將恢復原狀）。",
+      err_unlock_protected_page: "此頁面受瀏覽器保護（例如 chrome:// 或擴充功能商店），無法解除右鍵鎖。",
+      msg_thumb_queued: "已將影片封面圖片加入分頁 5 下載佇列。",
+      err_thumbnail_not_found: "找不到可下載的影片封面圖片。"
     },
     "en": {
       checking_conn: "Checking connection…",
@@ -255,9 +264,9 @@
       bridge_resp_err: "Main app returned an error ({status}).",
       no_pairing_info: "Main app pairing info not found.",
       launch_timeout: "Timed out waiting for VTPulse to start; if the browser prompts to open VTPulse, click Allow.",
-      menu_load_stream: "VTPulse: 🎬 Full Auto Pipeline",
-      menu_download_video: "VTPulse: ⬇️ Direct Video Download",
-      menu_download_media: "VTPulse: 🖼️ Download Image / GIF",
+      menu_load_stream: "🎬 Full Auto Pipeline",
+      menu_download_video: "⬇️ Direct Video Download",
+      menu_download_media: "🖼️ Download Image / GIF",
       no_app_reply: "No response from VTPulse main app.",
       err_need_in_out_keys: "Press Alt+I for IN and Alt+O for OUT first.",
       err_out_gt_in_add: "OUT must be greater than IN.",
@@ -339,7 +348,16 @@
       msg_ranges_cleared: "Cleared IN / OUT points and range list for this URL.",
       err_invalid_port_token: "Please enter a valid port and token.",
       msg_manual_saved: "Switched to manual connection settings.",
-      msg_auto_restored: "Restored automatic pairing."
+      msg_auto_restored: "Restored automatic pairing.",
+      err_target_is_image: "The selected target is an image or avatar. Please use Download Image / GIF instead.",
+      menu_download_thumbnail: "🖼️ Download Video Thumbnail",
+      btn_download_thumbnail: "🖼️ Download Video Thumbnail",
+      card_detected_media: "🎞️ Detected Page Media",
+      btn_unlock_right_click: "🔓 Unlock Right-Click on This Page",
+      msg_unlock_right_click_ok: "Attempted to unlock right-click on this page (reloading restores the original state).",
+      err_unlock_protected_page: "This page is protected by the browser (e.g. chrome:// or Web Store) and cannot be unlocked.",
+      msg_thumb_queued: "Video thumbnail added to Tab 5 image download queue.",
+      err_thumbnail_not_found: "No downloadable video thumbnail found."
     },
     "ja": {
       checking_conn: "接続を確認中…",
@@ -425,9 +443,9 @@
       bridge_resp_err: "本体からエラー応答がありました（{status}）。",
       no_pairing_info: "本体のペアリング情報がまだ取得できていません。",
       launch_timeout: "VTPulse 本体の起動待機がタイムアウトしました。ブラウザの確認ダイアログが出た場合は許可を選択してください。",
-      menu_load_stream: "VTPulse：🎬 全自動切り抜きパイプライン",
-      menu_download_video: "VTPulse：⬇️ 動画をそのまま保存",
-      menu_download_media: "VTPulse：🖼️ 画像 / GIF を保存",
+      menu_load_stream: "🎬 全自動切り抜きパイプライン",
+      menu_download_video: "⬇️ 動画をそのまま保存",
+      menu_download_media: "🖼️ 画像 / GIF を保存",
       no_app_reply: "本体からの応答がありません。",
       err_need_in_out_keys: "先に Alt+I で IN、Alt+O で OUT を設定してください。",
       err_out_gt_in_add: "OUT は IN より後にしてください。",
@@ -509,7 +527,16 @@
       msg_ranges_cleared: "この URL の IN / OUT と区間リストをクリアしました。",
       err_invalid_port_token: "有効なポート番号と Token を入力してください。",
       msg_manual_saved: "手動接続設定に切り替えました。",
-      msg_auto_restored: "自動ペアリングへ戻しました。"
+      msg_auto_restored: "自動ペアリングへ戻しました。",
+      err_target_is_image: "対象は画像またはアイコンのため動画として保存できません。「画像 / GIF を保存」をご利用ください。",
+      menu_download_thumbnail: "🖼️ 動画サムネイル画像を保存",
+      btn_download_thumbnail: "🖼️ 動画サムネイルを保存",
+      card_detected_media: "🎞️ 検出されたページメディア",
+      btn_unlock_right_click: "🔓 このページの右クリック制限を解除",
+      msg_unlock_right_click_ok: "このページの右クリック制限の解除を試みました（再読み込みで元に戻ります）。",
+      err_unlock_protected_page: "このページはブラウザ保護対象（chrome:// やストア等）のため解除できません。",
+      msg_thumb_queued: "動画サムネイル画像をタブ 5 の保存キューに追加しました。",
+      err_thumbnail_not_found: "保存可能な動画サムネイル画像が見つかりませんでした。"
     },
     "ko": {
       checking_conn: "연결 확인 중…",
@@ -595,9 +622,9 @@
       bridge_resp_err: "메인 앱 오류 응답 ({status}).",
       no_pairing_info: "메인 앱 페어링 정보를 아직 가져오지 못했습니다.",
       launch_timeout: "VTPulse 실행 대기 시간 초과. 브라우저 확인 창이 뜨면 허용을 클릭하세요.",
-      menu_load_stream: "VTPulse: 🎬 원클릭 키리누키 파이프라인",
-      menu_download_video: "VTPulse: ⬇️ 영상 바로 다운로드",
-      menu_download_media: "VTPulse: 🖼️ 이미지 / GIF 다운로드",
+      menu_load_stream: "🎬 원클릭 키리누키 파이프라인",
+      menu_download_video: "⬇️ 영상 바로 다운로드",
+      menu_download_media: "🖼️ 이미지 / GIF 다운로드",
       no_app_reply: "메인 앱으로부터 응답이 없습니다.",
       err_need_in_out_keys: "먼저 Alt+I로 IN, Alt+O로 OUT을 설정하세요.",
       err_out_gt_in_add: "OUT은 IN보다 커야 합니다.",
@@ -679,7 +706,16 @@
       msg_ranges_cleared: "이 URL의 IN / OUT 및 구간 목록을 초기화했습니다.",
       err_invalid_port_token: "유효한 포트와 Token을 입력하세요.",
       msg_manual_saved: "수동 연결 설정으로 전환했습니다.",
-      msg_auto_restored: "자동 페어링을 복구했습니다."
+      msg_auto_restored: "자동 페어링을 복구했습니다.",
+      err_target_is_image: "선택한 대상은 이미지 또는 프로필 사진입니다. '이미지 / GIF 다운로드' 기능을 이용해 주세요.",
+      menu_download_thumbnail: "🖼️ 영상 썸네일 이미지 다운로드",
+      btn_download_thumbnail: "🖼️ 영상 썸네일 다운로드",
+      card_detected_media: "🎞️ 감지된 페이지 미디어",
+      btn_unlock_right_click: "🔓 이 페이지 우클릭 잠금 해제",
+      msg_unlock_right_click_ok: "이 페이지의 우클릭 잠금 해제를 시도했습니다(새로고침 시 원래 상태로 복구).",
+      err_unlock_protected_page: "브라우저 보호 페이지(chrome:// 또는 웹 스토어 등)에서는 우클릭 잠금을 해제할 수 없습니다.",
+      msg_thumb_queued: "영상 썸네일 이미지를 탭 5 다운로드 대기열에 추가했습니다.",
+      err_thumbnail_not_found: "다운로드할 수 있는 영상 썸네일 이미지를 찾을 수 없습니다."
     }
   };
 
@@ -741,8 +777,11 @@
     }
     setText("launchApp", "launch_app");
     setText("cardTargetUrlTitle", "card_target_url");
+    setText("cardDetectedMediaTitle", "card_detected_media");
     setText("load", "btn_full_pipeline");
+    setText("downloadThumbnail", "btn_download_thumbnail");
     setText("media", "btn_download_media");
+    setText("unlockRightClick", "btn_unlock_right_click");
     setText("cardRangeTitle", "card_range_title");
     setText("cardRangeSub", "card_range_sub");
     setText("urlMismatchWarn", "url_mismatch_warn");

@@ -164,6 +164,7 @@ class ShortcutConfigDialog(tk.Toplevel):
 
 
         self._keymap: dict[str, str] = dict(current_keymap)
+        self._initial_keymap: dict[str, str] = dict(current_keymap)
 
         self._on_save = on_save
 
@@ -178,6 +179,9 @@ class ShortcutConfigDialog(tk.Toplevel):
 
 
         self._build_ui()
+        self._update_dirty_state()
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
+        self.bind("<Escape>", self._on_escape_key)
 
         self.bind("<KeyPress>", self._on_record_keypress)
 
@@ -318,9 +322,11 @@ class ShortcutConfigDialog(tk.Toplevel):
 
         bottom.pack(fill="x", padx=12, pady=(8, 10))
 
-        ttk.Button(bottom, text="✓ 儲存並套用（切換為自訂）", command=self._save_and_close).pack(side="left")
+        self.save_btn = ttk.Button(bottom, text="✓ 儲存並套用（切換為自訂）", command=self._save_and_close, state="disabled")
+        self.save_btn.pack(side="left")
 
-        ttk.Button(bottom, text="取消", command=self.destroy).pack(side="right")
+        self.cancel_btn = ttk.Button(bottom, text="取消", command=self._request_close)
+        self.cancel_btn.pack(side="right")
 
 
 
@@ -334,6 +340,7 @@ class ShortcutConfigDialog(tk.Toplevel):
 
             kv.set(self._keymap.get(act_id, ""))
 
+        self._update_dirty_state()
         self.status_var.set(tr_log(f"已載入「{preset_name}」基底設定，可繼續微調後按「儲存並套用」。"))
 
 
@@ -411,6 +418,7 @@ class ShortcutConfigDialog(tk.Toplevel):
         self._key_vars[act_id].set(combo)
 
         self._cancel_record()
+        self._update_dirty_state()
 
         if conflict_act:
 
@@ -425,6 +433,29 @@ class ShortcutConfigDialog(tk.Toplevel):
         return "break"
 
 
+
+    def _is_dirty(self) -> bool:
+        return dict(self._keymap) != dict(self._initial_keymap)
+
+    def _update_dirty_state(self) -> None:
+        if hasattr(self, "save_btn") and self.save_btn.winfo_exists():
+            self.save_btn.configure(state="normal" if self._is_dirty() else "disabled")
+
+    def _on_escape_key(self, _event: object = None) -> Optional[str]:
+        if self._recording_action:
+            return None
+        self._request_close()
+        return "break"
+
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_dirty():
+            if not messagebox.askyesno(
+                t("dialog.unsaved_title"),
+                t("dialog.unsaved_discard_msg"),
+                parent=self,
+            ):
+                return
+        self.destroy()
 
     def _save_and_close(self) -> None:
 

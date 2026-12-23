@@ -55,6 +55,10 @@ from bot import (
     detect_yt_collection_url,
     download_generic_video,
     download_image_or_gif,
+    extract_twitch_channel_name,
+    resolve_twitch_avatar_high_res_url,
+    resolve_twitch_channel_avatar_url,
+    resolve_video_thumbnail_url,
     download_missing_vod_assets,
     download_remote_clip_segment,
     download_vod_assets,
@@ -522,6 +526,7 @@ from local_bridge import (
     focus_browser_window,
     generate_bridge_token,
     ensure_desktop_shortcut_once,
+    preflight_video_download_url,
     register_vtpulse_url_protocol,
     write_bridge_pairing_config,
     acquire_single_instance_mutex,
@@ -887,6 +892,11 @@ class ClipperApp(tk.Tk):
         self._bridge_stream_queue: List[dict[str, Any]] = []
         self._bridge_stream_running = False
         self._bridge_stream_current_url = ""
+        self._bridge_stream_current_title = ""
+        self._active_vod_task_url = ""
+        self._active_vod_task_title = ""
+        self._active_analysis_url = ""
+        self._active_analysis_title = ""
         self._bridge_stream_lock = threading.Lock()
         self._bridge_media_pending: set[str] = set()
         self._bridge_media_tokens: dict[str, DownloadCancelToken] = {}
@@ -1477,9 +1487,6 @@ class ClipperApp(tk.Tk):
         self._clip_drag_start_xy: tuple[int, int] = (0, 0)
         self._clip_drag_ctrl = False
         self.clip_tree.bind("<<TreeviewSelect>>", self._on_clip_select)
-        self.clip_tree.bind("<ButtonPress-1>", self._on_clip_drag_start)
-        self.clip_tree.bind("<B1-Motion>", self._on_clip_drag_motion)
-        self.clip_tree.bind("<ButtonRelease-1>", self._on_clip_drag_end)
         self.clip_tree.bind("<Double-1>", self._on_clip_double_click)
         self.clip_tree.bind("<Button-3>", self._on_clip_tree_right_click)
         self.clip_tree.bind("<Delete>", lambda _e: (self._remove_selected_clips_from_list(), "break")[1])
@@ -3130,18 +3137,16 @@ class ClipperApp(tk.Tk):
         if not sel:
             return
         sel_ids = set(sel)
-        skipped_running = 0
+        removed_running = 0
         removed = 0
         with self._generic_queue_lock:
             snap_before = copy.deepcopy(self._generic_tasks)
             kept: List[GenericDownloadTask] = []
             for t in self._generic_tasks:
                 if t.task_id in sel_ids:
-                    if t.status == "下載中":
-                        skipped_running += 1
-                        kept.append(t)
-                    else:
-                        removed += 1
+                    if t.status in ("下載中", "探測中"):
+                        removed_running += 1
+                    removed += 1
                 else:
                     kept.append(t)
             if removed > 0:
@@ -3149,24 +3154,40 @@ class ClipperApp(tk.Tk):
                 if len(self._generic_undo_stack) > 20:
                     self._generic_undo_stack = self._generic_undo_stack[-20:]
             self._generic_tasks = kept
-        if skipped_running:
-            messagebox.showwarning(
-                tr_log("提示"),
-                tr_log(f"已移除 {removed} 筆項目；另有 {skipped_running} 筆正在下載中，請先按「停止下載」後再移除。"
-                if removed > 0
-                else "所選項目正在下載中，請先按「停止下載」或切換其他項目後再移除。"),
-            )
+        if removed_running:
+            self._generic_preempt_target_id = None
+            tok = self._generic_cancel_token
+            if tok is not None:
+                self._dispatch_cancel_tokens_async([tok])
+            self._set_generic_progress(0.0, tr_log("待命"))
+            self.log_generic(tr_log(f"[強制移除] 已終止並移除 {removed_running} 筆進行中／卡住的下載項目。"))
         if removed:
             self._refresh_generic_queue_tree()
+            self._sync_live_stop_buttons()
 
     def _clear_pending_generic_tasks(self) -> None:
+        had_running = False
         with self._generic_queue_lock:
+            if not self._generic_tasks and self._generic_cancel_token is None:
+                return
             self._generic_undo_stack.append(copy.deepcopy(self._generic_tasks))
             if len(self._generic_undo_stack) > 20:
                 self._generic_undo_stack = self._generic_undo_stack[-20:]
-            self._generic_tasks = [t for t in self._generic_tasks if t.status == "下載中"]
+            had_running = any(t.status in ("下載中", "探測中") for t in self._generic_tasks)
+            self._generic_tasks = []
+        self._generic_preempt_target_id = None
+        tok = self._generic_cancel_token
+        if had_running or tok is not None:
+            if tok is not None:
+                self._dispatch_cancel_tokens_async([tok])
+            self._set_generic_progress(0.0, tr_log("待命"))
+            self.log_generic(tr_log("[強制清除佇列] 已強制中止進行中下載並清空全部佇列項目（按 Ctrl+Z 可復原）。"))
+        else:
+            self.log_generic(tr_log("[清除剩餘進度] 已清除未完成的排隊／停止項目（按 Ctrl+Z 可復原）。"))
         self._refresh_generic_queue_tree()
-        self.log_generic(tr_log("[清除剩餘進度] 已清除未完成的排隊／停止項目（按 Ctrl+Z 可復原）。"))
+        if hasattr(self, "generic_dl_btn") and self.generic_dl_btn.winfo_exists():
+            self.generic_dl_btn.configure(state="normal", text=tr_text("★ 加入並開始下載"))
+        self._sync_live_stop_buttons()
 
     def stop_generic_download(self) -> None:
         active_live = self._active_live_records_snapshot()
@@ -3176,12 +3197,28 @@ class ClipperApp(tk.Tk):
         if len(active_live) == 1 and self._generic_cancel_token is None:
             it = active_live[0]
             self.log_generic(tr_log(f"[平行直播側錄] 正在優雅停止並存檔：{it.get('title') or it.get('url')}"))
-            it["token"].cancel()
+            self._dispatch_cancel_tokens_async([it["token"]])
             return
         self._generic_preempt_target_id = None
         if self._generic_cancel_token is not None:
             self.log_generic(tr_log("[停止下載] 正在中止下載並清理暫存檔，恢復至下載前狀態..."))
-            self._generic_cancel_token.cancel()
+            self._dispatch_cancel_tokens_async([self._generic_cancel_token])
+            return
+        # 保底：即使沒有 active token，也強制重置疑似卡在下載中／探測中的項目與按鈕狀態
+        changed = False
+        with self._generic_queue_lock:
+            for t in self._generic_tasks:
+                if t.status in ("下載中", "探測中"):
+                    t.status = "已停止"
+                    t.note = "已強制停止"
+                    changed = True
+        if changed:
+            self._refresh_generic_queue_tree()
+            self._set_generic_progress(0.0, tr_log("待命"))
+            self.log_generic(tr_log("[強制停止] 已強制中止卡住的下載項目並恢復佇列狀態。"))
+        if hasattr(self, "generic_dl_btn") and self.generic_dl_btn.winfo_exists():
+            self.generic_dl_btn.configure(state="normal", text=tr_text("★ 加入並開始下載"))
+        self._sync_live_stop_buttons()
 
     def stop_media_download(self) -> None:
         if self._media_cancel_token is not None:
@@ -3584,6 +3621,14 @@ class ClipperApp(tk.Tk):
         added_cnt = 0
         ext_lbl = ".mp3" if quality == "僅下載音訊 (MP3)" else ".mp4"
         for idx, raw_u in enumerate(urls, start=1):
+            ok_pre, err_pre = preflight_video_download_url(raw_u)
+            if not ok_pre:
+                self.log_generic(tr_log(f"[已攔截] {raw_u}：{err_pre}"))
+                try:
+                    self.after(0, lambda _e=err_pre: messagebox.showwarning(tr_log("提示"), _e))
+                except (tk.TclError, RuntimeError):
+                    pass
+                continue
             url_map_snap = dict(self._url_map_by_path)
             target_u = raw_u
             allow_pl = False
@@ -3974,6 +4019,8 @@ class ClipperApp(tk.Tk):
                     except (tk.TclError, RuntimeError):
                         pass
 
+                    token = DownloadCancelToken()
+                    self._generic_cancel_token = token
                     browser = task.browser if task.browser is not None else snap_default_browser
                     disp_task = task.display_name or task.target_url
                     self.log_generic(tr_log(f"[背景佇列] 開始背景工作：{disp_task}"))
@@ -3988,7 +4035,19 @@ class ClipperApp(tk.Tk):
                             is_live_now, live_meta = probe_is_live_stream(
                                 task.target_url,
                                 cookies_from_browser=browser or None,
+                                cancel_token=token,
                             )
+                        except DownloadCancelledError:
+                            with self._generic_queue_lock:
+                                if task in self._generic_tasks:
+                                    task.status = "已停止"
+                                    task.note = "已手動停止"
+                            try:
+                                self.after(0, self._refresh_generic_queue_tree)
+                            except (tk.TclError, RuntimeError):
+                                pass
+                            self._set_generic_progress(0.0, tr_log("待命"))
+                            break
                         except Exception as probe_exc:
                             self.log_generic(tr_log(f"[背景佇列] 直播狀態探測略過（{probe_exc}），改以一般影片下載。"))
                         if is_live_now:
@@ -4031,8 +4090,14 @@ class ClipperApp(tk.Tk):
                             except (tk.TclError, RuntimeError):
                                 pass
                             break
-                    token = DownloadCancelToken()
-                    self._generic_cancel_token = token
+                    if token.is_cancelled():
+                        with self._generic_queue_lock:
+                            if task in self._generic_tasks:
+                                task.status = "已停止"
+                                task.note = "已手動停止"
+                        self.after(0, self._refresh_generic_queue_tree)
+                        self._set_generic_progress(0.0, tr_log("待命"))
+                        break
 
                     est_dur = (task.end_sec - (task.start_sec or 0)) if task.end_sec is not None else 0
                     est_bytes = estimate_vod_download_bytes(duration_sec=est_dur, video_only=True) if est_dur > 0 else (500 * 1024 * 1024)
@@ -4066,6 +4131,8 @@ class ClipperApp(tk.Tk):
                             cancel_token=token,
                             log=self.log_generic,
                             progress_cb=lambda p, s: self._set_generic_progress(p, s),
+                            referer=getattr(task, "referer", "") or "",
+                            user_agent=getattr(task, "user_agent", "") or "",
                         )
                         files_got = res.get("files") or [Path(res["file"])]
                         ok_cnt += len(files_got)
@@ -4190,27 +4257,36 @@ class ClipperApp(tk.Tk):
                             self.log_generic(tr_log(f"[已讓位] {task.custom_name or task.target_url} 已暫停並排至後方，切換至指定項目。"))
                             continue
                         with self._generic_queue_lock:
-                            task.status = "已停止"
-                            task.note = "已手動停止"
+                            if task in self._generic_tasks:
+                                task.status = "已停止"
+                                task.note = "已手動停止"
                         self.after(0, self._refresh_generic_queue_tree)
                         self.log_generic(tr_log(f"[已停止] {exc}"))
                         self._set_generic_progress(0.0, tr_log("待命"))
                         break
                     except Exception as exc:
                         with self._generic_queue_lock:
-                            task.status = "失敗"
-                            task.note = str(exc).splitlines()[0][:50]
+                            if task in self._generic_tasks:
+                                task.status = "失敗"
+                                task.note = str(exc).splitlines()[0][:50]
                         self.after(0, self._refresh_generic_queue_tree)
                         self.log_generic(tr_log(f"[失敗] {task.target_url}：{exc}（可切換登入／公開後點「↻ 重試失敗項」）"))
 
                 self._set_generic_progress(100.0 if ok_cnt > 0 else 0.0, tr_log(f"佇列處理完畢（完成 {ok_cnt} 檔）" if ok_cnt > 0 else "待命"))
             finally:
+                with self._generic_queue_lock:
+                    for t_rem in self._generic_tasks:
+                        if t_rem.status == "下載中":
+                            t_rem.status = "失敗"
+                            if not t_rem.note or t_rem.note == "下載中...":
+                                t_rem.note = "下載異常中斷"
                 self._generic_dl_running = False
                 self._generic_cancel_token = None
                 self._generic_preempt_target_id = None
                 def _reset_btns() -> None:
                     if not self.winfo_exists():
                         return
+                    self._refresh_generic_queue_tree()
                     self.generic_dl_btn.configure(state="normal", text=tr_text("★ 加入並開始下載"))
                     self._sync_live_stop_buttons()
                     if self._generic_bridge_restart_requested and not self._shutdown_started:
@@ -8347,12 +8423,23 @@ class ClipperApp(tk.Tk):
                         except Exception:
                             was_visible = False
                         if open_browser_now:
-                            callback = None
+                            def _ensure_visible(dlg: Any = prev_dlg, vis: bool = was_visible) -> None:
+                                if not dlg.winfo_exists():
+                                    return
+                                if not vis:
+                                    dlg.deiconify()
+                                try:
+                                    dlg.lift()
+                                except Exception:
+                                    pass
+                            self._seek_or_open_browser(vod_url, clip.start_time, clip.title, on_complete=_ensure_visible)
+                        else:
                             if not was_visible:
-                                callback = lambda dlg=prev_dlg: dlg.deiconify() if dlg.winfo_exists() else None
-                            self._seek_or_open_browser(vod_url, clip.start_time, clip.title, on_complete=callback)
-                        elif not was_visible:
-                            prev_dlg.deiconify()
+                                prev_dlg.deiconify()
+                            try:
+                                prev_dlg.lift()
+                            except Exception:
+                                pass
                         return
             except Exception:
                 pass
@@ -8825,9 +8912,34 @@ class ClipperApp(tk.Tk):
         queued_count = sum(1 for t in tasks_snap if t.status in ("探測中", "排隊中", "已暫停"))
         queued_count += len(self._bridge_stream_queue)
 
+        with self._bridge_stream_lock:
+            stream_q_snap = list(self._bridge_stream_queue)
+            stream_cur_url = str(self._bridge_stream_current_url or "")
+            stream_cur_title = str(getattr(self, "_bridge_stream_current_title", "") or "")
+
+        active_live_urls = {str(it.get("url") or "").strip().casefold() for it in active_lives if it.get("url")}
+        active_live_vids = {
+            vid for it in active_lives
+            for vid in (extract_video_id(str(it.get("url") or "")),)
+            if vid
+        }
+
+        def _matches_active_live(candidate_url: str) -> bool:
+            u_norm = str(candidate_url or "").strip().casefold()
+            if not u_norm:
+                return False
+            if u_norm in active_live_urls:
+                return True
+            vid = extract_video_id(candidate_url)
+            return bool(vid and vid in active_live_vids)
+
         active_vod: Optional[dict[str, Any]] = None
         running_task = next((t for t in tasks_snap if t.status == "下載中"), None)
         paused_task = next((t for t in tasks_snap if t.status == "已暫停"), None)
+        analysis_target_title = str(getattr(self, "_active_analysis_title", "") or "").strip()
+        analysis_target_url = str(getattr(self, "_active_analysis_url", "") or "").strip()
+        vod_target_title = str(getattr(self, "_active_vod_task_title", "") or "").strip()
+        vod_target_url = str(getattr(self, "_active_vod_task_url", "") or "").strip()
         if running_task is not None:
             active_vod = {
                 "title": str(running_task.display_name or running_task.custom_name or running_task.url or "影片下載任務"),
@@ -8835,28 +8947,43 @@ class ClipperApp(tk.Tk):
                 "url": str(running_task.url or ""),
             }
         elif self._vod_cancel_token is not None or self._bridge_stream_running or self._step1_running or self._batch_running:
-            snap_title = str(self._bridge_snapshot.get("title") or self._current_vod_url or "直播分析／下載任務")
-            if self._vod_cancel_token is not None:
-                vod_status = "下載中"
-            elif self._bridge_stream_running or self._step1_running:
-                vod_status = "一條龍／分析處理中"
+            # 單一真實來源：一律取當前執行中任務的真實標題／網址，嚴禁回退抓取分頁 1 殘留舊檔名
+            if analysis_target_title or (self._step1_running and not self._bridge_stream_running and self._vod_cancel_token is None):
+                cur_url = analysis_target_url or stream_cur_url or vod_target_url or str(self._current_vod_url or "")
+                cur_title = analysis_target_title or stream_cur_title or vod_target_title or cur_url or "直播分析／下載任務"
+            elif self._bridge_stream_running:
+                cur_url = stream_cur_url or vod_target_url
+                cur_title = stream_cur_title or vod_target_title or cur_url or "直播分析／下載任務"
+            elif self._vod_cancel_token is not None:
+                cur_url = vod_target_url or stream_cur_url
+                cur_title = vod_target_title or stream_cur_title or cur_url or "直播分析／下載任務"
             else:
-                vod_status = "批次處理中"
-            active_vod = {
-                "title": snap_title,
-                "status": vod_status,
-                "url": str(self._current_vod_url or ""),
-            }
+                cur_url = str(self._current_vod_url or "")
+                cur_title = str(self._bridge_snapshot.get("title") or cur_url or "批次處理任務")
+
+            # 若該任務已進入平行直播側錄池（已在 active_lives 顯示）且尚未進入本機分析／切片階段，不重複顯示假的一條龍列
+            is_dup_live = bool(active_lives) and not analysis_target_title and (
+                _matches_active_live(cur_url)
+                or (not cur_url and self._bridge_stream_running)
+            )
+            if not is_dup_live:
+                if self._vod_cancel_token is not None:
+                    vod_status = "下載中"
+                elif analysis_target_title or self._bridge_stream_running or self._step1_running:
+                    vod_status = "一條龍／分析處理中"
+                else:
+                    vod_status = "批次處理中"
+                active_vod = {
+                    "title": cur_title,
+                    "status": vod_status,
+                    "url": cur_url,
+                }
         elif paused_task is not None:
             active_vod = {
                 "title": str(paused_task.display_name or paused_task.custom_name or paused_task.url or "影片下載任務"),
                 "status": "已暫停禮讓直播",
                 "url": str(paused_task.url or ""),
             }
-
-        with self._bridge_stream_lock:
-            stream_q_snap = list(self._bridge_stream_queue)
-            stream_cur_url = str(self._bridge_stream_current_url or "")
 
         queued_urls: List[dict[str, str]] = []
         for item in stream_q_snap:
@@ -8878,8 +9005,12 @@ class ClipperApp(tk.Tk):
                 )
 
         clips_cnt = len(self.clips) if isinstance(getattr(self, "clips", None), list) else 0
-        analysis_running = bool(self._step1_running or self._bridge_stream_running)
-        analysis_url = stream_cur_url or str(self._current_vod_url or "")
+        analysis_running = bool(
+            analysis_target_title
+            or (self._step1_running and not (bool(active_lives) and _matches_active_live(stream_cur_url or vod_target_url)))
+            or (self._bridge_stream_running and not (bool(active_lives) and _matches_active_live(stream_cur_url)))
+        )
+        analysis_url = analysis_target_url or stream_cur_url or str(self._current_vod_url or "")
         active_analysis: dict[str, Any] = {
             "running": analysis_running,
             "url": analysis_url,
@@ -9662,6 +9793,8 @@ class ClipperApp(tk.Tk):
                 return self._enqueue_direct_bridge_download(payload)
             if action == "download_media":
                 return self._enqueue_bridge_media_download(payload)
+            if action == "download_thumbnail":
+                return self._enqueue_bridge_thumbnail_download(payload)
             if action == "load_stream":
                 return self._enqueue_bridge_stream(payload)
             raise ValueError(tr_log("不支援的背景操作類型。"))
@@ -9810,6 +9943,8 @@ class ClipperApp(tk.Tk):
             status="探測中" if need_bg_live_probe else "排隊中",
             note="探測直播狀態中..." if need_bg_live_probe else "",
             browser=browser_sel, background_direct=True,
+            referer=str(payload.get("referer") or payload.get("page_url") or "").strip(),
+            user_agent=str(payload.get("user_agent") or "").strip(),
         )
         with self._generic_queue_lock:
             self._generic_tasks.append(task)
@@ -9958,8 +10093,10 @@ class ClipperApp(tk.Tk):
                         return
                     task = self._bridge_stream_queue.pop(0)
                 url = str(task["url"])
+                task_title = str(task.get("title") or "").strip()
                 with self._bridge_stream_lock:
                     self._bridge_stream_current_url = url
+                    self._bridge_stream_current_title = task_title
                 mode = str(task["mode"])
                 self._step1_cancel_event.clear()
                 self._set_step1_running(True)
@@ -9973,6 +10110,7 @@ class ClipperApp(tk.Tk):
                         background=True,
                         browser_override=task.get("browser"),
                         cloud_cut_mode_override=cloud_cut,
+                        title_override=task_title,
                     )
                     if not ok:
                         if getattr(self, "_last_download_cancelled", False):
@@ -9984,6 +10122,9 @@ class ClipperApp(tk.Tk):
                         self.log(tr_log(f"[瀏覽器插件] 背景素材下載完成：{url}"))
                         continue
                     task_params = self._refresh_pipeline_params_from_last_download(task.get("params") or {})
+                    vid_p = str(task_params.get("video_path") or "").strip()
+                    self._active_analysis_url = url
+                    self._active_analysis_title = (Path(vid_p).stem if vid_p else "") or task_title or url
                     if not self._prepare_duplicate_clip_policy(background=True, params_override=task_params):
                         self.log(tr_log(f"[瀏覽器插件] [失敗] 無法準備既有精華資料夾：{url}"))
                         continue
@@ -10000,23 +10141,69 @@ class ClipperApp(tk.Tk):
                 except Exception as exc:
                     self.log(tr_log(f"[瀏覽器插件] [失敗] 背景直播流程發生錯誤：{url}｜{exc}"))
                 finally:
+                    self._active_analysis_url = ""
+                    self._active_analysis_title = ""
                     self._set_step1_running(False)
                     with self._bridge_stream_lock:
                         if self._bridge_stream_current_url == url:
                             self._bridge_stream_current_url = ""
+                            self._bridge_stream_current_title = ""
         finally:
             try:
                 self.after(0, self._refresh_bridge_snapshot)
             except (tk.TclError, RuntimeError):
                 pass
 
+    def _enqueue_bridge_thumbnail_download(self, payload: Mapping[str, Any]) -> str:
+        url = str(payload.get("url") or "").strip()
+        if not url:
+            raise ValueError(t("bridge.thumbnail_not_found"))
+        cand_thumb = str(payload.get("thumbnail_url") or "").strip()
+        referer = str(payload.get("referer") or payload.get("page_url") or "").strip()
+        user_agent = str(payload.get("user_agent") or "").strip()
+        raw_title = str(payload.get("title") or "").strip()
+        browser = self._get_selected_browser()
+        resolved_thumb, resolved_title = resolve_video_thumbnail_url(
+            url,
+            candidate_thumbnail_url=cand_thumb,
+            referer=referer,
+            user_agent=user_agent,
+            cookies_from_browser=browser or None,
+        )
+        if not resolved_thumb:
+            raise ValueError(t("bridge.thumbnail_not_found"))
+        final_title = sanitize_download_title(resolved_title or raw_title)[:60] if (resolved_title or raw_title) else ""
+        media_payload: dict[str, Any] = {
+            "url": resolved_thumb,
+            "action": "download_media",
+            "mode": "direct",
+            "custom_filename": final_title,
+        }
+        if referer:
+            media_payload["referer"] = referer
+        if user_agent:
+            media_payload["user_agent"] = user_agent
+        return self._enqueue_bridge_media_download(media_payload)
+
     def _enqueue_bridge_media_download(self, payload: Mapping[str, Any]) -> str:
         url = str(payload.get("url") or "").strip()
         if not url:
             raise ValueError(tr_log("請提供有效的圖片／GIF 網址。"))
+        custom_filename = str(payload.get("custom_filename") or "").strip()
+        referer = str(payload.get("referer") or payload.get("page_url") or "").strip()
+        user_agent = str(payload.get("user_agent") or "").strip()
+        if extract_twitch_channel_name(url):
+            tw_avatar, tw_ch = resolve_twitch_channel_avatar_url(url, user_agent=user_agent)
+            if not tw_avatar:
+                raise ValueError(t("bridge.twitch_avatar_not_found"))
+            url = tw_avatar
+            if not custom_filename and tw_ch:
+                custom_filename = f"twitch_{tw_ch}_avatar"
+        else:
+            url = resolve_twitch_avatar_high_res_url(url, referer=referer, user_agent=user_agent)
         out_dir = Path(self.media_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "image_downloads"))
         webp_action = normalize_webp_action(self.media_webp_auto_var.get())
-        stem = sanitize_download_title(Path(urllib.parse.urlsplit(url).path).stem) or "image"
+        stem = sanitize_download_title(custom_filename) if custom_filename else (sanitize_download_title(Path(urllib.parse.urlsplit(url).path).stem) or "image")
         existing = find_existing_media_file(out_dir, stem, url, webp_action, self._url_map_by_path)
         if existing is not None:
             self.log_media(tr_log(f"[瀏覽器插件] 偵測到重複媒體，已略過：{existing}"))
@@ -10047,9 +10234,12 @@ class ClipperApp(tk.Tk):
                         url=url,
                         output_dir=out_dir,
                         webp_action=webp_action,
+                        custom_filename=custom_filename,
                         cookies_from_browser=browser or None,
                         cancel_token=token,
                         log=self.log_media,
+                        referer=referer,
+                        user_agent=user_agent,
                     )
                 if not files:
                     raise RuntimeError(tr_log("來源頁面沒有可下載的圖片或 GIF。"))
@@ -10679,14 +10869,14 @@ class ClipperApp(tk.Tk):
         has_any_media = bool(vp and vp.is_file())
         has_chat = bool(cp and cp.is_file())
         has_sub = bool(sp and sp.is_file())
-        has_url = bool(self._current_vod_url)
+        has_url = bool(self._current_vod_url or extract_first_url(self.url_var.get() if hasattr(self, "url_var") else ""))
 
         can_step1 = has_any_media or has_chat or has_sub or bool(self._current_heatmap)
         has_clips = len(self.clips) > 0
         has_sel_clip = (self._selected_clip_idx is not None) and (0 <= self._selected_clip_idx < len(self.clips))
         has_loaded_vod = has_any_media or has_chat or has_sub or bool(self._current_vod_folder) or bool(self.vod_title_var.get().strip())
         can_step2 = has_clips and (has_local_media or has_url)
-        can_trim = has_local_media and has_sel_clip
+        can_trim = has_sel_clip and (has_local_media or has_url)
         can_export_tl = has_local_video and has_clips
 
         self.step1_btn.configure(state="normal" if can_step1 else "disabled")
@@ -11496,7 +11686,7 @@ class ClipperApp(tk.Tk):
         }
 
         def _mark_dirty(*_args: Any) -> None:
-            dirty[0] = original[0] is None or (
+            dirty[0] = original[0] is not None and (
                 prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get()
             ) != original[0]
 
@@ -11966,7 +12156,8 @@ class ClipperApp(tk.Tk):
             elif answer is False:
                 _close()
 
-        ttk.Button(btn_row, text=t("ai.settings_save_apply_btn"), command=_save).pack(side="right", padx=(6, 0))
+        save_btn = ttk.Button(btn_row, text=t("ai.settings_save_apply_btn"), command=_save)
+        save_btn.pack(side="right", padx=(6, 0))
         ttk.Button(btn_row, text="取消", command=_request_close).pack(side="right")
         scroll_outer.pack(fill="both", expand=True)
         prov_var.trace_add("write", _mark_dirty)
@@ -11975,6 +12166,7 @@ class ClipperApp(tk.Tk):
         oai_key_var.trace_add("write", _mark_dirty)
         model_var.trace_add("write", _mark_dirty)
         original[0] = (prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get())
+        _mark_dirty()
         for combo in model_cbs:
             combo.configure(values=_models_for(prov_var.get()))
         prov_var.trace_add("write", _refresh_candidate_models)
@@ -11993,8 +12185,10 @@ class ClipperApp(tk.Tk):
             "apply_preset": _apply_preset_by_id,
             "trigger_preset_action": _trigger_preset_action,
             "dirty": dirty,
+            "save_btn": save_btn,
         }
         win.protocol("WM_DELETE_WINDOW", _request_close)
+        win.bind("<Escape>", lambda _e: _request_close())
         win.update_idletasks()
         _canvas.configure(width=690, height=min(420, max(260, content.winfo_reqheight() + 8)))
         self._fit_dialog_to_content(win, min_w=500, max_w=720, min_h=300, max_h=760)
@@ -13134,6 +13328,7 @@ class ClipperApp(tk.Tk):
         background: bool = False,
         browser_override: Optional[str] = None,
         cloud_cut_mode_override: Optional[bool] = None,
+        title_override: str = "",
     ) -> bool:
         self._last_download_video_only = False
         self._last_download_cancelled = False
@@ -13143,6 +13338,8 @@ class ClipperApp(tk.Tk):
             return False
         token = DownloadCancelToken()
         self._vod_cancel_token = token
+        self._active_vod_task_url = url
+        self._active_vod_task_title = str(title_override or "").strip() or url
         def _set_dl_state(running: bool) -> None:
             if not self.winfo_exists():
                 return
@@ -13202,6 +13399,8 @@ class ClipperApp(tk.Tk):
             return False
         finally:
             self._vod_cancel_token = None
+            self._active_vod_task_url = ""
+            self._active_vod_task_title = ""
             self.after(0, lambda: _set_dl_state(False))
 
     def run_download_and_load(self) -> None:

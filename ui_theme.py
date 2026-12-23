@@ -84,6 +84,14 @@ def enable_drag_multi_select(widget: Any, threshold: int = 5, exclude_drag: Any 
         return None
 
     def press(event: Any) -> None:
+        if hasattr(widget, "identify_region"):
+            try:
+                region = widget.identify_region(event.x, event.y)
+                if region in ("heading", "separator"):
+                    state.update(anchor=None, active=False)
+                    return
+            except Exception:
+                pass
         idx = index_at(event)
         modifiers = int(getattr(event, "state", 0) or 0)
         shift = bool(modifiers & 0x0001)
@@ -159,6 +167,10 @@ def enable_drag_multi_select(widget: Any, threshold: int = 5, exclude_drag: Any 
                 chosen = [rows[x] for x in indices if x < len(rows)]
                 widget.selection_set(tuple(chosen))
                 if chosen:
+                    try:
+                        widget.focus(chosen[-1])
+                    except Exception:
+                        pass
                     widget.see(chosen[-1])
             else:
                 widget.selection_clear(0, "end")

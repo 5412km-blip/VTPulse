@@ -980,5 +980,9 @@
   "vsep.preset_hint_mel_band_karaoke": "將主唱與和聲分離，適合製作歌回卡拉 OK 伴奏或單獨保留主唱。",
   "vsep.preset_hint_mel_band_deverb": "去除房間回音與過度混響，讓聲音更乾淨貼耳，適合混響偏重的錄音。",
   "vsep.preset_hint_htdemucs_ft": "一次拆成 4 軌（人聲／鼓／貝斯／其他樂器），適合進階混音與編曲素材。",
-  "vsep.preset_hint_htdemucs_6s": "一次拆成 6 軌（額外拆出吉他與鋼琴），適合樂器演奏或彈唱直播素材。"
+  "vsep.preset_hint_htdemucs_6s": "一次拆成 6 軌（額外拆出吉他與鋼琴），適合樂器演奏或彈唱直播素材。",
+  "dialog.unsaved_title": "未儲存的變更",
+  "dialog.unsaved_discard_msg": "您有尚未儲存的設定變更，確定要放棄並關閉視窗嗎？",
+  "bridge.thumbnail_not_found": "找不到可下載的影片封面圖片。",
+  "bridge.twitch_avatar_not_found": "找不到此 Twitch 頻道的有效頭像圖片，請確認頻道名稱是否正確。"
 }

@@ -983,6 +983,85 @@ async function queryActiveTabLiveStatus(tabId) {
   return false;
 }
 
+let detectedMediaItems = [];
+let detectedMediaMeta = { referer: "", page_url: "", user_agent: "" };
+
+function renderDetectedMediaCard() {
+  const card = $("detectedMediaCard");
+  const sel = $("detectedMediaSelect");
+  if (!card || !sel) return;
+  const manualVal = $("targetUrlInput") ? $("targetUrlInput").value.trim() : "";
+  if (manualVal || !detectedMediaItems.length) {
+    card.style.display = "none";
+    return;
+  }
+  const prevVal = sel.value;
+  sel.innerHTML = "";
+  for (const item of detectedMediaItems) {
+    const opt = document.createElement("option");
+    opt.value = item.url;
+    opt.textContent = item.label || item.url;
+    sel.appendChild(opt);
+  }
+  if (prevVal && detectedMediaItems.some((it) => it.url === prevVal)) {
+    sel.value = prevVal;
+  } else if (detectedMediaItems[0]) {
+    sel.value = detectedMediaItems[0].url;
+  }
+  card.style.display = "block";
+}
+
+async function refreshDetectedMediaForTab() {
+  detectedMediaItems = [];
+  detectedMediaMeta = { referer: currentTabUrl || "", page_url: currentTabUrl || "", user_agent: (typeof navigator !== "undefined" && navigator.userAgent) || "" };
+  if (currentTabId === null || !isValidHttpUrl(currentTabUrl)) {
+    renderDetectedMediaCard();
+    return null;
+  }
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: "tab.get_detected_media",
+      payload: { tabId: currentTabId, pageUrl: currentTabUrl }
+    });
+    if (res && res.ok && !res.isMajor && Array.isArray(res.candidates)) {
+      detectedMediaItems = res.candidates;
+      detectedMediaMeta = {
+        referer: res.referer || currentTabUrl,
+        page_url: res.page_url || currentTabUrl,
+        user_agent: res.user_agent || ((typeof navigator !== "undefined" && navigator.userAgent) || "")
+      };
+    }
+    renderDetectedMediaCard();
+    return res || null;
+  } catch (_err) {
+    renderDetectedMediaCard();
+    return null;
+  }
+}
+
+async function unlockCurrentPageRightClick() {
+  const tab = await activeTab();
+  const tabId = tab && tab.id !== undefined ? tab.id : currentTabId;
+  const pageUrl = (tab && tab.url) || currentTabUrl || "";
+  if (tabId === null || tabId === undefined) {
+    showMessage(_t("err_no_active_tab"), true);
+    return;
+  }
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: "tab.unlock_context_menu",
+      payload: { tabId, pageUrl }
+    });
+    if (!res || res.ok === false) {
+      showMessage((res && res.error) || _t("err_unlock_protected_page"), true);
+      return;
+    }
+    showMessage(res.message || _t("msg_unlock_right_click_ok"), false);
+  } catch (_err) {
+    showMessage(_t("err_unlock_protected_page"), true);
+  }
+}
+
 async function initTargetUrlFromTab() {
   const tab = await activeTab();
   currentTabId = tab && tab.id !== undefined ? tab.id : null;
@@ -994,6 +1073,7 @@ async function initTargetUrlFromTab() {
   updateUrlMismatchWarning();
   await restoreRangeForTarget();
   applyLiveRangeLockUI();
+  await refreshDetectedMediaForTab();
   if (lastDetailedStatus) {
     renderActiveTasks(lastDetailedStatus, true);
   }
@@ -1130,16 +1210,86 @@ async function sendCurrent(action) {
     return;
   }
   const isSameTab = normalizeUrlKey(url) === normalizeUrlKey(currentTabUrl);
+  let finalUrl = url;
+  const payload = {
+    url: finalUrl,
+    action,
+    mode: "direct",
+    title: isSameTab ? currentTabTitle : ""
+  };
+  const ua = (typeof navigator !== "undefined" && navigator.userAgent) ? String(navigator.userAgent) : "";
+
+  // 非主流網站且網址欄留空時：共用內嵌媒體解析器（含使用者在偵測清單所選串流）與防盜鏈標頭透傳
+  if (!isManual && action === "download_video" && currentTabId !== null) {
+    let picked = null;
+    const selEl = $("detectedMediaSelect");
+    if (selEl && selEl.value && detectedMediaItems.length) {
+      picked = detectedMediaItems.find((it) => it.url === selEl.value) || detectedMediaItems[0];
+    }
+    if (!picked) {
+      const emb = await refreshDetectedMediaForTab();
+      if (emb && emb.ok && !emb.isMajor && emb.best) {
+        picked = emb.best;
+      }
+    }
+    if (picked && isValidHttpUrl(picked.url)) {
+      payload.url = picked.url;
+      payload.referer = picked.referer || detectedMediaMeta.referer || currentTabUrl;
+      payload.page_url = detectedMediaMeta.page_url || currentTabUrl;
+      payload.user_agent = detectedMediaMeta.user_agent || ua;
+    } else if (isSameTab && currentTabUrl) {
+      payload.referer = currentTabUrl;
+      payload.page_url = currentTabUrl;
+      if (ua) payload.user_agent = ua;
+    }
+  } else if (action === "download_media" && !isManual && currentTabId !== null) {
+    // 位於 Twitch 頻道頁且網址欄留空按「直接下載圖片／GIF」：優先抓取分頁 DOM 主頭像
+    try {
+      const uObj = new URL(url);
+      const hLow = (uObj.hostname || "").toLowerCase();
+      const segs = (uObj.pathname || "").split("/").filter(Boolean);
+      const isTwChannel = (hLow === "twitch.tv" || hLow === "www.twitch.tv" || hLow === "m.twitch.tv")
+        && segs.length === 1
+        && !TWITCH_NON_CHANNEL_SEGMENTS.has(segs[0].toLowerCase());
+      if (isTwChannel) {
+        const twRes = await chrome.runtime.sendMessage({
+          type: "tab.get_twitch_channel_avatar",
+          payload: { tabId: currentTabId, pageUrl: currentTabUrl }
+        });
+        if (twRes && twRes.ok && isValidHttpUrl(twRes.avatarUrl)) {
+          payload.url = twRes.avatarUrl;
+          if (twRes.channel) payload.custom_filename = `twitch_${twRes.channel}_avatar`;
+        }
+        payload.referer = currentTabUrl;
+        payload.page_url = currentTabUrl;
+        if (ua) payload.user_agent = ua;
+      }
+    } catch (_e) {}
+  } else if (action === "download_thumbnail") {
+    if (!isManual && currentTabId !== null) {
+      try {
+        const thumbProbe = await chrome.runtime.sendMessage({
+          type: "tab.probe_thumbnails",
+          payload: { tabId: currentTabId, pageUrl: currentTabUrl }
+        });
+        const items = (thumbProbe && Array.isArray(thumbProbe.thumbnails)) ? thumbProbe.thumbnails : [];
+        if (items.length && isValidHttpUrl(items[0].url)) {
+          payload.thumbnail_url = items[0].url;
+        }
+      } catch (_e) {}
+      if (currentTabUrl) {
+        payload.referer = currentTabUrl;
+        payload.page_url = currentTabUrl;
+      }
+    }
+    if (ua) payload.user_agent = ua;
+  }
+
   showMessage(_t("msg_queueing"), false);
   try {
     const response = await chrome.runtime.sendMessage({
       type: "bridge.send_url",
-      payload: {
-        url,
-        action,
-        mode: "direct",
-        title: isSameTab ? currentTabTitle : ""
-      }
+      payload
     });
     if (!response || response.ok === false) throw new Error(response ? response.error : _t("err_send_fail"));
     await refreshStatus();
@@ -1147,7 +1297,10 @@ async function sendCurrent(action) {
       await resetManualUrlInputAfterSend();
       showMessage(_t("queued_next"), false);
     } else {
-      showMessage(response.message || (action === "load_stream" ? _t("msg_stream_queued") : _t("msg_dl_queued")), false);
+      const defaultOk = action === "load_stream"
+        ? _t("msg_stream_queued")
+        : (action === "download_thumbnail" ? _t("msg_thumb_queued") : _t("msg_dl_queued"));
+      showMessage(response.message || defaultOk, false);
     }
   } catch (error) {
     showMessage(error.message || _t("err_send_fail"), true);
@@ -1293,6 +1446,7 @@ $("resetUrlBtn").addEventListener("click", async () => {
 $("targetUrlInput").addEventListener("input", () => {
   updateUrlMismatchWarning();
   updateRangeSummary();
+  renderDetectedMediaCard();
 });
 
 $("targetUrlInput").addEventListener("change", async () => {
@@ -1367,9 +1521,20 @@ $("stopAllTasksBtn").addEventListener("click", () => {
 });
 $("load").addEventListener("click", () => sendCurrent("load_stream"));
 $("downloadDirect").addEventListener("click", () => sendCurrent("download_video"));
+if ($("downloadThumbnail")) {
+  $("downloadThumbnail").addEventListener("click", () => sendCurrent("download_thumbnail"));
+}
 $("media").addEventListener("click", () => sendCurrent("download_media"));
 $("focusApp").addEventListener("click", focusMainApp);
 $("openSettings").addEventListener("click", openMainSettings);
+if ($("unlockRightClick")) {
+  $("unlockRightClick").addEventListener("click", unlockCurrentPageRightClick);
+}
+if ($("refreshDetectedMediaBtn")) {
+  $("refreshDetectedMediaBtn").addEventListener("click", () => {
+    refreshDetectedMediaForTab();
+  });
+}
 
 if (chrome.storage && chrome.storage.onChanged) {
   chrome.storage.onChanged.addListener((changes, areaName) => {

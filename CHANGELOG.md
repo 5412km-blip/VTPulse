@@ -5,6 +5,20 @@
 
 ---
 
+## 2026-12-23
+
+### 系統設定防呆、內嵌影片／封面下載、右鍵精簡與 Twitch 頭像／Logo 過濾修復
+- **系統設定變更偵測與全面關閉防呆（`ui_dialogs.py`、`ui_sheet_batch.py`、`ui_tags_groups.py`、`ui_trim_tk.py`、`ui_theme.py`、`converter.py`）**：系統設定實作 Dirty State（未修改時儲存鍵鎖定、有異動亮起、改回原值再鎖定）與未儲存關閉確認防呆，並統一各設定與管理視窗關閉防護流程。
+- **內嵌影片偵測與單頁解除右鍵鎖（`browser_extension/`、`local_bridge.py`、`converter.py`、`bot.py`）**：支援跨框架 DOM 與 `webRequest` 網路串流嗅探（HLS/DASH/MP4）與防盜鏈標頭透傳，Popup 新增內嵌媒體候選清單與單頁解除右鍵封鎖按鈕，並攔截誤對頭像／靜態圖片發起的影片下載。
+- **影片封面下載分支（`browser_extension/`、`local_bridge.py`、`converter.py`、`bot.py`）**：新增右鍵與 Popup「下載影片封面」動作，採三層解析（YouTube 高畫質推導 → DOM/Meta 封面驗證 → `yt-dlp --dump-single-json` 備援）銜接圖片下載佇列並嚴格防 SSRF。
+- **右鍵選單前綴精簡（`browser_extension/i18n.js`）**：四語右鍵子選單移除重複的 `VTPulse:` 前綴，維持簡潔辨識度。
+- **直播一條龍狀態修復（`converter.py`）**：修正直播一條龍／橋接狀態單一真實來源，避免誤顯示分頁 1 殘留舊檔名。
+- **Twitch 高畫質頭像、側邊欄排除與通用紫色 Logo 過濾（`bot.py`、`browser_extension/background.js`、`browser_extension/content.js`、`browser_extension/popup.js`）**：支援穿透開台紅框遮罩與自動升格頭像（`600x600` → `300x300`）；`content.js` 頻道頁頭像偵測排除左側追隨欄（`side-nav`）其他實況主頭像並鎖定主區塊；全鏈路加入 Twitch 通用紫色 Logo 黑名單過濾（`ttv-static-metadata`、`twitch_logo` 等），下載封面時改以 `yt-dlp` 真實縮圖或直播預覽圖（`previews-ttv/live_user_<channel>-1920x1080.jpg`）為準，頭像只接受 `jtv_user_pictures/...profile_image...`，並防止一般頁面抓取誤存 `*.jpg` 假圖。
+- **yt-dlp UTF-8 編碼修復與直播防誤判（`bot.py`）**：`yt-dlp` 下載指令統一帶入 `--encoding utf-8`，並確保 Twitch 頻道直播側錄絕不被改寫為頭像圖片及補強靜態圖片偽 MKV 串流攔截。
+- **當時驗證數據**：全專案 Python 編譯 40 支、插件 4 支 `.js` 與 11 份 JSON 語法驗證及插件回歸 24 / 24、Python 回歸 226 / 226、GUI 煙霧 121 / 121、`pre_release_check.py` PASS、`git diff --check` 通過；`cache/ui_crash.log` 與 `config.json` 驗證前後 SHA-256 雜湊完全一致。
+
+---
+
 ## 2026-12-20
 
 ### 程式碼審查 #01–#48 修補與封盤

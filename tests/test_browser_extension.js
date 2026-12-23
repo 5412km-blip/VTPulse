@@ -870,7 +870,702 @@ async function run() {
     assert.strictEqual(syncStorage.uiLangManual, false, "uiLangManual must clear once synced with main app");
   }
 
-  process.stdout.write("browser extension offline regression tests: 20 passed\n");
+  // --- 任務二 & 任務三第一層：YouTube blob: 右鍵修復、UDN / Riyar Digital 內嵌影片與網路嗅探、頭像圖片攔截 ---
+  {
+    const bgSource = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "background.js"), "utf8");
+    const i18nSrc = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const removedListeners = [];
+    const updatedListeners = [];
+    const webReqBefore = [];
+    const webReqHeaders = [];
+    const bgCtx = {
+      chrome: {
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}); },
+            async set() {},
+          },
+        },
+        runtime: {
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} },
+          getURL: (p) => `chrome-extension://test/${p}`,
+        },
+        contextMenus: {
+          removeAll(cb) { if (cb) cb(); },
+          create() {},
+          onClicked: { addListener() {} },
+        },
+        tabs: {
+          onActivated: { addListener() {} },
+          onRemoved: { addListener(fn) { removedListeners.push(fn); } },
+          onUpdated: { addListener(fn) { updatedListeners.push(fn); } },
+          query: async () => [],
+          sendMessage: async () => ({}),
+        },
+        webRequest: {
+          onBeforeRequest: { addListener(fn) { webReqBefore.push(fn); } },
+          onHeadersReceived: { addListener(fn) { webReqHeaders.push(fn); } },
+        },
+        scripting: {
+          executeScript: async () => [],
+        },
+      },
+      navigator: { userAgent: "Mozilla/5.0 TestChrome/131.0" },
+      importScripts() {},
+      fetch: async () => ({ ok: false }),
+      URL,
+      Map,
+      Set,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Promise,
+      console,
+      setTimeout,
+      clearTimeout,
+    };
+    bgCtx.globalThis = bgCtx;
+    vm.runInNewContext(i18nSrc, bgCtx, { filename: "i18n.js" });
+    vm.runInNewContext(bgSource, bgCtx, { filename: "background.js" });
+
+    // 1. YouTube 播放器右鍵 srcUrl 為 blob: 時，應退回 pageUrl / tab.url（不可傳送 blob:）
+    const ytRes = bgCtx.resolveContextMenuTarget(
+      {
+        menuItemId: "clipper-download-video",
+        mediaType: "video",
+        srcUrl: "blob:https://www.youtube.com/11111111-2222-3333-4444-555555555555",
+        pageUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      },
+      { id: 10, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "YT Video" }
+    );
+    assert.strictEqual(ytRes.ok, true);
+    assert.strictEqual(ytRes.action, "download_video");
+    assert.strictEqual(ytRes.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+    assert.ok(!ytRes.url.startsWith("blob:"), "Never forward blob: URL to bridge");
+
+    // 2. UDN 新聞站內嵌式影片（DOM 跨框架探測到真實影片或內嵌播放器 iframe）
+    const udnRes = bgCtx.resolveContextMenuTarget(
+      {
+        menuItemId: "clipper-download-video",
+        pageUrl: "https://udn.com/news/story/7314/9999999",
+      },
+      { id: 11, url: "https://udn.com/news/story/7314/9999999", title: "UDN News" },
+      {
+        domCandidates: [
+          { url: "https://video.udn.com/embed/news/123456.mp4", kind: "video", score: 120, frameUrl: "https://udn.com/news/story/7314/9999999" },
+        ],
+      }
+    );
+    assert.strictEqual(udnRes.ok, true);
+    assert.strictEqual(udnRes.url, "https://video.udn.com/embed/news/123456.mp4");
+    assert.strictEqual(udnRes.referer, "https://udn.com/news/story/7314/9999999");
+    assert.strictEqual(udnRes.user_agent, "Mozilla/5.0 TestChrome/131.0");
+
+    // 3. Riyar Digital 頁面 DOM 僅有 blob:，透過 webRequest 嗅探取得真實 .m3u8 / audio 串流並支援清理快取
+    assert.ok(webReqHeaders.length >= 1, "webRequest.onHeadersReceived listener must be registered");
+    webReqHeaders[0]({
+      tabId: 12,
+      frameId: 0,
+      url: "https://cdn.riyardigital.com/deep-sea/healing/master.m3u8",
+      responseHeaders: [{ name: "Content-Type", value: "application/vnd.apple.mpegurl" }],
+    });
+    const sniffed = bgCtx.getTabMediaCandidates(12);
+    assert.strictEqual(sniffed.length, 1);
+    const riyarRes = bgCtx.resolveContextMenuTarget(
+      {
+        menuItemId: "clipper-download-video",
+        mediaType: "video",
+        srcUrl: "blob:https://www.riyardigital.com/abcdef-1234",
+        pageUrl: "https://www.riyardigital.com/deep-sea-pass/healing",
+      },
+      { id: 12, url: "https://www.riyardigital.com/deep-sea-pass/healing", title: "Deep Sea Healing" },
+      { domCandidates: [], sniffedCandidates: sniffed }
+    );
+    assert.strictEqual(riyarRes.ok, true);
+    assert.strictEqual(riyarRes.url, "https://cdn.riyardigital.com/deep-sea/healing/master.m3u8");
+    assert.strictEqual(riyarRes.referer, "https://www.riyardigital.com/deep-sea-pass/healing");
+
+    // 分頁換頁或關閉應清除快取避免記憶體膨脹
+    updatedListeners[0](12, { status: "loading", url: "https://www.riyardigital.com/other" });
+    assert.strictEqual(bgCtx.getTabMediaCandidates(12).length, 0, "tab navigation must clear media cache");
+    webReqBefore[0]({ tabId: 13, frameId: 0, url: "https://cdn.example.com/clip.mp4" });
+    assert.strictEqual(bgCtx.getTabMediaCandidates(13).length, 1);
+    removedListeners[0](13);
+    assert.strictEqual(bgCtx.getTabMediaCandidates(13).length, 0, "tab close must clear media cache");
+
+    // 4. 對著網頁頭像／圖片誤按「下載影片」應即時攔截並回傳四語提示；但 YouTube 影片縮圖連結應正常解析
+    const avatarBlocked = bgCtx.resolveContextMenuTarget(
+      {
+        menuItemId: "clipper-download-video",
+        mediaType: "image",
+        srcUrl: "https://yt3.ggpht.com/ytc/avatar_photo=s176-c-k-c0x00ffffff-no-rj",
+        linkUrl: "https://www.youtube.com/@SomeChannel",
+        pageUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      },
+      { id: 14, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "YT" }
+    );
+    assert.strictEqual(avatarBlocked.ok, false);
+    assert.strictEqual(avatarBlocked.blocked, true);
+    assert.ok(avatarBlocked.reason && avatarBlocked.reason.includes("圖片"), "Blocked avatar must explain image reason");
+
+    const thumbLinkOk = bgCtx.resolveContextMenuTarget(
+      {
+        menuItemId: "clipper-download-video",
+        mediaType: "image",
+        srcUrl: "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg",
+        linkUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+        pageUrl: "https://www.youtube.com/",
+      },
+      { id: 15, url: "https://www.youtube.com/", title: "YouTube Home" }
+    );
+    assert.strictEqual(thumbLinkOk.ok, true);
+    assert.strictEqual(thumbLinkOk.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+    // 5. 四語 err_target_is_image 皆已補齊
+    for (const lang of ["zh-TW", "en", "ja", "ko"]) {
+      assert.ok(bgCtx.VTPulseI18n.MESSAGES[lang].err_target_is_image, `missing err_target_is_image in ${lang}`);
+      assert.ok(bgCtx.VTPulseI18n.MESSAGES[lang].menu_download_thumbnail, `missing menu_download_thumbnail in ${lang}`);
+      assert.ok(bgCtx.VTPulseI18n.MESSAGES[lang].btn_download_thumbnail, `missing btn_download_thumbnail in ${lang}`);
+      assert.ok(bgCtx.VTPulseI18n.MESSAGES[lang].btn_unlock_right_click, `missing btn_unlock_right_click in ${lang}`);
+      assert.ok(bgCtx.VTPulseI18n.MESSAGES[lang].err_unlock_protected_page, `missing err_unlock_protected_page in ${lang}`);
+      assert.ok(bgCtx.VTPulseI18n.MESSAGES[lang].err_thumbnail_not_found, `missing err_thumbnail_not_found in ${lang}`);
+    }
+
+    // 6. 共用內嵌媒體解析器 resolveEmbeddedMediaForTab（去重、排序、透傳 referer / user_agent）
+    const embShared = await bgCtx.resolveEmbeddedMediaForTab(
+      20,
+      "https://www.riyardigital.com/deep-sea-pass/healing",
+      {
+        domCandidates: [
+          { url: "https://cdn.riyardigital.com/deep-sea/healing.mp4", kind: "video", score: 110, frameUrl: "https://www.riyardigital.com/deep-sea-pass/healing" },
+        ],
+        sniffedCandidates: [
+          { url: "https://cdn.riyardigital.com/deep-sea/healing.mp4", kind: "video", score: 85, ts: 100 },
+          { url: "https://cdn.riyardigital.com/deep-sea/master.m3u8", kind: "manifest", score: 100, ts: 200 },
+        ],
+      }
+    );
+    assert.strictEqual(embShared.ok, true);
+    assert.strictEqual(embShared.isMajor, false);
+    assert.strictEqual(embShared.candidates.length, 2, "duplicate URLs must be deduplicated");
+    assert.strictEqual(embShared.best.url, "https://cdn.riyardigital.com/deep-sea/healing.mp4");
+    assert.strictEqual(embShared.referer, "https://www.riyardigital.com/deep-sea-pass/healing");
+    assert.strictEqual(embShared.user_agent, "Mozilla/5.0 TestChrome/131.0");
+
+    // 7. 單頁解除右鍵鎖：合法頁面呼叫 allFrames executeScript；chrome:// 與 edge:// 優雅降級
+    const execCalls = [];
+    bgCtx.chrome.scripting.executeScript = async (opts) => {
+      execCalls.push(opts);
+      return [{ result: { ok: true, clearedOverlays: 1 } }];
+    };
+    const unlockOk = await bgCtx.unlockRightClickOnTab(21, "https://www.riyardigital.com/deep-sea-pass/healing");
+    assert.strictEqual(unlockOk.ok, true);
+    assert.ok(execCalls.some((c) => c.target && c.target.tabId === 21 && c.target.allFrames === true));
+
+    const unlockChrome = await bgCtx.unlockRightClickOnTab(22, "chrome://extensions/");
+    assert.strictEqual(unlockChrome.ok, false);
+    assert.strictEqual(unlockChrome.protected, true);
+    const unlockEdge = await bgCtx.unlockRightClickOnTab(23, "edge://settings/");
+    assert.strictEqual(unlockEdge.ok, false);
+    assert.strictEqual(unlockEdge.protected, true);
+
+    // 8. 影片封面圖片探測：video poster、og:image、相對路徑正規化、頭像排除、YouTube 與無封面處理
+    const thumbDomCtx = {
+      URL,
+      Array,
+      Set,
+      String,
+      Number,
+      location: { href: "https://www.riyardigital.com/deep-sea-pass/healing" },
+      document: {
+        querySelectorAll(sel) {
+          if (sel === "video[poster]") {
+            return [{
+              poster: "/assets/poster_hd.jpg",
+              paused: false,
+              ended: false,
+              readyState: 4,
+              getAttribute: (k) => (k === "poster" ? "/assets/poster_hd.jpg" : ""),
+              getBoundingClientRect: () => ({ width: 800, height: 450 }),
+            }];
+          }
+          if (sel === 'meta[property="og:image"]') {
+            return [{ getAttribute: (k) => (k === "content" ? "/og/cover.png" : "") }];
+          }
+          if (sel === 'meta[name="twitter:image"]') {
+            return [{ getAttribute: (k) => (k === "content" ? "https://yt3.ggpht.com/ytc/avatar=s176" : "") }];
+          }
+          return [];
+        },
+      },
+    };
+    const probedThumbs = vm.runInNewContext(`(${bgCtx.probeThumbnailInFrame.toString()})("", "")`, thumbDomCtx);
+    assert.strictEqual(probedThumbs[0].url, "https://www.riyardigital.com/assets/poster_hd.jpg");
+    assert.ok(probedThumbs.some((x) => x.url === "https://www.riyardigital.com/og/cover.png"));
+    assert.ok(!probedThumbs.some((x) => x.url.includes("yt3.ggpht.com")), "Avatar URLs must be excluded from thumbnail candidates");
+
+    const ytThumbTarget = bgCtx.resolveThumbnailContextTarget(
+      {
+        menuItemId: "clipper-download-thumbnail",
+        pageUrl: "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+      },
+      { id: 30, url: "https://www.youtube.com/watch?v=dQw4w9WgXcQ", title: "YT" }
+    );
+    assert.strictEqual(ytThumbTarget.ok, true);
+    assert.strictEqual(ytThumbTarget.action, "download_thumbnail");
+    assert.strictEqual(ytThumbTarget.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ");
+
+    const noThumbTarget = bgCtx.resolveThumbnailContextTarget(
+      { menuItemId: "clipper-download-thumbnail", pageUrl: "chrome://newtab/" },
+      { id: 31, url: "chrome://newtab/", title: "New Tab" }
+    );
+    assert.strictEqual(noThumbTarget.ok, false);
+    assert.ok(noThumbTarget.reason, "Missing thumbnail target must report localized error");
+  }
+
+  // --- Popup 測試：非主流網站留空下載共用內嵌媒體解析器 + 解除右鍵鎖 + 下載影片封面 ---
+  {
+    const popupSrc = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.js"), "utf8");
+    const i18nSrc2 = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const sentToBg = [];
+    const elements = new Map();
+    const getEl = (id) => {
+      if (!elements.has(id)) {
+        const el = new FakeElement(id.includes("Input") ? "INPUT" : (id.includes("Select") ? "SELECT" : "DIV"));
+        el.id = id;
+        elements.set(id, el);
+      }
+      return elements.get(id);
+    };
+    const popCtx = {
+      document: {
+        getElementById: getEl,
+        createElement: (tag) => new FakeElement(tag),
+        addEventListener() {},
+        body: new FakeElement("BODY"),
+      },
+      window: {},
+      navigator: { userAgent: "Mozilla/5.0 PopupTest/131.0" },
+      chrome: {
+        tabs: {
+          async query() {
+            return [{ id: 88, url: "https://www.riyardigital.com/deep-sea-pass/healing", title: "Deep Sea Healing" }];
+          },
+          async sendMessage() { return { ok: false }; },
+        },
+        scripting: { async executeScript() { return []; } },
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          async sendMessage(msg) {
+            sentToBg.push(msg);
+            if (msg.type === "tab.get_detected_media") {
+              return {
+                ok: true,
+                isMajor: false,
+                candidates: [
+                  { url: "https://cdn.riyardigital.com/deep-sea/master.m3u8", kind: "manifest", label: "[HLS/DASH] master.m3u8", referer: "https://www.riyardigital.com/deep-sea-pass/healing" },
+                ],
+                best: { url: "https://cdn.riyardigital.com/deep-sea/master.m3u8", kind: "manifest", referer: "https://www.riyardigital.com/deep-sea-pass/healing" },
+                referer: "https://www.riyardigital.com/deep-sea-pass/healing",
+                page_url: "https://www.riyardigital.com/deep-sea-pass/healing",
+                user_agent: "Mozilla/5.0 PopupTest/131.0",
+              };
+            }
+            if (msg.type === "tab.probe_thumbnails") {
+              return { ok: true, thumbnails: [{ url: "https://www.riyardigital.com/assets/poster_hd.jpg" }] };
+            }
+            if (msg.type === "tab.unlock_context_menu") {
+              return { ok: true, message: "unlocked" };
+            }
+            if (msg.type === "bridge.status") {
+              return { ok: true, connected: true, ui_language: "zh-TW", active_lives: [], queued_count: 0 };
+            }
+            return { ok: true, message: "ok" };
+          },
+          onMessage: { addListener() {} },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return Object.assign({}, defaults || {}); },
+            async set() {},
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      fetch: async () => ({ ok: false }),
+      URL,
+      console,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Set,
+      Promise,
+      setTimeout,
+      clearTimeout,
+      setInterval: () => 1,
+      clearInterval() {},
+    };
+    popCtx.globalThis = popCtx;
+    vm.runInNewContext(i18nSrc2, popCtx, { filename: "i18n.js" });
+    vm.runInNewContext(popupSrc, popCtx, { filename: "popup.js" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    // 留空直接下載影片應使用偵測到的內嵌串流並帶 referer / user_agent
+    await popCtx.sendCurrent("download_video");
+    const vidCall = sentToBg.find((m) => m.type === "bridge.send_url" && m.payload.action === "download_video");
+    assert.ok(vidCall, "Popup must send download_video via shared embedded media resolver");
+    assert.strictEqual(vidCall.payload.url, "https://cdn.riyardigital.com/deep-sea/master.m3u8");
+    assert.strictEqual(vidCall.payload.referer, "https://www.riyardigital.com/deep-sea-pass/healing");
+    assert.strictEqual(vidCall.payload.user_agent, "Mozilla/5.0 PopupTest/131.0");
+
+    // 留空點擊「下載影片封面」應附帶探測到的 thumbnail_url 與 referer
+    await popCtx.sendCurrent("download_thumbnail");
+    const thumbCall = sentToBg.find((m) => m.type === "bridge.send_url" && m.payload.action === "download_thumbnail");
+    assert.ok(thumbCall, "Popup must send download_thumbnail");
+    assert.strictEqual(thumbCall.payload.thumbnail_url, "https://www.riyardigital.com/assets/poster_hd.jpg");
+    assert.strictEqual(thumbCall.payload.referer, "https://www.riyardigital.com/deep-sea-pass/healing");
+
+    // 點擊解除本頁右鍵鎖
+    await popCtx.unlockCurrentPageRightClick();
+    assert.ok(sentToBg.some((m) => m.type === "tab.unlock_context_menu" && m.payload.tabId === 88));
+  }
+
+  // --- 任務二 & 任務四：四語右鍵子選單移除 VTPulse 前綴 + Twitch 穿透開台紅框抓頭像 + Popup 一鍵抓頭像 ---
+  {
+    const i18nSrc3 = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const i18nCtx = {};
+    i18nCtx.globalThis = i18nCtx;
+    vm.runInNewContext(i18nSrc3, i18nCtx, { filename: "i18n.js" });
+    const menuKeys = ["menu_load_stream", "menu_download_video", "menu_download_thumbnail", "menu_download_media"];
+    for (const lang of ["zh-TW", "en", "ja", "ko"]) {
+      for (const mk of menuKeys) {
+        const val = String(i18nCtx.VTPulseI18n.MESSAGES[lang][mk] || "");
+        assert.ok(val.length > 0, `missing ${mk} in ${lang}`);
+        assert.ok(!/^VT(?:S)?pulse\s*[:：]/i.test(val), `${lang}.${mk} must not have VTPulse prefix: ${val}`);
+      }
+    }
+
+    // 驗證 Twitch 開台紅框遮罩穿透：contextmenu 點在遮罩 div，透過 parent/elementsFromPoint 找到底層 profile_image
+    const twAvatarUrl = "https://static-cdn.jtvnw.net/jtv_user_pictures/demo123-profile_image-70x70.png";
+    const docListeners = {};
+    const msgListeners = [];
+    const avatarImg = {
+      tagName: "IMG",
+      src: twAvatarUrl,
+      currentSrc: twAvatarUrl,
+      clientWidth: 64,
+      clientHeight: 64,
+      naturalWidth: 70,
+      naturalHeight: 70,
+    };
+    const liveRingOverlay = {
+      tagName: "DIV",
+      parentElement: {
+        tagName: "A",
+        href: "https://www.twitch.tv/pekora_demo",
+        getAttribute: (k) => (k === "href" ? "/pekora_demo" : ""),
+        querySelectorAll: (sel) => (sel.includes("jtv_user_pictures") ? [avatarImg] : []),
+        parentElement: null,
+      },
+      querySelectorAll: () => [],
+    };
+    const twCtx = {
+      chrome: {
+        runtime: {
+          id: "test-tw-ext",
+          onMessage: { addListener(fn) { msgListeners.push(fn); } },
+          sendMessage() { return Promise.resolve({ ok: true }); },
+        },
+        storage: {
+          local: { async get(d) { return Object.assign({}, d || {}); }, async set() {} },
+          onChanged: { addListener() {} },
+        },
+      },
+      document: {
+        title: "pekora_demo - Twitch",
+        documentElement: new FakeElement("html"),
+        addEventListener(type, fn) { docListeners[type] = fn; },
+        createElement: (tag) => new FakeElement(tag),
+        querySelectorAll: (sel) => (sel.includes("jtv_user_pictures") ? [avatarImg] : []),
+        querySelector: () => null,
+        elementsFromPoint: () => [liveRingOverlay, avatarImg],
+      },
+      window: { VTPulseI18n: { setLang() {}, t: (k) => k } },
+      location: { href: "https://www.twitch.tv/pekora_demo", hostname: "www.twitch.tv", pathname: "/pekora_demo" },
+      URL,
+      Date,
+      Math,
+      Number,
+      String,
+      Object,
+      Array,
+      Set,
+      Promise,
+      console,
+      setTimeout: () => 1,
+      clearTimeout() {},
+      setInterval: () => 1,
+      clearInterval() {},
+      getComputedStyle: () => ({ display: "block" }),
+    };
+    vm.runInNewContext(contentSource, twCtx, { filename: "content.js" });
+    docListeners.contextmenu({ target: liveRingOverlay, clientX: 50, clientY: 50 });
+    let ctxAvatarResp = null;
+    for (const fn of msgListeners) {
+      fn({ type: "GET_TWITCH_CONTEXT_AVATAR" }, {}, (r) => { ctxAvatarResp = r; });
+    }
+    assert.ok(ctxAvatarResp && ctxAvatarResp.ok, "Must penetrate Twitch live ring overlay to find avatar");
+    assert.strictEqual(ctxAvatarResp.avatarUrl, twAvatarUrl);
+    assert.strictEqual(ctxAvatarResp.channel, "pekora_demo");
+
+    let chAvatarResp = null;
+    for (const fn of msgListeners) {
+      fn({ type: "GET_TWITCH_CHANNEL_AVATAR" }, {}, (r) => { chAvatarResp = r; });
+    }
+    assert.ok(chAvatarResp && chAvatarResp.ok, "Must detect Twitch channel avatar for Popup");
+    assert.strictEqual(chAvatarResp.avatarUrl, twAvatarUrl);
+
+    // 驗證 Popup 在 Twitch 頻道頁留空點擊「直接下載圖片／GIF」時抓取頭像送交橋接
+    const popupSrc2 = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.js"), "utf8");
+    const twSent = [];
+    const twEls = new Map();
+    const getTwEl = (id) => {
+      if (!twEls.has(id)) {
+        const el = new FakeElement(id.includes("Input") ? "INPUT" : "DIV");
+        el.id = id;
+        twEls.set(id, el);
+      }
+      return twEls.get(id);
+    };
+    const twPopCtx = {
+      document: { getElementById: getTwEl, createElement: (tag) => new FakeElement(tag), addEventListener() {}, body: new FakeElement("BODY") },
+      window: {},
+      navigator: { userAgent: "Mozilla/5.0 TwitchPopupTest" },
+      chrome: {
+        tabs: {
+          async query() { return [{ id: 91, url: "https://www.twitch.tv/pekora_demo", title: "pekora_demo - Twitch" }]; },
+          async sendMessage() { return { ok: false }; },
+        },
+        scripting: { async executeScript() { return []; } },
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          async sendMessage(msg) {
+            twSent.push(msg);
+            if (msg.type === "tab.get_twitch_channel_avatar") {
+              return { ok: true, avatarUrl: twAvatarUrl, channel: "pekora_demo" };
+            }
+            if (msg.type === "bridge.status") {
+              return { ok: true, connected: true, ui_language: "zh-TW", active_lives: [], queued_count: 0 };
+            }
+            return { ok: true, message: "ok" };
+          },
+          onMessage: { addListener() {} },
+        },
+        storage: { local: { async get(d) { return Object.assign({}, d || {}); }, async set() {} }, onChanged: { addListener() {} } },
+      },
+      fetch: async () => ({ ok: false }),
+      URL, Date, Math, Number, String, Object, Array, Set, Promise, console, setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+    };
+    twPopCtx.globalThis = twPopCtx;
+    vm.runInNewContext(i18nSrc3, twPopCtx, { filename: "i18n.js" });
+    vm.runInNewContext(popupSrc2, twPopCtx, { filename: "popup.js" });
+    await new Promise((r) => setTimeout(r, 40));
+    await twPopCtx.sendCurrent("download_media");
+    const mediaSend = twSent.find((m) => m.type === "bridge.send_url" && m.payload.action === "download_media");
+    assert.ok(mediaSend, "Popup on Twitch channel must send download_media");
+    assert.strictEqual(mediaSend.payload.url, twAvatarUrl);
+    assert.strictEqual(mediaSend.payload.custom_filename, "twitch_pekora_demo_avatar");
+  }
+
+  // --- Twitch 通用紫色 Logo 過濾 + 排除左側追隨欄 side-nav 其他主播頭像 ---
+  {
+    const purpleLogo = "https://static-cdn.jtvnw.net/ttv-static-metadata/twitch_logo_share.png";
+    const cdnBrandLogo = "https://static.twitchcdn.net/assets/twitch_logo_share.png";
+    const realLivePreview = "https://static-cdn.jtvnw.net/previews-ttv/live_user_daoyiti-1920x1080.jpg";
+
+    const twBgSource = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "background.js"), "utf8");
+    const twI18nSource = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const twBgCtx = {
+      chrome: {
+        runtime: {
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} },
+          getURL: (p) => `chrome-extension://test/${p}`,
+        },
+        contextMenus: { removeAll(cb) { if (cb) cb(); }, create() {}, onClicked: { addListener() {} } },
+        storage: { local: { async get(d) { return Object.assign({}, d || {}); }, async set() {} } },
+        tabs: { onActivated: { addListener() {} }, onRemoved: { addListener() {} }, onUpdated: { addListener() {} }, query: async () => [], sendMessage: async () => ({}) },
+        webRequest: { onBeforeRequest: { addListener() {} }, onHeadersReceived: { addListener() {} } },
+        scripting: { executeScript: async () => [] },
+      },
+      navigator: { userAgent: "Mozilla/5.0 TestChrome/131.0" },
+      importScripts() {},
+      fetch: async () => ({ ok: false }),
+      URL, Map, Set, Date, Math, Number, String, Object, Array, Promise, console, setTimeout, clearTimeout,
+    };
+    twBgCtx.globalThis = twBgCtx;
+    vm.runInNewContext(twI18nSource, twBgCtx, { filename: "i18n.js" });
+    vm.runInNewContext(twBgSource, twBgCtx, { filename: "background.js" });
+
+    // 1. probeThumbnailInFrame 必須排除 Twitch 通用紫色 Logo
+    const twThumbDomCtx = {
+      URL,
+      location: { href: "https://www.twitch.tv/daoyiti" },
+      document: {
+        querySelectorAll(sel) {
+          if (sel === 'meta[property="og:image"]') {
+            return [{ getAttribute: (k) => (k === "content" ? purpleLogo : "") }];
+          }
+          if (sel === 'meta[name="twitter:image"]') {
+            return [{ getAttribute: (k) => (k === "content" ? cdnBrandLogo : "") }];
+          }
+          return [];
+        },
+      },
+    };
+    const twProbed = vm.runInNewContext(`(${twBgCtx.probeThumbnailInFrame.toString()})("${purpleLogo}", "")`, twThumbDomCtx);
+    assert.strictEqual(twProbed.length, 0, "Twitch generic purple logo must be excluded from probeThumbnailInFrame");
+
+    // 2. resolveThumbnailContextTarget 亦須過濾紫色 Logo，只保留真實封面
+    const twResolvedThumb = twBgCtx.resolveThumbnailContextTarget(
+      {
+        menuItemId: "clipper-download-thumbnail",
+        pageUrl: "https://www.twitch.tv/daoyiti",
+        mediaType: "image",
+        srcUrl: purpleLogo,
+      },
+      { id: 92, url: "https://www.twitch.tv/daoyiti", title: "稻乙緹 - Twitch" },
+      {
+        domThumbnails: [
+          { url: purpleLogo, score: 99, frameUrl: "https://www.twitch.tv/daoyiti" },
+          { url: realLivePreview, score: 80, frameUrl: "https://www.twitch.tv/daoyiti" },
+        ],
+      }
+    );
+    assert.strictEqual(twResolvedThumb.ok, true);
+    assert.strictEqual(twResolvedThumb.thumbnail_url, realLivePreview);
+
+    const twResolvedLogoOnly = twBgCtx.resolveThumbnailContextTarget(
+      {
+        menuItemId: "clipper-download-thumbnail",
+        pageUrl: "https://www.twitch.tv/daoyiti",
+        mediaType: "image",
+        srcUrl: purpleLogo,
+      },
+      { id: 93, url: "https://www.twitch.tv/daoyiti", title: "稻乙緹 - Twitch" },
+      { domThumbnails: [{ url: purpleLogo, score: 99, frameUrl: "https://www.twitch.tv/daoyiti" }] }
+    );
+    assert.strictEqual(twResolvedLogoOnly.ok, true);
+    assert.strictEqual(twResolvedLogoOnly.thumbnail_url, "", "Generic purple logo must not be selected as thumbnail_url");
+
+    // 3. content.js GET_TWITCH_CHANNEL_AVATAR：排除左側追隨欄 side-nav 較大頭像，鎖定主區塊目前頻道頭像
+    const otherSideNavAvatar = "https://static-cdn.jtvnw.net/jtv_user_pictures/other999-profile_image-300x300.png";
+    const mainChannelAvatar = "https://static-cdn.jtvnw.net/jtv_user_pictures/daoyiti123-profile_image-70x70.png";
+    const sideNavContainer = {
+      tagName: "DIV",
+      className: "side-nav side-nav--expanded",
+      id: "side-nav",
+      getAttribute: (k) => (k === "data-a-target" ? "side-nav-bar" : ""),
+      parentElement: null,
+    };
+    const sideNavImg = {
+      tagName: "IMG",
+      src: otherSideNavAvatar,
+      currentSrc: otherSideNavAvatar,
+      clientWidth: 200,
+      clientHeight: 200,
+      naturalWidth: 300,
+      naturalHeight: 300,
+      parentElement: {
+        tagName: "A",
+        href: "https://www.twitch.tv/other_streamer",
+        getAttribute: (k) => (k === "href" ? "/other_streamer" : ""),
+        parentElement: sideNavContainer,
+      },
+    };
+    const mainChannelContainer = {
+      tagName: "MAIN",
+      className: "channel-root__info channel-info-content",
+      getAttribute: () => "",
+      parentElement: null,
+    };
+    const mainChannelImg = {
+      tagName: "IMG",
+      src: mainChannelAvatar,
+      currentSrc: mainChannelAvatar,
+      clientWidth: 64,
+      clientHeight: 64,
+      naturalWidth: 70,
+      naturalHeight: 70,
+      parentElement: {
+        tagName: "A",
+        href: "https://www.twitch.tv/daoyiti",
+        getAttribute: (k) => (k === "href" ? "/daoyiti" : ""),
+        parentElement: mainChannelContainer,
+      },
+    };
+
+    const runChannelAvatarCheck = (imgsList) => {
+      const listeners = [];
+      const ctx = {
+        chrome: {
+          runtime: {
+            id: "test-tw-sidenav",
+            onMessage: { addListener(fn) { listeners.push(fn); } },
+            sendMessage() { return Promise.resolve({ ok: true }); },
+          },
+          storage: {
+            local: { async get(d) { return Object.assign({}, d || {}); }, async set() {} },
+            onChanged: { addListener() {} },
+          },
+        },
+        document: {
+          title: "稻乙緹 - Twitch",
+          documentElement: new FakeElement("html"),
+          addEventListener() {},
+          createElement: (tag) => new FakeElement(tag),
+          querySelectorAll: (sel) => (sel.includes("jtv_user_pictures") ? imgsList : []),
+          querySelector: (sel) => (
+            sel === 'meta[property="og:image"]'
+              ? { getAttribute: (k) => (k === "content" ? purpleLogo : "") }
+              : null
+          ),
+        },
+        window: { VTPulseI18n: { setLang() {}, t: (k) => k } },
+        location: { href: "https://www.twitch.tv/daoyiti", hostname: "www.twitch.tv", pathname: "/daoyiti" },
+        URL, Date, Math, Number, String, Object, Array, Set, Promise, console,
+        setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+        getComputedStyle: () => ({ display: "block" }),
+      };
+      vm.runInNewContext(contentSource, ctx, { filename: "content.js" });
+      let resp = null;
+      for (const fn of listeners) {
+        fn({ type: "GET_TWITCH_CHANNEL_AVATAR" }, {}, (r) => { resp = r; });
+      }
+      return resp;
+    };
+
+    const mainPick = runChannelAvatarCheck([sideNavImg, mainChannelImg]);
+    assert.ok(mainPick && mainPick.ok, "Must pick main channel avatar while excluding side-nav");
+    assert.strictEqual(mainPick.avatarUrl, mainChannelAvatar);
+    assert.strictEqual(mainPick.channel, "daoyiti");
+
+    // 僅有 side-nav 其他主播頭像＋紫色 Logo og:image 時，絕不可誤抓兩者任一
+    const sideNavOnlyPick = runChannelAvatarCheck([sideNavImg]);
+    assert.strictEqual(sideNavOnlyPick.ok, false, "Must not fall back to side-nav avatar or generic purple logo");
+    assert.strictEqual(sideNavOnlyPick.avatarUrl, "");
+  }
+
+  process.stdout.write("browser extension offline regression tests: 24 passed\n");
 }
 
 run().catch((error) => {

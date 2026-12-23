@@ -472,9 +472,200 @@
     return false;
   }
 
+  let lastContextState = { target: null, x: 0, y: 0, ts: 0 };
+
+  document.addEventListener("contextmenu", (event) => {
+    lastContextState = {
+      target: event && event.target ? event.target : null,
+      x: Number(event && event.clientX) || 0,
+      y: Number(event && event.clientY) || 0,
+      ts: Date.now()
+    };
+  }, true);
+
+  function _extractTwitchChannelFromHref(rawHref) {
+    try {
+      const u = new URL(String(rawHref || ""), location.href);
+      const h = (u.hostname || "").toLowerCase();
+      if (h !== "twitch.tv" && !h.endsWith(".twitch.tv")) return "";
+      const segs = (u.pathname || "").split("/").filter(Boolean);
+      if (!segs.length) return "";
+      const ch = segs[0].trim();
+      if (/^(?:directory|downloads|jobs|p|search|settings|subscriptions|videos|clip|clips|moderator|popout|u|wallet|inventory|drops|turbo|prime|login|signup|about)$/i.test(ch)) {
+        return "";
+      }
+      return /^[A-Za-z0-9_]{2,32}$/.test(ch) ? ch : "";
+    } catch (_e) {
+      return "";
+    }
+  }
+
+  const TWITCH_GENERIC_LOGO_RE = /(?:ttv-static-metadata|twitch[_-]?logo|static\.twitchcdn\.net\/assets\/|static-cdn\.jtvnw\.net\/jtv_user_pictures\/xarth\/|jtvnw\.net\/[^?#]*(?:default[_-]?share|og[_-]?image|twitch[_-]?share))/i;
+
+  function _isValidTwitchProfileAvatarUrl(src) {
+    const s = String(src || "").trim();
+    return /^https?:\/\//i.test(s)
+      && /jtv_user_pictures/i.test(s)
+      && /profile_image/i.test(s)
+      && !TWITCH_GENERIC_LOGO_RE.test(s);
+  }
+
+  function _isInTwitchSideNav(el) {
+    if (!el) return false;
+    if (typeof el.closest === "function") {
+      try {
+        if (el.closest(
+          '.side-nav, .side-nav-card, [class*="side-nav"], [data-a-target="side-nav-bar"], [data-a-target="side-nav-card"], [data-test-selector*="side-nav"], aside, nav[aria-label*="Follow"], nav[aria-label*="追隨"], nav[aria-label*="フォロー"], nav[aria-label*="팔로우"]'
+        )) {
+          return true;
+        }
+      } catch (_e) {}
+    }
+    let cur = el;
+    for (let depth = 0; cur && depth < 14; depth += 1) {
+      const tag = String(cur.tagName || "").toUpperCase();
+      if (tag === "ASIDE") return true;
+      const cls = String(cur.className || "").toLowerCase();
+      const id = String(cur.id || "").toLowerCase();
+      const attrTarget = typeof cur.getAttribute === "function" ? String(cur.getAttribute("data-a-target") || "").toLowerCase() : "";
+      const attrTest = typeof cur.getAttribute === "function" ? String(cur.getAttribute("data-test-selector") || "").toLowerCase() : "";
+      if (cls.includes("side-nav") || id.includes("side-nav") || attrTarget.includes("side-nav") || attrTest.includes("side-nav")) {
+        return true;
+      }
+      cur = cur.parentElement || null;
+    }
+    return false;
+  }
+
+  function _findAncestorTwitchChannel(el) {
+    let cur = el;
+    for (let depth = 0; cur && depth < 8; depth += 1) {
+      if (String(cur.tagName || "").toUpperCase() === "A") {
+        const ch = _extractTwitchChannelFromHref(cur.href || (typeof cur.getAttribute === "function" ? cur.getAttribute("href") : ""));
+        if (ch) return ch;
+      }
+      cur = cur.parentElement || null;
+    }
+    return "";
+  }
+
+  function _isInTwitchMainChannelArea(el) {
+    if (!el) return false;
+    if (typeof el.closest === "function") {
+      try {
+        if (el.closest('main, .channel-info-content, .channel-root, [data-a-target="channel-header"], .home-header-sticky, .about-section')) {
+          return true;
+        }
+      } catch (_e) {}
+    }
+    let cur = el;
+    for (let depth = 0; cur && depth < 12; depth += 1) {
+      const tag = String(cur.tagName || "").toUpperCase();
+      if (tag === "MAIN") return true;
+      const cls = String(cur.className || "").toLowerCase();
+      const attrTarget = typeof cur.getAttribute === "function" ? String(cur.getAttribute("data-a-target") || "").toLowerCase() : "";
+      if (cls.includes("channel-info") || cls.includes("channel-root") || cls.includes("channel-header") || attrTarget.includes("channel-header")) {
+        return true;
+      }
+      cur = cur.parentElement || null;
+    }
+    return false;
+  }
+
+  function _pickTwitchAvatarFromNode(node) {
+    if (!node) return "";
+    const tag = String(node.tagName || "").toUpperCase();
+    if (tag === "IMG") {
+      const s = node.currentSrc || node.src || "";
+      if (_isValidTwitchProfileAvatarUrl(s)) return s;
+    }
+    if (typeof node.querySelectorAll === "function") {
+      const imgs = Array.from(node.querySelectorAll('img[src*="jtv_user_pictures"]'));
+      for (const img of imgs) {
+        const s = img.currentSrc || img.src || "";
+        if (_isValidTwitchProfileAvatarUrl(s)) return s;
+      }
+    }
+    return "";
+  }
+
+  function findTwitchAvatarNearContext(mode = "context") {
+    const hostName = (location.hostname || "").toLowerCase();
+    if (hostName !== "twitch.tv" && !hostName.endsWith(".twitch.tv")) {
+      return { ok: false, avatarUrl: "", channel: "" };
+    }
+    const pageChannel = _extractTwitchChannelFromHref(location.href);
+
+    if (mode === "context" && lastContextState.target && (Date.now() - lastContextState.ts) <= 15000) {
+      let cur = lastContextState.target;
+      let nearChannel = "";
+      for (let depth = 0; cur && depth < 6; depth += 1) {
+        if (!nearChannel && String(cur.tagName || "").toUpperCase() === "A") {
+          nearChannel = _extractTwitchChannelFromHref(cur.href || (typeof cur.getAttribute === "function" ? cur.getAttribute("href") : ""));
+        }
+        const hit = _pickTwitchAvatarFromNode(cur);
+        if (hit) {
+          return { ok: true, avatarUrl: hit, channel: nearChannel || pageChannel };
+        }
+        cur = cur.parentElement || null;
+      }
+      if (typeof document.elementsFromPoint === "function") {
+        try {
+          const stack = document.elementsFromPoint(lastContextState.x, lastContextState.y) || [];
+          for (const el of stack) {
+            if (!nearChannel && el && String(el.tagName || "").toUpperCase() === "A") {
+              nearChannel = _extractTwitchChannelFromHref(el.href || (typeof el.getAttribute === "function" ? el.getAttribute("href") : ""));
+            }
+            const hit = _pickTwitchAvatarFromNode(el);
+            if (hit) {
+              return { ok: true, avatarUrl: hit, channel: nearChannel || pageChannel };
+            }
+          }
+        } catch (_e) {}
+      }
+      return { ok: false, avatarUrl: "", channel: nearChannel || pageChannel };
+    }
+
+    // 頻道頁主頭像探測（供 Popup 一鍵下載；排除左側追隨欄 side-nav 與其他實況主連結，並嚴格過濾通用紫色 Logo）
+    try {
+      const pageChLow = pageChannel.toLowerCase();
+      const rawImgs = Array.from(document.querySelectorAll('img[src*="jtv_user_pictures"]'));
+      const scored = [];
+      for (const img of rawImgs) {
+        const s = String(img.currentSrc || img.src || "").trim();
+        if (!_isValidTwitchProfileAvatarUrl(s)) continue;
+        if (_isInTwitchSideNav(img)) continue;
+        const linkCh = _findAncestorTwitchChannel(img);
+        if (linkCh && pageChLow && linkCh.toLowerCase() !== pageChLow) continue;
+        const area = (img.clientWidth || img.naturalWidth || 0) * (img.clientHeight || img.naturalHeight || 0);
+        const matchBonus = (linkCh && pageChLow && linkCh.toLowerCase() === pageChLow) ? 200000 : 0;
+        const mainBonus = _isInTwitchMainChannelArea(img) ? 100000 : 0;
+        scored.push({ src: s, score: matchBonus + mainBonus + area });
+      }
+      if (scored.length) {
+        scored.sort((a, b) => b.score - a.score);
+        return { ok: true, avatarUrl: scored[0].src, channel: pageChannel };
+      }
+      const og = document.querySelector('meta[property="og:image"]');
+      const ogVal = og ? String(og.getAttribute("content") || "").trim() : "";
+      if (_isValidTwitchProfileAvatarUrl(ogVal)) {
+        return { ok: true, avatarUrl: ogVal, channel: pageChannel };
+      }
+    } catch (_e) {}
+    return { ok: false, avatarUrl: "", channel: pageChannel };
+  }
+
   // 供 Popup 抓取目前頁面 <video> 播放時間與進行中直播狀態
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return false;
+    if (message.type === "GET_TWITCH_CONTEXT_AVATAR") {
+      sendResponse(findTwitchAvatarNearContext("context"));
+      return false;
+    }
+    if (message.type === "GET_TWITCH_CHANNEL_AVATAR") {
+      sendResponse(findTwitchAvatarNearContext("channel"));
+      return false;
+    }
     if (message.type === "SEEK_VIDEO") {
       const video = activeVideo();
       if (!video) { sendResponse({ ok: false, error: "video_not_found" }); return false; }

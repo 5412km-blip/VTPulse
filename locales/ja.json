@@ -980,5 +980,9 @@
   "vsep.preset_hint_mel_band_karaoke": "メインボーカルとコーラスを分離します。カラオケ音源作成や主旋律の抽出に便利です。",
   "vsep.preset_hint_mel_band_deverb": "部屋の反響や強いリバーブを抑え、クリアで聞きやすい声に整えます。",
   "vsep.preset_hint_htdemucs_ft": "ボーカル・ドラム・ベース・その他の4トラックに同時分離します。リミックス素材向けです。",
-  "vsep.preset_hint_htdemucs_6s": "ギターとピアノを加えた6トラックに同時分離します。弾き語り配信の素材に最適です。"
+  "vsep.preset_hint_htdemucs_6s": "ギターとピアノを加えた6トラックに同時分離します。弾き語り配信の素材に最適です。",
+  "dialog.unsaved_title": "未保存の変更",
+  "dialog.unsaved_discard_msg": "保存されていない変更があります。変更を破棄してウィンドウを閉じますか？",
+  "bridge.thumbnail_not_found": "保存可能な動画サムネイル画像が見つかりませんでした。",
+  "bridge.twitch_avatar_not_found": "この Twitch チャンネルの有効なアバター画像が見つかりませんでした。チャンネル名を確認してください。"
 }

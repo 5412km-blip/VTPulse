@@ -10973,6 +10973,752 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             self.assertIsNone(dummy_close._wave_wheel_job)
             self.assertFalse(tmp_dir.exists())
 
+    def test_sheet_batch_song_split_lock_and_clip_selection_enabled(self) -> None:
+        """驗證表單視窗拆歌預設上鎖／解鎖／重鎖流程，及免載原片選取精華時試聽剪裁按鈕可點擊。"""
+        import tkinter as tk
+        import types
+        import converter
+        import ui_sheet_batch
+
+        # 1. 表單拆歌鎖定流程（預設上鎖 -> 解鎖 -> 重新上鎖）
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            dummy_win = types.SimpleNamespace(
+                _song_split_unlocked=False,
+                song_split_mode_var=tk.StringVar(value="🔒 一般精華（拆歌已鎖定）"),
+                sheet_song_cb=types.SimpleNamespace(
+                    state="disabled",
+                    configure=lambda **kw: setattr(dummy_win.sheet_song_cb, "state", kw.get("state", dummy_win.sheet_song_cb.state)),
+                ),
+                song_split_lock_btn=types.SimpleNamespace(
+                    text="🔓 解鎖拆歌",
+                    configure=lambda **kw: setattr(dummy_win.song_split_lock_btn, "text", kw.get("text", dummy_win.song_split_lock_btn.text)),
+                ),
+                song_split_unlock_hint=types.SimpleNamespace(
+                    text="",
+                    mapped=False,
+                    configure=lambda **kw: setattr(dummy_win.song_split_unlock_hint, "text", kw.get("text", dummy_win.song_split_unlock_hint.text)),
+                    winfo_ismapped=lambda: dummy_win.song_split_unlock_hint.mapped,
+                    pack=lambda **_kw: setattr(dummy_win.song_split_unlock_hint, "mapped", True),
+                    pack_forget=lambda: setattr(dummy_win.song_split_unlock_hint, "mapped", False),
+                ),
+                append_live_log=lambda _m: None,
+            )
+            dummy_win._refresh_song_split_lock_ui = lambda: ui_sheet_batch.SheetBatchWindow._refresh_song_split_lock_ui(dummy_win)
+            dummy_win._lock_song_split_mode = lambda **kw: ui_sheet_batch.SheetBatchWindow._lock_song_split_mode(dummy_win, **kw)
+
+            # 解鎖
+            ui_sheet_batch.SheetBatchWindow._toggle_song_split_lock(dummy_win)
+            self.assertTrue(dummy_win._song_split_unlocked)
+            self.assertEqual(dummy_win.sheet_song_cb.state, "readonly")
+            self.assertEqual(dummy_win.song_split_mode_var.get(), "一般精華（不拆歌）")
+            self.assertTrue(dummy_win.song_split_unlock_hint.mapped)
+
+            # 再次點擊重新上鎖
+            ui_sheet_batch.SheetBatchWindow._toggle_song_split_lock(dummy_win)
+            self.assertFalse(dummy_win._song_split_unlocked)
+            self.assertEqual(dummy_win.sheet_song_cb.state, "disabled")
+            self.assertIn("🔒", dummy_win.song_split_mode_var.get())
+            self.assertFalse(dummy_win.song_split_unlock_hint.mapped)
+
+            # 2. 免載原片（僅有網址、無本機影片）且選中精華時，trim_btn 應為 normal 可點擊
+            states = {}
+            def _mk_btn(name):
+                return types.SimpleNamespace(configure=lambda **kw: states.update({name: kw.get("state", states.get(name))}))
+
+            dummy_app = types.SimpleNamespace(
+                step1_btn=_mk_btn("step1"),
+                step2_btn=_mk_btn("step2"),
+                trim_btn=_mk_btn("trim"),
+                export_timeline_btn=_mk_btn("export"),
+                vod_tags_btn=_mk_btn("tags"),
+                write_memory_btn=_mk_btn("mem"),
+                video_var=tk.StringVar(value=""),
+                chat_var=tk.StringVar(value=""),
+                sub_var=tk.StringVar(value=""),
+                url_var=tk.StringVar(value="https://www.youtube.com/watch?v=dQw4w9WgXcQ"),
+                vod_title_var=tk.StringVar(value="VOD"),
+                _current_vod_url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                _current_vod_folder="",
+                _current_heatmap=[],
+                clips=[types.SimpleNamespace(start_time=10.0, end_time=30.0, title="c0", selected=True)],
+                _selected_clip_idx=0,
+            )
+            converter.ClipperApp._sync_ui_button_states(dummy_app)
+            self.assertEqual(states.get("trim"), "normal")
+
+            # 3. 確認 clip_tree 不再重複綁定舊版拖曳事件
+            conv_src = (PROJECT_ROOT / "converter.py").read_text(encoding="utf-8")
+            self.assertNotIn('self.clip_tree.bind("<ButtonPress-1>", self._on_clip_drag_start)', conv_src)
+        finally:
+            root.destroy()
+
+    def test_video_preflight_headers_fast_fail_and_tab4_force_clear_regression(self) -> None:
+        """驗證任務二＆任務三：圖片預檢拒絕、防盜鏈標頭透傳、bot 逾時／快速失敗與分頁 4 強制終止清除機制。"""
+        import io
+        import socket
+        import tempfile
+        import threading
+        import types
+        import urllib.error
+        import urllib.request
+        from pathlib import Path
+        from unittest.mock import patch
+        import converter
+        import local_bridge
+        from models import GenericDownloadTask
+
+        # 1. local_bridge preflight_video_download_url：攔截圖片副檔名、頭像網域、SSRF 與 HEAD image/*
+        ok_jpg, err_jpg = local_bridge.preflight_video_download_url(
+            "https://cdn.example.com/uploads/avatar.jpg", probe_network=False
+        )
+        self.assertFalse(ok_jpg)
+        self.assertIn(".jpg", err_jpg)
+
+        ok_avatar, err_avatar = local_bridge.preflight_video_download_url(
+            "https://yt3.ggpht.com/ytc/demo_avatar=s176", probe_network=False
+        )
+        self.assertFalse(ok_avatar)
+        self.assertTrue(bool(err_avatar))
+
+        ok_ssrf, _ = local_bridge.preflight_video_download_url(
+            "http://127.0.0.1:17865/api/status", probe_network=False
+        )
+        self.assertFalse(ok_ssrf)
+
+        class _FakeResp:
+            def __init__(self, ct: str) -> None:
+                self.headers = {"Content-Type": ct}
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, ct: str) -> None:
+                self._ct = ct
+
+            def open(self, _req, timeout=3.0):
+                return _FakeResp(self._ct)
+
+        with patch.object(local_bridge.urllib.request, "build_opener", return_value=_FakeOpener("image/webp; charset=utf-8")):
+            ok_img_ct, err_img_ct = local_bridge.preflight_video_download_url("https://example.org/user/avatar/12345")
+            self.assertFalse(ok_img_ct)
+            self.assertIn("image/webp", err_img_ct)
+
+        with patch.object(local_bridge.urllib.request, "build_opener", return_value=_FakeOpener("text/html; charset=utf-8")):
+            ok_html_ct, _ = local_bridge.preflight_video_download_url("https://www.riyardigital.com/deep-sea-pass/healing")
+            self.assertTrue(ok_html_ct)
+
+        # 2. LocalBridgeServer /api/send_url：拒絕圖片網址並透傳合法 referer／user_agent
+        received_payloads: list[dict] = []
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s0:
+            s0.bind(("127.0.0.1", 0))
+            port = s0.getsockname()[1]
+        tok = "tok_preflight_headers_test"
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True},
+            on_send_url=lambda p: (received_payloads.append(dict(p)), "ok")[1],
+            on_add_marker=lambda _p: None,
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+        try:
+            # 圖片 URL 應於橋接層回傳 400 且不呼叫 on_send_url
+            req_img = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/send_url",
+                data=json.dumps({
+                    "url": "https://cdn.example.com/pic/avatar.png",
+                    "action": "download_video",
+                    "mode": "direct",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_img:
+                urllib.request.urlopen(req_img, timeout=3)
+            self.assertEqual(ctx_img.exception.code, 400)
+            self.assertEqual(len(received_payloads), 0)
+
+            # 合法非主流串流 URL 應透傳 referer 與 user_agent
+            req_vid = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/send_url",
+                data=json.dumps({
+                    "url": "https://cdn.riyardigital.com/deep-sea/master.m3u8",
+                    "action": "download_video",
+                    "mode": "direct",
+                    "referer": "https://www.riyardigital.com/deep-sea-pass/healing",
+                    "user_agent": "Mozilla/5.0 TestAgent",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_vid, timeout=3) as resp_v:
+                self.assertEqual(resp_v.status, 202)
+            self.assertEqual(len(received_payloads), 1)
+            self.assertEqual(received_payloads[0].get("referer"), "https://www.riyardigital.com/deep-sea-pass/healing")
+            self.assertEqual(received_payloads[0].get("user_agent"), "Mozilla/5.0 TestAgent")
+        finally:
+            srv.stop()
+
+        # 3. bot.py：format_generic_download_error、probe_is_live_stream 取消保護、非主流帶 --referer 與 --socket-timeout
+        self.assertIn("Unsupported URL", bot.format_generic_download_error("ERROR: Unsupported URL: https://x.test/a"))
+        self.assertIn("影片格式", bot.format_generic_download_error("ERROR: No video formats found!"))
+        self.assertIn("逾時", bot.format_generic_download_error("ERROR: Read timed out"))
+
+        cancelled_tok = bot.DownloadCancelToken()
+        cancelled_tok.cancel()
+        with self.assertRaises(bot.DownloadCancelledError):
+            bot.probe_is_live_stream("https://udn.com/news/story/123", cancel_token=cancelled_tok)
+
+        seen_cmds: list[list[str]] = []
+
+        class _FailProc:
+            pid = 0
+            stdin = None
+            returncode = 1
+
+            def __init__(self) -> None:
+                self.stdout = io.StringIO("ERROR: Unsupported URL: https://udn.com/news/1\n")
+
+            def poll(self):
+                return 1
+
+            def wait(self, timeout=None):
+                return 1
+
+        def _cap_popen(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            return _FailProc()
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+                 patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+                 patch.object(bot.subprocess, "Popen", side_effect=_cap_popen):
+                with self.assertRaises(RuntimeError) as ctx_bot:
+                    bot.download_generic_video(
+                        url="https://cdn.riyardigital.com/deep-sea/master.m3u8",
+                        output_dir=Path(td),
+                        is_live_hint=False,
+                        referer="https://www.riyardigital.com/deep-sea-pass/healing",
+                        user_agent="Mozilla/5.0 TestAgent",
+                    )
+            self.assertIn("Unsupported URL", str(ctx_bot.exception))
+            self.assertEqual(len(seen_cmds), 1, "Unsupported URL 快速失敗不應重複重試")
+            cmd0 = seen_cmds[0]
+            self.assertIn("--socket-timeout", cmd0)
+            self.assertIn("--retries", cmd0)
+            self.assertIn("--referer", cmd0)
+            self.assertIn("https://www.riyardigital.com/deep-sea-pass/healing", cmd0)
+            self.assertIn("--user-agent", cmd0)
+
+        # 4. converter.py 分頁 4 佇列：對「下載中」項目執行移除／清除／停止必須觸發 cancel 且乾淨移除
+        cancelled_events: list[threading.Event] = []
+
+        class _TrackToken:
+            def __init__(self) -> None:
+                self.evt = threading.Event()
+                cancelled_events.append(self.evt)
+
+            def cancel(self) -> None:
+                self.evt.set()
+
+        class _FakeTree:
+            def __init__(self, sel: tuple[str, ...]) -> None:
+                self._sel = sel
+
+            def selection(self):
+                return self._sel
+
+        def _make_dummy_tab4_app(status: str = "下載中"):
+            tok_obj = _TrackToken()
+            t1 = GenericDownloadTask(
+                task_id="t_stuck",
+                url="https://example.com/bad",
+                target_url="https://example.com/bad",
+                quality="最高畫質 MP4（預設）",
+                out_dir=Path("."),
+                status=status,
+            )
+            logs: list[str] = []
+            app_obj = types.SimpleNamespace(
+                _generic_queue_lock=threading.Lock(),
+                _generic_tasks=[t1],
+                _generic_undo_stack=[],
+                _generic_cancel_token=tok_obj,
+                _generic_preempt_target_id=None,
+                generic_queue_tree=_FakeTree(("t_stuck",)),
+                generic_dl_btn=types.SimpleNamespace(winfo_exists=lambda: True, configure=lambda **_kw: None),
+                _refresh_generic_queue_tree=lambda: None,
+                _sync_live_stop_buttons=lambda: None,
+                _set_generic_progress=lambda _p, _s: None,
+                _active_live_records_snapshot=lambda: [],
+                log_generic=lambda m: logs.append(m),
+                _dispatch_cancel_tokens_async=lambda toks: [x.cancel() for x in toks if x is not None],
+            )
+            return app_obj, tok_obj, logs
+
+        # 4a. 強制移除「下載中」項目
+        app_rm, tok_rm, _ = _make_dummy_tab4_app("下載中")
+        converter.ClipperApp._remove_selected_generic_task(app_rm)
+        self.assertEqual(app_rm._generic_tasks, [])
+        self.assertTrue(tok_rm.evt.is_set())
+
+        # 4b. 強制清除佇列（含「下載中」項目）
+        app_clr, tok_clr, _ = _make_dummy_tab4_app("下載中")
+        converter.ClipperApp._clear_pending_generic_tasks(app_clr)
+        self.assertEqual(app_clr._generic_tasks, [])
+        self.assertTrue(tok_clr.evt.is_set())
+
+        # 4c. 無 cancel token 時按「停止下載」也能強制重置卡住項目
+        app_stp, _, _ = _make_dummy_tab4_app("下載中")
+        app_stp._generic_cancel_token = None
+        converter.ClipperApp.stop_generic_download(app_stp)
+        self.assertEqual(app_stp._generic_tasks[0].status, "已停止")
+
+    def test_video_thumbnail_three_tier_resolution_and_tab5_bridge_regression(self) -> None:
+        """驗證封面三層解析（YouTube 降級探測、DOM 驗證、yt-dlp 備援）、防 SSRF 與分頁 5 銜接。"""
+        import socket
+        import types
+        import urllib.error
+        import urllib.request
+        from unittest.mock import patch
+        import converter
+        import local_bridge
+
+        # 1. 第一層：YouTube 封面高畫質降級探測（maxresdefault 404 -> sddefault 200）
+        probed_urls: list[str] = []
+
+        def _fake_probe_sd(img_url: str, **_kw) -> bool:
+            probed_urls.append(img_url)
+            return img_url.endswith("/sddefault.jpg")
+
+        with patch.object(bot, "_probe_public_image_url", side_effect=_fake_probe_sd):
+            u_yt, _ = bot.resolve_video_thumbnail_url("https://www.youtube.com/shorts/dQw4w9WgXcQ")
+        self.assertEqual(u_yt, "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg")
+        self.assertEqual(
+            probed_urls,
+            [
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/maxresdefault.jpg",
+                "https://i.ytimg.com/vi/dQw4w9WgXcQ/sddefault.jpg",
+            ],
+        )
+
+        # 2. 第二層：非 YouTube 頁面驗證插件端傳入之公開封面圖（並阻擋 SSRF 內網位址）
+        with patch.object(bot, "_probe_public_image_url", return_value=True):
+            u_dom, _ = bot.resolve_video_thumbnail_url(
+                "https://www.riyardigital.com/deep-sea-pass/healing",
+                candidate_thumbnail_url="https://www.riyardigital.com/assets/poster_hd.jpg",
+            )
+        self.assertEqual(u_dom, "https://www.riyardigital.com/assets/poster_hd.jpg")
+
+        # 3. 第三層：yt-dlp --dump-single-json 備援（挑最高解析度 thumbnails）與無封面回傳 ("", "")
+        ytdlp_json = json.dumps({
+            "title": "Bili Cover Demo",
+            "thumbnails": [
+                {"url": "https://i0.hdslb.com/bfs/archive/small.jpg", "width": 320, "height": 180},
+                {"url": "https://i0.hdslb.com/bfs/archive/hd_cover.jpg", "width": 1920, "height": 1080},
+            ],
+        })
+        with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+             patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+             patch.object(bot.subprocess, "run", return_value=types.SimpleNamespace(returncode=0, stdout=ytdlp_json, stderr="")), \
+             patch.object(bot, "_probe_public_image_url", return_value=True):
+            u_bili, t_bili = bot.resolve_video_thumbnail_url("https://www.bilibili.com/video/BV1xx411c7mD")
+        self.assertEqual(u_bili, "https://i0.hdslb.com/bfs/archive/hd_cover.jpg")
+        self.assertEqual(t_bili, "Bili Cover Demo")
+
+        with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+             patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+             patch.object(bot.subprocess, "run", return_value=types.SimpleNamespace(returncode=1, stdout="", stderr="no thumb")), \
+             patch.object(bot, "_probe_public_image_url", return_value=False):
+            u_none, _ = bot.resolve_video_thumbnail_url("https://example.org/empty-page")
+        self.assertEqual(u_none, "")
+
+        # 4. local_bridge.py：download_thumbnail 向後相容、防 SSRF 過濾非法 thumbnail_url、無封面回 400
+        received: list[dict] = []
+
+        def _fake_on_send(payload: dict) -> str:
+            received.append(dict(payload))
+            if payload.get("url") == "https://example.org/no-cover":
+                raise ValueError("找不到可下載的影片封面圖片。")
+            return "ok"
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s0:
+            s0.bind(("127.0.0.1", 0))
+            port = s0.getsockname()[1]
+        tok = "tok_thumb_bridge_test"
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True},
+            on_send_url=_fake_on_send,
+            on_add_marker=lambda _p: None,
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+        try:
+            # 4a. 非法內網 thumbnail_url 必須被清除，合法 referer / user_agent 透傳
+            req_ok = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/send_url",
+                data=json.dumps({
+                    "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "action": "download_thumbnail",
+                    "thumbnail_url": "http://127.0.0.1:8080/internal.png",
+                    "referer": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    "user_agent": "Mozilla/5.0 ThumbTest",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=3) as resp_ok:
+                self.assertEqual(resp_ok.status, 202)
+            self.assertNotIn("thumbnail_url", received[-1], "SSRF internal thumbnail_url must be stripped")
+            self.assertEqual(received[-1].get("referer"), "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            self.assertEqual(received[-1].get("user_agent"), "Mozilla/5.0 ThumbTest")
+
+            # 4b. 無封面 ValueError 回傳 HTTP 400 且保留清楚四語訊息
+            req_fail = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/send_url",
+                data=json.dumps({
+                    "url": "https://example.org/no-cover",
+                    "action": "download_thumbnail",
+                }).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx_f:
+                urllib.request.urlopen(req_fail, timeout=3)
+            self.assertEqual(ctx_f.exception.code, 400)
+            err_body = json.loads(ctx_f.exception.read().decode("utf-8"))
+            self.assertIn("封面", err_body.get("error", ""))
+        finally:
+            srv.stop()
+
+        # 5. converter.py _enqueue_bridge_thumbnail_download 銜接分頁 5（透傳 custom_filename / referer / user_agent）
+        media_calls: list[dict] = []
+        dummy_conv = types.SimpleNamespace(
+            _get_selected_browser=lambda: "",
+            _enqueue_bridge_media_download=lambda p: (media_calls.append(dict(p)), "queued_tab5")[1],
+        )
+        with patch.object(
+            converter,
+            "resolve_video_thumbnail_url",
+            return_value=("https://www.riyardigital.com/assets/poster_hd.jpg", "Deep Sea ASMR"),
+        ):
+            res_msg = converter.ClipperApp._enqueue_bridge_thumbnail_download(
+                dummy_conv,
+                {
+                    "url": "https://www.riyardigital.com/deep-sea-pass/healing",
+                    "referer": "https://www.riyardigital.com/deep-sea-pass/healing",
+                    "user_agent": "Mozilla/5.0 Tab5Test",
+                },
+            )
+        self.assertEqual(res_msg, "queued_tab5")
+        self.assertEqual(len(media_calls), 1)
+        self.assertEqual(media_calls[0]["url"], "https://www.riyardigital.com/assets/poster_hd.jpg")
+        self.assertEqual(media_calls[0]["custom_filename"], "Deep Sea ASMR")
+        self.assertEqual(media_calls[0]["referer"], "https://www.riyardigital.com/deep-sea-pass/healing")
+        self.assertEqual(media_calls[0]["user_agent"], "Mozilla/5.0 Tab5Test")
+
+    def test_live_pipeline_status_single_source_of_truth_and_twitch_avatar_regression(self) -> None:
+        """驗證任務一（直播一條龍不誤顯分頁 1 殘留舊檔名）與任務三（Twitch 頭像高畫質升格＋頻道頁解析）。"""
+        import threading
+        import types
+        from unittest.mock import patch
+        import converter
+
+        # --- 任務一：/api/status 單一真實來源，直播一條龍轉側錄時絕不顯示舊檔名假任務 ---
+        live_url = "https://www.youtube.com/watch?v=LIVE9999999"
+        old_url = "https://www.youtube.com/watch?v=OLD11111111"
+        dummy_app = types.SimpleNamespace(
+            _active_live_records_snapshot=lambda: [
+                {
+                    "stream_key": "yt:LIVE9999999",
+                    "url": live_url,
+                    "title": "烟花蹦蹦蹦 (live)",
+                    "started_at": 1000.0,
+                }
+            ],
+            _generic_queue_lock=threading.Lock(),
+            _generic_tasks=[],
+            _bridge_stream_lock=threading.Lock(),
+            _bridge_stream_queue=[],
+            _bridge_stream_running=True,
+            _bridge_stream_current_url=live_url,
+            _bridge_stream_current_title="烟花蹦蹦蹦 (live)",
+            _active_vod_task_url=live_url,
+            _active_vod_task_title="烟花蹦蹦蹦 (live)",
+            _active_analysis_url="",
+            _active_analysis_title="",
+            _vod_cancel_token=None,
+            _step1_running=True,
+            _batch_running=False,
+            _current_vod_url=old_url,
+            _bridge_snapshot={"title": "冬日歌回 :: 那...", "busy": True},
+            clips=[],
+            _bridge_server=types.SimpleNamespace(running=True),
+            _has_any_active_background_task=lambda: True,
+        )
+        status_snap = converter.ClipperApp._get_bridge_detailed_status(dummy_app)
+        self.assertEqual(len(status_snap["active_lives"]), 1)
+        self.assertEqual(status_snap["active_lives"][0]["title"], "烟花蹦蹦蹦 (live)")
+        self.assertIsNone(status_snap["active_vod"], "同一場直播已進側錄池時不可重複回報分頁 1 舊檔名假任務")
+        self.assertFalse(status_snap["active_analysis"]["running"])
+
+        # 當真正進入本機檔案 Step 1 分析階段時，回報真實正在分析的目標名稱（絕非舊檔名）
+        dummy_app._active_analysis_url = "https://www.youtube.com/watch?v=NEW22222222"
+        dummy_app._active_analysis_title = "新直播本機分析檔"
+        status_ana = converter.ClipperApp._get_bridge_detailed_status(dummy_app)
+        self.assertIsNotNone(status_ana["active_vod"])
+        self.assertEqual(status_ana["active_vod"]["title"], "新直播本機分析檔")
+        self.assertNotIn("冬日歌回", status_ana["active_vod"]["title"])
+        self.assertTrue(status_ana["active_analysis"]["running"])
+
+        # --- 任務三：Twitch 頭像高畫質升格（70x70 -> 600x600 / 300x300 / 退回原址 / 600x600 不重複探測） ---
+        cdn_70 = "https://static-cdn.jtvnw.net/jtv_user_pictures/abc123-profile_image-70x70.png"
+        cdn_300 = "https://static-cdn.jtvnw.net/jtv_user_pictures/abc123-profile_image-300x300.png"
+        cdn_600 = "https://static-cdn.jtvnw.net/jtv_user_pictures/abc123-profile_image-600x600.png"
+
+        # 1) 70x70 -> 600x600 命中
+        with patch.object(bot, "_probe_public_image_url", side_effect=lambda u, **_kw: u == cdn_600):
+            self.assertEqual(bot.resolve_twitch_avatar_high_res_url(cdn_70), cdn_600)
+
+        # 2) 600x600 404 -> 降級命中 300x300
+        with patch.object(bot, "_probe_public_image_url", side_effect=lambda u, **_kw: u == cdn_300):
+            self.assertEqual(bot.resolve_twitch_avatar_high_res_url(cdn_70), cdn_300)
+
+        # 3) 皆失敗 -> 優雅退回原網址
+        with patch.object(bot, "_probe_public_image_url", return_value=False):
+            self.assertEqual(bot.resolve_twitch_avatar_high_res_url(cdn_70), cdn_70)
+
+        # 4) 已是 600x600 -> 不重複探測
+        with patch.object(bot, "_probe_public_image_url", side_effect=AssertionError("已是 600x600 不應重複探測")):
+            self.assertEqual(bot.resolve_twitch_avatar_high_res_url(cdn_600), cdn_600)
+
+        # 5) 頻道首頁解析與非頻道頁排除
+        self.assertEqual(bot.extract_twitch_channel_name("https://www.twitch.tv/pekora_demo"), "pekora_demo")
+        self.assertEqual(bot.extract_twitch_channel_name("https://m.twitch.tv/pekora_demo"), "pekora_demo")
+        self.assertEqual(bot.extract_twitch_channel_name("https://www.twitch.tv/videos/123456"), "")
+        self.assertEqual(bot.extract_twitch_channel_name("https://www.twitch.tv/directory/following"), "")
+
+        fake_html = f'<html><head><meta property="og:image" content="{cdn_70}"></head><body></body></html>'.encode("utf-8")
+
+        class _FakeHtmlResp:
+            def read(self, _n=-1):
+                return fake_html
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeHtmlOpener:
+            def open(self, _req, timeout=6.0):
+                return _FakeHtmlResp()
+
+        with patch.object(bot.urllib.request, "build_opener", return_value=_FakeHtmlOpener()), \
+             patch.object(bot, "_probe_public_image_url", side_effect=lambda u, **_kw: u == cdn_600):
+            av_url, ch_name = bot.resolve_twitch_channel_avatar_url("https://www.twitch.tv/pekora_demo")
+        self.assertEqual(av_url, cdn_600)
+        self.assertEqual(ch_name, "pekora_demo")
+
+    def test_twitch_live_download_never_rewritten_to_avatar_and_uses_utf8_encoding(self) -> None:
+        """驗證 Twitch 頻道直播側錄絕不被改寫成頭像圖片、yt-dlp 帶入 --encoding utf-8，且靜態 PNG 偽 MKV 會被串流驗證攔截。"""
+        import subprocess
+        from unittest.mock import patch
+        import bot
+
+        captured_cmds: list[list[str]] = []
+
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            expected_file = out_dir / "稻乙緹_live_a03c58.mkv"
+
+            class _FakePopen:
+                def __init__(self, cmd, **_kw):
+                    captured_cmds.append(list(cmd))
+                    expected_file.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 1024)
+                    self.stdout = iter([f"{expected_file}\n"])
+                    self.stdin = None
+                    self.returncode = 0
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp"), \
+                 patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+                 patch.object(bot, "resolve_twitch_channel_avatar_url", side_effect=AssertionError("影片／直播下載不應改寫為 Twitch 頭像")), \
+                 patch.object(bot, "resolve_twitch_avatar_high_res_url", side_effect=AssertionError("影片／直播下載不應觸發頭像升格")), \
+                 patch.object(bot.subprocess, "Popen", side_effect=_FakePopen):
+                res = bot.download_generic_video(
+                    url="https://www.twitch.tv/daoyiti",
+                    output_dir=out_dir,
+                    custom_filename="稻乙緹_live_a03c58",
+                    is_live_hint=True,
+                )
+
+            self.assertTrue(res.get("is_live"))
+            self.assertEqual(Path(res["file"]), expected_file)
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            self.assertEqual(cmd[-1], "https://www.twitch.tv/daoyiti")
+            enc_idx = cmd.index("--encoding")
+            self.assertEqual(cmd[enc_idx + 1], "utf-8")
+            self.assertIn("--hls-use-mpegts", cmd)
+            self.assertIn("mkv", cmd)
+
+            # 驗證 _probe_has_valid_media_streams 排除靜態 PNG 圖片串流，放行有效動態視訊／音訊
+            fake_mkv = out_dir / "still_image.mkv"
+            fake_mkv.write_bytes(b"\x00" * 16)
+            png_probe = subprocess.CompletedProcess(
+                args=["ffprobe"],
+                returncode=0,
+                stdout=json.dumps({"streams": [{"codec_type": "video", "codec_name": "png"}]}),
+                stderr="",
+            )
+            h264_probe = subprocess.CompletedProcess(
+                args=["ffprobe"],
+                returncode=0,
+                stdout=json.dumps({"streams": [{"codec_type": "video", "codec_name": "h264"}]}),
+                stderr="",
+            )
+            aac_probe = subprocess.CompletedProcess(
+                args=["ffprobe"],
+                returncode=0,
+                stdout=json.dumps({"streams": [{"codec_type": "audio", "codec_name": "aac"}]}),
+                stderr="",
+            )
+            with patch.object(bot, "get_ffprobe_bin", return_value="ffprobe"):
+                with patch.object(bot.subprocess, "run", return_value=png_probe):
+                    self.assertFalse(bot._probe_has_valid_media_streams(fake_mkv))
+                with patch.object(bot.subprocess, "run", return_value=h264_probe):
+                    self.assertTrue(bot._probe_has_valid_media_streams(fake_mkv))
+                with patch.object(bot.subprocess, "run", return_value=aac_probe):
+                    self.assertTrue(bot._probe_has_valid_media_streams(fake_mkv))
+
+    def test_twitch_generic_purple_logo_filtered_and_live_preview_fallback(self) -> None:
+        """驗證 Twitch 通用紫色 Logo 黑名單過濾（封面／頭像／一般頁抓取）與直播預覽圖備援。"""
+        import subprocess
+        from unittest.mock import patch
+        import bot
+
+        purple_logo = "https://static-cdn.jtvnw.net/ttv-static-metadata/twitch_logo_share.png"
+        cdn_logo = "https://static.twitchcdn.net/assets/twitch_logo_default.png"
+        xarth_logo = "https://static-cdn.jtvnw.net/jtv_user_pictures/xarth/404_user_300x300.png"
+        live_preview = "https://static-cdn.jtvnw.net/previews-ttv/live_user_daoyiti-1920x1080.jpg"
+        avatar_70 = "https://static-cdn.jtvnw.net/jtv_user_pictures/real999-profile_image-70x70.png"
+        avatar_600 = "https://static-cdn.jtvnw.net/jtv_user_pictures/real999-profile_image-600x600.png"
+
+        # 1. 黑名單判定
+        self.assertTrue(bot._is_twitch_generic_logo_url(purple_logo))
+        self.assertTrue(bot._is_twitch_generic_logo_url(cdn_logo))
+        self.assertTrue(bot._is_twitch_generic_logo_url(xarth_logo))
+        self.assertFalse(bot._is_twitch_generic_logo_url(live_preview))
+        self.assertFalse(bot._is_twitch_generic_logo_url(avatar_600))
+
+        # 2. resolve_video_thumbnail_url：略過紫色 Logo candidate 與 yt-dlp 裡的紫色 Logo，優先取真實縮圖
+        yt_payload = json.dumps({
+            "title": "稻乙緹 晚間雜談",
+            "thumbnail": purple_logo,
+            "thumbnails": [
+                {"url": purple_logo, "width": 1920, "height": 1080, "preference": 10},
+                {"url": live_preview, "width": 1920, "height": 1080, "preference": 1},
+            ],
+        })
+        ok_proc = subprocess.CompletedProcess(args=["yt-dlp"], returncode=0, stdout=yt_payload, stderr="")
+        with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp"), \
+             patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+             patch.object(bot.subprocess, "run", return_value=ok_proc), \
+             patch.object(bot, "_probe_public_image_url", side_effect=lambda u, **_kw: u == live_preview):
+            thumb_u, thumb_title = bot.resolve_video_thumbnail_url(
+                "https://www.twitch.tv/daoyiti",
+                candidate_thumbnail_url=purple_logo,
+            )
+        self.assertEqual(thumb_u, live_preview)
+        self.assertEqual(thumb_title, "稻乙緹 晚間雜談")
+
+        # 3. yt-dlp 失敗時，Twitch 頻道直播頁備援推導 previews-ttv/live_user_<channel>-1920x1080.jpg
+        fail_proc = subprocess.CompletedProcess(args=["yt-dlp"], returncode=1, stdout="", stderr="err")
+        with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp"), \
+             patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+             patch.object(bot.subprocess, "run", return_value=fail_proc), \
+             patch.object(bot, "_probe_public_image_url", side_effect=lambda u, **_kw: u == live_preview):
+            fb_u, _ = bot.resolve_video_thumbnail_url(
+                "https://www.twitch.tv/daoyiti",
+                candidate_thumbnail_url=purple_logo,
+            )
+        self.assertEqual(fb_u, live_preview)
+
+        # 4. 頻道離線（live_preview 404）且候選為紫色 Logo 時，必須回傳空字串，絕不存假圖
+        with patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp"), \
+             patch.object(bot, "_get_js_runtime_args", return_value=[]), \
+             patch.object(bot.subprocess, "run", return_value=fail_proc), \
+             patch.object(bot, "_probe_public_image_url", return_value=False):
+            empty_u, _ = bot.resolve_video_thumbnail_url(
+                "https://www.twitch.tv/daoyiti",
+                candidate_thumbnail_url=purple_logo,
+            )
+        self.assertEqual(empty_u, "")
+
+        # 5. resolve_twitch_channel_avatar_url：og:image 為紫色 Logo 時跳過，改抓 HTML 真實 profile_image 並升格 600x600
+        html_with_logo_and_avatar = (
+            f'<html><head><meta property="og:image" content="{purple_logo}"></head>'
+            f'<body><img src="{avatar_70}"></body></html>'
+        ).encode("utf-8")
+        html_logo_only = (
+            f'<html><head><title>稻乙緹 - Twitch</title><meta property="og:image" content="{purple_logo}"></head>'
+            f'<body></body></html>'
+        ).encode("utf-8")
+
+        class _FakeResp:
+            def __init__(self, body: bytes, ctype: str = "text/html; charset=utf-8"):
+                self._body = body
+                self.headers = {"Content-Type": ctype}
+
+            def read(self, _n=-1):
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        class _FakeOpener:
+            def __init__(self, body: bytes):
+                self._body = body
+
+            def open(self, _req, timeout=6.0):
+                return _FakeResp(self._body)
+
+        with patch.object(bot.urllib.request, "build_opener", return_value=_FakeOpener(html_with_logo_and_avatar)), \
+             patch.object(bot, "_probe_public_image_url", side_effect=lambda u, **_kw: u == avatar_600):
+            av_u, ch = bot.resolve_twitch_channel_avatar_url("https://www.twitch.tv/daoyiti")
+        self.assertEqual(av_u, avatar_600)
+        self.assertEqual(ch, "daoyiti")
+
+        with patch.object(bot.urllib.request, "build_opener", return_value=_FakeOpener(html_logo_only)), \
+             patch.object(bot, "_probe_public_image_url", return_value=True):
+            av_empty, ch2 = bot.resolve_twitch_channel_avatar_url("https://www.twitch.tv/daoyiti")
+        self.assertEqual(av_empty, "")
+        self.assertEqual(ch2, "daoyiti")
+
+        # 6. download_image_or_gif：HTML 僅含 Twitch 通用紫色 Logo og:image 時，絕不存出「稻乙緹 - Twitch.jpg」
+        with tempfile.TemporaryDirectory() as td:
+            out_dir = Path(td)
+            with patch.object(bot, "_build_cookie_opener", return_value=_FakeOpener(html_logo_only)):
+                with self.assertRaises(RuntimeError):
+                    bot.download_image_or_gif("https://www.twitch.tv/daoyiti", out_dir)
+            self.assertEqual(list(out_dir.iterdir()), [])
+
 
 if __name__ == "__main__":
     unittest.main()

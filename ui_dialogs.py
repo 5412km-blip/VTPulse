@@ -804,12 +804,14 @@ class StreamerMemoryDialog(tk.Toplevel):
 
 
 
+        self._saved_notes_text: str = ""
         self._build_ui()
 
         self._refresh_streamer_list(select_name=app._get_current_streamer_name())
         self.app._fit_dialog_to_content(self, min_w=740, max_w=1080, min_h=440, max_h=760)
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
+        self.bind("<Escape>", self._request_close)
 
 
 
@@ -902,12 +904,14 @@ class StreamerMemoryDialog(tk.Toplevel):
         self.notes_text = scrolledtext.ScrolledText(note_box, height=3, font=("Microsoft JhengHei UI", 9), wrap="word")
 
         self.notes_text.pack(fill="x", padx=6, pady=(6, 4))
+        self.notes_text.bind("<<Modified>>", self._on_notes_modified)
 
         note_act = ttk.Frame(note_box)
 
         note_act.pack(fill="x", padx=6, pady=(0, 6))
 
-        ttk.Button(note_act, text="儲存筆記", command=self._save_notes).pack(side="right")
+        self.save_notes_btn = ttk.Button(note_act, text="儲存筆記", command=self._save_notes, state="disabled")
+        self.save_notes_btn.pack(side="right")
 
 
 
@@ -1058,6 +1062,9 @@ class StreamerMemoryDialog(tk.Toplevel):
             self.cal_info_var.set(tr_log("目前尚無這位主播的學習紀錄（正常剪片、微調、刪掉不要的片段就會自動累積）。"))
 
             self.meme_info_var.set(tr_log("專屬梗詞：（尚無）"))
+            self._saved_notes_text = ""
+            self.notes_text.edit_modified(False)
+            self._update_notes_dirty_state()
 
             return
 
@@ -1086,6 +1093,9 @@ class StreamerMemoryDialog(tk.Toplevel):
         self.meme_info_var.set(tr_log("專屬梗詞：" + ("、".join(memes) if memes else "（累積更多保留精華後自動萃取）")))
 
         self.notes_text.insert("1.0", prof.custom_notes)
+        self._saved_notes_text = str(prof.custom_notes or "")
+        self.notes_text.edit_modified(False)
+        self._update_notes_dirty_state()
 
         for item in prof.positive_clips:
 
@@ -1145,13 +1155,34 @@ class StreamerMemoryDialog(tk.Toplevel):
 
 
 
+    def _is_notes_dirty(self) -> bool:
+        if not self._current_streamer:
+            return False
+        return self.notes_text.get("1.0", "end-1c") != self._saved_notes_text
+
+    def _update_notes_dirty_state(self) -> None:
+        if hasattr(self, "save_notes_btn") and self.save_notes_btn.winfo_exists():
+            self.save_notes_btn.configure(state="normal" if self._is_notes_dirty() else "disabled")
+
+    def _on_notes_modified(self, _event: object = None) -> None:
+        try:
+            if self.notes_text.edit_modified():
+                self.notes_text.edit_modified(False)
+        except Exception:
+            pass
+        self._update_notes_dirty_state()
+
     def _save_notes(self) -> None:
 
         if not self._current_streamer:
 
             return
 
-        self.app.streamer_memory.set_custom_notes(self._current_streamer, self.notes_text.get("1.0", "end-1c"))
+        new_notes = self.notes_text.get("1.0", "end-1c")
+        self.app.streamer_memory.set_custom_notes(self._current_streamer, new_notes)
+        self._saved_notes_text = new_notes
+        self.notes_text.edit_modified(False)
+        self._update_notes_dirty_state()
 
         messagebox.showinfo(tr_log("已儲存"), tr_log(f"已儲存「{self._current_streamer}」的專屬 AI 筆記！"), parent=self)
 
@@ -1250,6 +1281,16 @@ class StreamerMemoryDialog(tk.Toplevel):
         self._refresh_streamer_list()
 
 
+
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_notes_dirty():
+            if not messagebox.askyesno(
+                t("dialog.unsaved_title"),
+                t("dialog.unsaved_discard_msg"),
+                parent=self,
+            ):
+                return
+        self._on_close()
 
     def _on_close(self) -> None:
 
@@ -1358,12 +1399,14 @@ class AppSettingsDialog(tk.Toplevel):
             "write", self._sync_background_run_setting
 
         )
-
-
+        self._dirty_trace_records: List[Tuple[tk.Variable, str]] = []
+        self._initial_snapshot: Dict[str, Any] = {}
 
         self._build_ui()
+        self._bind_dirty_traces()
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
+        self.bind("<Escape>", self._request_close)
 
         self._prepare_settings_geometry_and_show()
 
@@ -1407,6 +1450,8 @@ class AppSettingsDialog(tk.Toplevel):
             if not getattr(self, "_vtp_i18n_applied", False):
                 apply_i18n_to_widget_tree(self)
                 self._vtp_i18n_applied = True
+            if hasattr(self, "_reset_initial_snapshot"):
+                self._reset_initial_snapshot()
             self.update_idletasks()
             content = self._settings_content
             footer = self._settings_button_bar
@@ -1878,10 +1923,12 @@ class AppSettingsDialog(tk.Toplevel):
         btn_bar = ttk.Frame(self)
         self._settings_button_bar = btn_bar
         btn_bar.pack(fill="x", padx=12, pady=(4, 10))
-        ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close).pack(side="left")
+        self.save_btn = ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close, state="disabled")
+        self.save_btn.pack(side="left")
         ttk.Button(btn_bar, text=t("env_check.open_btn"), command=self.app.open_env_check_dialog).pack(side="left", padx=(8, 0))
         ttk.Button(btn_bar, text=t("mcp_adv.open_btn"), command=self.app.open_advanced_mcp_dialog).pack(side="left", padx=(8, 0))
-        ttk.Button(btn_bar, text="取消", command=self._on_close).pack(side="right")
+        self.cancel_btn = ttk.Button(btn_bar, text="取消", command=self._request_close)
+        self.cancel_btn.pack(side="right")
 
 
 
@@ -1893,13 +1940,88 @@ class AppSettingsDialog(tk.Toplevel):
 
 
 
+    def _safe_var_raw(self, var: tk.Variable) -> Any:
+        if isinstance(var, tk.BooleanVar):
+            try:
+                return bool(var.get())
+            except Exception:
+                return False
+        if isinstance(var, tk.IntVar):
+            try:
+                return str(self.tk.globalgetvar(var._name)).strip()
+            except Exception:
+                try:
+                    return str(var.get()).strip()
+                except Exception:
+                    return ""
+        try:
+            return str(var.get()).strip()
+        except Exception:
+            return ""
+
+    def _tracked_setting_vars(self) -> Dict[str, tk.Variable]:
+        return {
+            "show_confirm": self.show_confirm_var,
+            "background_run": self.background_run_var,
+            "plugin_stream_mode": self.plugin_stream_mode_var,
+            "plugin_quality": self.plugin_quality_var,
+            "auto_group_enabled": self.auto_group_enabled_var,
+            "auto_group_create_streamer": self.auto_group_create_streamer_var,
+            "auto_group_streamer_root": self.auto_group_streamer_root_var,
+            "auto_group_priority": self.auto_group_priority_lbl_var,
+            "exact_policy": self.exact_policy_lbl_var,
+            "approx_policy": self.approx_policy_lbl_var,
+            "invalid_policy": self.invalid_policy_lbl_var,
+            "ai_chunk_size": self.ai_chunk_size_var,
+            "ai_timeout_sec": self.ai_timeout_sec_var,
+            "song_lyrics_fallback": self.song_lyrics_fallback_var,
+            "auto_sync_models_on_startup": self.auto_sync_models_on_startup_var,
+            "tab1_asr_engine": self.tab1_asr_engine_lbl_var,
+            "whisper_device": self.whisper_device_lbl_var,
+        }
+
+    def _capture_settings_snapshot(self) -> Dict[str, Any]:
+        return {key: self._safe_var_raw(var) for key, var in self._tracked_setting_vars().items()}
+
+    def _reset_initial_snapshot(self) -> None:
+        self._initial_snapshot = self._capture_settings_snapshot()
+        self._update_dirty_state()
+
+    def _is_dirty(self) -> bool:
+        if not self._initial_snapshot:
+            return False
+        return self._capture_settings_snapshot() != self._initial_snapshot
+
+    def _update_dirty_state(self, *_args: object) -> None:
+        if hasattr(self, "save_btn") and self.save_btn.winfo_exists():
+            self.save_btn.configure(state="normal" if self._is_dirty() else "disabled")
+
+    def _bind_dirty_traces(self) -> None:
+        self._clear_dirty_traces()
+        for var in self._tracked_setting_vars().values():
+            tid = var.trace_add("write", self._update_dirty_state)
+            self._dirty_trace_records.append((var, tid))
+
+    def _clear_dirty_traces(self) -> None:
+        for var, tid in self._dirty_trace_records:
+            try:
+                var.trace_remove("write", tid)
+            except Exception:
+                pass
+        self._dirty_trace_records.clear()
+
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_dirty():
+            if not messagebox.askyesno(
+                t("dialog.unsaved_title"),
+                t("dialog.unsaved_discard_msg"),
+                parent=self,
+            ):
+                return
+        self._on_close()
+
     def _on_background_run_changed(self) -> None:
-
-        """背景運行是關閉主視窗時的核心行為，勾選後立即持久化。"""
-
-        self.app.background_run_var.set(bool(self.background_run_var.get()))
-
-        self.app._save_config()
+        self._update_dirty_state()
 
 
 
@@ -2145,7 +2267,7 @@ class AppSettingsDialog(tk.Toplevel):
 
 
     def _on_close(self) -> None:
-
+        self._clear_dirty_traces()
         if self._background_run_trace_id:
 
             try:
@@ -2902,6 +3024,8 @@ class AdvancedMcpDialog(tk.Toplevel):
         self.mcp_transport_var = tk.StringVar(value=app.mcp_transport_var.get() or "http")
         self.mcp_endpoint_var = tk.StringVar(value=app.mcp_endpoint_var.get() or "http://127.0.0.1:8000/mcp")
         self._testing = False
+        self._dirty_trace_records: List[Tuple[tk.Variable, str]] = []
+        self._initial_snapshot: Dict[str, Any] = {}
 
         # 底部固定 footer（先 pack，確保高 DPI 與低解析度下按鈕永遠可見）
         footer = ttk.Frame(self)
@@ -2911,12 +3035,13 @@ class AdvancedMcpDialog(tk.Toplevel):
             footer,
             text=t("mcp_adv.save_client_btn"),
             command=self._save_client_settings,
+            state="disabled",
         )
         self.save_btn.pack(side="left")
         self.close_btn = ttk.Button(
             footer,
             text=t("mcp_adv.close_btn"),
-            command=self._on_close,
+            command=self._request_close,
             style="Primary.TButton",
         )
         self.close_btn.pack(side="right")
@@ -2939,7 +3064,13 @@ class AdvancedMcpDialog(tk.Toplevel):
 
         self._build_server_section(content)
         self._build_client_section(content)
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        for var in (self.mcp_enabled_var, self.mcp_transport_var, self.mcp_endpoint_var):
+            tid = var.trace_add("write", self._update_dirty_state)
+            self._dirty_trace_records.append((var, tid))
+        self._initial_snapshot = self._capture_client_snapshot()
+        self._update_dirty_state()
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
+        self.bind("<Escape>", self._request_close)
         self.app._fit_dialog_to_content(self, min_w=640, max_w=820, min_h=440, max_h=680)
 
     def _build_server_section(self, parent: ttk.Frame) -> None:
@@ -3342,14 +3473,48 @@ class AdvancedMcpDialog(tk.Toplevel):
 
         threading.Thread(target=_worker, daemon=True, name="vtp-mcp-test").start()
 
+    def _capture_client_snapshot(self) -> Dict[str, Any]:
+        return {
+            "mcp_enabled": bool(self.mcp_enabled_var.get()),
+            "mcp_transport": self.mcp_transport_var.get().strip() or "http",
+            "mcp_endpoint": self.mcp_endpoint_var.get().strip(),
+        }
+
+    def _is_dirty(self) -> bool:
+        if not self._initial_snapshot:
+            return False
+        return self._capture_client_snapshot() != self._initial_snapshot
+
+    def _update_dirty_state(self, *_args: object) -> None:
+        if hasattr(self, "save_btn") and self.save_btn.winfo_exists():
+            self.save_btn.configure(state="normal" if self._is_dirty() else "disabled")
+
     def _save_client_settings(self) -> None:
         self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))
         self.app.mcp_transport_var.set(self.mcp_transport_var.get().strip() or "http")
         self.app.mcp_endpoint_var.set(self.mcp_endpoint_var.get().strip())
         self.app._save_config()
+        self._initial_snapshot = self._capture_client_snapshot()
+        self._update_dirty_state()
         messagebox.showinfo(t("mcp_adv.save_done_title"), t("mcp_adv.save_done_msg"), parent=self)
 
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_dirty():
+            if not messagebox.askyesno(
+                t("dialog.unsaved_title"),
+                t("dialog.unsaved_discard_msg"),
+                parent=self,
+            ):
+                return
+        self._on_close()
+
     def _on_close(self) -> None:
+        for var, tid in self._dirty_trace_records:
+            try:
+                var.trace_remove("write", tid)
+            except Exception:
+                pass
+        self._dirty_trace_records.clear()
         self.app._advanced_mcp_window = None
         if self.winfo_exists():
             self.destroy()

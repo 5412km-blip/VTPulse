@@ -209,7 +209,8 @@ class SheetBatchWindow(tk.Toplevel):
         self.ai_timeline_only_var = tk.BooleanVar(value=False)
         self.output_mode_var = tk.StringVar(value="")
         self._sync_output_mode_var_from_flags()
-        self.song_split_mode_var = tk.StringVar(value=BATCH_PRESET_CURRENT)
+        self._song_split_unlocked: bool = False
+        self.song_split_mode_var = tk.StringVar(value=tr_text("🔒 一般精華（拆歌已鎖定）"))
         self.busy_progress_var = tk.DoubleVar(value=0.0)
         self.status_var = tk.StringVar(
             value="可切換已記住的表單，或匯入新表單（自動記住各表單網址與下載設定）；關掉視窗也會繼續在背景執行"
@@ -240,6 +241,10 @@ class SheetBatchWindow(tk.Toplevel):
             pass
         try:
             self._sync_output_mode_var_from_flags()
+        except Exception:
+            pass
+        try:
+            self._refresh_song_split_lock_ui()
         except Exception:
             pass
         try:
@@ -290,15 +295,28 @@ class SheetBatchWindow(tk.Toplevel):
         output_mode_cb.pack(side="left", padx=(0, 10))
         output_mode_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_output_mode_selected())
         ttk.Label(r2, text="拆歌：").pack(side="left", padx=(0, 2))
-        sheet_song_cb = ttk.Combobox(
+        self.sheet_song_cb = ttk.Combobox(
             r2,
             textvariable=self.song_split_mode_var,
             values=[BATCH_PRESET_CURRENT] + list(SONG_SPLIT_MODES),
-            state="readonly",
-            width=20,
+            state="disabled",
+            width=23,
         )
-        sheet_song_cb.pack(side="left")
-        sheet_song_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_option_changed())
+        self.sheet_song_cb.pack(side="left")
+        self.sheet_song_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_profile_option_changed())
+        self.song_split_lock_btn = ttk.Button(
+            r2,
+            text=tr_text("🔓 解鎖拆歌"),
+            command=self._toggle_song_split_lock,
+            style="Compact.TButton",
+        )
+        self.song_split_lock_btn.pack(side="left", padx=(6, 0), pady=0)
+        self.song_split_unlock_hint = ttk.Label(
+            r2,
+            text="",
+            foreground="#b45309",
+            font=("Microsoft JhengHei UI", 8, "bold"),
+        )
         ttk.Button(r2, text="⚙ 偏好設定", command=self.app.open_settings_dialog).pack(side="right")
 
         r3 = ttk.Frame(src_frame)
@@ -543,7 +561,12 @@ class SheetBatchWindow(tk.Toplevel):
         prof["bg_download_only"] = bool(self.bg_download_only_var.get())
         prof["ai_cloud_cut"] = bool(self.ai_cloud_cut_var.get())
         prof["ai_timeline_only"] = bool(self.ai_timeline_only_var.get())
-        prof["song_split_mode"] = to_canonical_zh(self.song_split_mode_var.get().strip()) or BATCH_PRESET_CURRENT
+        cur_song_mode = (
+            to_canonical_zh(self.song_split_mode_var.get().strip())
+            if getattr(self, "_song_split_unlocked", False)
+            else "一般精華（不拆歌）"
+        )
+        prof["song_split_mode"] = cur_song_mode if cur_song_mode in ([BATCH_PRESET_CURRENT] + list(SONG_SPLIT_MODES)) else "一般精華（不拆歌）"
         if save_rows:
             with self._rows_lock:
                 prof["rows"] = [r.to_dict() for r in self._rows]
@@ -581,7 +604,11 @@ class SheetBatchWindow(tk.Toplevel):
                 "bg_download_only": bool(self.bg_download_only_var.get()),
                 "ai_cloud_cut": bool(self.ai_cloud_cut_var.get()),
                 "ai_timeline_only": bool(self.ai_timeline_only_var.get()),
-                "song_split_mode": to_canonical_zh(self.song_split_mode_var.get().strip()) or BATCH_PRESET_CURRENT,
+                "song_split_mode": (
+                    to_canonical_zh(self.song_split_mode_var.get().strip())
+                    if getattr(self, "_song_split_unlocked", False)
+                    else "一般精華（不拆歌）"
+                ),
                 "rows": [r.to_dict() for r in rows],
             }
             self._profiles.append(found)
@@ -609,11 +636,7 @@ class SheetBatchWindow(tk.Toplevel):
             self.ai_cloud_cut_var.set(bool(prof.get("ai_cloud_cut", self.app.cloud_cut_mode_var.get())))
             self.ai_timeline_only_var.set(bool(prof.get("ai_timeline_only", False)))
             self._sync_output_mode_var_from_flags()
-            saved_sm = to_canonical_zh(str(prof.get("song_split_mode", BATCH_PRESET_CURRENT)).strip())
-            if saved_sm in ([BATCH_PRESET_CURRENT] + list(SONG_SPLIT_MODES)):
-                self.song_split_mode_var.set(tr_text(saved_sm))
-            else:
-                self.song_split_mode_var.set(tr_text(BATCH_PRESET_CURRENT))
+            self._lock_song_split_mode(silent=True)
             raw_rows = prof.get("rows") if isinstance(prof.get("rows"), list) else []
             restored = [
                 SheetTaskRow.from_dict(item)
@@ -963,10 +986,44 @@ class SheetBatchWindow(tk.Toplevel):
         restored_from_sheet = False
         if sheet_clips and ((not self.app.clips) or r.dirty or row_mode == "已登記精華"):
             self.app.clips = list(sheet_clips)
-            self.app._selected_clip_idx = 0
+            target_idx = 0
+            if row_mode == "已登記精華" and len(sheet_clips) > 1:
+                row_title = str(r.title or "").strip()
+                row_range_clips = parse_sheet_timeline_to_clips(
+                    str(r.time_range or ""),
+                    default_title=row_title,
+                    default_summary=str(r.summary or ""),
+                    ui_language=get_language(),
+                )
+                if row_range_clips:
+                    rc0 = row_range_clips[0]
+                    for ci, sc in enumerate(sheet_clips):
+                        if (
+                            abs(float(sc.start_time) - float(rc0.start_time)) <= 1.0
+                            and abs(float(sc.end_time) - float(rc0.end_time)) <= 1.0
+                        ):
+                            target_idx = ci
+                            break
+                elif row_title:
+                    for ci, sc in enumerate(sheet_clips):
+                        if str(sc.title or "").strip() == row_title:
+                            target_idx = ci
+                            break
+            self.app._selected_clip_idx = target_idx
             self.app._refresh_clip_tree(sync_sheet=False)
-            if hasattr(self.app, "clip_tree") and self.app.clip_tree.exists("0"):
-                self.app.clip_tree.selection_set("0")
+            target_iid = str(target_idx)
+            if hasattr(self.app, "clip_tree") and self.app.clip_tree.exists(target_iid):
+                self.app.clip_tree.selection_set(target_iid)
+                if hasattr(self.app.clip_tree, "focus"):
+                    try:
+                        self.app.clip_tree.focus(target_iid)
+                    except Exception:
+                        pass
+                if hasattr(self.app.clip_tree, "see"):
+                    try:
+                        self.app.clip_tree.see(target_iid)
+                    except Exception:
+                        pass
                 if hasattr(self.app, "_on_clip_select"):
                     self.app._on_clip_select()
             restored_from_sheet = True
@@ -1858,8 +1915,16 @@ class SheetBatchWindow(tk.Toplevel):
         browser = self.app._get_selected_browser()
         clips_base = Path(self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
         local_only = bool(self.app.local_only_privacy_var.get())
-        song_mode_snapshot = to_canonical_zh(self.song_split_mode_var.get().strip())
-        app_song_mode_snapshot = to_canonical_zh(self.app.song_split_mode_var.get().strip())
+        song_mode_snapshot = (
+            to_canonical_zh(self.song_split_mode_var.get().strip())
+            if getattr(self, "_song_split_unlocked", False)
+            else "一般精華（不拆歌）"
+        )
+        app_song_mode_snapshot = (
+            to_canonical_zh(self.app.song_split_mode_var.get().strip())
+            if getattr(self.app, "_song_split_unlocked", False)
+            else "一般精華（不拆歌）"
+        )
         def _safe_float(var: Any, default: float) -> float:
             try:
                 return float(var.get())
@@ -2293,6 +2358,8 @@ class SheetBatchWindow(tk.Toplevel):
                     self.start_sel_btn.configure(state="normal")
                     self.start_all_btn.configure(state="normal")
                     self.stop_btn.configure(state="disabled")
+                    if getattr(self, "_song_split_unlocked", False):
+                        self._lock_song_split_mode(reason="批次任務結束自動歸位")
                     self._refresh_tree()
                     if was_paused:
                         if paused_idx is not None and self.tree.exists(str(paused_idx)):
@@ -2309,6 +2376,51 @@ class SheetBatchWindow(tk.Toplevel):
                 self.app.after(0, _finish)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _refresh_song_split_lock_ui(self) -> None:
+        """依目前語系刷新表單拆歌鎖定按鈕與提示文案（與主畫面一致）。"""
+        unlocked = bool(getattr(self, "_song_split_unlocked", False))
+        if hasattr(self, "song_split_lock_btn"):
+            if unlocked:
+                self.song_split_lock_btn.configure(text=tr_text("🔒 鎖定拆歌"), style="UnlockActive.TButton")
+            else:
+                self.song_split_lock_btn.configure(text=tr_text("🔓 解鎖拆歌"), style="Compact.TButton")
+        if hasattr(self, "song_split_unlock_hint"):
+            if unlocked:
+                self.song_split_unlock_hint.configure(text=tr_text("⚠️ 已解鎖拆歌"))
+                if not self.song_split_unlock_hint.winfo_ismapped():
+                    self.song_split_unlock_hint.pack(side="left", padx=(6, 0))
+            else:
+                self.song_split_unlock_hint.configure(text="")
+                if self.song_split_unlock_hint.winfo_ismapped():
+                    self.song_split_unlock_hint.pack_forget()
+        if not unlocked and hasattr(self, "song_split_mode_var"):
+            self.song_split_mode_var.set(tr_text("🔒 一般精華（拆歌已鎖定）"))
+
+    def _toggle_song_split_lock(self) -> None:
+        """切換表單拆歌模式的解鎖／上鎖狀態，防止滑鼠滾輪誤滑或忘記切回一般精華。"""
+        if getattr(self, "_song_split_unlocked", False):
+            self._lock_song_split_mode(reason="手動鎖定")
+            return
+        self._song_split_unlocked = True
+        if self.song_split_mode_var.get().strip().startswith("🔒"):
+            self.song_split_mode_var.set(tr_text("一般精華（不拆歌）"))
+        if hasattr(self, "sheet_song_cb"):
+            self.sheet_song_cb.configure(state="readonly")
+        self._refresh_song_split_lock_ui()
+        self.append_live_log(tr_log("[拆歌模式] 已解鎖表單拆歌選單；可切換「歌曲 ＋ 雜談精華」或「僅拆歌曲」（批次結束後將自動重新上鎖）。"))
+
+    def _lock_song_split_mode(self, reason: str = "", silent: bool = False) -> None:
+        """將表單拆歌模式重設回一般精華並上鎖停用。"""
+        was_unlocked = bool(getattr(self, "_song_split_unlocked", False))
+        prev_mode = to_canonical_zh(self.song_split_mode_var.get().strip()) if hasattr(self, "song_split_mode_var") else ""
+        self._song_split_unlocked = False
+        if hasattr(self, "sheet_song_cb"):
+            self.sheet_song_cb.configure(state="disabled")
+        self._refresh_song_split_lock_ui()
+        if not silent and (was_unlocked or prev_mode in ("歌曲 ＋ 雜談精華", "僅拆歌曲")):
+            why = f"（{reason}）" if reason else ""
+            self.append_live_log(tr_log(f"[拆歌模式] 表單已自動重設為「一般精華」並重新上鎖防誤觸{why}。"))
 
     def _on_close(self) -> None:
         if self._running:

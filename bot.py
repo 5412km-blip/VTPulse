@@ -571,10 +571,20 @@ def _probe_has_valid_media_streams(media_path: Path) -> bool:
             return False
         data = json.loads(res.stdout or "{}")
         streams = data.get("streams") or []
-        return any(
-            isinstance(s, dict) and str(s.get("codec_type") or "").lower() in ("video", "audio")
-            for s in streams
-        )
+        still_image_codecs = {"png", "mjpeg", "webp", "bmp", "gif", "tiff"}
+        for s in streams:
+            if not isinstance(s, dict):
+                continue
+            ctype = str(s.get("codec_type") or "").lower()
+            if ctype == "audio":
+                return True
+            if ctype == "video":
+                cname = str(s.get("codec_name") or "").lower()
+                disp = s.get("disposition") if isinstance(s.get("disposition"), dict) else {}
+                if cname in still_image_codecs or disp.get("attached_pic") or disp.get("still_image"):
+                    continue
+                return True
+        return False
     except FileNotFoundError:
         return True
     except Exception as exc:
@@ -3164,6 +3174,7 @@ def download_vod_assets(
             cmd = [
                 yt_dlp_bin,
                 *_get_js_runtime_args(),
+                "--encoding", "utf-8",
                 "--newline",
                 "--ignore-errors",
                 "--continue",
@@ -3704,15 +3715,70 @@ def _try_download_threads_fallback(
     return None
 
 
+_FAST_FAIL_YTDLP_MARKERS = (
+    "unsupported url",
+    "no video formats found",
+    "no media",
+    "this is not a video",
+    "invalid media",
+    "requested format is not available",
+)
+_TIMEOUT_YTDLP_MARKERS = (
+    "timed out",
+    "read timeout",
+    "connect timeout",
+    "socket timeout",
+)
+_MAJOR_PLATFORM_HOSTS_FOR_HEADER = (
+    "youtube.com", "youtu.be", "twitch.tv", "bilibili.com", "b23.tv",
+    "x.com", "twitter.com", "instagram.com", "facebook.com", "fb.watch",
+    "tiktok.com", "douyin.com", "threads.net", "threads.com",
+    "nicovideo.jp", "vimeo.com", "dailymotion.com", "weibo.com",
+)
+
+
+def _should_attach_custom_http_headers(url: str) -> bool:
+    """主流影音平台維持 yt-dlp 原生標頭；僅非主流網站或直連內嵌串流附加自訂 Referer／User-Agent。"""
+    try:
+        host = (urllib.parse.urlsplit(str(url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return not any(host == dom or host.endswith("." + dom) for dom in _MAJOR_PLATFORM_HOSTS_FOR_HEADER)
+
+
+def _is_fast_fail_ytdlp_error(output_text: str) -> bool:
+    low = str(output_text or "").lower()
+    return any(m in low for m in _FAST_FAIL_YTDLP_MARKERS)
+
+
+def format_generic_download_error(output_text: str) -> str:
+    """將 yt-dlp 常見錯誤（Unsupported URL／No video formats found／逾時等）轉為明確四語失敗原因。"""
+    raw = str(output_text or "").strip()
+    low = raw.lower()
+    tail = "\n".join(raw.splitlines()[-5:]) if raw else "未知錯誤"
+    if "unsupported url" in low:
+        return tr_log(f"不支援此網址或目標不是可下載的影片頁面（Unsupported URL）：\n{tail}")
+    if "no video formats found" in low or "no media" in low:
+        return tr_log(f"頁面中找不到可下載的影片格式（可能為圖片或非影音頁面）：\n{tail}")
+    if any(m in low for m in _TIMEOUT_YTDLP_MARKERS):
+        return tr_log(f"下載連線逾時，已中止任務以避免佇列卡住：\n{tail}")
+    return tr_log(f"下載失敗（部分平台如 IG／FB／微博／抖音需先在頂部點「登入帳號」登入該平台）：\n{tail}")
+
+
 def probe_is_live_stream(
     url: str,
     cookies_from_browser: Optional[str] = None,
     timeout_sec: float = 20.0,
+    cancel_token: Optional[DownloadCancelToken] = None,
 ) -> tuple[bool, dict[str, Any]]:
-    """快速前置探測網址是否為正在進行中的直播（is_live == True），零黑窗、具逾時保護且不下載檔案。"""
+    """快速前置探測網址是否為正在進行中的直播（is_live == True），零黑窗、支援取消與逾時保護且不下載檔案。"""
     target = str(url or "").strip()
     if not target or is_non_live_social_post_url(target):
         return False, {}
+    if cancel_token is not None and cancel_token.is_cancelled():
+        raise DownloadCancelledError("使用者已中途停止下載。")
     try:
         with resolve_browser_auth(cookies_from_browser, None) as (eff_browser, eff_cookies):
             cmd = [
@@ -3725,6 +3791,7 @@ def probe_is_live_stream(
                 "--no-check-formats",
                 "--ignore-no-formats-error",
                 "--socket-timeout", "10",
+                "--retries", "1",
             ]
             low_target = target.lower()
             if "youtube.com" in low_target or "youtu.be" in low_target:
@@ -3734,15 +3801,23 @@ def probe_is_live_stream(
             elif eff_cookies is not None:
                 cmd.extend(["--cookies", str(eff_cookies)])
             cmd.extend(["--", target])
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_sec,
-                **_win_no_window_kwargs(),
-            )
+            if cancel_token is not None:
+                proc = _run_subprocess_cancellable(
+                    cmd,
+                    cancel_token=cancel_token,
+                    timeout=timeout_sec,
+                    text=True,
+                )
+            else:
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_sec,
+                    **_win_no_window_kwargs(),
+                )
         if proc.returncode != 0 or not (proc.stdout or "").strip():
             return False, {}
         data: dict[str, Any] = {}
@@ -3784,6 +3859,8 @@ def download_generic_video(
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    referer: str = "",
+    user_agent: str = "",
 ) -> dict[str, Any]:
     """
     全平台純下載影片引擎：支援 YouTube / B站 / Twitch / FB / X(Twitter) / IG / Threads / 微博 / 抖音等，
@@ -3834,6 +3911,8 @@ def download_generic_video(
                     cancel_token=cancel_token,
                     log=log,
                     progress_cb=_seg_prog,
+                    referer=referer,
+                    user_agent=user_agent,
                 )
                 f_seg = Path(res_seg["file"])
                 if not f_seg.is_file():
@@ -3982,10 +4061,22 @@ def download_generic_video(
             cmd = [
                 yt_dlp_bin,
                 *_get_js_runtime_args(),
+                "--encoding", "utf-8",
                 "--newline",
+                "--socket-timeout", "20",
+                "--retries", "3",
+                "--fragment-retries", "3",
+                "--extractor-retries", "2",
             ]
             if not live_record_mode and not live_range_mode:
                 cmd.extend(["--concurrent-fragments", "4"])
+            if _should_attach_custom_http_headers(url):
+                safe_ref = str(referer or "").strip()
+                safe_ua = str(user_agent or "").strip()
+                if safe_ref and safe_ref.lower().startswith(("http://", "https://")):
+                    cmd.extend(["--referer", safe_ref])
+                if safe_ua:
+                    cmd.extend(["--user-agent", safe_ua])
             cmd.extend([
                 "--yes-playlist" if allow_playlist else "--no-playlist",
                 "--windows-filenames",
@@ -4133,7 +4224,7 @@ def download_generic_video(
 
         if rc != 0 and has_auth and not saved_list and not live_range_mode and not live_stopped_saved:
             low_out = out_txt.lower()
-            if not any(m in low_out for m in _AUTH_REQUIRED_MARKERS):
+            if not any(m in low_out for m in _AUTH_REQUIRED_MARKERS) and not _is_fast_fail_ytdlp_error(out_txt):
                 if log:
                     log(tr_log("[全平台下載] 帶入登入狀態失敗，改以公開模式自動重試..."))
                 rc, out_txt, saved_list = _run_dl(use_auth=False, use_live_from_start=False)
@@ -4241,10 +4332,7 @@ def download_generic_video(
         log(tr_log(f"[全平台下載]\n{tail}"))
 
     if (rc != 0 and not saved_list) or saved_file is None:
-        tail = "\n".join(out_txt.strip().splitlines()[-5:]) if out_txt else "未知錯誤"
-        raise RuntimeError(
-            tr_log(f"下載失敗（部分平台如 IG／FB／微博／抖音需先在頂部點「登入帳號」登入該平台）：\n{tail}")
-        )
+        raise RuntimeError(format_generic_download_error(out_txt))
 
     # 分段下載音軌完整性保底檢查：若遠端串流偶發音軌提早截斷，自動改抓完整暫存檔並於本機無損裁切修復
     if section_arg and (not audio_only) and (not allow_playlist) and saved_file.is_file():
@@ -4488,6 +4576,374 @@ def _canonical_media_key(u: str) -> str:
     return f"{sp.netloc.lower()}{sp.path}"
 
 
+_YT_ID_11_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
+_THUMB_AVATAR_EXCLUDE_RE = re.compile(
+    r"(?:yt3\.ggpht\.com|yt3\.googleusercontent\.com|pbs\.twimg\.com/profile_images|"
+    r"static-cdn\.jtvnw\.net/jtv_user_pictures|i\d*\.hdslb\.com/bfs/face|"
+    r"avatars\.githubusercontent\.com|/(?:avatar|profile_images|user_pictures)/)",
+    re.I,
+)
+_TWITCH_GENERIC_LOGO_RE = re.compile(
+    r"(?:"
+    r"ttv-static-metadata|"
+    r"twitch[_-]?logo|"
+    r"static\.twitchcdn\.net/assets/|"
+    r"static-cdn\.jtvnw\.net/jtv_user_pictures/xarth/|"
+    r"jtvnw\.net/[^?#]*(?:default[_-]?share|og[_-]?image|twitch[_-]?share)"
+    r")",
+    re.I,
+)
+
+
+def _is_twitch_generic_logo_url(url: str) -> bool:
+    """判斷是否為 Twitch 全站預設紫色 Logo 或通用分享圖，絕不可存為封面或頭像。"""
+    return bool(_TWITCH_GENERIC_LOGO_RE.search(str(url or "").strip()))
+
+
+def _is_twitch_profile_image_url(url: str) -> bool:
+    """嚴格判斷是否為 Twitch 頻道頭像（必須為 jtv_user_pictures/...profile_image... 且非全站預設 Logo）。"""
+    u = str(url or "").strip()
+    if not u or _is_twitch_generic_logo_url(u):
+        return False
+    low = u.lower()
+    return ("jtv_user_pictures" in low) and ("profile_image" in low)
+
+
+def _extract_youtube_video_id_strict(url: str) -> Optional[str]:
+    """嚴格擷取 YouTube 11 碼影片 ID（支援 watch / youtu.be / shorts / live / embed）。"""
+    try:
+        sp = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return None
+    host = (sp.hostname or "").lower().rstrip(".")
+    path = sp.path or ""
+    if host == "youtu.be" or host.endswith(".youtu.be"):
+        seg = path.strip("/").split("/")[0] if path.strip("/") else ""
+        return seg if _YT_ID_11_RE.match(seg) else None
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        qs = urllib.parse.parse_qs(sp.query)
+        v_list = qs.get("v") or []
+        if v_list and _YT_ID_11_RE.match(v_list[0]):
+            return v_list[0]
+        m = re.match(r"^/(?:shorts|live|embed|v)/([A-Za-z0-9_-]{11})(?:[/?#]|$)", path)
+        if m:
+            return m.group(1)
+    return None
+
+
+def _probe_public_image_url(
+    image_url: str,
+    *,
+    referer: str = "",
+    user_agent: str = "",
+    timeout_sec: float = 3.0,
+) -> bool:
+    """短逾時確認公開 http(s):// 圖片網址回傳 HTTP 2xx 且 Content-Type 為 image/*（防 SSRF 與重導向繞過）。"""
+    from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url
+
+    target = str(image_url or "").strip()
+    if not target or not _is_valid_bridge_url(target):
+        return False
+    headers = {
+        "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    if referer and _is_valid_bridge_url(referer):
+        headers["Referer"] = referer
+    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    eff_timeout = max(0.5, min(float(timeout_sec), 5.0))
+    try:
+        req = urllib.request.Request(target, headers=headers, method="HEAD")
+        with opener.open(req, timeout=eff_timeout) as resp:
+            status = getattr(resp, "status", 200)
+            ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            return (200 <= int(status) < 300) and ct.startswith("image/")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 405:
+            try:
+                get_headers = dict(headers)
+                get_headers["Range"] = "bytes=0-0"
+                req_get = urllib.request.Request(target, headers=get_headers, method="GET")
+                with opener.open(req_get, timeout=eff_timeout) as resp:
+                    status = getattr(resp, "status", 200)
+                    ct = str(resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    return (200 <= int(status) < 300) and ct.startswith("image/")
+            except Exception:
+                return False
+        return False
+    except Exception:
+        return False
+
+
+def resolve_video_thumbnail_url(
+    url: str,
+    *,
+    candidate_thumbnail_url: str = "",
+    referer: str = "",
+    user_agent: str = "",
+    cookies_from_browser: Optional[str] = None,
+    cookies_path: Optional[str | Path] = None,
+    timeout_sec: float = 12.0,
+) -> tuple[str, str]:
+    """
+    三層影片封面圖片解析器，回傳 (最佳封面圖片網址, 影片標題)：
+    1. YouTube 專屬高畫質推導：maxresdefault.jpg -> sddefault.jpg -> hqdefault.jpg（驗證 200 且 image/*）。
+    2. 驗證插件端 DOM / Meta 探測傳入的 candidate_thumbnail_url（防 SSRF 且確認 image/*）。
+    3. 本機 yt-dlp --dump-single-json --skip-download 備援（挑解析度最高之有效圖片）。
+    三層皆無有效封面時回傳 ("", "")。
+    """
+    from local_bridge import _is_valid_bridge_url
+
+    target = str(url or "").strip()
+    if not target or not _is_valid_bridge_url(target):
+        return "", ""
+
+    # 第一層：YouTube 專屬最高畫質推導
+    yt_vid = _extract_youtube_video_id_strict(target)
+    if yt_vid:
+        for variant in ("maxresdefault.jpg", "sddefault.jpg", "hqdefault.jpg"):
+            cand = f"https://i.ytimg.com/vi/{yt_vid}/{variant}"
+            if _probe_public_image_url(cand, user_agent=user_agent, timeout_sec=3.0):
+                return cand, ""
+
+    # 第二層：插件端傳入之 DOM / Meta 封面候選驗證（排除頭像與 Twitch 通用紫色 Logo）
+    cand_thumb = str(candidate_thumbnail_url or "").strip()
+    if (
+        cand_thumb
+        and _is_valid_bridge_url(cand_thumb)
+        and not _THUMB_AVATAR_EXCLUDE_RE.search(cand_thumb)
+        and not _is_twitch_generic_logo_url(cand_thumb)
+    ):
+        if _probe_public_image_url(cand_thumb, referer=referer or target, user_agent=user_agent, timeout_sec=3.0):
+            return cand_thumb, ""
+
+    # 第三層：本機 yt-dlp 中繼資料備援（Bilibili / Twitch / X / IG / TikTok / 手動貼上網址等）
+    yt_title = ""
+    try:
+        with resolve_browser_auth(cookies_from_browser, cookies_path) as (eff_browser, eff_cookies):
+            cmd = [
+                _get_yt_dlp_bin(),
+                *_get_js_runtime_args(),
+                "--no-playlist",
+                "--skip-download",
+                "--dump-single-json",
+                "--no-warnings",
+                "--no-check-formats",
+                "--ignore-no-formats-error",
+                "--socket-timeout", "10",
+                "--retries", "1",
+            ]
+            if _should_attach_custom_http_headers(target):
+                if referer and _is_valid_bridge_url(referer):
+                    cmd.extend(["--referer", referer])
+                if user_agent:
+                    cmd.extend(["--user-agent", user_agent])
+            if eff_browser:
+                cmd.extend(["--cookies-from-browser", eff_browser])
+            elif eff_cookies is not None:
+                cmd.extend(["--cookies", str(eff_cookies)])
+            cmd.extend(["--", target])
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_sec,
+                **_win_no_window_kwargs(),
+            )
+        if proc.returncode == 0 and (proc.stdout or "").strip():
+            data: dict[str, Any] = {}
+            for line in reversed(proc.stdout.strip().splitlines()):
+                s = line.strip()
+                if s.startswith("{") and s.endswith("}"):
+                    data = json.loads(s)
+                    break
+            if isinstance(data, dict):
+                yt_title = str(data.get("title") or "").strip()
+                ranked: List[tuple[int, int, str]] = []
+                raw_thumbs = data.get("thumbnails")
+                if isinstance(raw_thumbs, list):
+                    for idx_t, item in enumerate(raw_thumbs):
+                        if not isinstance(item, dict):
+                            continue
+                        tu = str(item.get("url") or "").strip()
+                        if (
+                            not tu
+                            or not _is_valid_bridge_url(tu)
+                            or _THUMB_AVATAR_EXCLUDE_RE.search(tu)
+                            or _is_twitch_generic_logo_url(tu)
+                        ):
+                            continue
+                        w = int(item.get("width") or 0)
+                        h = int(item.get("height") or 0)
+                        pref = int(item.get("preference") or 0)
+                        ranked.append((w * h, pref * 1000 + idx_t, tu))
+                ranked.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                main_thumb = str(data.get("thumbnail") or "").strip()
+                ordered_urls = [u for _, _, u in ranked]
+                if (
+                    main_thumb
+                    and _is_valid_bridge_url(main_thumb)
+                    and not _THUMB_AVATAR_EXCLUDE_RE.search(main_thumb)
+                    and not _is_twitch_generic_logo_url(main_thumb)
+                ):
+                    if main_thumb not in ordered_urls:
+                        ordered_urls.append(main_thumb)
+                for tu in ordered_urls[:5]:
+                    if _probe_public_image_url(tu, referer=referer or target, user_agent=user_agent, timeout_sec=3.0):
+                        return tu, yt_title
+    except Exception:
+        pass
+
+    # Twitch 直播預覽圖備援（僅在開台直播時回傳 200 image/*；離線 404 則不回傳假圖）
+    tw_ch = extract_twitch_channel_name(target)
+    if tw_ch:
+        for res_tag in ("1920x1080", "1280x720"):
+            live_prev = f"https://static-cdn.jtvnw.net/previews-ttv/live_user_{tw_ch.lower()}-{res_tag}.jpg"
+            if _probe_public_image_url(live_prev, referer=referer or target, user_agent=user_agent, timeout_sec=3.0):
+                return live_prev, yt_title
+
+    return "", ""
+
+
+_TWITCH_AVATAR_CDN_RE = re.compile(
+    r"^(https?://static-cdn\.jtvnw\.net/jtv_user_pictures/.+-profile_image-)(\d+)x(\d+)(\.(?:png|jpe?g|webp))(?:\?.*)?$",
+    re.I,
+)
+_TWITCH_AVATAR_IN_HTML_RE = re.compile(
+    r"https?://static-cdn\.jtvnw\.net/jtv_user_pictures/[^\"'\s<>]+-profile_image-\d+x\d+\.(?:png|jpe?g|webp)",
+    re.I,
+)
+_TWITCH_NON_CHANNEL_PATHS = frozenset({
+    "directory", "downloads", "jobs", "p", "search", "settings", "subscriptions",
+    "videos", "clip", "clips", "moderator", "popout", "u", "wallet", "inventory",
+    "drops", "turbo", "prime", "login", "signup", "about", "store", "friends",
+    "messages", "payments", "broadcast", "manager", "dashboard", "activate",
+})
+
+
+def extract_twitch_channel_name(url: str) -> str:
+    """從 Twitch 頻道首頁網址擷取頻道名稱（排除 /videos/、/clip/、/directory/ 等非頻道頁）。"""
+    try:
+        sp = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return ""
+    host = (sp.hostname or "").lower().rstrip(".")
+    if host not in ("twitch.tv", "www.twitch.tv", "m.twitch.tv"):
+        return ""
+    parts = [p for p in (sp.path or "").split("/") if p]
+    if not parts:
+        return ""
+    if len(parts) > 2:
+        return ""
+    if len(parts) == 2 and parts[1].lower() not in ("home", "about"):
+        return ""
+    cand = parts[0].strip()
+    if not cand or cand.lower() in _TWITCH_NON_CHANNEL_PATHS:
+        return ""
+    if not re.match(r"^[A-Za-z0-9_]{2,32}$", cand):
+        return ""
+    return cand
+
+
+def resolve_twitch_avatar_high_res_url(
+    url: str,
+    *,
+    referer: str = "",
+    user_agent: str = "",
+    timeout_sec: float = 3.0,
+) -> str:
+    """
+    Twitch CDN 頭像網址高畫質自動升格（600x600 -> 300x300 -> 原網址）：
+    - 已達 >= 600x600 時直接回傳原網址不重複探測。
+    - 探測時嚴格套用公開 http(s):// 防 SSRF 與重導向檢查，失敗則優雅退回原網址。
+    """
+    from local_bridge import _is_valid_bridge_url
+
+    raw = str(url or "").strip()
+    if not raw or not _is_valid_bridge_url(raw):
+        return raw
+    m = _TWITCH_AVATAR_CDN_RE.match(raw)
+    if not m:
+        return raw
+    prefix, w_str, h_str, ext = m.groups()
+    try:
+        cur_w, cur_h = int(w_str), int(h_str)
+    except ValueError:
+        return raw
+    if cur_w >= 600 and cur_h >= 600:
+        return raw
+
+    candidates: List[str] = []
+    if cur_w < 600 or cur_h < 600:
+        candidates.append(f"{prefix}600x600{ext}")
+    if cur_w < 300 or cur_h < 300:
+        candidates.append(f"{prefix}300x300{ext}")
+
+    for cand in candidates:
+        if _probe_public_image_url(cand, referer=referer, user_agent=user_agent, timeout_sec=timeout_sec):
+            return cand
+    return raw
+
+
+def resolve_twitch_channel_avatar_url(
+    channel_url: str,
+    *,
+    user_agent: str = "",
+    timeout_sec: float = 6.0,
+) -> tuple[str, str]:
+    """從 Twitch 頻道首頁安全擷取頭像（og:image 或 profile_image）並自動升格高畫質，回傳 (avatar_url, channel_name)。"""
+    from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url
+
+    target = str(channel_url or "").strip()
+    channel = extract_twitch_channel_name(target)
+    if not channel or not _is_valid_bridge_url(target):
+        return "", ""
+
+    headers = {
+        "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9,zh-TW;q=0.8",
+    }
+    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    eff_timeout = max(1.0, min(float(timeout_sec), 10.0))
+    html_text = ""
+    try:
+        req = urllib.request.Request(target, headers=headers, method="GET")
+        with opener.open(req, timeout=eff_timeout) as resp:
+            raw_bytes = resp.read(512 * 1024)
+            html_text = raw_bytes.decode("utf-8", errors="ignore")
+    except Exception:
+        return "", channel
+
+    if not html_text:
+        return "", channel
+
+    cand_urls: List[str] = []
+    # 1. 優先檢索 <meta property="og:image" content="...">（只接受 jtv_user_pictures/...profile_image...，過濾全站紫色 Logo）
+    for m in re.finditer(r"<meta\b[^>]*property=[\"']og:image[\"'][^>]*>", html_text, re.I):
+        tag = m.group(0)
+        cm = re.search(r"content=[\"']([^\"']+)[\"']", tag, re.I)
+        if cm:
+            u = cm.group(1).strip()
+            if _is_valid_bridge_url(u) and _is_twitch_profile_image_url(u):
+                cand_urls.append(u)
+    # 2. 次之檢索頁面中的 static-cdn.jtvnw.net/jtv_user_pictures/...-profile_image-...
+    for m in _TWITCH_AVATAR_IN_HTML_RE.finditer(html_text):
+        u = m.group(0).strip()
+        if _is_valid_bridge_url(u) and _is_twitch_profile_image_url(u) and u not in cand_urls:
+            cand_urls.append(u)
+
+    for raw_cand in cand_urls[:4]:
+        upgraded = resolve_twitch_avatar_high_res_url(
+            raw_cand, referer=target, user_agent=user_agent, timeout_sec=3.0
+        )
+        if upgraded and _is_valid_bridge_url(upgraded):
+            return upgraded, channel
+    return "", channel
+
+
 def download_image_or_gif(
     url: str,
     output_dir: str | Path,
@@ -4497,6 +4953,8 @@ def download_image_or_gif(
     cookies_path: Optional[str | Path] = None,
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
+    referer: str = "",
+    user_agent: str = "",
 ) -> List[Path]:
     """
     下載圖片與 GIF（支援直連圖片/GIF/WebP 與社群貼文頁如 X / IG / Threads / FB / 微博）：
@@ -4515,10 +4973,13 @@ def download_image_or_gif(
 
     _check_cancel()
     headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "User-Agent": str(user_agent or "").strip() or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Accept": "image/avif,image/webp,image/apng,image/*,text/html;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
     }
+    safe_ref = str(referer or "").strip()
+    if safe_ref and safe_ref.lower().startswith(("http://", "https://")):
+        headers["Referer"] = safe_ref
 
     safe_custom = sanitize_download_title(custom_filename)[:60] if custom_filename.strip() else ""
 
@@ -4641,7 +5102,7 @@ def download_image_or_gif(
         for mu in meta_urls:
             if not mu.startswith("http"):
                 continue
-            if any(skip in mu.lower() for skip in ("profile_images", "favicon", "emoji", "/icon", "tweet_video_thumb")):
+            if any(skip in mu.lower() for skip in ("profile_images", "favicon", "emoji", "/icon", "tweet_video_thumb")) or _is_twitch_generic_logo_url(mu):
                 continue
             ckey = _canonical_media_key(mu)
             if ckey in seen_keys:

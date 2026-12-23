@@ -980,5 +980,9 @@
   "vsep.preset_hint_mel_band_karaoke": "Separates lead vocals from backing harmonies; ideal for karaoke tracks or isolating lead singing.",
   "vsep.preset_hint_mel_band_deverb": "Reduces room echo and heavy reverb for a drier, closer voice; ideal for echoey recordings.",
   "vsep.preset_hint_htdemucs_ft": "Splits into 4 stems (Vocals / Drums / Bass / Other); ideal for remixing and editing.",
-  "vsep.preset_hint_htdemucs_6s": "Splits into 6 stems (adds Guitar & Piano); ideal for acoustic or instrument streams."
+  "vsep.preset_hint_htdemucs_6s": "Splits into 6 stems (adds Guitar & Piano); ideal for acoustic or instrument streams.",
+  "dialog.unsaved_title": "Unsaved Changes",
+  "dialog.unsaved_discard_msg": "You have unsaved changes. Discard them and close this window?",
+  "bridge.thumbnail_not_found": "No downloadable video thumbnail found.",
+  "bridge.twitch_avatar_not_found": "No valid avatar image found for this Twitch channel. Please check the channel name."
 }

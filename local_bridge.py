@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import ctypes
+import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -91,6 +92,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_build_exception": "[啟動器] 編譯 VTPulse.exe 時發生例外：{error}",
         "shortcut_created": "[啟動器] 已自動於桌面建立 VTPulse 捷徑：{path}",
         "shortcut_failed": "[啟動器] 略過自動建立桌面捷徑（不影響主程式使用）：{error}",
+        "target_is_image": "目標網址為圖片或非影音靜態資源（{detail}），請改用「下載圖片／GIF」功能。",
+        "thumbnail_not_found": "找不到可下載的影片封面圖片。",
     },
     "en": {
         "live_range_blocked": (
@@ -151,6 +154,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_build_exception": "[Launcher] Exception while building VTPulse.exe: {error}",
         "shortcut_created": "[Launcher] Created VTPulse desktop shortcut: {path}",
         "shortcut_failed": "[Launcher] Skipped desktop shortcut creation (app continues normally): {error}",
+        "target_is_image": "Target URL is an image or non-video static resource ({detail}). Please use Download Image / GIF instead.",
+        "thumbnail_not_found": "No downloadable video thumbnail found.",
     },
     "ja": {
         "live_range_blocked": (
@@ -211,6 +216,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_build_exception": "[ランチャー] VTPulse.exe のビルド中に例外が発生しました：{error}",
         "shortcut_created": "[ランチャー] デスクトップに VTPulse のショートカットを作成しました：{path}",
         "shortcut_failed": "[ランチャー] デスクトップショートカットの作成をスキップしました（起動には影響しません）：{error}",
+        "target_is_image": "対象 URL は画像または動画以外の静的リソース（{detail}）です。「画像 / GIF を保存」をご利用ください。",
+        "thumbnail_not_found": "保存可能な動画サムネイル画像が見つかりませんでした。",
     },
     "ko": {
         "live_range_blocked": (
@@ -271,6 +278,8 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "launcher_build_exception": "[런처] VTPulse.exe 빌드 중 예외 발생: {error}",
         "shortcut_created": "[런처] 바탕화면에 VTPulse 바로가기를 생성했습니다: {path}",
         "shortcut_failed": "[런처] 바탕화면 바로가기 생성을 건너뛰었습니다(앱 사용에는 영향 없음): {error}",
+        "target_is_image": "대상 URL은 이미지 또는 비영상 정적 리소스({detail})입니다. '이미지 / GIF 다운로드' 기능을 이용해 주세요.",
+        "thumbnail_not_found": "다운로드할 수 있는 영상 썸네일 이미지를 찾을 수 없습니다.",
     },
 }
 
@@ -1217,6 +1226,155 @@ def _is_valid_bridge_url(raw_url: str) -> bool:
     return True
 
 
+_STATIC_NON_VIDEO_EXTS = frozenset({
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".avif", ".ico", ".bmp", ".tif", ".tiff",
+    ".css", ".js", ".mjs", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".map", ".pdf", ".zip",
+})
+_VIDEO_MEDIA_EXTS = frozenset({
+    ".mp4", ".m3u8", ".mpd", ".webm", ".mkv", ".mov", ".m4v", ".ts", ".flv",
+    ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac",
+})
+_KNOWN_VIDEO_PLATFORM_HOSTS = (
+    "youtube.com", "youtu.be", "twitch.tv", "bilibili.com", "b23.tv",
+    "x.com", "twitter.com", "instagram.com", "facebook.com", "fb.watch",
+    "tiktok.com", "douyin.com", "threads.net", "threads.com",
+    "nicovideo.jp", "vimeo.com", "dailymotion.com", "weibo.com",
+)
+_KNOWN_AVATAR_IMAGE_HOST_RE = re.compile(
+    r"(?:^|\.)(?:yt3\.ggpht\.com|yt3\.googleusercontent\.com|i\.ytimg\.com|"
+    r"pbs\.twimg\.com/profile_images|abs\.twimg\.com|"
+    r"static-cdn\.jtvnw\.net/jtv_user_pictures|i\d*\.hdslb\.com/bfs/face|"
+    r"avatars\.githubusercontent\.com)",
+    re.I,
+)
+_BLOCKED_MEDIA_MIME_PREFIXES = ("image/", "font/")
+_BLOCKED_MEDIA_MIMES = frozenset({
+    "text/css",
+    "text/javascript",
+    "application/javascript",
+    "application/x-javascript",
+    "application/ecmascript",
+    "application/pdf",
+    "application/zip",
+    "application/x-zip-compressed",
+    "application/font-woff",
+    "application/font-woff2",
+})
+
+
+def _sanitize_bridge_header_str(value: Any, max_len: int = 512) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+    return cleaned[:max_len].strip()
+
+
+def _extract_optional_http_headers(body: Mapping[str, Any]) -> tuple[str, str]:
+    """萃取並驗證選填的防盜鏈 referer／page_url 與 user_agent（非法值安全忽略以維持向後相容）。"""
+    raw_ref = str(body.get("referer") or body.get("page_url") or "").strip()
+    referer = raw_ref if (raw_ref and _is_valid_bridge_url(raw_ref)) else ""
+    user_agent = _sanitize_bridge_header_str(body.get("user_agent"), max_len=512)
+    return referer, user_agent
+
+
+def is_major_video_platform_url(raw_url: str) -> bool:
+    try:
+        host = (urlsplit(str(raw_url or "").strip()).hostname or "").lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    return any(host == dom or host.endswith("." + dom) for dom in _KNOWN_VIDEO_PLATFORM_HOSTS)
+
+
+def _is_blocked_non_video_content_type(content_type: str) -> bool:
+    mime = str(content_type or "").split(";", 1)[0].strip().lower()
+    if not mime:
+        return False
+    if mime in _BLOCKED_MEDIA_MIMES:
+        return True
+    return any(mime.startswith(pfx) for pfx in _BLOCKED_MEDIA_MIME_PREFIXES)
+
+
+class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """在 HTTP 重導向前再次驗證目的地為合法公開 URL，防止 SSRF 繞過。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if not _is_valid_bridge_url(newurl):
+            raise ValueError("Blocked non-public redirect target")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def preflight_video_download_url(
+    url: str,
+    *,
+    referer: str = "",
+    user_agent: str = "",
+    timeout_sec: float = 3.0,
+    probe_network: bool = True,
+) -> tuple[bool, str]:
+    """
+    影片下載入列前媒體類型預檢（第二層防呆）：
+    1. 攔截圖片／靜態資源副檔名黑名單與已知社群頭像特徵。
+    2. 對無副檔名且非已知影音平台的直連網址，執行短逾時 HEAD（405 時改安全 GET bytes=0-0）探測 Content-Type。
+       明確回傳 image/*、text/css、application/javascript、font/* 等非影音且非 HTML 類型時直接拒絕。
+    """
+    u = str(url or "").strip()
+    if not _is_valid_bridge_url(u):
+        return False, _bt("invalid_public_url")
+    parsed = urlsplit(u)
+    path_low = (parsed.path or "").lower()
+    ext = os.path.splitext(path_low)[1]
+    if ext in _STATIC_NON_VIDEO_EXTS:
+        return False, _bt("target_is_image", detail=ext)
+    qs = parse_qs(parsed.query)
+    for k in ("format", "ext"):
+        for v in qs.get(k, ()):
+            if f".{str(v).strip().lower()}" in _STATIC_NON_VIDEO_EXTS:
+                return False, _bt("target_is_image", detail=f".{str(v).strip().lower()}")
+    host_path = f"{(parsed.hostname or '').lower()}{parsed.path or ''}"
+    if _KNOWN_AVATAR_IMAGE_HOST_RE.search(host_path):
+        return False, _bt("target_is_image", detail="image/avatar")
+
+    if not probe_network:
+        return True, ""
+    if is_major_video_platform_url(u) or ext in _VIDEO_MEDIA_EXTS:
+        return True, ""
+
+    headers = {
+        "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    }
+    if referer and _is_valid_bridge_url(referer):
+        headers["Referer"] = referer
+    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    eff_timeout = max(0.5, min(float(timeout_sec), 5.0))
+    ct = ""
+    try:
+        req = urllib.request.Request(u, headers=headers, method="HEAD")
+        with opener.open(req, timeout=eff_timeout) as resp:
+            ct = str(resp.headers.get("Content-Type") or "")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 405:
+            try:
+                get_headers = dict(headers)
+                get_headers["Range"] = "bytes=0-0"
+                req_get = urllib.request.Request(u, headers=get_headers, method="GET")
+                with opener.open(req_get, timeout=eff_timeout) as resp:
+                    ct = str(resp.headers.get("Content-Type") or "")
+            except Exception:
+                ct = ""
+        else:
+            ct = str(exc.headers.get("Content-Type") or "") if exc.headers else ""
+    except Exception:
+        ct = ""
+
+    if _is_blocked_non_video_content_type(ct):
+        mime_short = ct.split(";", 1)[0].strip().lower()
+        return False, _bt("target_is_image", detail=mime_short)
+    return True, ""
+
+
 def _seek_video_key(raw_url: str) -> str:
     """以平台影片識別碼建立穩定鍵，略過追蹤參數。"""
     try:
@@ -1824,11 +1982,23 @@ class LocalBridgeServer:
                     if not valid_urls:
                         self._send_json(400, {"ok": False, "error": _bt("batch_no_valid_urls")})
                         return
+                    referer, user_agent = _extract_optional_http_headers(body)
                     queued_cnt = 0
                     skipped_cnt = 0
                     failed_cnt = 0
                     for u in valid_urls:
-                        sub_payload = {"url": u, "action": action, "mode": "direct", "title": ""}
+                        if action in ("download_video", "load_stream"):
+                            ok_pre, _err_pre = preflight_video_download_url(
+                                u, referer=referer, user_agent=user_agent
+                            )
+                            if not ok_pre:
+                                failed_cnt += 1
+                                continue
+                        sub_payload: dict[str, Any] = {"url": u, "action": action, "mode": "direct", "title": ""}
+                        if referer:
+                            sub_payload["referer"] = referer
+                        if user_agent:
+                            sub_payload["user_agent"] = user_agent
                         try:
                             res_msg = bridge.on_send_url(sub_payload)
                             canon_msg = to_canonical_zh(res_msg) if isinstance(res_msg, str) else ""
@@ -1878,16 +2048,37 @@ class LocalBridgeServer:
 
                 if path in ("/api/send_url", "/api/send_range"):
                     action = str(body.get("action") or ("download_video" if path == "/api/send_range" else "")).strip()
-                    if action not in ("load_stream", "analyze_no_download", "download_video", "download_media"):
+                    if action not in ("load_stream", "analyze_no_download", "download_video", "download_media", "download_thumbnail"):
                         self._send_json(400, {"ok": False, "error": _bt("unsupported_action")})
                         return
                     body["action"] = action
-                    default_mode = "direct" if (path == "/api/send_range" or action == "analyze_no_download") else "configure"
+                    default_mode = "direct" if (path == "/api/send_range" or action in ("analyze_no_download", "download_thumbnail")) else "configure"
                     mode = str(body.get("mode") or default_mode).strip().lower()
                     if mode not in ("direct", "configure"):
                         self._send_json(400, {"ok": False, "error": _bt("unsupported_mode")})
                         return
                     body["mode"] = mode
+                    referer, user_agent = _extract_optional_http_headers(body)
+                    if referer:
+                        body["referer"] = referer
+                    else:
+                        body.pop("referer", None)
+                    if user_agent:
+                        body["user_agent"] = user_agent
+                    else:
+                        body.pop("user_agent", None)
+                    raw_thumb = str(body.get("thumbnail_url") or "").strip()
+                    if raw_thumb and _is_valid_bridge_url(raw_thumb):
+                        body["thumbnail_url"] = raw_thumb
+                    else:
+                        body.pop("thumbnail_url", None)
+                    if action in ("download_video", "load_stream"):
+                        ok_pre, err_pre = preflight_video_download_url(
+                            url, referer=referer, user_agent=user_agent
+                        )
+                        if not ok_pre:
+                            self._send_json(400, {"ok": False, "error": err_pre})
+                            return
 
                     # 相容 start_time / end_time（HH:MM:SS、MM:SS 或秒數）與既有 start_sec / end_sec
                     raw_start = body.get("start_sec") if body.get("start_sec") is not None else body.get("start_time")
@@ -1962,8 +2153,11 @@ class LocalBridgeServer:
                         result = bridge.on_send_url(body)
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
-                        status_code = 400 if isinstance(exc, ValueError) else 500
-                        self._send_json(status_code, {"ok": False, "error": _bt("cannot_process_url")})
+                        if isinstance(exc, ValueError):
+                            safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                            self._send_json(400, {"ok": False, "error": safe_msg or _bt("cannot_process_url")})
+                        else:
+                            self._send_json(500, {"ok": False, "error": _bt("cannot_process_url")})
                         return
                     result_body = {"ok": True, "queued": True}
                     if isinstance(result, str) and result.strip():
