@@ -204,6 +204,58 @@ def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> L
     return list(folders.values())
 
 
+_VOD_VIDEO_FILE_EXTS = frozenset({
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".ts", ".avi", ".wmv",
+})
+
+
+def _path_cf_key(p: Path) -> str:
+    try:
+        return str(Path(p).resolve()).casefold()
+    except (OSError, RuntimeError):
+        return str(p).casefold()
+
+
+def _folder_has_foreign_videos(folder: Path, owned_keys: set) -> bool:
+    """資料夾內是否存在不屬於「所選場次」的影片檔（共用資料夾防誤刪判定）。"""
+    try:
+        for f in Path(folder).iterdir():
+            if f.is_file() and f.suffix.lower() in _VOD_VIDEO_FILE_EXTS and _path_cf_key(f) not in owned_keys:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _shared_folder_owned_targets(folder: Path, owned_keys: set, extra_assets: Sequence[Path]) -> List[Path]:
+    """共用資料夾內僅收集屬於所選場次的影片與同主檔名伴隨檔，絕不整夾刪除。"""
+    folder_key = _path_cf_key(folder)
+    targets: dict[str, Path] = {}
+    owned_stems: List[str] = []
+    try:
+        children = [f for f in Path(folder).iterdir() if f.is_file()]
+    except OSError:
+        return []
+    for f in children:
+        if _path_cf_key(f) in owned_keys:
+            targets[_path_cf_key(f)] = f
+            owned_stems.append(f.stem.casefold())
+    for f in children:
+        k = _path_cf_key(f)
+        if k in targets or f.suffix.lower() in _VOD_VIDEO_FILE_EXTS:
+            continue
+        low = f.name.casefold()
+        if any(low.startswith(stem + ".") or low.startswith(stem + "_") for stem in owned_stems):
+            targets[k] = f
+    for ap in extra_assets:
+        try:
+            if ap.is_file() and _path_cf_key(ap.parent) == folder_key and ap.suffix.lower() not in _VOD_VIDEO_FILE_EXTS:
+                targets[_path_cf_key(ap)] = ap
+        except OSError:
+            continue
+    return list(targets.values())
+
+
 def collect_managed_vod_delete_targets(
     entries: Sequence[LocalVodEntry],
     downloads_dir: Path,
@@ -235,19 +287,44 @@ def collect_managed_vod_delete_targets(
         except (OSError, RuntimeError, ValueError):
             return False
 
+    owned_video_keys: set = set()
+    for _oe in entries:
+        if _oe.is_external and mode != "clips_only":
+            continue
+        if _oe.video_path:
+            owned_video_keys.add(_path_cf_key(_oe.video_path))
+        for _seg in (_oe.segments or []):
+            if isinstance(_seg, dict) and str(_seg.get("path") or "").strip():
+                owned_video_keys.add(_path_cf_key(Path(str(_seg.get("path")))))
+
+    def _add_folder_or_owned(folder: Path, extra_assets: Sequence[Path]) -> bool:
+        """回傳 True 表示該資料夾為共用資料夾（只刪屬於所選場次的檔案）。"""
+        if _folder_has_foreign_videos(folder, owned_video_keys):
+            for fp in _shared_folder_owned_targets(folder, owned_video_keys, extra_assets):
+                _add_target(fp)
+            return True
+        _add_target(folder)
+        return False
+
     for e in entries:
         if e.is_external and mode != "clips_only":
             continue
         managed_dl_folders = _collect_entry_managed_download_subfolders(e, dl_root)
+        extra_assets = [
+            Path(p) for p in (getattr(e, "chat_path", None), getattr(e, "subtitle_path", None), getattr(e, "info_path", None)) if p
+        ]
+        shared_names = {f.name for f in managed_dl_folders if _folder_has_foreign_videos(f, owned_video_keys)}
         segment_paths = [
             Path(str(seg.get("path")))
             for seg in (e.segments or [])
             if isinstance(seg, dict) and str(seg.get("path") or "").strip()
         ]
         safe_clip_dirs: List[Path] = []
-        if e.clip_dir and e.clip_dir.is_dir() and _is_safe_managed_subdir(e.clip_dir, cb_root):
+        if e.clip_dir and e.clip_dir.is_dir() and _is_safe_managed_subdir(e.clip_dir, cb_root) and e.clip_dir.name not in shared_names:
             safe_clip_dirs.append(e.clip_dir)
         for sub_dl in managed_dl_folders:
+            if sub_dl.name in shared_names:
+                continue
             cand_clip = cb_root / sub_dl.name
             if cand_clip.is_dir() and _is_safe_managed_subdir(cand_clip, cb_root):
                 safe_clip_dirs.append(cand_clip)
@@ -273,7 +350,7 @@ def collect_managed_vod_delete_targets(
                             _add_target(fp)
         elif mode == "downloads_all":
             for folder in managed_dl_folders:
-                _add_target(folder)
+                _add_folder_or_owned(folder, extra_assets)
             for sp in segment_paths:
                 if sp.is_file() and _is_inside_downloads(sp):
                     if not any(sp.resolve().parent == f.resolve() for f in managed_dl_folders):
@@ -284,7 +361,7 @@ def collect_managed_vod_delete_targets(
         else:
             # mode == "all": 徹底刪除 downloads/ 全部受管關聯資料夾（含彈幕、info.json、字幕等）與 clips/ 精華資料夾
             for folder in managed_dl_folders:
-                _add_target(folder)
+                _add_folder_or_owned(folder, extra_assets)
             for sp in segment_paths:
                 if sp.is_file() and _is_inside_downloads(sp):
                     if not any(sp.resolve().parent == f.resolve() for f in managed_dl_folders):
@@ -2655,9 +2732,17 @@ class VodLibraryWindow(tk.Toplevel):
                 failed.append(f"{entry.video_path}（{exc}）")
             try:
                 if entry.clip_dir.is_dir():
-                    shutil.rmtree(entry.clip_dir)
-                    deleted_paths.append(entry.clip_dir)
-                    self.app.log(tr_log(f"[外部直播刪除] 已刪除切片資料夾：{entry.clip_dir}"))
+                    clips_root = Path(
+                        self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips")
+                    )
+                    if not _is_safe_managed_subdir(entry.clip_dir, clips_root):
+                        entry_failed = True
+                        failed.append(f"{entry.clip_dir}（非受管切片資料夾，已拒絕刪除）")
+                        self.app.log(tr_log(f"[外部直播刪除] 已拒絕刪除非受管切片路徑：{entry.clip_dir}"))
+                    else:
+                        shutil.rmtree(entry.clip_dir)
+                        deleted_paths.append(entry.clip_dir)
+                        self.app.log(tr_log(f"[外部直播刪除] 已刪除切片資料夾：{entry.clip_dir}"))
             except OSError as exc:
                 entry_failed = True
                 failed.append(f"{entry.clip_dir}（{exc}）")

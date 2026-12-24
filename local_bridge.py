@@ -1226,6 +1226,49 @@ def _is_valid_bridge_url(raw_url: str) -> bool:
     return True
 
 
+def _host_resolves_to_disallowed_ip(host: str) -> bool:
+    """以 DNS 解析結果再次檢查：任一解析位址落於內網／迴圈／link-local／保留／CGNAT 即視為不允許。
+
+    字面 IP 已由 _is_valid_bridge_url() 檢查，不重複解析；解析失敗時回傳 False（後續實際連線同樣會解析失敗而無法連出）。
+    """
+    h = str(host or "").strip().lower().rstrip(".")
+    if not h:
+        return True
+    ip_candidate = h.split("%", 1)[0]
+    try:
+        ipaddress.ip_address(ip_candidate)
+        return False
+    except ValueError:
+        pass
+    if _try_parse_nonstandard_ipv4(ip_candidate) is not None:
+        return False
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return False
+    for info in infos:
+        try:
+            sockaddr = info[4]
+            addr = str(sockaddr[0]).split("%", 1)[0]
+            ip_obj = ipaddress.ip_address(addr)
+        except (ValueError, IndexError, TypeError):
+            continue
+        if _is_disallowed_ip(ip_obj):
+            return True
+    return False
+
+
+def _is_valid_bridge_url_resolved(raw_url: str) -> bool:
+    """_is_valid_bridge_url() 加上 DNS 解析後內網 IP 檢查（連線前與每次重導向前使用）。"""
+    if not _is_valid_bridge_url(raw_url):
+        return False
+    try:
+        host = urlsplit(str(raw_url).strip()).hostname or ""
+    except ValueError:
+        return False
+    return not _host_resolves_to_disallowed_ip(host)
+
+
 _STATIC_NON_VIDEO_EXTS = frozenset({
     ".jpg", ".jpeg", ".png", ".webp", ".gif", ".svg", ".avif", ".ico", ".bmp", ".tif", ".tiff",
     ".css", ".js", ".mjs", ".woff", ".woff2", ".ttf", ".otf", ".eot", ".map", ".pdf", ".zip",
@@ -1301,9 +1344,18 @@ class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
     """在 HTTP 重導向前再次驗證目的地為合法公開 URL，防止 SSRF 繞過。"""
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        if not _is_valid_bridge_url(newurl):
+        if not _is_valid_bridge_url_resolved(newurl):
             raise ValueError("Blocked non-public redirect target")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def open_public_url(req: Any, timeout: float = 10.0) -> Any:
+    """對外連線前驗證目標為公開網址（含 DNS 解析後 IP），並以會逐次檢查重導向的安全 opener 開啟。"""
+    target = str(getattr(req, "full_url", req) or "")
+    if not _is_valid_bridge_url_resolved(target):
+        raise urllib.error.URLError("Blocked non-public URL")
+    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    return opener.open(req, timeout=timeout)
 
 
 def preflight_video_download_url(
@@ -1341,6 +1393,8 @@ def preflight_video_download_url(
         return True, ""
     if is_major_video_platform_url(u) or ext in _VIDEO_MEDIA_EXTS:
         return True, ""
+    if not _is_valid_bridge_url_resolved(u):
+        return False, _bt("invalid_public_url")
 
     headers = {
         "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",

@@ -14,6 +14,7 @@ import json
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import tkinter as tk
@@ -64,11 +65,12 @@ def run_gui_smoke() -> int:
     crash_log = ROOT_DIR / "cache" / "ui_crash.log"
     initial_crash_size = crash_log.stat().st_size if crash_log.is_file() else 0
 
-    # 保護真實設定檔與配對檔不被壓測改寫
-    cfg_path = ROOT_DIR / "config.json"
-    orig_cfg_bytes = cfg_path.read_bytes() if cfg_path.is_file() else None
-    bridge_cfg_path = ROOT_DIR / "browser_extension" / "bridge_config.json"
-    orig_bridge_bytes = bridge_cfg_path.read_bytes() if bridge_cfg_path.is_file() else None
+    # 完整隔離設定檔至臨時目錄（僅唯讀複製初始結構，絕不寫回真實 config.json 或 bridge_config.json）
+    isolated_tmp = tempfile.TemporaryDirectory()
+    isolated_cfg_path = Path(isolated_tmp.name) / "config.json"
+    real_cfg_path = ROOT_DIR / "config.json"
+    if real_cfg_path.is_file():
+        isolated_cfg_path.write_bytes(real_cfg_path.read_bytes())
 
     recorded_dialogs: List[Tuple[str, str, str]] = []
     failures: List[str] = []
@@ -80,7 +82,7 @@ def run_gui_smoke() -> int:
             return default_ret
         return _fn
 
-    # 攔截實際下載工作緒與彈窗，避免壓測期間連網或卡住
+    # 攔截實際下載工作緒、彈窗與本機設定／橋接配對寫入，避免壓測期間連網或汙染真實檔案
     patches = [
         mock.patch.object(messagebox, "showinfo", side_effect=_rec_box("info", "ok")),
         mock.patch.object(messagebox, "showwarning", side_effect=_rec_box("warn", "ok")),
@@ -88,8 +90,11 @@ def run_gui_smoke() -> int:
         mock.patch.object(messagebox, "askyesno", side_effect=_rec_box("yesno", False)),
         mock.patch.object(messagebox, "askokcancel", side_effect=_rec_box("okcancel", False)),
         mock.patch.object(messagebox, "askyesnocancel", side_effect=_rec_box("yesnocancel", None)),
+        mock.patch.object(converter, "CONFIG_PATH", isolated_cfg_path),
         mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True),
         mock.patch.object(converter, "write_bridge_pairing_config", return_value=None),
+        mock.patch.object(local_bridge, "write_bridge_pairing_config", return_value=None),
+        mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True),
     ]
     for p in patches:
         p.start()
@@ -97,12 +102,12 @@ def run_gui_smoke() -> int:
     app: Any = None
     try:
         app = converter.ClipperApp()
-        # 禁止壓測期間實際啟動外部下載子程序或系統匣背景圖示
+        # 禁止壓測期間實際啟動外部下載子程序、系統匣背景圖示或寫入設定檔
         app._start_generic_queue_worker = lambda *a, **kw: None
         app._enqueue_bridge_stream = lambda url, mode="assets_analyze": (True, "已模擬排入直播佇列")
         app._enqueue_bridge_media_download = lambda url: (True, "已模擬排入圖片佇列")
         app._start_tray_icon = lambda: None
-        app.save_config = lambda *a, **kw: None
+        app._save_config = lambda *a, **kw: None
 
         def _check(name: str, cond: bool, detail: str = "") -> None:
             if cond:
@@ -1127,11 +1132,10 @@ def run_gui_smoke() -> int:
     finally:
         for p in patches:
             p.stop()
-        # 還原設定檔
-        if orig_cfg_bytes is not None:
-            cfg_path.write_bytes(orig_cfg_bytes)
-        if orig_bridge_bytes is not None:
-            bridge_cfg_path.write_bytes(orig_bridge_bytes)
+        try:
+            isolated_tmp.cleanup()
+        except OSError:
+            pass
 
     # 檢查壓測期間是否寫入任何新的 ui_crash.log
     final_crash_size = crash_log.stat().st_size if crash_log.is_file() else 0

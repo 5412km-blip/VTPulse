@@ -1,6 +1,6 @@
 # VTPulse 專案現況與協作規範（供協作 AI 快速上手）
 
-> **最後更新**：2026-12-20
+> **最後更新**：2026-12-24
 > **專案路徑**：`D:\vtuber_clipper\`
 > **品牌名稱**：**VTPulse**（向後相容既有 `downloads/`、`clips/`、`cache/`、`config.json` 路徑與結構）
 > **目標平台**：Windows 10 / 11（已實機驗證；`macOS`／`Linux` 啟動腳本屬未實機測試之參考檔）
@@ -46,6 +46,17 @@
    - **理由**：維持跨版本讀取既有素材與草稿的向後相容性。
    - 嚴禁修改或提交本機個人設定與敏感檔（`config.json`、`custom_asr_models.json`、`sheet_profiles.json`、`sheet_batch_state.json`、`browser_extension/bridge_config.json`、`.gemini_api_key`、`.env`、`cookies.txt`、`streamer_memory.json`、`search_index.db`、`cache/`、`downloads/`、`clips/` 等）。
    - **理由**：防止個人憑證、API Key、Webhook 密鑰與本機工作資料外洩或被測試汙染。
+9. **側錄檔絕對保護（防資料遺失）**：
+   - 分頁 1 一般下載、補下載原片、一條龍或關聯下載完整 VOD 時，**一律嚴禁刪除、清空或覆寫既有側錄檔（`*_live_*.mkv` 與已登記分段）及側錄子資料夾**；同資料夾輸出檔名須自動加上不覆蓋的唯一後綴（如 `_vod` 或遞增序號），原片、側錄檔與多段區間檔完整並存並歸併於同一張直播庫卡片。
+   - **理由**：長場側錄不可重來，任何下載流程皆不得波及。
+10. **本機直播庫永久刪除邊界**：
+   - 永久刪除僅限 `downloads/`、`clips/` 根目錄之**直屬受管子資料夾**（`_is_safe_managed_subdir()`），絕不刪除根目錄本身，也不整夾刪除外部匯入影片所在資料夾；兩場直播意外共用同一子資料夾時，僅刪除屬於被選場次的檔案（登記分段與同主檔名伴隨檔），不整夾 `rmtree`；外部影片的切片資料夾刪除同樣須通過受管子資料夾檢查。
+   - 刪除失敗（`PermissionError` 等）須以可捲動彈窗列出殘留路徑，嚴禁靜默吞錯。
+   - **理由**：防止標題相近、共用資料夾或外部路徑造成誤刪他場資料。
+11. **對外連線與標頭安全**：
+   - 所有由橋接或網頁內容取得的網址，連線前須通過 `local_bridge._is_valid_bridge_url_resolved()`（字面 IP 加 DNS 解析後內網／迴圈／link-local／保留／CGNAT 檢查），並以 `open_public_url()`／`_SafePublicRedirectHandler` 逐次檢查重導向；`referer`／`user_agent` 傳給 `yt-dlp` 前須移除控制字元並以 `--referer=<值>`／`--user-agent=<值>` 傳遞。誠實邊界：`yt-dlp` 自身下載階段的重導向由其內部處理，無法於 Python 層逐跳檢查。
+   - `bin/streamlink/` 與其他 `bin/` 隔離目錄一律排除於 Git 與釋出 ZIP。
+   - **理由**：降低 SSRF、DNS 重綁定與標頭注入風險。
 
 ---
 
@@ -91,8 +102,8 @@
 | --- | --- |
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、空降預覽、設定讀寫與全域例外捕捉 |
 | `i18n.py` / `locales/*.json` | 四語管理（`t()`、`tr_text()`、`tr_log()` 具冪等快取與防疊字保護）、四語主語系檔與 `runtime_phrases.json` 執行期片語庫 |
-| `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項元件非阻塞掃描、Windows `PATH` 即時重讀、`bin/yt-dlp.exe` 官方下載與 SHA-256 驗證、去敏感化診斷報告 |
-| `vtpulse_mcp_server.py` | 獨立零依賴 MCP stdio JSON-RPC 2.0 伺服器（強制僅連 `127.0.0.1`、Token 遮罩、白名單工具與預設停用 `vtpulse_stop`） |
+| `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項元件非阻塞掃描、Windows `PATH` 即時重讀、`bin/yt-dlp.exe` 與隔離版 `bin/streamlink/`（Twitch 側錄去廣告）官方單鍵下載與 SHA-256 驗證、去敏感化診斷報告 |
+| `vtpulse_mcp_server.py` | 獨立零依賴 MCP stdio JSON-RPC 2.0 伺服器（強制僅連 `127.0.0.1`、Token 遮罩、白名單工具（含唯讀 `vtpulse_get_highlights`，標題與摘要已清除控制字元並截斷）與預設停用 `vtpulse_stop`） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（子孫程序樹優雅停止＋VOD 禮讓）、`LiveRangeBlockedError`、`.part` 封裝轉正與熱點預篩 |
 | `local_bridge.py` / `browser_extension/` | 僅綁 `127.0.0.1` 之本機 HTTP JSON 橋接（含 `Host` 與 `X-Clipper-Token` 驗證）與 Chrome／Edge Manifest V3 插件（四語 `_locales`、進行中直播雙層防呆鎖、看台標記與既有分頁跳轉） |
 | `auth_cdp.py` | Chrome／Edge 專屬登入視窗與 CDP Cookie 讀取（暫存於使用者 `%TEMP%`，用完即刪） |

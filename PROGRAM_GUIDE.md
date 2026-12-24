@@ -1,6 +1,6 @@
 # VTPulse 功能與架構指南
 
-> **適用平台**：Windows 10 / 11（相容 Python 3.9–3.12，建議安裝 3.11）｜**最後更新**：2026-12-20
+> **適用平台**：Windows 10 / 11（相容 Python 3.9–3.13，建議安裝 3.11）｜**最後更新**：2026-12-24
 >
 > 本文件依目前專案程式碼整理，作為使用者操作說明及提供其他 AI 閱讀專案的唯一正本入口。主程式為 Python／Tkinter；目前主畫面包含五個功能分頁。選配模組會依安裝狀況停用或回退，不代表每台電腦都已安裝所有模型與加速元件。
 
@@ -33,7 +33,7 @@ VTPulse（原專案代號 `vtuber_clipper`）是一套以本機素材管理與�
 
 ## 啟動與必要元件
 
-- Windows 一般使用者可執行 `00_Windows Launch Tool.bat`（macOS 為 `00_macOS Launch Tool.command`、Linux 為 `00_Linux Launch Tool.sh`）；開發者可用 `.venv` 的 Python 執行 `converter.py`。專案相容 Python 3.9–3.12（建議安裝 3.11；開發機現行 `.venv` 暫為 3.9.9 過渡環境）。
+- Windows 一般使用者可執行 `00_Windows Launch Tool.bat`（macOS 為 `00_macOS Launch Tool.command`、Linux 為 `00_Linux Launch Tool.sh`）；開發者可用 `.venv` 的 Python 執行 `converter.py`。專案相容 Python 3.9–3.13（建議安裝 3.11；開發機現行 `.venv` 暫為 3.9.9 過渡環境）。
 - 下載與媒體處理依賴 yt-dlp、FFmpeg／FFprobe；YouTube 某些高畫質或受限內容可能還需要可用的 JavaScript runtime、有效登入狀態及網站端允許的存取權限。
 - AI 雲端功能需設定 Gemini 或 OpenAI 相容服務的端點與 API Key；本機 Ollama／LM Studio 需另外啟動本機服務及模型。
 - Rust Core 只有在要從原始碼編譯時需要 Rust／Cargo 工具鏈。沒有 Rust 擴充模組時，支援的工作會退回 Python 實作。
@@ -261,7 +261,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 若希望讓 Claude Desktop、Cursor 等支援 MCP（Model Context Protocol）的外部 AI 用戶端協助排程下載或建立看台標記，可直接啟用獨立零依賴的 `vtpulse_mcp_server.py`：
 
-- **白名單工具**：預設僅開放 `vtpulse_status`、`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（單次上限 50 筆）與 `vtpulse_add_marker`，嚴格驗證僅接受公開 `http(s)://` 網址，絕不開放讀寫本機檔案、執行任意指令或讀取設定檔／金鑰。
+- **白名單工具**：預設僅開放 `vtpulse_status`、`vtpulse_get_highlights`（唯讀候選精華；標題上限 200 字、摘要上限 500 字並移除控制字元）、`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（單次上限 50 筆）與 `vtpulse_add_marker`，嚴格驗證僅接受公開 `http(s)://` 網址，絕不開放讀寫本機檔案、執行任意指令或讀取設定檔／金鑰。
 - **防提示詞注入護欄**：`vtpulse_stop` 預設停用，避免不受信任網頁內容誘使 AI 誤停正在錄製的直播；若確實需要，須於啟動參數顯式加上 `--allow-stop`（或設定 `VTPULSE_MCP_ALLOW_STOP=1`），且僅允許停止單一明確 `stream_key`（拒絕 `all` 與萬用字元）。
 - **誠實隱私邊界**：`vtpulse_mcp_server.py` 強制只連線至 `127.0.0.1` 本機橋接並全程遮罩 Token，絕不對外部 AI 傳送金鑰；但回傳給雲端 AI 用戶端的任務狀態或標題資訊，會隨對話送往該 AI 供應商，請依自身隱私需求斟酌使用。
 
@@ -302,7 +302,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 下載檔案的確切位置可在各分頁或設定中調整。設定檔可能包含個人目錄、歷史網址、Webhook 網址與本機 Token；可攜式分享專案時，務必排除 `config.json`、`custom_asr_models.json`（含 `hf_token` 敏感資料）、`sheet_profiles.json`（含 Webhook 網址與密鑰）、`sheet_batch_state.json`、`browser_extension/bridge_config.json`、`.gemini_api_key`、`.env`、`cookies.txt`、`streamer_memory.json`、`search_index.db`、登入資料、下載成品、快取及大型模型，並保留 `THIRD_PARTY_LICENSES.md`。
 
-> **Python 版本與 `yt-dlp` 維護備註**：專案相容 Python 3.9–3.12（建議安裝 3.11），而 `yt-dlp` 自 2025.10.22 版起要求 Python 3.10+；無論 `.venv` 版本為何，Windows 皆建議優先使用獨立執行檔版 `yt-dlp.exe`（內嵌新版 Python，可持續更新），避免退回 `.venv` 內的舊版 pip 套件。
+> **Python 版本與 `yt-dlp` 維護備註**：專案相容 Python 3.9–3.13（建議安裝 3.11），而 `yt-dlp` 自 2025.10.22 版起要求 Python 3.10+；無論 `.venv` 版本為何，Windows 皆建議優先使用獨立執行檔版 `yt-dlp.exe`（內嵌新版 Python，可持續更新），避免退回 `.venv` 內的舊版 pip 套件。
 
 ### 重要資料格式約定（請勿手動破壞）
 
@@ -321,7 +321,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 | `llm_client.py` | Gemini／OpenAI 相容 LLM 呼叫、精華批次分析、詞庫群組挑選、自動分類規則與安全降級 |
 | `song_detector.py` | 歌曲區段偵測、歌曲截圖取得、歌名批次辨識與歌詞補救 |
 | `ui_dialogs.py` | 系統設定、批次排程、主播記憶等 Tkinter 視窗 |
-| `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項核心與選配元件非阻塞掃描、Windows 註冊表 `PATH` 即時重整、`bin/yt-dlp.exe` 官方單鍵下載（含 SHA-256 驗證）與去敏感化診斷報告 |
+| `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項核心與選配元件非阻塞掃描、Windows 註冊表 `PATH` 即時重整、`bin/yt-dlp.exe` 與 `bin/streamlink/` 官方單鍵下載（含 SHA-256 驗證）與去敏感化診斷報告 |
 | `ui_vod_library.py` | 本機直播庫、分類、標籤、外部影片建檔／重新連結及刪除操作 |
 | `ui_sheet_batch.py`、`sheet_sync.py` | 試算表批次 UI、CSV／XLSX／Google Sheet 讀取、時間軸分類、CSV 匯出與 Webhook 回寫 |
 | `keyword_search.py` | 字幕／聊天室解析、SQLite 全文索引及跨直播搜尋 |
@@ -338,6 +338,14 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 | `mcp_client.py` | 可選 MCP HTTP／SSE 或 Stdio 連線測試 |
 | `vtpulse_mcp_server.py` | 獨立零依賴 VTPulse MCP stdio 伺服器（僅連 `127.0.0.1` 本機橋接，暴露白名單工具給外部 AI 用戶端） |
 
+### Streamlink 去廣告側錄、SponsorBlock 與插件嗅探隱私補充（2026-12-24）
+
+- **Twitch 側錄去廣告（選配）**：環境健檢可一鍵下載官方 `streamlink/windows-builds` 可攜式版至隔離的 `bin/streamlink/`（不進主 `.venv`、不進 Git 與釋出包）；系統設定預設開啟「Twitch 直播側錄優先使用 Streamlink 過濾廣告」，Twitch 進行中直播會以 Streamlink 供流並由 FFmpeg 寫入抗損毀 `.mkv.part`；未安裝或開錄前失敗時自動退回 `yt-dlp`。濾除廣告的跳接點會以 MKV 章節（PotPlayer／VLC／MPV 進度條可見）無損寫入，並於同資料夾輸出 `<原檔名>_ad_cuts.txt`（影片時間、實際時間與約略略過秒數）。
+- **YouTube SponsorBlock（選配，預設關閉）**：僅於非直播的 YouTube 影片下載時加上 `--sponsorblock-remove`；資料來源與 CC BY-NC-SA 4.0 授權見 `THIRD_PARTY_LICENSES.md`。
+- **影片封面下載與內嵌影片偵測**：插件新增「下載影片封面」與跨框架內嵌 HLS／DASH／MP4 嗅探，並可單頁解除右鍵封鎖。
+- **插件權限與隱私說明**：插件需要 `webRequest` 與 `http://*/*`、`https://*/*` 主機權限才能嗅探內嵌串流；監聽器僅讀取請求網址與回應 `Content-Type`，**不讀取 `Cookie`、`Authorization` 或其他請求標頭**，傳給本機橋接的僅有 `referer`／`page_url`／`user_agent`。橋接與 `bot.py` 皆會移除控制字元，網址連線前會檢查 DNS 解析後的內網位址並逐次檢查重導向；誠實邊界：`yt-dlp` 下載階段的重導向由其自身處理，無法於 Python 層逐跳檢查。
+- **MCP `vtpulse_get_highlights`**：唯讀回傳分頁 1 候選精華（起訖時間、標題、AI 摘要），內容會送往使用者所連結的外部 AI 用戶端；摘要來自 LLM 與直播內容，已做控制字元清除與長度截斷，但仍建議對不受信任的直播內容保持警覺。
+
 ## 隱私、安全與操作限制
 
 ### 「🔒 僅本機模式」的作用
@@ -348,7 +356,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 ### 執行限制
 
-- **Python 版本相容策略（過渡期約束）**：專案相容 Python 3.9–3.12（建議安裝 3.11），且已全面移除 Python 3.13 淘汰的標準庫 `audioop`（改以 NumPy／標準庫 `array('h')` 計算 PCM RMS）。因開發機現行 `.venv` 暫為 3.9.9，程式碼過渡期間維持 3.9 相容語法；凡涉及 GPU／CUDA／PyTorch／ONNX Runtime／模型權重、需原生編譯或單一套件相依體積超過約 50 MB 的選配後端，一律置於 `bin/` 獨立隔離環境中以子程序呼叫。
+- **Python 版本相容策略（過渡期約束）**：專案相容 Python 3.9–3.13（建議安裝 3.11），且已全面移除 Python 3.13 淘汰的標準庫 `audioop`（改以 NumPy／標準庫 `array('h')` 計算 PCM RMS）。因開發機現行 `.venv` 暫為 3.9.9，程式碼過渡期間維持 3.9 相容語法；凡涉及 GPU／CUDA／PyTorch／ONNX Runtime／模型權重、需原生編譯或單一套件相依體積超過約 50 MB 的選配後端，一律置於 `bin/` 獨立隔離環境中以子程序呼叫。
 - **隔離環境版本與鎖定提醒**：`bin/audio_separator/.venv` 與 `bin/cohere_transcribe/.venv` 透過 `uv pip install` 按需建置（已對相容性關鍵套件如 `onnxruntime-gpu<1.24` 設上限，但未使用全域 lock 檔）；若上游套件釋出不相容更新，可能需手動調整版本限制。
 - **語音轉錄與歌詞對齊邊界**：
   - Cohere Transcribe 已依需求移除事前語言白名單阻擋，但若遇到模型本身不擅長的語系（如粵語或冷門方言），仍可能輸出品質下降而非拋出例外，建議依實際語種切換 Whisper。

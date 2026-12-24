@@ -126,6 +126,39 @@ def _clean_text_field(value: Any, max_len: int) -> str:
     return s.strip()[:max_len]
 
 
+def _clean_text_strict(value: Any, max_len: int) -> str:
+    """移除所有控制字元（含 Tab、DEL）後截斷。"""
+    if value is None:
+        return ""
+    s = "".join(ch for ch in str(value) if ord(ch) >= 32 and ord(ch) != 127)
+    return s.strip()[:max_len]
+
+
+MAX_HIGHLIGHT_REASON_LEN = 500
+MAX_HIGHLIGHT_ITEMS = 200
+
+
+def _sanitize_highlights_payload(data: Any) -> Dict[str, Any]:
+    """清洗 /api/highlights 回傳：移除控制字元並截斷標題／摘要長度，降低外部網頁／LLM 輸出夥帶超長提示詞注入風險。"""
+    src = data if isinstance(data, dict) else {}
+    raw_items = src.get("highlights")
+    items: List[Dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for it in raw_items[:MAX_HIGHLIGHT_ITEMS]:
+            if not isinstance(it, dict):
+                continue
+            row = dict(it)
+            row["title"] = _clean_text_strict(it.get("title"), MAX_TITLE_LEN)
+            row["reason"] = _clean_text_strict(it.get("reason"), MAX_HIGHLIGHT_REASON_LEN)
+            items.append(row)
+    out = dict(src)
+    out["title"] = _clean_text_strict(src.get("title"), MAX_TITLE_LEN)
+    out["url"] = _clean_text_strict(src.get("url"), 2048)
+    out["highlights"] = items
+    out["count"] = len(items)
+    return out
+
+
 class BridgeClient:
     """動態讀取 bridge_config.json 並強制僅連線至 127.0.0.1 的本機橋接客戶端。"""
 
@@ -457,7 +490,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"查詢候選精華失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_highlights_payload(data))
 
         if name == "vtpulse_send_url":
             ok_url, url_or_err = _validate_public_http_url(arguments.get("url"))

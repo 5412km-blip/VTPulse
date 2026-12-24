@@ -71,6 +71,7 @@ FORBIDDEN_DIR_PREFIXES = (
     "bin/custom_asr/",
     "bin/audio_separator/",
     "bin/cuda_runtime/",
+    "bin/streamlink/",
 )
 
 FORBIDDEN_GLOBS = (

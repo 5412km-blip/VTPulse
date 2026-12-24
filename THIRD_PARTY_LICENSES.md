@@ -49,6 +49,12 @@
 - **授權條款**：**BSD 2-Clause License**
 - **合規說明**：本專案僅透過外部子行程呼叫使用者自行下載或由環境健檢單鍵下載之官方原封不動可攜式發行檔，未修改其原始碼，亦不內嵌於 Git 原始碼庫。
 
+### 6. SponsorBlock（選配 YouTube 贊助／業配片段標記資料來源）
+- **對應功能**：系統設定「YouTube VOD／一般下載略過 SponsorBlock 廣告與業配段落」選配開關（預設關閉）。
+- **資料來源**：https://sponsor.ajay.app/ （專案：https://github.com/ajayyy/SponsorBlock）
+- **授權條款**：SponsorBlock 資料庫採 **CC BY-NC-SA 4.0**（姓名標示－非商業性－相同方式分享），資料由 Ajay Ramachandran 與社群貢獻者提供。
+- **合規說明**：本專案不內建、不重新散布 SponsorBlock 資料庫；僅在使用者主動啟用該選配開關、且下載非直播之 YouTube 影片時，由 `yt-dlp`（`--sponsorblock-remove`）向 SponsorBlock 公開 API 查詢該影片的公開片段標記。僅限非商業用途，使用者須自行遵守其資料使用條款與授權。
+
 ---
 
 ## 三、外部相依套件與系統工具（未隨附於程式碼庫，由使用者端環境安裝）

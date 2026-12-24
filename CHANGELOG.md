@@ -7,6 +7,14 @@
 
 ## 2026-12-24
 
+### 安全複查修補、刪除邊界加固、MCP 清洗、文件同步與測試設定隔離修正
+- **`bin/streamlink/` 排除規則補齊（`.gitignore`、`scripts/pre_release_check.py`、`bin/README.md`、`README.md`）**：將 `bin/streamlink/` 整個子樹納入 Git 忽略與釋出 ZIP 排除清單（`FORBIDDEN_DIR_PREFIXES`），避免環境健檢下載的可攜式執行檔與相依檔案誤進版控或發行包。
+- **SSRF DNS 解析後檢查與 `bot.py` 標頭縱深防禦（`local_bridge.py`、`bot.py`）**：新增 `_host_resolves_to_disallowed_ip()`、`_is_valid_bridge_url_resolved()` 與 `open_public_url()`，於連線前及 `_SafePublicRedirectHandler` 每次重導向前驗證解析後 IP 不落於私有／迴圈／link-local／保留／CGNAT 網段，並將 `bot.py` 5 處裸 `urlopen` 統一收斂至 `open_public_url()`；`referer`／`user_agent` 傳給 `yt-dlp` 前再次移除控制字元並改用 `--referer=<值>`／`--user-agent=<值>` 傳遞。
+- **本機直播庫刪除邊界加固（`ui_vod_library.py`）**：共用同一 `downloads/` 子資料夾時僅刪除被選場次所屬影片與同主檔名伴隨檔、絕不整夾誤刪他場；外部影片永久刪除流程刪除 `clip_dir` 前強制通過 `_is_safe_managed_subdir()` 檢查。
+- **MCP 輸出清洗與授權／文件同步（`vtpulse_mcp_server.py`、`THIRD_PARTY_LICENSES.md`、`AI_CONTEXT.md`、`PROGRAM_GUIDE.md`、`README.md`）**：`vtpulse_get_highlights` 回傳標題（200 字）、摘要（500 字）與項目數（200 筆）皆移除控制字元並截斷；`THIRD_PARTY_LICENSES.md` 補上 SponsorBlock（CC BY-NC-SA 4.0）授權說明；三份核心文件統一 Python 相容版本為 3.9–3.13（建議 3.11）並補齊 Streamlink、SponsorBlock、插件權限隱私與硬性規範。
+- **回歸與 GUI 煙霧測試本機設定隔離修正（`tests/test_regression.py`、`tests/test_gui_smoke.py`）**：修補 `test_regression.py` 實例化 `ClipperApp()` 時漏 patch `write_bridge_pairing_config` 導致覆寫本機 `bridge_config.json` 的缺口；`test_gui_smoke.py` 改為將 `CONFIG_PATH` 完整隔離至 `TemporaryDirectory`、修正 `_save_config` 攔截名稱並移除 `finally` 無條件覆寫真實設定檔，徹底消除本機設定與配對檔汙染。
+- **當時驗證數據**：全專案 Python 編譯 40 支、回歸 245 / 245、GUI 煙霧 126 / 126、`pre_release_check.py` PASS、`git diff --check` 通過；`config.json`、`browser_extension/bridge_config.json` 與 `cache/ui_crash.log` 驗證前後 SHA-256 雜湊 100% 一致。
+
 ### 直播庫防覆寫與徹底清理、全專案彈窗防擠出、Twitch 去廣告側錄與章節標記、剪裁預覽防連點
 - **本機直播庫開啟資料夾（`ui_vod_library.py`）**：主清單工具列與關聯分段右鍵選單支援透過 `explorer /select,` 直接開啟素材、精華與分段資料夾並精準選取檔案。
 - **側錄檔保護與同場歸併修復（`bot.py`、`converter.py`、`media_ops.py`、`ui_vod_library.py`）**：修復「先直播側錄 → 結束後一條龍」重複建卡，並建立側錄檔保護與不覆蓋唯一輸出檔名機制，確保下載完整原片或補載原片時絕不覆寫或刪除既有 `*_live_*.mkv`，原片、側錄檔與多段區間檔完整並存並歸併於同一張直播庫卡片。

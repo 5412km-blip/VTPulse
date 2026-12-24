@@ -31,7 +31,7 @@
 ## 進階環境與選配元件說明
 
 ### 1. 必備環境與版本說明
-- **Python**：**建議安裝 Python 3.11**（相容 Python 3.9–3.12，建議建立獨立虛擬環境 `.venv`）。
+- **Python**：**建議安裝 Python 3.11**（相容 Python 3.9–3.13，建議建立獨立虛擬環境 `.venv`）。
 - **yt-dlp（獨立執行檔優先機制）**：
   - `yt-dlp` 自 `2025.10.22` 起最低要求 Python 3.10+。
   - **Windows 一律優先使用獨立封裝版 `yt-dlp.exe`**（內嵌新版 Python，不受 `.venv` Python 版本限制；支援置於專案根目錄、`bin/yt-dlp.exe`、WinGet 或系統 `PATH`），**請勿依賴 `.venv` 內的 pip 版 `yt-dlp`**。
@@ -69,9 +69,14 @@ cd ..
 
 ---
 
+## Twitch 去廣告側錄與 SponsorBlock（選配）
+
+- **Streamlink 去廣告側錄**：可於「🩺 環境健檢」一鍵下載官方可攜式版至隔離的 `bin/streamlink/`；Twitch 進行中直播會優先以 Streamlink 過濾廣告段並寫入抗損毀 `.mkv`，並把廣告跳接點寫成 MKV 章節與 `_ad_cuts.txt`；未安裝時自動退回 `yt-dlp`。`bin/streamlink/` 不會進入 Git 或釋出包。
+- **YouTube SponsorBlock**：系統設定可選擇性略過非直播 YouTube 影片的贊助／業配段落（預設關閉）；資料來源採 CC BY-NC-SA 4.0，詳見 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
+
 ## `bin/` 選配預編譯二進位檔分離說明
 
-為保持 Git 原始碼庫輕量與授權邊界清晰，`bin/` 內的大型預編譯執行檔與 DLL（如 `bin/whisper-cli.exe`、`bin/whisper.dll`、`bin/ggml*.dll`、`bin/llama.dll`、`bin/parakeet.dll`、`bin/SDL2.dll`、`bin/whisper_gpu/` 及隔離環境目錄）皆已列入 `.gitignore`，**不直接提交至 Git 原始碼庫**。
+為保持 Git 原始碼庫輕量與授權邊界清晰，`bin/` 內的大型預編譯執行檔與 DLL（如 `bin/whisper-cli.exe`、`bin/whisper.dll`、`bin/ggml*.dll`、`bin/llama.dll`、`bin/parakeet.dll`、`bin/SDL2.dll`、`bin/whisper_gpu/`、`bin/streamlink/` 及隔離環境目錄）皆已列入 `.gitignore`，**不直接提交至 Git 原始碼庫**。
 
 取得方式（詳見 [bin/README.md](bin/README.md)）：
 - **方式 A（推薦）**：自本專案 **GitHub Releases** 下載預編譯資源包（`bin-windows-x64.zip`）解壓至 `bin/`。
@@ -110,7 +115,7 @@ cd ..
 打包、推送 Git 或分享給他人前，請確認**絕對不要包含**以下個人資料、憑證、快取與大型二進位檔（皆已列入 `.gitignore`）：
 - **金鑰與登入憑證**：`.gemini_api_key`、`.env`、`cookies.txt`、`custom_asr_models.json`（含 `hf_token`）、`browser_extension/bridge_config.json`（瀏覽器插件範本請參考不含機密的 [browser_extension/bridge_config.example.json](browser_extension/bridge_config.example.json)）
 - **個人設定與工作狀態**：`config.json`、`sheet_profiles.json`（含試算表 Webhook URL 與密鑰）、`sheet_batch_state.json`、`streamer_memory.json`、`clips_drafts.json`、`last_clips_draft.json`
-- **本機快取、影音成品與編譯產物**：`cache/`、`downloads/`、`clips/`、`video_downloads/`、`image_downloads/`、`vocal_separated/`、`search_index.db*`、`VTPulse.exe`、`*.bak`、`*.tmp`、`bin/*.exe`、`bin/*.dll`、`bin/whisper_gpu/`
+- **本機快取、影音成品與編譯產物**：`cache/`、`downloads/`、`clips/`、`video_downloads/`、`image_downloads/`、`vocal_separated/`、`search_index.db*`、`VTPulse.exe`、`*.bak`、`*.tmp`、`bin/*.exe`、`bin/*.dll`、`bin/whisper_gpu/`、`bin/streamlink/`（整個子樹）
 
 專案內建唯讀自檢與乾淨打包指令碼，釋出前請先執行驗證（**絕不修改或刪除本機既有個人設定檔**）：
 ```powershell

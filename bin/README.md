@@ -12,6 +12,7 @@
    - `bin/audio_separator/`：人聲／背景分離隔離環境（BS-RoFormer／HTDemucs）
    - `bin/cohere_transcribe/`：Cohere Transcribe 2 隔離轉錄環境
    - `bin/custom_asr/`：使用者自訂 ASR 模型隔離環境
+   - `bin/streamlink/`：選配 Twitch 直播側錄去廣告引擎（官方 `streamlink/windows-builds` 可攜式版），由環境健檢一鍵下載；整個子樹（含 `.exe`、`.dll`、`.py`、`.txt`、`.json`）皆已列入 `.gitignore` 與釋出包排除清單，不隨原始碼庫或釋出包散佈。
    - `bin/cuda_runtime/`：由 Whisper 分頁或系統設定一鍵下載與 CTranslate2 版本相符的 NVIDIA CUDA 執行 DLL。僅本機模式會阻擋下載；目錄不隨附於原始碼庫或釋出包。此 NVIDIA 專有套件可能需要下載數百 MB，使用前請檢視 NVIDIA CUDA／cuDNN 授權。
 
 > 若未放置上述預編譯檔，VTPulse 仍可透過 `faster-whisper`（CUDA／CPU）正常運作，不會導致啟動失敗。

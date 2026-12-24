@@ -1030,11 +1030,32 @@ def find_existing_downloaded_vod(download_dir: str | Path, url: str) -> Optional
     return None
 
 
+def _sanitize_http_header_value(value: Any, max_len: int = 512) -> str:
+    """縱深防禦：移除 \\r、\\n、\\0 與所有控制字元後再傳給 yt-dlp 或 HTTP 標頭（橋接層已清洗，此處實作第二層）。"""
+    raw = str(value or "")
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ord(ch) != 127)
+    return cleaned.strip()[:max_len].strip()
+
+
+def _build_ytdlp_custom_header_args(referer: str = "", user_agent: str = "") -> List[str]:
+    """組出安全的 --referer=<值> / --user-agent=<值> 參數（單一 argv，避免值被當作選項解讀）。"""
+    args: List[str] = []
+    safe_ref = _sanitize_http_header_value(referer, 2048)
+    safe_ua = _sanitize_http_header_value(user_agent, 512)
+    if safe_ref and safe_ref.lower().startswith(("http://", "https://")):
+        args.append(f"--referer={safe_ref}")
+    if safe_ua:
+        args.append(f"--user-agent={safe_ua}")
+    return args
+
+
 def _url_head_ok(url: str, timeout: float = 6.0) -> bool:
     """快速發送 HEAD 探測指定分段 URL 是否仍存在於 CDN（200 OK）"""
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        from local_bridge import open_public_url as _open_public_url
+
+        with _open_public_url(req, timeout=timeout) as resp:
             return 200 <= getattr(resp, "status", 200) < 300
     except Exception:
         return False
@@ -1129,8 +1150,10 @@ def try_download_twitch_unmuted(
             if not m3u8_url or ".m3u8" not in m3u8_url.lower():
                 return False
 
+            from local_bridge import open_public_url as _open_public_url
+
             req = urllib.request.Request(m3u8_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with _open_public_url(req, timeout=15) as resp:
                 m3u8_text = resp.read().decode("utf-8", errors="replace")
         except Exception:
             return False
@@ -2534,7 +2557,9 @@ def _probe_html_page_metadata(url: str, download_dir: str | Path) -> Optional[di
                 "Sec-Fetch-Dest": "document",
             },
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        from local_bridge import open_public_url as _open_public_url
+
+        with _open_public_url(req, timeout=12) as resp:
             final_url = resp.geturl()
             html_txt = resp.read().decode("utf-8", errors="ignore")
     except Exception:
@@ -2578,8 +2603,10 @@ def _probe_html_page_metadata(url: str, download_dir: str | Path) -> Optional[di
         if vid_u:
             vid_u = vid_u.replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
             try:
+                from local_bridge import open_public_url as _open_public_url
+
                 hreq = urllib.request.Request(vid_u, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
-                with urllib.request.urlopen(hreq, timeout=4) as hresp:
+                with _open_public_url(hreq, timeout=4) as hresp:
                     cl = hresp.headers.get("Content-Length")
                     if cl and cl.isdigit():
                         filesize_bytes = int(cl)
@@ -4336,7 +4363,9 @@ def _try_download_threads_fallback(
                 "Sec-Fetch-Dest": "document",
             },
         )
-        with urllib.request.urlopen(req, timeout=20) as resp:
+        from local_bridge import open_public_url as _open_public_url
+
+        with _open_public_url(req, timeout=20) as resp:
             final_url = resp.geturl()
             html = resp.read().decode("utf-8", errors="ignore")
     except Exception:
@@ -4772,12 +4801,7 @@ def download_generic_video(
             if not live_record_mode and not live_range_mode:
                 cmd.extend(["--concurrent-fragments", "4"])
             if _should_attach_custom_http_headers(url):
-                safe_ref = str(referer or "").strip()
-                safe_ua = str(user_agent or "").strip()
-                if safe_ref and safe_ref.lower().startswith(("http://", "https://")):
-                    cmd.extend(["--referer", safe_ref])
-                if safe_ua:
-                    cmd.extend(["--user-agent", safe_ua])
+                cmd.extend(_build_ytdlp_custom_header_args(referer, user_agent))
             cmd.extend([
                 "--yes-playlist" if allow_playlist else "--no-playlist",
                 "--windows-filenames",
@@ -5378,10 +5402,10 @@ def _probe_public_image_url(
     timeout_sec: float = 3.0,
 ) -> bool:
     """短逾時確認公開 http(s):// 圖片網址回傳 HTTP 2xx 且 Content-Type 為 image/*（防 SSRF 與重導向繞過）。"""
-    from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url
+    from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url, _is_valid_bridge_url_resolved
 
     target = str(image_url or "").strip()
-    if not target or not _is_valid_bridge_url(target):
+    if not target or not _is_valid_bridge_url_resolved(target):
         return False
     headers = {
         "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -5474,9 +5498,9 @@ def resolve_video_thumbnail_url(
             ]
             if _should_attach_custom_http_headers(target):
                 if referer and _is_valid_bridge_url(referer):
-                    cmd.extend(["--referer", referer])
+                    cmd.extend(_build_ytdlp_custom_header_args(referer, ""))
                 if user_agent:
-                    cmd.extend(["--user-agent", user_agent])
+                    cmd.extend(_build_ytdlp_custom_header_args("", user_agent))
             if eff_browser:
                 cmd.extend(["--cookies-from-browser", eff_browser])
             elif eff_cookies is not None:
@@ -5633,11 +5657,11 @@ def resolve_twitch_channel_avatar_url(
     timeout_sec: float = 6.0,
 ) -> tuple[str, str]:
     """從 Twitch 頻道首頁安全擷取頭像（og:image 或 profile_image）並自動升格高畫質，回傳 (avatar_url, channel_name)。"""
-    from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url
+    from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url, _is_valid_bridge_url_resolved
 
     target = str(channel_url or "").strip()
     channel = extract_twitch_channel_name(target)
-    if not channel or not _is_valid_bridge_url(target):
+    if not channel or not _is_valid_bridge_url_resolved(target):
         return "", ""
 
     headers = {
@@ -5712,11 +5736,11 @@ def download_image_or_gif(
 
     _check_cancel()
     headers = {
-        "User-Agent": str(user_agent or "").strip() or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "User-Agent": _sanitize_http_header_value(user_agent, 512) or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
         "Accept": "image/avif,image/webp,image/apng,image/*,text/html;q=0.9,*/*;q=0.8",
         "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
     }
-    safe_ref = str(referer or "").strip()
+    safe_ref = _sanitize_http_header_value(referer, 2048)
     if safe_ref and safe_ref.lower().startswith(("http://", "https://")):
         headers["Referer"] = safe_ref
 

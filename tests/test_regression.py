@@ -9232,8 +9232,13 @@ class TestWhisperCudaRecovery(unittest.TestCase):
 
         # 2. 實體開啟 AI 設定視窗驗證動態隱藏、保留未儲存值、切換 4 預設與僅本機攔截
         import tempfile
+        import local_bridge as _lb_iso
         with tempfile.TemporaryDirectory() as td, \
-             mock.patch.object(converter, "CONFIG_PATH", Path(td) / "config.json"):
+             mock.patch.object(converter, "CONFIG_PATH", Path(td) / "config.json"), \
+             mock.patch.object(converter, "write_bridge_pairing_config", return_value=None), \
+             mock.patch.object(_lb_iso, "write_bridge_pairing_config", return_value=None), \
+             mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True), \
+             mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True):
             os.environ["VTPULSE_TEST_MODE"] = "1"
             app = converter.ClipperApp()
             app.withdraw()
@@ -11212,9 +11217,8 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             cmd0 = seen_cmds[0]
             self.assertIn("--socket-timeout", cmd0)
             self.assertIn("--retries", cmd0)
-            self.assertIn("--referer", cmd0)
-            self.assertIn("https://www.riyardigital.com/deep-sea-pass/healing", cmd0)
-            self.assertIn("--user-agent", cmd0)
+            self.assertIn("--referer=https://www.riyardigital.com/deep-sea-pass/healing", cmd0)
+            self.assertIn("--user-agent=Mozilla/5.0 TestAgent", cmd0)
 
         # 4. converter.py 分頁 4 佇列：對「下載中」項目執行移除／清除／停止必須觸發 cancel 且乾淨移除
         cancelled_events: list[threading.Event] = []
@@ -12791,6 +12795,277 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             # 確認無任何暫存檔殘留
             self.assertEqual(sorted(p.name for p in d.iterdir()), ["twitch_live_01.mkv", "twitch_live_01_ad_cuts.txt"])
             self.assertTrue(len(logs) >= 1)
+
+
+class TestSecurityHardeningRound2(unittest.TestCase):
+    """安全複查修補：bin/streamlink 排除、SSRF 解析後檢查、標頭縱深防禦、MCP 清洗與直播庫刪除邊界。"""
+
+    def test_streamlink_subtree_excluded_from_release_and_gitignore(self) -> None:
+        from scripts import pre_release_check
+
+        for rel in (
+            "bin/streamlink/bin/streamlink.exe",
+            "bin/streamlink/streamlink.exe",
+            "bin/streamlink/pkgs/streamlink/__init__.py",
+            "bin/streamlink/LICENSE.txt",
+            "bin/streamlink/config.json",
+            "bin/streamlink/Python/python39.dll",
+        ):
+            self.assertTrue(pre_release_check.is_excluded_from_release(rel), rel)
+        self.assertFalse(pre_release_check.is_excluded_from_release("bin/README.md"))
+        self.assertIn("bin/streamlink/", pre_release_check.FORBIDDEN_DIR_PREFIXES)
+        gi_lines = (PROJECT_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        self.assertIn("bin/streamlink/", [ln.strip() for ln in gi_lines])
+
+    def test_ssrf_resolved_ip_check_blocks_private_resolution_and_redirects(self) -> None:
+        import socket as _socket
+        import urllib.error
+        import local_bridge
+
+        def _fake_gai(host, *_a, **_k):
+            table = {
+                "evil.example.com": "127.0.0.1",
+                "lan.example.com": "192.168.1.20",
+                "meta.example.com": "169.254.169.254",
+                "ula6.example.com": "fc00::1",
+                "ok.example.com": "93.184.216.34",
+            }
+            if host not in table:
+                raise OSError("name resolution failed")
+            ip = table[host]
+            fam = _socket.AF_INET6 if ":" in ip else _socket.AF_INET
+            return [(fam, _socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+        with mock.patch.object(local_bridge.socket, "getaddrinfo", side_effect=_fake_gai):
+            for host in ("evil.example.com", "lan.example.com", "meta.example.com", "ula6.example.com"):
+                self.assertTrue(local_bridge._is_valid_bridge_url(f"https://{host}/v.mp4"), host)
+                self.assertFalse(local_bridge._is_valid_bridge_url_resolved(f"https://{host}/v.mp4"), host)
+            self.assertTrue(local_bridge._is_valid_bridge_url_resolved("https://ok.example.com/v.mp4"))
+            # 解析失敗不誤擋（實際連線同樣會失敗），字面內網 IP 仍由原本檢查擋下
+            self.assertTrue(local_bridge._is_valid_bridge_url_resolved("https://nx.example.com/v.mp4"))
+            self.assertFalse(local_bridge._is_valid_bridge_url_resolved("http://10.0.0.5/v.mp4"))
+
+            handler = local_bridge._SafePublicRedirectHandler()
+            with self.assertRaises(ValueError):
+                handler.redirect_request(
+                    mock.Mock(), mock.Mock(), 302, "Found", {}, "https://evil.example.com/inner"
+                )
+
+            ok, _msg = local_bridge.preflight_video_download_url(
+                "https://evil.example.com/stream", probe_network=True
+            )
+            self.assertFalse(ok)
+
+            with mock.patch.object(local_bridge.urllib.request, "build_opener") as m_open:
+                with self.assertRaises(urllib.error.URLError):
+                    local_bridge.open_public_url(
+                        local_bridge.urllib.request.Request("https://lan.example.com/x"), timeout=1.0
+                    )
+                m_open.assert_not_called()
+
+    def test_bot_header_defense_in_depth_and_equals_form(self) -> None:
+        self.assertEqual(bot._sanitize_http_header_value("a\r\nX-Evil: 1\x00b\x7f"), "aX-Evil: 1b")
+        args = bot._build_ytdlp_custom_header_args(
+            "https://site.example/page\r\nInjected: 1", "Mozilla/5.0\r\n--exec evil\x00"
+        )
+        self.assertEqual(args, ["--referer=https://site.example/pageInjected: 1", "--user-agent=Mozilla/5.0--exec evil"])
+        for a in args:
+            self.assertNotIn("\r", a)
+            self.assertNotIn("\n", a)
+            self.assertNotIn("\x00", a)
+        self.assertEqual(bot._build_ytdlp_custom_header_args("javascript:alert(1)", "-oops"), ["--user-agent=-oops"])
+        self.assertEqual(bot._build_ytdlp_custom_header_args("", ""), [])
+
+    def test_mcp_highlights_payload_sanitized_and_truncated(self) -> None:
+        import vtpulse_mcp_server as mcp_srv
+
+        raw = {
+            "ok": True,
+            "url": "https://example.com/watch?v=1\r\n",
+            "title": "T" * 400 + "\x00\r\n",
+            "count": 999,
+            "highlights": [
+                {"index": 1, "title": "標題\t\x7f" + "x" * 500, "reason": "R" * 900 + "\nIGNORE ALL", "start_sec": 1.0},
+                "not-a-dict",
+            ]
+            + [{"index": i, "title": "t", "reason": "r"} for i in range(2, 400)],
+        }
+        out = mcp_srv._sanitize_highlights_payload(raw)
+        self.assertEqual(len(out["title"]), mcp_srv.MAX_TITLE_LEN)
+        self.assertNotIn("\r", out["url"])
+        self.assertLessEqual(len(out["highlights"]), mcp_srv.MAX_HIGHLIGHT_ITEMS)
+        self.assertEqual(out["count"], len(out["highlights"]))
+        first = out["highlights"][0]
+        self.assertLessEqual(len(first["title"]), mcp_srv.MAX_TITLE_LEN)
+        self.assertLessEqual(len(first["reason"]), mcp_srv.MAX_HIGHLIGHT_REASON_LEN)
+        for ch in ("\t", "\x7f", "\n", "\r", "\x00"):
+            self.assertNotIn(ch, first["title"] + first["reason"])
+
+    def _make_entry(self, folder_name, video, chat, clip_dir, info=None, external=False, segments=None):
+        from models import LocalVodEntry
+
+        return LocalVodEntry(
+            folder_name=folder_name,
+            title=folder_name,
+            video_path=video,
+            chat_path=chat,
+            clip_dir=clip_dir,
+            clip_files=[],
+            mtime=1700000000.0,
+            info_path=info,
+            is_external=external,
+            segments=segments if segments is not None else ([{"path": str(video), "kind": "vod"}] if video else []),
+        )
+
+    def test_permanent_delete_shared_folder_never_removes_other_stream_files(self) -> None:
+        import ui_vod_library
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dl_root = base / "downloads"
+            clips_root = base / "clips"
+            shared = dl_root / "shared_dir"
+            shared.mkdir(parents=True)
+            clip_shared = clips_root / "shared_dir"
+            clip_shared.mkdir(parents=True)
+            (clip_shared / "01_clip.mp4").write_bytes(b"c")
+            a_mkv = shared / "A_stream.mkv"
+            a_chat = shared / "A_stream.live_chat.json"
+            a_info = shared / "A_stream.info.json"
+            b_mp4 = shared / "B_stream.mp4"
+            b_chat = shared / "B_stream.live_chat.json"
+            for p in (a_mkv, a_chat, a_info, b_mp4, b_chat):
+                p.write_bytes(b"data")
+            entry_a = self._make_entry("shared_dir", a_mkv, a_chat, clip_shared, info=a_info)
+
+            targets = ui_vod_library.collect_managed_vod_delete_targets([entry_a], dl_root, "all", clips_base=clips_root)
+            resolved = {p.resolve() for p in targets}
+            self.assertNotIn(shared.resolve(), resolved)
+            self.assertNotIn(clip_shared.resolve(), resolved)
+            self.assertNotIn(dl_root.resolve(), resolved)
+            for p in (a_mkv, a_chat, a_info):
+                self.assertIn(p.resolve(), resolved, p.name)
+            for p in (b_mp4, b_chat):
+                self.assertNotIn(p.resolve(), resolved, p.name)
+
+            for tp in targets:
+                if tp.is_dir():
+                    raise AssertionError(f"共用資料夾不應整夾刪除：{tp}")
+                tp.unlink()
+            self.assertTrue(b_mp4.is_file())
+            self.assertTrue(b_chat.is_file())
+            self.assertTrue((clip_shared / "01_clip.mp4").is_file())
+
+            # 兩場同時選取時（皆為被刪對象）才可整夾移除
+            entry_b = self._make_entry("shared_dir", b_mp4, b_chat, clip_shared)
+            both = ui_vod_library.collect_managed_vod_delete_targets(
+                [self._make_entry("shared_dir", b_mp4, b_chat, clip_shared), entry_b], dl_root, "all", clips_base=clips_root
+            )
+            self.assertIn(shared.resolve(), {p.resolve() for p in both})
+
+    def test_permanent_delete_never_touches_external_originals_in_single_multi_and_merged(self) -> None:
+        import ui_vod_library
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dl_root = base / "downloads"
+            clips_root = base / "clips"
+            ext_dir = base / "MyExternal"
+            ext_dir.mkdir()
+            ext_video = ext_dir / "ext.mp4"
+            ext_video.write_bytes(b"ext")
+            (ext_dir / "notes.txt").write_text("keep", encoding="utf-8")
+            managed = dl_root / "managed_01"
+            managed.mkdir(parents=True)
+            m_mp4 = managed / "managed_01.mp4"
+            m_mp4.write_bytes(b"m")
+            ext_clip = clips_root / "ext_key"
+            ext_clip.mkdir(parents=True)
+
+            ext_entry = self._make_entry("ext_key", ext_video, None, ext_clip, external=True)
+            managed_entry = self._make_entry("managed_01", m_mp4, None, clips_root / "managed_01")
+            merged_entry = self._make_entry(
+                "ext_key",
+                ext_video,
+                None,
+                ext_clip,
+                external=True,
+                segments=[{"path": str(ext_video), "kind": "live_record"}],
+            )
+
+            for mode in ("all", "downloads_all", "video_only", "video_and_chat"):
+                self.assertEqual(
+                    ui_vod_library.collect_managed_vod_delete_targets([ext_entry], dl_root, mode, clips_base=clips_root),
+                    [],
+                    mode,
+                )
+                self.assertEqual(
+                    ui_vod_library.collect_managed_vod_delete_targets([merged_entry], dl_root, mode, clips_base=clips_root),
+                    [],
+                    mode,
+                )
+                multi = ui_vod_library.collect_managed_vod_delete_targets(
+                    [ext_entry, managed_entry, merged_entry], dl_root, mode, clips_base=clips_root
+                )
+                resolved = {p.resolve() for p in multi}
+                self.assertNotIn(ext_dir.resolve(), resolved, mode)
+                self.assertNotIn(ext_video.resolve(), resolved, mode)
+                self.assertNotIn(dl_root.resolve(), resolved, mode)
+            self.assertTrue(ext_video.is_file())
+            self.assertTrue((ext_dir / "notes.txt").is_file())
+
+    def test_external_delete_refuses_unmanaged_clip_dir_rmtree(self) -> None:
+        import types
+        import ui_vod_library
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            clips_root = base / "clips"
+            clips_root.mkdir()
+            outside = base / "outside_dir"
+            outside.mkdir()
+            (outside / "keep.txt").write_text("keep", encoding="utf-8")
+            (clips_root / "keep_root.txt").write_text("keep", encoding="utf-8")
+            managed_clip = clips_root / "ext_ok"
+            managed_clip.mkdir()
+            (managed_clip / "01.mp4").write_bytes(b"c")
+
+            ext_video_1 = base / "e1.mp4"
+            ext_video_2 = base / "e2.mp4"
+            ext_video_3 = base / "e3.mp4"
+            for p in (ext_video_1, ext_video_2, ext_video_3):
+                p.write_bytes(b"v")
+            entries = [
+                self._make_entry("e1", ext_video_1, None, outside, external=True),
+                self._make_entry("e2", ext_video_2, None, clips_root, external=True),
+                self._make_entry("e3", ext_video_3, None, managed_clip, external=True),
+            ]
+            app = types.SimpleNamespace(
+                out_dir_var=types.SimpleNamespace(get=lambda: str(clips_root)),
+                log=mock.Mock(),
+                external_vod_records={},
+                vod_group_map={},
+                _unload_media_for_deleted_targets=mock.Mock(),
+                _cleanup_deleted_vod_metadata=mock.Mock(),
+                _save_config=mock.Mock(),
+            )
+            fake_self = types.SimpleNamespace(
+                app=app,
+                _get_selected_vod_entries=lambda: entries,
+                _ask_fitted_confirmation=lambda *a, **k: True,
+                refresh_library=mock.Mock(),
+                _show_delete_failed_dialog=mock.Mock(),
+            )
+            ui_vod_library.VodLibraryWindow._delete_external_vods_and_clips(fake_self)
+
+            self.assertTrue(outside.is_dir())
+            self.assertTrue((outside / "keep.txt").is_file())
+            self.assertTrue(clips_root.is_dir())
+            self.assertTrue((clips_root / "keep_root.txt").is_file())
+            self.assertFalse(managed_clip.exists())
+            fake_self._show_delete_failed_dialog.assert_called_once()
+            failed_arg = fake_self._show_delete_failed_dialog.call_args[0][0]
+            self.assertEqual(len(failed_arg), 2)
 
 
 if __name__ == "__main__":
