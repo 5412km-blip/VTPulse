@@ -1677,6 +1677,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
         sel = self.tree.selection()
 
         indices = sorted({int(i) for i in sel if i.isdigit() and 0 <= int(i) < len(self.app.whisper_glossary_groups)}, reverse=True)
+        selected_ids = {id(self.app.whisper_glossary_groups[i]) for i in indices}
 
         if not indices:
 
@@ -1688,7 +1689,11 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         self._push_undo()
 
-        for idx in indices:
+        current_indices = [
+            i for i in range(len(self.app.whisper_glossary_groups) - 1, -1, -1)
+            if id(self.app.whisper_glossary_groups[i]) in selected_ids
+        ]
+        for idx in current_indices:
 
             old_g = self.app.whisper_glossary_groups.pop(idx)
 

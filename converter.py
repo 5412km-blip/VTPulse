@@ -184,6 +184,22 @@ from trim_shortcuts import (
 from auth_cdp import find_chromium_executable
 
 
+def _download_history_path_key(path: Path) -> str:
+    try:
+        return str(path.resolve()).lower()
+    except OSError:
+        return str(path).lower()
+
+
+def _mark_deleted_download_history(
+    history: List[tuple[str, str, Path]], deleted_keys: set[str]
+) -> None:
+    """依目前路徑標記刪除，避免確認視窗開啟期間清單索引改變。"""
+    for idx, (status, _url, path) in enumerate(history):
+        if status != "_deleted" and str(path) not in ("", ".") and _download_history_path_key(path) in deleted_keys:
+            history[idx] = ("_deleted", "", Path())
+
+
 def _atomic_write_text(target: Path, content: str) -> None:
     """以同目錄暫存檔＋flush/fsync＋os.replace 原子寫入文字檔，遇 Windows 暫時鎖檔自動短間隔重試，異常時清理殘留 .tmp。"""
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -2264,25 +2280,14 @@ class ClipperApp(tk.Tk):
         items = self._get_selected_generic_entries()
         if not items:
             return
-        deleted_set = {str(p.resolve()).lower() for p in self._action_delete_paths([it[3] for it in items], self.log_generic)}
+        deleted_set = {_download_history_path_key(p) for p in self._action_delete_paths([it[3] for it in items], self.log_generic)}
         if not deleted_set:
             return
-        changed = False
-        for iid, _st, _u, fp in items:
-            try:
-                key = str(fp.resolve()).lower()
-            except Exception:
-                key = str(fp).lower()
-            if key in deleted_set:
-                idx = int(iid)
-                self._generic_dl_history[idx] = ("_deleted", "", Path())
-                self._url_map_by_path.pop(key, None)
-                if self.generic_tree.exists(iid):
-                    self.generic_tree.delete(iid)
-                changed = True
-        if changed:
-            self._folder_sig_cache.pop("generic", None)
-            self._save_download_history()
+        _mark_deleted_download_history(self._generic_dl_history, deleted_set)
+        for key in deleted_set:
+            self._url_map_by_path.pop(key, None)
+        self._sync_folder_history("generic", force=True)
+        self._save_download_history()
 
     def _on_generic_tree_click(self, event: tk.Event) -> Optional[str]:
         col = self.generic_tree.identify_column(event.x)
@@ -2354,6 +2359,12 @@ class ClipperApp(tk.Tk):
         self.after(0, _upd)
 
     def _append_generic_history(self, status: str, url: str, fpath: Path, persist: bool = True) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                self.after(0, lambda: self._append_generic_history(status, url, fpath, persist))
+            except (tk.TclError, RuntimeError):
+                pass
+            return
         if fpath and str(fpath) not in ("", ".") and url:
             try:
                 self._url_map_by_path[str(fpath.resolve()).lower()] = url
@@ -2369,7 +2380,7 @@ class ClipperApp(tk.Tk):
         def _ins() -> None:
             disp = f"📁 {fpath.name}" if fpath.is_dir() else (fpath.name if fpath.name else "-")
             self.generic_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
-        self.after(0, _ins)
+        _ins()
 
     def _append_box_log(self, box: scrolledtext.ScrolledText, msg: str) -> None:
         if getattr(self, "_shutdown_started", False):
@@ -4753,6 +4764,12 @@ class ClipperApp(tk.Tk):
         self.media_log_box.pack(fill="both", expand=True, padx=6, pady=4)
 
     def _append_media_history(self, status: str, url: str, fpath: Path, persist: bool = True) -> None:
+        if threading.current_thread() is not threading.main_thread():
+            try:
+                self.after(0, lambda: self._append_media_history(status, url, fpath, persist))
+            except (tk.TclError, RuntimeError):
+                pass
+            return
         if fpath and str(fpath) not in ("", ".") and url:
             try:
                 self._url_map_by_path[str(fpath.resolve()).lower()] = url
@@ -4768,7 +4785,7 @@ class ClipperApp(tk.Tk):
         def _ins() -> None:
             disp = f"📁 {fpath.name}" if fpath.is_dir() else (fpath.name if fpath.name else "-")
             self.media_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
-        self.after(0, _ins)
+        _ins()
 
     def _get_selected_media_entries(self) -> List[tuple[str, str, str, Path]]:
         sel = self.media_tree.selection()
@@ -4831,26 +4848,15 @@ class ClipperApp(tk.Tk):
         target_paths = [it[3] for it in items]
         # 刪除前先釋放預覽元件對圖片的參照，避免 Windows 檔案鎖定或殘留舊縮圖
         self._clear_media_preview_if_needed(target_paths)
-        deleted_set = {str(p.resolve()).lower() for p in self._action_delete_paths(target_paths, self.log_media)}
+        deleted_set = {_download_history_path_key(p) for p in self._action_delete_paths(target_paths, self.log_media)}
         if not deleted_set:
             return
-        changed = False
-        for iid, _st, _u, fp in items:
-            try:
-                key = str(fp.resolve()).lower()
-            except Exception:
-                key = str(fp).lower()
-            if key in deleted_set:
-                idx = int(iid)
-                self._media_dl_history[idx] = ("_deleted", "", Path())
-                self._url_map_by_path.pop(key, None)
-                if self.media_tree.exists(iid):
-                    self.media_tree.delete(iid)
-                changed = True
-        if changed:
-            self._folder_sig_cache.pop("media", None)
-            self._save_download_history()
-            self._clear_media_preview_if_needed()
+        _mark_deleted_download_history(self._media_dl_history, deleted_set)
+        for key in deleted_set:
+            self._url_map_by_path.pop(key, None)
+        self._sync_folder_history("media", force=True)
+        self._save_download_history()
+        self._clear_media_preview_if_needed()
 
     def _on_media_tree_click(self, event: tk.Event) -> Optional[str]:
         col = self.media_tree.identify_column(event.x)
@@ -8508,7 +8514,7 @@ class ClipperApp(tk.Tk):
         if not indices:
             return
         idx_with_files = [
-            (idx, self.clips[idx].source_clip_path)
+            (self.clips[idx], self.clips[idx].source_clip_path)
             for idx in indices
             if self.clips[idx].source_clip_path and self.clips[idx].source_clip_path.is_file()
         ]
@@ -8519,11 +8525,13 @@ class ClipperApp(tk.Tk):
         deleted_set = {str(p.resolve()).lower() for p in self._action_delete_paths(targets, self.log)}
         if not deleted_set:
             return
-        removed_indices: List[int] = []
-        for idx, fp in idx_with_files:
-            if fp is not None and str(fp.resolve()).lower() in deleted_set:
-                removed_indices.append(idx)
-        for idx in sorted(set(removed_indices), reverse=True):
+        removed_ids = {
+            id(clip) for clip, fp in idx_with_files if fp is not None and str(fp.resolve()).lower() in deleted_set
+        }
+        # 確認視窗開啟期間清單可能已更新，依原物件辨識待移除項目。
+        for idx in range(len(self.clips) - 1, -1, -1):
+            if id(self.clips[idx]) not in removed_ids:
+                continue
             removed_c = self.clips.pop(idx)
             self._learn_from_clip_rejected(removed_c)
         self._selected_clip_idx = None
@@ -14393,6 +14401,10 @@ class ClipperApp(tk.Tk):
                     return
                 if ne <= ns:
                     messagebox.showwarning(tr_log("時間錯誤"), tr_log("結束時間（OUT）必須大於開始時間（IN），不可反著設定。"), parent=ed)
+                    return
+                if idx >= len(self._vod_ranges) or self._vod_ranges[idx] != (cur_s, cur_e):
+                    ed.destroy()
+                    _refresh_tree()
                     return
                 self._vod_ranges[idx] = (int(ns), int(ne))
                 ed.destroy()

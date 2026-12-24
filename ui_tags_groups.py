@@ -1357,6 +1357,7 @@ class VodGroupManagerDialog(tk.Toplevel):
         if not indices:
             return
         names = [format_vod_group_key(self.app.vod_groups[i]) for i in indices]
+        selected_ids = {id(self.app.vod_groups[i]) for i in indices}
         preview = "\n".join(f"• {name}" for name in names[:10])
         if len(names) > 10:
             preview += f"\n…以及其他 {len(names) - 10} 個資料夾"
@@ -1365,7 +1366,8 @@ class VodGroupManagerDialog(tk.Toplevel):
             t("groups.confirm_delete_message", count=len(names), folders=preview),
         ):
             return
-        delete_group_indices(self.app.vod_groups, indices, self.app.vod_group_map)
+        current_indices = [i for i, group in enumerate(self.app.vod_groups) if id(group) in selected_ids]
+        delete_group_indices(self.app.vod_groups, current_indices, self.app.vod_group_map)
         self._selected_idx = None
         self.name_var.set("")
         self.parent_var.set(self._TOP_LEVEL_LABEL)
