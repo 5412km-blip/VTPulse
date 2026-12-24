@@ -1213,5 +1213,15 @@
   "collab.working": "처리 중…",
   "collab.done": "일괄 처리 완료",
   "collab.still_live": "아직 방송 중입니다. VOD를 기다리거나 실시간 녹화를 사용하세요.",
-  "collab.need_anchor": "먼저 주 시점 로컬 미디어를 지정하세요."
+  "collab.need_anchor": "먼저 주 시점 로컬 미디어를 지정하세요.",
+  "planner_detail.title": "제목",
+  "planner_detail.streamer": "스트리머 / 채널",
+  "planner_detail.project": "기획 / 순서",
+  "planner_detail.url": "URL",
+  "planner_detail.empty": "항목을 선택하면 상세 정보가 표시됩니다.",
+  "planner_detail.quality_best": "최고",
+  "planner_detail.quality_1080p": "1080p",
+  "planner_detail.quality_720p": "720p",
+  "planner_detail.quality_480p": "480p",
+  "planner_detail.quality_audio_only": "오디오만"
 }

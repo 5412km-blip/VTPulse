@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence
 
 from i18n import apply_i18n_to_widget_tree, t
 from collab_ui import CollabPlannerMixin
+from planner_widgets import (sort_schedule_display_items, format_schedule_display_name,
+    PlannerTreeTooltip, PlannerRelayDrag, add_readonly_details, set_readonly_details)
 from live_scheduler import (
     EventProject,
     MODE_CHANNEL_WINDOW,
@@ -105,6 +107,8 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         self._selected_relay_project_id: str = ""
         self._relay_syncing_opts = False
         self._quality_label_to_key: Dict[str, str] = {}
+        self._schedule_sort_by = "time"
+        self._schedule_descending = False
 
         self.withdraw()
         self.title(t("planner.window_title"))
@@ -321,26 +325,71 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         tree_wrap.pack(fill="both", expand=True)
         cols = ("status", "title", "mode", "time", "quality", "note")
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", height=8, selectmode="extended")
-        self.tree.heading("status", text=t("planner.col_status"))
-        self.tree.heading("title", text=t("planner.col_title"))
-        self.tree.heading("mode", text=t("planner.col_mode"))
-        self.tree.heading("time", text=t("planner.col_time"))
-        self.tree.heading("quality", text=t("planner.col_quality"))
-        self.tree.heading("note", text=t("planner.col_note"))
-        self.tree.column("status", width=110, anchor="center", stretch=False)
-        self.tree.column("title", width=210, anchor="w", stretch=True)
-        self.tree.column("mode", width=105, anchor="center", stretch=False)
-        self.tree.column("time", width=130, anchor="center", stretch=False)
-        self.tree.column("quality", width=90, anchor="center", stretch=False)
-        self.tree.column("note", width=160, anchor="w", stretch=True)
-
-        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
+        self._schedule_columns = cols
+        self._update_schedule_headings()
+        for col, width in (("status",85),("title",340),("mode",75),("time",105),("quality",72),("note",125)):
+            self.tree.column(col, width=width, minwidth=48, anchor="w" if col in ("title","note") else "center",
+                             stretch=col == "title")
+        vsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self._scroll_schedule_y)
+        hsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self._scroll_schedule_x)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        self.tree.grid(row=0,column=0,sticky="nsew")
+        vsb.grid(row=0,column=1,sticky="ns")
+        hsb.grid(row=1,column=0,sticky="ew")
+        tree_wrap.columnconfigure(0,weight=1)
+        tree_wrap.rowconfigure(0,weight=1)
         enable_drag_multi_select(self.tree)
+        self._schedule_tip = PlannerTreeTooltip(self.tree, lambda row: self._row_details(self._item_ids_by_row.get(row)))
+        self._schedule_detail = add_readonly_details(list_lf)
+        self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_details(self.tree, self._item_ids_by_row, self._schedule_detail))
         self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.tree.bind("<Delete>", lambda _e: self._remove_selected())
+
+    def _update_schedule_headings(self):
+        for col in self._schedule_columns:
+            arrow = (" ▼" if self._schedule_descending else " ▲") if col == self._schedule_sort_by else ""
+            self.tree.heading(col, text=t("planner.col_"+col)+arrow,
+                              command=lambda c=col: self._sort_schedule_column(c))
+
+    def _sort_schedule_column(self, col):
+        self._schedule_descending = not self._schedule_descending if col == self._schedule_sort_by else False
+        self._schedule_sort_by = col
+        self.refresh_view()
+
+    def _scroll_schedule_y(self, *args):
+        self._schedule_tip.hide()
+        self.tree.yview(*args)
+
+    def _scroll_schedule_x(self, *args):
+        self._schedule_tip.hide()
+        self.tree.xview(*args)
+
+    def _row_details(self, item_id):
+        mgr = getattr(self.app, "live_scheduler", None)
+        item = mgr.get_item(item_id) if mgr and item_id else None
+        if not item:
+            return ""
+        project = mgr.get_project(item.project_id) if item.project_id else None
+        project_text = project.name if project else "—"
+        if item.project_type == PROJECT_TYPE_RELAY and item.order_index:
+            project_text += " #%02d" % item.order_index
+        return "\n".join((
+            t("planner_detail.title")+" "+(item.title or "—"),
+            t("planner_detail.streamer")+" "+(item.streamer or "—"),
+            t("planner_detail.project")+" "+project_text,
+            t("planner_detail.url")+" "+item.url,
+            t("planner.col_status")+" "+t(_STATUS_I18N_MAP.get(item.status,"planner.status_pending")),
+            t("planner.col_note")+" "+(item.last_error or "—"),
+        ))
+
+    def _update_details(self, tree, mapping, widget):
+        selected = tree.selection()
+        text = self._row_details(mapping.get(selected[0])) if selected else ""
+        if text:
+            # Two visible lines, with the full text available for selection and copying.
+            lines = text.splitlines()
+            text = "  ｜  ".join(lines[:3]) + "\n" + "  ｜  ".join(lines[3:4])
+        set_readonly_details(widget, text or t("planner_detail.empty"))
 
     def _on_mode_changed(self) -> None:
         is_win = self.mode_var.get() == MODE_CHANNEL_WINDOW
@@ -641,6 +690,9 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         limit_cnt = int(getattr(self.app, "MAX_CONCURRENT_LIVE_RECORDS", 3) or 3)
         self.pool_status_var.set(t("planner.pool_status", active=active_cnt, limit=limit_cnt))
 
+        selected_ids = set(self._selected_item_ids())
+        self._schedule_tip.hide()
+        self._update_schedule_headings()
         for child in self.tree.get_children():
             self.tree.delete(child)
         self._item_ids_by_row.clear()
@@ -648,24 +700,24 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         proj_name_map = {p.id: p.name for p in projects}
         handoff_ids = mgr.get_handoff_watch_ids() if mgr is not None else set()
         items: List[ScheduledLiveItem] = mgr.list_items() if mgr is not None else []
-        for it in items:
+        for it in sort_schedule_display_items(items, self._schedule_sort_by, self._schedule_descending):
             if it.id in handoff_ids and it.status in (STATUS_PENDING, STATUS_MONITORING):
                 st_lbl = t("relay.status_handoff_watch")
             else:
                 st_lbl = t(_STATUS_I18N_MAP.get(it.status, "planner.status_pending"))
-            disp_name = it.title or it.streamer or it.url
-            if it.project_id and it.project_id in proj_name_map:
-                tag_idx = f" #{it.order_index:02d}" if it.order_index > 0 else ""
-                disp_name = f"[🚩 {proj_name_map[it.project_id]}{tag_idx}] {disp_name}"
+            disp_name = format_schedule_display_name(it)
             mode_lbl = t("planner.mode_short_window" if it.mode == MODE_CHANNEL_WINDOW else "planner.mode_short_waiting")
             if it.mode == MODE_CHANNEL_WINDOW:
                 time_txt = f"{_fmt_local_ts(it.scheduled_start_ts)} ~ {_fmt_local_ts(it.window_end_ts)}"
             else:
                 time_txt = _fmt_local_ts(it.scheduled_start_ts)
-            q_lbl = t(_QUALITY_I18N_MAP.get(it.quality, "planner.quality_best"))
+            q_lbl = t("planner_detail.quality_"+it.quality)
             note_txt = it.last_error or (_fmt_local_ts(it.last_checked_ts) if it.last_checked_ts > 0 else "—")
             rid = self.tree.insert("", "end", values=(st_lbl, disp_name, mode_lbl, time_txt, q_lbl, note_txt))
             self._item_ids_by_row[rid] = it.id
+            if it.id in selected_ids:
+                self.tree.selection_add(rid)
+        self._update_details(self.tree, self._item_ids_by_row, self._schedule_detail)
 
         self._refresh_relay_tab(limit_cnt=limit_cnt, handoff_ids=handoff_ids)
         self._collab_refresh()
@@ -766,8 +818,6 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
             command=self._open_relay_bulk_import,
         )
         self.relay_bulk_btn.pack(side="left", padx=(0, 6))
-        ttk.Button(l_tb, text=t("relay.btn_move_up"), command=lambda: self._move_relay_leg(-1)).pack(side="left", padx=(0, 4))
-        ttk.Button(l_tb, text=t("relay.btn_move_down"), command=lambda: self._move_relay_leg(1)).pack(side="left", padx=(0, 4))
         ttk.Button(l_tb, text=t("relay.btn_sort_by_time"), command=self._sort_relay_legs_by_time).pack(side="left", padx=(0, 4))
         ttk.Button(l_tb, text=t("planner.btn_check_now"), command=self._check_selected_relay_now).pack(side="left", padx=(0, 4))
         ttk.Button(l_tb, text=t("relay.btn_skip_leg"), command=self._skip_selected_relay_leg).pack(side="left", padx=(0, 4))
@@ -783,18 +833,27 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         self.relay_tree.heading("time", text=t("planner.col_time"))
         self.relay_tree.heading("quality", text=t("planner.col_quality"))
         self.relay_tree.heading("note", text=t("planner.col_note"))
-        self.relay_tree.column("leg", width=56, anchor="center", stretch=False)
-        self.relay_tree.column("status", width=116, anchor="center", stretch=False)
-        self.relay_tree.column("title", width=250, anchor="w", stretch=True)
-        self.relay_tree.column("time", width=120, anchor="center", stretch=False)
-        self.relay_tree.column("quality", width=88, anchor="center", stretch=False)
-        self.relay_tree.column("note", width=140, anchor="w", stretch=True)
-
-        rvsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.relay_tree.yview)
-        self.relay_tree.configure(yscrollcommand=rvsb.set)
-        self.relay_tree.pack(side="left", fill="both", expand=True)
-        rvsb.pack(side="right", fill="y")
-        enable_drag_multi_select(self.relay_tree)
+        for col, width in (("leg",52),("status",85),("title",320),("time",105),("quality",72),("note",125)):
+            self.relay_tree.column(col, width=width, minwidth=48,
+                                   anchor="w" if col in ("title","note") else "center", stretch=col=="title")
+        rvsb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self._scroll_relay_y)
+        rhsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self._scroll_relay_x)
+        self.relay_tree.configure(yscrollcommand=rvsb.set, xscrollcommand=rhsb.set)
+        self.relay_tree.grid(row=0,column=0,sticky="nsew")
+        rvsb.grid(row=0,column=1,sticky="ns")
+        rhsb.grid(row=1,column=0,sticky="ew")
+        tree_wrap.columnconfigure(0,weight=1)
+        tree_wrap.rowconfigure(0,weight=1)
+        self._relay_tip = PlannerTreeTooltip(self.relay_tree, lambda row: self._row_details(self._relay_item_ids_by_row.get(row)))
+        self._relay_drag = PlannerRelayDrag(self.relay_tree,
+            lambda: [self._relay_item_ids_by_row[r] for r in self.relay_tree.get_children()],
+            self._commit_relay_drag)
+        self._relay_detail = add_readonly_details(legs_lf)
+        self.relay_tree.bind("<<TreeviewSelect>>", lambda e: self._update_details(
+            self.relay_tree, self._relay_item_ids_by_row, self._relay_detail))
+        self.relay_tree.bind("<MouseWheel>", self._hide_relay_tip, add="+")
+        self.relay_tree.bind("<Button-4>", self._hide_relay_tip, add="+")
+        self.relay_tree.bind("<Button-5>", self._hide_relay_tip, add="+")
         self.relay_tree.bind("<Button-3>", self._on_relay_tree_right_click)
         self.relay_tree.bind("<Delete>", lambda _e: self._remove_selected_relay_legs())
 
@@ -900,6 +959,22 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
     def _selected_relay_item_ids(self) -> List[str]:
         return [self._relay_item_ids_by_row[r] for r in self.relay_tree.selection() if r in self._relay_item_ids_by_row]
 
+    def _scroll_relay_x(self, *args):
+        self._relay_tip.hide()
+        self.relay_tree.xview(*args)
+
+    def _scroll_relay_y(self, *args):
+        self._relay_tip.hide()
+        self.relay_tree.yview(*args)
+
+    def _hide_relay_tip(self, event=None):
+        self._relay_tip.hide()
+
+    def _commit_relay_drag(self, ids):
+        proj = self._current_relay_project()
+        if proj and self.app.live_scheduler.reorder_relay_legs(proj.id, ids):
+            self.refresh_view()
+
     def _move_relay_leg(self, delta: int) -> None:
         proj = self._current_relay_project()
         mgr = getattr(self.app, "live_scheduler", None)
@@ -979,8 +1054,6 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         if row and row not in self.relay_tree.selection():
             self.relay_tree.selection_set(row)
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label=t("relay.btn_move_up"), command=lambda: self._move_relay_leg(-1))
-        menu.add_command(label=t("relay.btn_move_down"), command=lambda: self._move_relay_leg(1))
         menu.add_command(label=t("relay.btn_sort_by_time"), command=self._sort_relay_legs_by_time)
         menu.add_separator()
         menu.add_command(label=t("planner.btn_check_now"), command=self._check_selected_relay_now)
@@ -1037,6 +1110,9 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
             self.relay_toggle_btn.configure(text=t("relay.btn_pause_project"))
             legs = []
 
+        selected_ids = set(self._selected_relay_item_ids())
+        self._relay_tip.hide()
+        self._relay_drag.cancel()
         for child in self.relay_tree.get_children():
             self.relay_tree.delete(child)
         self._relay_item_ids_by_row.clear()
@@ -1057,7 +1133,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
             if it.status in (STATUS_COMPLETED, STATUS_SKIPPED):
                 done_cnt += 1
             disp = f"{it.streamer} — {it.title}" if (it.streamer and it.title) else (it.title or it.streamer or it.url)
-            q_lbl = t(_QUALITY_I18N_MAP.get(it.quality, "planner.quality_best"))
+            q_lbl = t("planner_detail.quality_"+it.quality)
             note_txt = it.last_error or (_fmt_local_ts(it.last_checked_ts) if it.last_checked_ts > 0 else "—")
             rid = self.relay_tree.insert(
                 "",
@@ -1065,6 +1141,9 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
                 values=(f"#{leg_no:02d}", st_lbl, disp, _fmt_local_ts(it.scheduled_start_ts), q_lbl, note_txt),
             )
             self._relay_item_ids_by_row[rid] = it.id
+            if it.id in selected_ids:
+                self.relay_tree.selection_add(rid)
+        self._update_details(self.relay_tree, self._relay_item_ids_by_row, self._relay_detail)
 
         if total_legs == 0:
             self.relay_progress_var.set(t("relay.progress_empty"))
@@ -1121,6 +1200,9 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
             pass
 
     def _on_close(self) -> None:
+        self._schedule_tip.hide()
+        self._relay_tip.hide()
+        self._relay_drag.cancel()
         if getattr(self.app, "_event_planner_window", None) is self:
             self.app._event_planner_window = None
         if self.winfo_exists():

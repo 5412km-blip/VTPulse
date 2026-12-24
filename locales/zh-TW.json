@@ -1213,5 +1213,15 @@
   "collab.working": "處理中…",
   "collab.done": "批次處理完成",
   "collab.still_live": "該成員仍在直播中，請等關台轉 VOD 後再抓精華，或改用即時側錄。",
-  "collab.need_anchor": "請先指定主視角本機素材。"
+  "collab.need_anchor": "請先指定主視角本機素材。",
+  "planner_detail.title": "標題",
+  "planner_detail.streamer": "主播／頻道",
+  "planner_detail.project": "企劃／棒次",
+  "planner_detail.url": "網址",
+  "planner_detail.empty": "選取一筆項目以查看完整資訊。",
+  "planner_detail.quality_best": "最佳",
+  "planner_detail.quality_1080p": "1080p",
+  "planner_detail.quality_720p": "720p",
+  "planner_detail.quality_480p": "480p",
+  "planner_detail.quality_audio_only": "僅音訊"
 }

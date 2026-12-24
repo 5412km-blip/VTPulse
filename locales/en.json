@@ -1213,5 +1213,15 @@
   "collab.working": "Working…",
   "collab.done": "Batch complete",
   "collab.still_live": "Member is still live. Wait for the VOD or use live recording.",
-  "collab.need_anchor": "Set local anchor media first."
+  "collab.need_anchor": "Set local anchor media first.",
+  "planner_detail.title": "Title",
+  "planner_detail.streamer": "Streamer / channel",
+  "planner_detail.project": "Project / leg",
+  "planner_detail.url": "URL",
+  "planner_detail.empty": "Select an item for details.",
+  "planner_detail.quality_best": "Best",
+  "planner_detail.quality_1080p": "1080p",
+  "planner_detail.quality_720p": "720p",
+  "planner_detail.quality_480p": "480p",
+  "planner_detail.quality_audio_only": "Audio"
 }

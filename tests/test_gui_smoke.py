@@ -1265,6 +1265,8 @@ def run_gui_smoke() -> int:
                                 f"{lc}: ep=({ew}x{eh},btns={ebtns_ok},clamp={eclamped}), bulk=({bw}x{bh},btns={bbtns_ok},clamp={bclamped})"
                             )
                         ep_win._on_close()
+                from test_planner_gui import check_planner_gui
+                check_planner_gui(app)
                 from test_collab_gui import check_collab_gui
                 check_collab_gui(app)
                 app.live_scheduler.delete_project(smoke_proj.id)

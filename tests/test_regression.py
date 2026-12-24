@@ -13781,6 +13781,31 @@ class TestSecurityHardeningRound2(unittest.TestCase):
             self.assertTrue(any(g.get("name") == "聖誕歌回接力" for g in dummy.vod_groups))
 
 
+class PlannerDisplayTests(unittest.TestCase):
+    def test_schedule_sort(self):
+        from live_scheduler import ScheduledLiveItem
+        from planner_widgets import sort_schedule_display_items
+        items = [ScheduledLiveItem(str(t), "url", scheduled_start_ts=t) for t in (1200, 0, 600, 0.5, 1000)]
+        items.append(ScheduledLiveItem("done", "url", scheduled_start_ts=0.1, status="completed"))
+        self.assertEqual([i.id for i in sort_schedule_display_items(items)], ["0.5","600","1000","1200","0","done"])
+        self.assertEqual([i.id for i in sort_schedule_display_items(items, descending=True)], ["1200","1000","600","0.5","0","done"])
+
+    def test_compact_name(self):
+        from live_scheduler import ScheduledLiveItem
+        from planner_widgets import format_schedule_display_name
+        item = ScheduledLiveItem("a","url",streamer="主播",title="直播標題",
+                                 project_id="long"*100,project_type="relay",order_index=2)
+        self.assertEqual(format_schedule_display_name(item),"[#02] 主播｜直播標題")
+        item.project_type = ""
+        self.assertEqual(format_schedule_display_name(item),"主播｜直播標題")
+
+    def test_reorder(self):
+        from planner_widgets import reorder_display_ids
+        self.assertEqual(reorder_display_ids(["a","b","c"],"a",2),["b","c","a"])
+        self.assertEqual(reorder_display_ids(["a","b","c"],"c",0),["c","a","b"])
+        self.assertEqual(reorder_display_ids(["a","b"],"a",-1),["a","b"])
+
+
 from test_collab import CollabTests
 
 
