@@ -273,6 +273,14 @@ def collect_managed_vod_delete_targets(
     seen: dict[str, Path] = {}
 
     def _add_target(p: Path) -> None:
+        # Collaboration folders are managed by their projects.
+        try:
+            p.resolve().relative_to(dl_root / "collabs")
+            return
+        except ValueError:
+            pass
+        except (OSError, RuntimeError):
+            return
         try:
             key = str(p.resolve()).casefold()
         except (OSError, RuntimeError):

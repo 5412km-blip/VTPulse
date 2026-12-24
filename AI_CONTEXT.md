@@ -88,7 +88,7 @@
 
 主程式為 Tkinter（`ttk`）桌面應用，採自研主題引擎 [ui_theme.py](ui_theme.py)，提供 6 套四字對齊現代主題（`明亮清新`、`沉穩黑曜`、`焦糖奶霜`、`森野大地`、`湛藍海霧`、`暮紫星塵`）與頂部工具列（系統設定、🧩 瀏覽器插件管理、本機直播庫、表格批次、關鍵字搜尋、主題切換、🌐 四語切換、`🔒 僅本機模式`），支援 Windows 系統匣背景運行（`windows_tray.py`）、單一實例 Mutex 與 `VTPulse.exe`（`vtpulse://` 協定喚醒）。
 
-1. **🎬 直播精華剪輯**：網址載入／免載原片／多段 IN-OUT 區間管理、拆歌模式（預設上鎖防誤觸）、平行直播側錄池（最多 3 場並發＋VOD 禮讓續傳）、Step 1 熱點預篩（Rust 加速／音訊補點／歌回聲學偵測）→ Step 2 AI 精華分析 → 無損或精準重編碼切片、試聽微調（`trim_qt.py`／`ui_trim_tk.py`／獨立置頂瀏覽器空降預覽）、NLE 時間軸匯出（FCPXML／EDL／XML）。
+1. **🎬 直播精華剪輯**：網址載入／免載原片／多段 IN-OUT 區間管理、拆歌模式（預設上鎖防誤觸）、平行直播側錄池（預設 3 場，可於系統設定調整 1～10 場並發＋單路畫質分級＋錯峰啟動＋VOD 禮讓續傳）、Step 1 熱點預篩（Rust 加速／音訊補點／歌回聲學偵測）→ Step 2 AI 精華分析 → 無損或精準重編碼切片、試聽微調（`trim_qt.py`／`ui_trim_tk.py`／獨立置頂瀏覽器空降預覽）、NLE 時間軸匯出（FCPXML／EDL／XML）。
 2. **🎙️ 人聲 / 背景分離**（`ui_vocal_sep.py` + `vocal_separator.py`）：隔離環境 `bin/audio_separator/`（RoFormer／HTDemucs），支援 OBS 多音軌自動偵測、單軌分離與無損全抽。
 3. **📝 影片轉 SRT 字幕**（`whisper_engine.py` + `lyrics_aligner.py` + `custom_asr.py`）：支援 `faster-whisper`（CUDA／CPU）、`Const-me DirectCompute`、`whisper.cpp`、`openai-whisper`、隔離環境 `Cohere Transcribe 2` 與自訂 ASR；來源語言首項為 `自動偵測`；支援歌詞強制對齊、多語 AI 翻譯與專名詞庫挑選。
 4. **📥 全平台純下載影片**：多平台 VOD／清單／頻道背景佇列、拖曳排序、中斷續傳與防重複檢查。
@@ -103,6 +103,8 @@
 | `converter.py` | 主視窗 `ClipperApp`、啟動優先載入 `ui_language`、五大分頁排版、工作排程、平行直播側錄池、任務語言鎖定、空降預覽、設定讀寫與全域例外捕捉 |
 | `i18n.py` / `locales/*.json` | 四語管理（`t()`、`tr_text()`、`tr_log()` 具冪等快取與防疊字保護）、四語主語系檔與 `runtime_phrases.json` 執行期片語庫 |
 | `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項元件非阻塞掃描、Windows `PATH` 即時重讀、`bin/yt-dlp.exe` 與隔離版 `bin/streamlink/`（Twitch 側錄去廣告）官方單鍵下載與 SHA-256 驗證、去敏感化診斷報告 |
+| `version.py` | 單一來源版號（`APP_VERSION`）、唯讀 GitHub Releases 更新檢查（經 `open_public_url()` 安全連線、濾除 `draft`/`prerelease`）、24 小時冷卻與略過版本判定（`should_auto_check_update`／`should_notify_update`） |
+| `live_scheduler.py` / `ui_event_planner.py` | 預約直播側錄排程引擎（YouTube 待機室輕量直讀、分級輪詢、🚩 接力企劃批次匯入與滑動重疊交接監控、`cache/live_schedules.json` 原子持久化、Windows `ES_SYSTEM_REQUIRED` 防休眠）與「📅 企劃與預約排程」獨立視窗 |
 | `vtpulse_mcp_server.py` | 獨立零依賴 MCP stdio JSON-RPC 2.0 伺服器（強制僅連 `127.0.0.1`、Token 遮罩、白名單工具（含唯讀 `vtpulse_get_highlights`，標題與摘要已清除控制字元並截斷）與預設停用 `vtpulse_stop`） |
 | `bot.py` | `yt-dlp` 下載核心、`DownloadCancelToken`（子孫程序樹優雅停止＋VOD 禮讓）、`LiveRangeBlockedError`、`.part` 封裝轉正與熱點預篩 |
 | `local_bridge.py` / `browser_extension/` | 僅綁 `127.0.0.1` 之本機 HTTP JSON 橋接（含 `Host` 與 `X-Clipper-Token` 驗證）與 Chrome／Edge Manifest V3 插件（四語 `_locales`、進行中直播雙層防呆鎖、看台標記與既有分頁跳轉） |
@@ -126,3 +128,7 @@
 
 - **`yt-dlp` 獨立執行檔優先**：`yt-dlp` 自 2025.10.22 起最低需要 Python 3.10+；Windows 部署與執行務必使用獨立封裝版 `yt-dlp.exe`（內嵌新版 Python，不受 `.venv` Python 3.9 限制），不可依賴 `.venv` 內的 pip 版 `yt-dlp`。
 - **相容性已解耦**：已全面移除標準庫 `audioop` 依賴，核心程式碼可在 Python 3.9–3.13 正常執行；待本機 `.venv` 升級至 Python 3.11 後，可依規劃解除第 1 條的 3.9 語法過渡期約束。
+
+## 🤝 連動多視角企劃
+
+企劃與預約排程的「連動多視角」分頁可管理主、副視角與個別側錄策略。時間差定義為副視角片內時間減主視角片內時間，優先使用單點校準，其次使用開播或開錄 UTC。副視角可依主視角精華區間及前後緩衝集中下載。素材、collab_manifest.json 與多軌 FCPXML 集中於 downloads/collabs/<安全企劃名稱>/。主視角需指定本機素材，才能匯出時間軸。

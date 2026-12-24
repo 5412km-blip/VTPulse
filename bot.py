@@ -1702,10 +1702,59 @@ def is_youtube_url(url: str) -> bool:
     return ("youtube.com/" in low) or ("youtu.be/" in low)
 
 
+LIVE_QUALITY_PRESETS: Tuple[str, ...] = ("best", "1080p", "720p", "480p", "audio_only")
+
+
+def normalize_live_quality_preset(quality: Any) -> str:
+    """正規化直播側錄單路畫質分級（預設 'best'）。"""
+    raw = str(quality or "").strip().lower()
+    if raw in LIVE_QUALITY_PRESETS:
+        return raw
+    if raw in ("audio", "audio-only", "mp3", "m4a"):
+        return "audio_only"
+    if raw in ("1080", "1080p60"):
+        return "1080p"
+    if raw in ("720", "720p60"):
+        return "720p"
+    if raw in ("480", "480p60"):
+        return "480p"
+    return "best"
+
+
+def get_streamlink_quality_spec(live_quality: str = "best") -> str:
+    """回傳 Streamlink 對應的畫質挑選字串。"""
+    q = normalize_live_quality_preset(live_quality)
+    if q == "1080p":
+        return "1080p60,1080p,best"
+    if q == "720p":
+        return "720p60,720p,best"
+    if q == "480p":
+        return "480p60,480p,best"
+    if q == "audio_only":
+        return "audio_only"
+    return "best"
+
+
+def get_ytdlp_live_format_spec(live_quality: str = "best") -> str:
+    """回傳 yt-dlp 進行中直播側錄對應的 -f 畫質格式字串。"""
+    q = normalize_live_quality_preset(live_quality)
+    if q == "1080p":
+        return "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best"
+    if q == "720p":
+        return "bestvideo[height<=720]+bestaudio/best[height<=720]/best"
+    if q == "480p":
+        return "bestvideo[height<=480]+bestaudio/best[height<=480]/best"
+    if q == "audio_only":
+        return "bestaudio/best"
+    return "bestvideo+bestaudio/best"
+
+
 def build_streamlink_twitch_cmd(
     streamlink_bin: str,
     url: str,
     version_tuple: Optional[Tuple[int, int, int]] = None,
+    *,
+    live_quality: str = "best",
 ) -> List[str]:
     """
     組合 Twitch 直播側錄用的 Streamlink 指令：
@@ -1717,7 +1766,7 @@ def build_streamlink_twitch_cmd(
         cmd.append("--twitch-disable-ads")
     cmd.extend([
         str(url),
-        "best",
+        get_streamlink_quality_spec(live_quality),
         "--stdout",
         "--retry-streams", "5",
         "--retry-max", "5",
@@ -2025,6 +2074,7 @@ def record_twitch_live_with_streamlink(
     target_part_path: Path,
     *,
     streamlink_bin: Optional[str] = None,
+    live_quality: str = "best",
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -2042,7 +2092,7 @@ def record_twitch_live_with_streamlink(
         return 1, "streamlink not found", None
     ff_bin = get_ffmpeg_bin()
     ver_str, ver_tuple = get_streamlink_version(sl_bin)
-    sl_cmd = build_streamlink_twitch_cmd(sl_bin, url, version_tuple=ver_tuple)
+    sl_cmd = build_streamlink_twitch_cmd(sl_bin, url, version_tuple=ver_tuple, live_quality=live_quality)
     target_part_path.parent.mkdir(parents=True, exist_ok=True)
     ff_cmd = [
         ff_bin,
@@ -3799,6 +3849,7 @@ def download_vod_assets(
     live_from_start: bool = False,
     prefer_streamlink_twitch: bool = True,
     youtube_sponsorblock: bool = False,
+    live_quality: str = "best",
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -3978,6 +4029,7 @@ def download_vod_assets(
                     url=url,
                     target_part_path=sl_part,
                     streamlink_bin=sl_exe,
+                    live_quality=live_quality,
                     cancel_token=cancel_token,
                     log=log,
                     progress_cb=progress_cb,
@@ -4260,6 +4312,7 @@ GENERIC_QUALITY_MAP = {
     "最高畫質 MP4（預設）": "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
     "1080p MP4": "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[height<=1080][ext=mp4]/best[height<=1080]/best",
     "720p MP4": "bestvideo[height<=720][ext=mp4]+bestaudio[ext=m4a]/best[height<=720][ext=mp4]/best[height<=720]/best",
+    "480p MP4": "bestvideo[height<=480][ext=mp4]+bestaudio[ext=m4a]/best[height<=480][ext=mp4]/best[height<=480]/best",
     "僅下載音訊 (MP3)": "bestaudio/best",
 }
 
@@ -4584,6 +4637,7 @@ def download_generic_video(
     live_from_start: bool = False,
     prefer_streamlink_twitch: bool = True,
     youtube_sponsorblock: bool = False,
+    live_quality: str = "best",
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -4805,7 +4859,7 @@ def download_generic_video(
             cmd.extend([
                 "--yes-playlist" if allow_playlist else "--no-playlist",
                 "--windows-filenames",
-                "-f", "bestvideo+bestaudio/best" if live_record_mode else fmt_str,
+                "-f", get_ytdlp_live_format_spec(live_quality) if live_record_mode else fmt_str,
                 "-o", out_template,
                 "--print", "after_move:filepath",
             ])
@@ -4911,6 +4965,7 @@ def download_generic_video(
                     url=url,
                     target_part_path=sl_part,
                     streamlink_bin=sl_exe,
+                    live_quality=live_quality,
                     cancel_token=cancel_token,
                     log=log,
                     progress_cb=progress_cb,
@@ -6600,3 +6655,28 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+def download_collab_highlight(url, output_dir, output_stem, start_sec, end_sec,
+                              *, local_only=False, **kwargs):
+    """Download one collaboration range and preserve its source-time offset."""
+    if local_only or os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1":
+        raise ValueError("Local-only mode is enabled")
+    import math
+    start = max(0, int(math.floor(start_sec)))
+    end = int(math.ceil(end_sec))
+    result = download_generic_video(
+        url=url, output_dir=output_dir, custom_filename=output_stem,
+        start_sec=start, end_sec=end, **kwargs)
+    path = Path(result["file"])
+    info = path.with_suffix(".info.json")
+    data = {}
+    if info.is_file():
+        try:
+            data = json.loads(info.read_text(encoding="utf-8"))
+        except (ValueError, OSError):
+            data = {}
+    if not isinstance(data, dict):
+        data = {}
+    data["_range_offset_sec"] = float(start)
+    info.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    return result

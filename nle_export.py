@@ -318,3 +318,84 @@ def export_clips_to_edl(
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text("\n".join(lines), encoding="utf-8")
     return output_path
+
+def export_collab_multitrack_fcpxml(output_path, project_name, tracks, fps=30.0) -> str:
+    """Export local media references with lane, timeline_start_sec, source_start_sec and duration_sec."""
+    from fractions import Fraction
+    rate = Fraction(str(fps)).limit_denominator(1001)
+    if rate <= 0 or not tracks:
+        raise ValueError("A positive frame rate and tracks are required")
+    num, den = rate.numerator, rate.denominator
+    def frames(seconds):
+        return int(round(float(seconds) * num / den))
+    def tm(n):
+        return "%d/%ds" % (int(n) * den, num)
+    root = ET.Element("fcpxml", version="1.9")
+    resources = ET.SubElement(root, "resources")
+    ET.SubElement(resources, "format", id="r1", name="Video", frameDuration=tm(1),
+                  width="1920", height="1080")
+    assets = {}
+    clips = []
+    for track in tracks:
+        path = Path(track["path"]).resolve()
+        lane = int(track.get("lane", 0))
+        pos = frames(track.get("timeline_start_sec", 0))
+        start = frames(track.get("source_start_sec", 0))
+        dur = frames(track["duration_sec"])
+        if lane < 0 or start < 0 or dur <= 0:
+            raise ValueError("Invalid clip position or duration")
+        if pos < 0:
+            start -= pos
+            dur += pos
+            pos = 0
+        if dur <= 0:
+            continue
+        clips.append((lane, pos, start, dur, path))
+        assets[path] = max(assets.get(path, 0), start + dur)
+    if not clips or not any(c[0] == 0 for c in clips):
+        raise ValueError("A primary track is required")
+    refs = {}
+    for path, dur in assets.items():
+        ref = "r%d" % (len(refs) + 2)
+        refs[path] = ref
+        asset = ET.SubElement(resources, "asset", id=ref, name=path.name, start="0s",
+                              duration=tm(dur), hasVideo="1", format="r1")
+        ET.SubElement(asset, "media-rep", kind="original-media", src=path.as_uri())
+    library = ET.SubElement(root, "library")
+    event = ET.SubElement(library, "event", name=str(project_name))
+    project = ET.SubElement(event, "project", name=str(project_name))
+    total = max(c[1] + c[3] for c in clips)
+    seq = ET.SubElement(project, "sequence", format="r1", duration=tm(total),
+                        tcStart="0s", tcFormat="NDF", audioLayout="stereo", audioRate="48k")
+    spine = ET.SubElement(seq, "spine")
+    parents = []
+    cursor = 0
+    def gap(begin, end):
+        node = ET.SubElement(spine, "gap", name="Gap", offset=tm(begin),
+                             start="0s", duration=tm(end - begin))
+        parents.append((begin, end, 0, node))
+    for lane, pos, start, dur, path in sorted(clips, key=lambda c: (c[0], c[1])):
+        if lane:
+            continue
+        if pos < cursor:
+            raise ValueError("Primary clips overlap")
+        if pos > cursor:
+            gap(cursor, pos)
+        node = ET.SubElement(spine, "asset-clip", ref=refs[path], name=path.name,
+                             lane="0", offset=tm(pos), start=tm(start), duration=tm(dur))
+        parents.append((pos, pos + dur, start, node))
+        cursor = pos + dur
+    if cursor < total:
+        gap(cursor, total)
+    for lane, pos, start, dur, path in clips:
+        if not lane:
+            continue
+        parent = next(p for p in parents if p[0] <= pos < p[1])
+        ET.SubElement(parent[3], "asset-clip", ref=refs[path], name=path.name,
+                      lane=str(lane), offset=tm(parent[2] + pos - parent[0]),
+                      start=tm(start), duration=tm(dur))
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text('<?xml version="1.0" encoding="UTF-8"?>' + chr(10) +
+                   '<!DOCTYPE fcpxml>' + chr(10) + ET.tostring(root, encoding="unicode"), encoding="utf-8")
+    return str(out)

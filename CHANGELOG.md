@@ -7,6 +7,14 @@
 
 ## 2026-12-24
 
+### 背景更新檢查、直播排程與連動多視角企劃
+
+- **啟動背景靜默檢查更新與新手友善更新引導（`version.py`、`converter.py`、`ui_dialogs.py`、`env_check.py`）**：新增啟動後延遲 2.5 秒背景檢查、24 小時冷卻、略過版本與自動檢查設定，過濾 Draft／Pre-release 並遵守僅本機模式。新增 `AppUpdateDialog` 固定底列更新引導，提供更新摘要、保留資料庫的四步覆蓋教學與開啟程式資料夾入口。
+- **彈性平行直播側錄池、預約側錄排程引擎與 Windows 防休眠（`live_scheduler.py`、`ui_event_planner.py`、`bot.py`、`media_ops.py`、`ui_dialogs.py`、`converter.py`）**：並發上限可調整為 1～10 場，預設 3 場。支援五級單路畫質、2.5 秒錯峰啟動與開錄 UTC 時間戳。新增預約排程、待機室與頻道時間窗分級輪詢、YouTube 待機室直讀及 Windows 防休眠。
+- **🚩 接力企劃自動化模式（`live_scheduler.py`、`ui_event_planner.py`、`converter.py`）**：支援批次抽取網址、探測並依開播時間排序，透過滑動重疊交接監控提前追蹤下一棒。錄製完成後依企劃分類並加上棒次前綴，保留同場歸併。
+- **🤝 連動多視角企劃與多軌 FCPXML 匯出（`collab_workflow.py`、`collab_ui.py`、`nle_export.py`、`ui_vod_library.py`）**：支援主副視角混合側錄與精華下載，優先使用單點校準，亦可依開播／開錄 UTC 粗對齊。時間差定義為副視角時間減主視角時間。精華集中於 `downloads/collabs/<安全企劃名稱>/`，包含 `collab_manifest.json` 與 `.vtpulse_collab_dir`，並可匯出多軌 FCPXML。
+- **驗證紀錄**：`APP_VERSION` 維持 `1.0.0`，四語各 1,215 個 Key。提供的當時驗證數據為 Python 編譯 48 支、回歸 262 / 262、GUI 129 / 129、連動測試 7 / 7、連動 GUI 與釋出自檢通過。上述完整 L3 數據尚待本輪獨立核實。
+
 ### 安全複查修補、刪除邊界加固、MCP 清洗、文件同步與測試設定隔離修正
 - **`bin/streamlink/` 排除規則補齊（`.gitignore`、`scripts/pre_release_check.py`、`bin/README.md`、`README.md`）**：將 `bin/streamlink/` 整個子樹納入 Git 忽略與釋出 ZIP 排除清單（`FORBIDDEN_DIR_PREFIXES`），避免環境健檢下載的可攜式執行檔與相依檔案誤進版控或發行包。
 - **SSRF DNS 解析後檢查與 `bot.py` 標頭縱深防禦（`local_bridge.py`、`bot.py`）**：新增 `_host_resolves_to_disallowed_ip()`、`_is_valid_bridge_url_resolved()` 與 `open_public_url()`，於連線前及 `_SafePublicRedirectHandler` 每次重導向前驗證解析後 IP 不落於私有／迴圈／link-local／保留／CGNAT 網段，並將 `bot.py` 5 處裸 `urlopen` 統一收斂至 `open_public_url()`；`referer`／`user_agent` 傳給 `yt-dlp` 前再次移除控制字元並改用 `--referer=<值>`／`--user-agent=<值>` 傳遞。

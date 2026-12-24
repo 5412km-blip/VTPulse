@@ -66,8 +66,10 @@ def run_gui_smoke() -> int:
     initial_crash_size = crash_log.stat().st_size if crash_log.is_file() else 0
 
     # 完整隔離設定檔至臨時目錄（僅唯讀複製初始結構，絕不寫回真實 config.json 或 bridge_config.json）
+    import live_scheduler as _live_sched_mod
     isolated_tmp = tempfile.TemporaryDirectory()
     isolated_cfg_path = Path(isolated_tmp.name) / "config.json"
+    isolated_sched_path = Path(isolated_tmp.name) / "live_schedules.json"
     real_cfg_path = ROOT_DIR / "config.json"
     if real_cfg_path.is_file():
         isolated_cfg_path.write_bytes(real_cfg_path.read_bytes())
@@ -84,6 +86,8 @@ def run_gui_smoke() -> int:
 
     # 攔截實際下載工作緒、彈窗與本機設定／橋接配對寫入，避免壓測期間連網或汙染真實檔案
     patches = [
+        mock.patch.dict(os.environ, {"VTPULSE_TEST_MODE": "1"}),
+        mock.patch.object(converter, "_UI_CRASH_LOG_PATH", Path(isolated_tmp.name) / "ui_crash.log"),
         mock.patch.object(messagebox, "showinfo", side_effect=_rec_box("info", "ok")),
         mock.patch.object(messagebox, "showwarning", side_effect=_rec_box("warn", "ok")),
         mock.patch.object(messagebox, "showerror", side_effect=_rec_box("error", "ok")),
@@ -91,6 +95,7 @@ def run_gui_smoke() -> int:
         mock.patch.object(messagebox, "askokcancel", side_effect=_rec_box("okcancel", False)),
         mock.patch.object(messagebox, "askyesnocancel", side_effect=_rec_box("yesnocancel", None)),
         mock.patch.object(converter, "CONFIG_PATH", isolated_cfg_path),
+        mock.patch.object(_live_sched_mod, "DEFAULT_SCHEDULES_PATH", isolated_sched_path),
         mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True),
         mock.patch.object(converter, "write_bridge_pairing_config", return_value=None),
         mock.patch.object(local_bridge, "write_bridge_pairing_config", return_value=None),
@@ -867,9 +872,11 @@ def run_gui_smoke() -> int:
                     app.update_idletasks()
                     relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
 
-                    # 驗證新增的 Streamlink 與 SponsorBlock 兩個開關也完整納入 Dirty State 快照比對與底部按鈕可見
+                    # 驗證新增的 Streamlink、SponsorBlock 與開機自動檢查更新開關也完整納入 Dirty State 快照比對與底部按鈕可見
                     orig_sl = bool(st_dlg.prefer_streamlink_twitch_var.get())
                     orig_sb = bool(st_dlg.youtube_sponsorblock_var.get())
+                    orig_upd = bool(st_dlg.auto_check_updates_var.get())
+                    orig_cap = int(st_dlg.max_concurrent_live_records_var.get())
                     st_dlg.prefer_streamlink_twitch_var.set(not orig_sl)
                     app.update_idletasks()
                     sl_dirty = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
@@ -882,6 +889,19 @@ def run_gui_smoke() -> int:
                     st_dlg.youtube_sponsorblock_var.set(orig_sb)
                     app.update_idletasks()
                     sb_relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    st_dlg.auto_check_updates_var.set(not orig_upd)
+                    app.update_idletasks()
+                    upd_dirty = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
+                    st_dlg.auto_check_updates_var.set(orig_upd)
+                    app.update_idletasks()
+                    upd_relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    st_dlg.max_concurrent_live_records_var.set(5 if orig_cap != 5 else 6)
+                    app.update_idletasks()
+                    cap_dirty = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
+                    st_dlg.max_concurrent_live_records_var.set(orig_cap)
+                    app.update_idletasks()
+                    cap_relocked = str(st_dlg.save_btn.cget("state")) == "disabled" and not st_dlg._is_dirty()
+                    has_check_upd_btn = hasattr(st_dlg, "check_update_btn") and st_dlg.check_update_btn.winfo_exists()
                     st_footer_ok = (
                         st_dlg.save_btn.winfo_ismapped()
                         and st_dlg.cancel_btn.winfo_ismapped()
@@ -893,9 +913,9 @@ def run_gui_smoke() -> int:
                         st_dlg._request_close()
                     closed_cleanly = not st_dlg.winfo_exists()
                     _check(
-                        "系統設定 Dirty State（含 Streamlink／SponsorBlock 快照與底部按鈕可見）與離開防呆",
-                        init_disabled and dirty_enabled and stayed_open and relocked and sl_dirty and sl_relocked and sb_dirty and sb_relocked and st_footer_ok and closed_cleanly,
-                        f"init={init_disabled}, dirty={dirty_enabled}, stayed={stayed_open}, relocked={relocked}, sl={sl_dirty}/{sl_relocked}, sb={sb_dirty}/{sb_relocked}, footer={st_footer_ok}, closed={closed_cleanly}",
+                        "系統設定 Dirty State（含 Streamlink／SponsorBlock／自動更新／並發上限快照與底部按鈕可見）與離開防呆",
+                        init_disabled and dirty_enabled and stayed_open and relocked and sl_dirty and sl_relocked and sb_dirty and sb_relocked and upd_dirty and upd_relocked and cap_dirty and cap_relocked and has_check_upd_btn and st_footer_ok and closed_cleanly,
+                        f"init={init_disabled}, dirty={dirty_enabled}, stayed={stayed_open}, relocked={relocked}, sl={sl_dirty}/{sl_relocked}, sb={sb_dirty}/{sb_relocked}, upd={upd_dirty}/{upd_relocked}, cap={cap_dirty}/{cap_relocked}, btn={has_check_upd_btn}, footer={st_footer_ok}, closed={closed_cleanly}",
                     )
                 else:
                     _check("系統設定 Dirty State（未改鎖定→修改亮起→改回再鎖定）與離開防呆", False, "無法開啟 AppSettingsDialog")
@@ -945,6 +965,44 @@ def run_gui_smoke() -> int:
                     "ad_cuts.txt_line_preroll",
                     "ad_cuts.txt_line_midroll",
                     "log.twitch_ad_chapters_written",
+                    "settings.auto_check_updates",
+                    "settings.btn_check_update_now",
+                    "update_dlg.title",
+                    "update_dlg.version_banner",
+                    "update_dlg.release_name_prefix",
+                    "update_dlg.notes_section",
+                    "update_dlg.notes_empty",
+                    "update_dlg.guide_section",
+                    "update_dlg.step1",
+                    "update_dlg.step2",
+                    "update_dlg.step3",
+                    "update_dlg.step4",
+                    "update_dlg.app_dir_label",
+                    "update_dlg.btn_open_app_dir",
+                    "update_dlg.btn_download",
+                    "update_dlg.btn_later",
+                    "update_dlg.btn_skip",
+                    "update_dlg.open_dir_error",
+                    "settings.max_concurrent_live_label",
+                    "settings.max_concurrent_live_hint",
+                    "planner.toolbar_btn",
+                    "planner.window_title",
+                    "planner.tab_schedule",
+                    "planner.sleep_active",
+                    "planner.sleep_idle",
+                    "planner.pool_status",
+                    "planner.btn_add_schedule",
+                    "planner.hint_probing",
+                    "planner.hint_upcoming_loaded",
+                    "planner.hint_already_live",
+                    "planner.hint_already_ended",
+                    "relay.tab_title",
+                    "relay.cap_warn_banner",
+                    "relay.btn_bulk_import",
+                    "relay.status_handoff_watch",
+                    "relay.status_skipped",
+                    "relay.bulk_title",
+                    "relay.bulk_btn_probe_add",
                 ]
                 _proj_root = Path(__file__).resolve().parent.parent
                 locale_dicts = {
@@ -1110,6 +1168,112 @@ def run_gui_smoke() -> int:
                     app.clips = orig_clips
                     app._selected_clip_idx = orig_sel_idx
                     app._set_trim_launch_busy(False)
+
+                # 驗證 AppUpdateDialog 四語與 800x600 低解析度夾限＋固定底列可視，以及測試模式啟動不連網
+                import version as _ver_mod
+                import ui_dialogs as _uid_mod
+
+                sample_upd = _ver_mod.UpdateCheckResult(
+                    status=_ver_mod.STATUS_UPDATE_AVAILABLE,
+                    current_version="1.0.0",
+                    latest_version="1.0.1",
+                    release_url="https://github.com/5412km-blip/VTPulse/releases/tag/v1.0.1",
+                    release_name="VTPulse v1.0.1 安全與體驗更新",
+                    release_notes="• 新增啟動背景靜默檢查更新\n• 新增新手友善 4 步驟覆蓋指引\n• 修復多項邊界問題",
+                )
+                upd_lang_fails: list[str] = []
+                for lc in ("zh-TW", "en", "ja", "ko"):
+                    i18n.set_language(lc)
+                    with mock.patch.object(_uid_mod, "get_screen_work_area", return_value=(0, 0, 800, 600)):
+                        udlg = _uid_mod.AppUpdateDialog(app, sample_upd, parent=app)
+                        udlg.update_idletasks()
+                        udlg.update()
+                        dw = udlg.winfo_width()
+                        dh = udlg.winfo_height()
+                        dtop = udlg.winfo_rooty()
+                        dleft = udlg.winfo_rootx()
+                        btns = (udlg.download_btn, udlg.later_btn, udlg.skip_btn)
+                        btns_ok = all(
+                            b.winfo_ismapped()
+                            and (b.winfo_rooty() + b.winfo_height()) <= (dtop + dh + 2)
+                            and (b.winfo_rootx() + b.winfo_width()) <= (dleft + dw + 2)
+                            and b.winfo_width() >= b.winfo_reqwidth() - 2
+                            for b in btns
+                        )
+                        clamped_ok = dw <= int(800 * 0.92) + 2 and dh <= int(600 * 0.88) + 2
+                        if not (btns_ok and clamped_ok):
+                            upd_lang_fails.append(f"{lc}: dw={dw}, dh={dh}, btns_ok={btns_ok}, clamped={clamped_ok}")
+                        udlg._on_close()
+                i18n.set_language("zh-TW")
+                _check(
+                    "AppUpdateDialog 四語與 800x600 低解析度夾限＋固定底列不裁切",
+                    len(upd_lang_fails) == 0,
+                    "; ".join(upd_lang_fails),
+                )
+
+                # 確認測試模式下啟動檢查絕不發起外網請求或彈窗
+                app._startup_update_checked = False
+                with mock.patch.object(_ver_mod, "check_github_update", side_effect=AssertionError("測試模式不應連網檢查更新")):
+                    app._schedule_startup_update_check()
+                _check("測試模式啟動更新檢查靜默跳過不連網", True)
+
+                # 驗證 EventPlannerWindow（含第二分頁「🚩 接力企劃」與批次貼入對話框）四語與 800x600 低解析度夾限＋固定底列不裁切
+                import ui_event_planner as _ep_mod
+
+                ep_lang_fails: list[str] = []
+                smoke_proj = app.live_scheduler.create_project("Smoke Relay")
+                for lc in ("zh-TW", "en", "ja", "ko"):
+                    i18n.set_language(lc)
+                    with mock.patch.object(_ep_mod, "get_screen_work_area", return_value=(0, 0, 800, 600)):
+                        ep_win = _ep_mod.EventPlannerWindow(app)
+                        ep_win.notebook.select(ep_win._relay_tab)
+                        ep_win.update_idletasks()
+                        ep_win.update()
+                        ew = ep_win.winfo_width()
+                        eh = ep_win.winfo_height()
+                        etop = ep_win.winfo_rooty()
+                        eleft = ep_win.winfo_rootx()
+                        ebtns = (ep_win.refresh_btn, ep_win.close_btn)
+                        ebtns_ok = all(
+                            b.winfo_ismapped()
+                            and (b.winfo_rooty() + b.winfo_height()) <= (etop + eh + 2)
+                            and (b.winfo_rootx() + b.winfo_width()) <= (eleft + ew + 2)
+                            and b.winfo_width() >= b.winfo_reqwidth() - 2
+                            for b in ebtns
+                        )
+                        eclamped = ew <= int(800 * 0.92) + 2 and eh <= int(600 * 0.88) + 2
+                        # 同步檢查批次貼入對話框在 800x600 下的固定底列與夾限
+                        bdlg = _ep_mod.RelayBulkImportDialog(app, ep_win, smoke_proj.id)
+                        bdlg.update_idletasks()
+                        bdlg.update()
+                        bw = bdlg.winfo_width()
+                        bh = bdlg.winfo_height()
+                        btop = bdlg.winfo_rooty()
+                        bleft = bdlg.winfo_rootx()
+                        bbtns = (bdlg.probe_add_btn, bdlg.direct_add_btn, bdlg.cancel_btn)
+                        bbtns_ok = all(
+                            b.winfo_ismapped()
+                            and (b.winfo_rooty() + b.winfo_height()) <= (btop + bh + 2)
+                            and (b.winfo_rootx() + b.winfo_width()) <= (bleft + bw + 2)
+                            and b.winfo_width() >= b.winfo_reqwidth() - 2
+                            for b in bbtns
+                        )
+                        bclamped = bw <= int(800 * 0.92) + 2 and bh <= int(600 * 0.88) + 2
+                        bdlg._on_close()
+                        if not (ebtns_ok and eclamped and bbtns_ok and bclamped):
+                            ep_lang_fails.append(
+                                f"{lc}: ep=({ew}x{eh},btns={ebtns_ok},clamp={eclamped}), bulk=({bw}x{bh},btns={bbtns_ok},clamp={bclamped})"
+                            )
+                        ep_win._on_close()
+                from test_collab_gui import check_collab_gui
+                check_collab_gui(app)
+                app.live_scheduler.delete_project(smoke_proj.id)
+                i18n.set_language("zh-TW")
+                _check(
+                    "EventPlannerWindow（含接力企劃分頁與批次貼入）四語與 800x600 夾限＋固定底列不裁切",
+                    len(ep_lang_fails) == 0,
+                    "; ".join(ep_lang_fails),
+                )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
             app.after(50, finish_smoke)

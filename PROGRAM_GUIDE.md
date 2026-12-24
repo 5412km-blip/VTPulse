@@ -322,6 +322,8 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 | `song_detector.py` | 歌曲區段偵測、歌曲截圖取得、歌名批次辨識與歌詞補救 |
 | `ui_dialogs.py` | 系統設定、批次排程、主播記憶等 Tkinter 視窗 |
 | `env_check.py` | 視覺化環境健檢／首次啟動精靈、10 項核心與選配元件非阻塞掃描、Windows 註冊表 `PATH` 即時重整、`bin/yt-dlp.exe` 與 `bin/streamlink/` 官方單鍵下載（含 SHA-256 驗證）與去敏感化診斷報告 |
+| `version.py` | 單一來源版號（`APP_VERSION`）、唯讀 GitHub Releases 更新檢查（`open_public_url()` 安全連線、濾除 `draft`/`prerelease`）、24 小時冷卻與略過版本判定 |
+| `live_scheduler.py`、`ui_event_planner.py` | 預約直播側錄排程引擎（分級智慧輪詢、Windows 防休眠保護、`cache/live_schedules.json` 原子儲存）與「📅 企劃與預約排程」獨立分頁視窗 |
 | `ui_vod_library.py` | 本機直播庫、分類、標籤、外部影片建檔／重新連結及刪除操作 |
 | `ui_sheet_batch.py`、`sheet_sync.py` | 試算表批次 UI、CSV／XLSX／Google Sheet 讀取、時間軸分類、CSV 匯出與 Webhook 回寫 |
 | `keyword_search.py` | 字幕／聊天室解析、SQLite 全文索引及跨直播搜尋 |
@@ -345,6 +347,8 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 - **影片封面下載與內嵌影片偵測**：插件新增「下載影片封面」與跨框架內嵌 HLS／DASH／MP4 嗅探，並可單頁解除右鍵封鎖。
 - **插件權限與隱私說明**：插件需要 `webRequest` 與 `http://*/*`、`https://*/*` 主機權限才能嗅探內嵌串流；監聽器僅讀取請求網址與回應 `Content-Type`，**不讀取 `Cookie`、`Authorization` 或其他請求標頭**，傳給本機橋接的僅有 `referer`／`page_url`／`user_agent`。橋接與 `bot.py` 皆會移除控制字元，網址連線前會檢查 DNS 解析後的內網位址並逐次檢查重導向；誠實邊界：`yt-dlp` 下載階段的重導向由其自身處理，無法於 Python 層逐跳檢查。
 - **MCP `vtpulse_get_highlights`**：唯讀回傳分頁 1 候選精華（起訖時間、標題、AI 摘要），內容會送往使用者所連結的外部 AI 用戶端；摘要來自 LLM 與直播內容，已做控制字元清除與長度截斷，但仍建議對不受信任的直播內容保持警覺。
+- **啟動背景靜默更新檢查（`version.py`、`AppUpdateDialog`）**：啟動延遲 2.5 秒後於背景執行緒靜默檢查 GitHub Releases（預設每 24 小時最多一次；僅本機模式、關閉開關或測試模式下絕不連網；遇斷網／錯誤完全靜默不打擾）；有正式新版本時彈出新手友善更新引導視窗（顯示更新重點、4 步保留資料覆蓋指引、「📂 開啟目前程式資料夾」與「略過此版本」），亦可於系統設定或環境健檢手動觸發。
+- **彈性平行直播側錄池與預約排程（`live_scheduler.py`、`ui_event_planner.py`）**：平行直播側錄並發上限可於系統設定調整為 1～10 場（預設 3 場），支援單路畫質分級（`best`/`1080p`/`720p`/`480p`/`audio_only`）、多路錯峰啟動與分段 `record_start_utc` 時間戳記；「📅 企劃與預約排程」提供 **「⏰ 預約側錄排程」**（YouTube 待機室輕量網頁直讀與頻道時間窗、分級輪詢、Windows 防休眠）與 **「🚩 接力企劃」**（批次貼入時程表自動抽網址與依開播時間排序、滑動重疊交接 30 秒高頻預監控、自動建立直播庫同名分類並套用 `[01] ` 棒次前綴），持久化於 `cache/live_schedules.json`（不進 Git 與釋出包）。
 
 ## 隱私、安全與操作限制
 
@@ -452,3 +456,7 @@ VTPulse 建構於眾多開源專案與社群模型之上，核心感謝名單與
 - 系統設定依翻譯後第 1 至第 5 區和底部按鈕的真實需求高度展開並置中；只有完整內容超過工作區時才夾限並使用內部捲動。
 - 候選草稿在視窗關閉時保存。使用免載分析音訊（例如 `_audio.mp3`）時，檔案仍有效並可與修改後的候選清單及來源網址一同於下次啟動還原。
 - 各時期詳細功能演進、問題修復與驗證紀錄請參閱 [CHANGELOG.md](CHANGELOG.md)。
+
+## 🤝 連動多視角企劃
+
+在「企劃與預約排程」選擇「連動多視角」，加入主、副視角後設定側錄或精華下載策略。可用 UTC 粗對齊，或輸入同一瞬間的片內時間碼進行單點校準。匯入或新增主視角精華後，可集中下載副視角並匯出多軌 FCPXML。檔案存於 downloads/collabs/<安全企劃名稱>/，其中 collab_manifest.json 記錄成員及素材。

@@ -67,6 +67,12 @@ cd ..
 2. 點擊主畫面 AI 模型旁的 **「AI 設定」** 按鈕，貼上自己的 Gemini API Key（或設定 OpenAI 相容／本機 Ollama 端點）並按下儲存。
    - Windows 會直接安全寫入使用者環境變數（`GEMINI_API_KEY`）並立即生效，專案資料夾內**不會產生任何明文金鑰檔案**。
 
+### 🔄 既有使用者如何保留資料更新版本
+1. 前往本專案 GitHub Releases 頁面，優先下載 **Assets** 內的乾淨更新壓縮檔（例如 `VTPulse-x.x.x.zip`）。
+2. **完全關閉 VTPulse**（若啟用背景常駐，請由右下角系統匣右鍵結束程式，避免檔案被鎖定）。
+3. **直接解壓縮覆蓋到原本的程式資料夾（切勿先刪除舊資料夾！）**；若壓縮檔最外層包了一層資料夾，請先進去全選裡面的檔案再覆蓋進來，避免解成雙層巢狀資料夾。原本的 `config.json`、`downloads/`、`clips/`、`.venv/`、`bin/` 與所有資料庫皆會完整保留（保險起見可先備份 `config.json`）。
+4. 重新開啟 VTPulse；若新版有更新相依套件，重新雙擊 `00_Windows Launch Tool.bat` 同步即可（若有更新瀏覽器插件，請到擴充功能管理頁按「重新載入」）。
+
 ---
 
 ## Twitch 去廣告側錄與 SponsorBlock（選配）
@@ -150,3 +156,7 @@ VTPulse 的誕生仰賴眾多優秀開源專案與社群貢獻者，特此致謝
 此外，本專案亦借鏡了 `zhouxiaoka/autoclip`（MIT）、`naufaljct48/youtube-heatmap-clipper`（MIT）、`mutonby/openshorts`（MIT）與 `Anil-matcha/AI-Youtube-Shorts-Generator`（MIT）等開源社群的精華剪輯理念（所有功能皆為本專案重新設計與實作）。
 
 完整的第三方授權條款與再散布說明請見：[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（分享含 `bin/` 二進位檔的發行包時請務必一併保留該檔案，且勿打包各選配模型權重）。
+
+## 🤝 連動多視角
+
+透過企劃排程管理主副視角、UTC 或單點校準，將副視角精華集中存至 downloads/collabs/，並匯出多軌 FCPXML 供後製使用。

@@ -32,12 +32,19 @@ import uuid
 import webbrowser
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from tkinter import colorchooser, filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 
 # 必須在 UI 對話框類別定義前安裝，讓 Toplevel 子類別也能使用隱藏建構流程。
+from live_scheduler import (
+    LiveScheduleManager,
+    PROJECT_TYPE_RELAY,
+    ScheduledLiveItem,
+    clamp_max_concurrent_live_records,
+    format_relay_leg_title,
+)
 from ui_theme import install_toplevel_auto_prepare as _install_toplevel_auto_prepare
 _install_toplevel_auto_prepare()
 
@@ -56,6 +63,7 @@ from bot import (
     download_generic_video,
     download_image_or_gif,
     extract_twitch_channel_name,
+    normalize_live_quality_preset,
     resolve_twitch_avatar_high_res_url,
     resolve_twitch_channel_avatar_url,
     resolve_video_thumbnail_url,
@@ -803,6 +811,15 @@ class ClipperApp(tk.Tk):
         self._vod_cancel_token: Optional[DownloadCancelToken] = None
         self._generic_cancel_token: Optional[DownloadCancelToken] = None
         self.MAX_CONCURRENT_LIVE_RECORDS: int = 3
+        self._event_planner_window: Optional[Any] = None
+        self.live_scheduler = LiveScheduleManager(
+            on_trigger_record=self._on_scheduled_live_triggered,
+            is_local_only=lambda: bool(getattr(self, "local_only_privacy_var", tk.BooleanVar(value=False)).get())
+            or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"),
+            get_max_concurrent=lambda: int(getattr(self, "MAX_CONCURRENT_LIVE_RECORDS", 3) or 3),
+            get_active_live_count=lambda: len(self._active_live_records_snapshot()),
+            on_change=self._notify_event_planner_refresh,
+        )
         self._live_record_lock = threading.Lock()
         self._live_record_pool: dict[str, dict[str, Any]] = {}
         self._vod_paused_for_live: bool = False
@@ -870,6 +887,12 @@ class ClipperApp(tk.Tk):
         self.skip_download_confirm_var = tk.BooleanVar(value=False)
         self.prefer_streamlink_twitch_var = tk.BooleanVar(value=True)
         self.youtube_sponsorblock_var = tk.BooleanVar(value=False)
+        self.auto_check_updates_var = tk.BooleanVar(value=True)
+        self.skipped_update_version: str = ""
+        self.last_update_check_ts: float = 0.0
+        self._startup_update_checked: bool = False
+        self._manual_update_checking: bool = False
+        self._update_dialog_window: Optional[Any] = None
         self.mcp_enabled_var = tk.BooleanVar(value=False)
         self.mcp_transport_var = tk.StringVar(value="http")
         self.mcp_endpoint_var = tk.StringVar(value="http://127.0.0.1:8000/mcp")
@@ -994,6 +1017,8 @@ class ClipperApp(tk.Tk):
         self.after(250, self._run_startup_housekeeping)
         self.after_idle(self._schedule_cuda_runtime_startup_prompt)
         self.after_idle(self._schedule_env_check_startup_prompt)
+        self.after(2500, self._schedule_startup_update_check)
+        self.after(800, self._start_live_scheduler_if_allowed)
         self._last_clip_prune_ts: float = 0.0
         self.bind("<FocusIn>", self._on_main_focus_in)
         self.bind("<Control-z>", self._undo_clips)
@@ -1148,7 +1173,6 @@ class ClipperApp(tk.Tk):
         self.cdp_login_btn = ttk.Button(top_auth_bar, text="登入帳號", command=self.run_open_cdp_login)
         self.cdp_login_btn.pack(side="left", padx=(6, 0))
         ttk.Button(top_auth_bar, text="測試登入", command=self.run_test_yt_login).pack(side="left", padx=(6, 8))
-        ttk.Label(top_auth_bar, text="（三分頁共用登入狀態、無明文 cookies.txt）", style="Muted.TLabel").pack(side="left")
         ttk.Button(top_auth_bar, text="系統設定", command=self.open_settings_dialog).pack(side="right")
         self.theme_cb = ttk.Combobox(
             top_auth_bar,
@@ -1177,6 +1201,8 @@ class ClipperApp(tk.Tk):
         ttk.Button(top_auth_bar, text="🧩 瀏覽器插件", command=self.open_browser_bridge_dialog).pack(side="right", padx=(0, 6))
         self.sheet_batch_btn = ttk.Button(top_auth_bar, text="表格批次", command=self.open_sheet_batch_window)
         self.sheet_batch_btn.pack(side="right", padx=(0, 6))
+        self.event_planner_btn = ttk.Button(top_auth_bar, text=t("planner.toolbar_btn"), command=self.open_event_planner_window)
+        self.event_planner_btn.pack(side="right", padx=(0, 6))
         local_help = ttk.Label(top_auth_bar, text="？", foreground="#1769aa", cursor="question_arrow", font=("Microsoft JhengHei UI", 10, "bold"))
         local_help.pack(side="right", padx=(2, 8))
         local_help.bind("<Enter>", lambda event: self._show_local_privacy_tooltip(event.widget))
@@ -2896,6 +2922,169 @@ class ClipperApp(tk.Tk):
             self.log_generic(tr_log(f"[直播側錄] 移入直播素材庫失敗，保留原位置（{exc}）"))
             return src
 
+    def _set_max_concurrent_live_records(self, value: Any) -> int:
+        clamped = clamp_max_concurrent_live_records(value, default=3)
+        self.MAX_CONCURRENT_LIVE_RECORDS = clamped
+        self._notify_event_planner_refresh()
+        return clamped
+
+    def _notify_event_planner_refresh(self) -> None:
+        if getattr(self, "_shutdown_started", False):
+            return
+
+        def _refresh() -> None:
+            win = getattr(self, "_event_planner_window", None)
+            if win is not None:
+                try:
+                    if win.winfo_exists():
+                        win.refresh_view()
+                except Exception:
+                    pass
+
+        try:
+            self.after(0, _refresh)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _start_live_scheduler_if_allowed(self) -> None:
+        if getattr(self, "_shutdown_started", False):
+            return
+        app_name = Path(sys.argv[0] or "").name.lower()
+        if (
+            os.environ.get("VTPULSE_TEST_MODE", "").strip() == "1"
+            or "test_gui_smoke" in app_name
+            or "unittest" in sys.modules
+            or "pytest" in sys.modules
+        ):
+            return
+        try:
+            self.live_scheduler.load()
+            self.live_scheduler.start()
+        except Exception:
+            pass
+
+    def open_event_planner_window(self) -> Any:
+        existing = getattr(self, "_event_planner_window", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.refresh_view()
+                    existing.lift()
+                    existing.focus_force()
+                    return existing
+            except Exception:
+                pass
+            self._event_planner_window = None
+        from ui_event_planner import EventPlannerWindow
+
+        win = EventPlannerWindow(self)
+        self._event_planner_window = win
+        return win
+
+    def _on_scheduled_live_triggered(self, item: ScheduledLiveItem) -> tuple[bool, str, str]:
+        """排程器偵測開播後觸發：經主執行緒啟動平行側錄池。"""
+        done_evt = threading.Event()
+        res_box: dict[str, Any] = {"ok": False, "msg": "scheduler_shutdown", "skey": ""}
+
+        def _invoke() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    return
+                browser = self._get_selected_browser()
+                qual_label = self.generic_quality_var.get().strip() or "最高畫質 MP4（預設）"
+                skey = compute_stream_key(item.url, recorded_at=time.time())
+                relay_idx = int(item.order_index) if (item.project_type == PROJECT_TYPE_RELAY and int(item.order_index or 0) > 0) else 0
+                ok, msg = self._start_parallel_live_recording(
+                    item.url,
+                    quality=qual_label,
+                    browser=browser,
+                    title=item.title or item.streamer or item.url,
+                    uploader=item.streamer,
+                    live_from_start=bool(item.live_from_start),
+                    live_quality=item.quality,
+                    target_group=item.target_group,
+                    schedule_item_id=item.id,
+                    relay_order_index=relay_idx,
+                )
+                res_box["ok"] = bool(ok)
+                res_box["msg"] = str(msg or "")
+                res_box["skey"] = skey if ok else ""
+            except Exception as exc:
+                res_box["ok"] = False
+                res_box["msg"] = str(exc)
+            finally:
+                done_evt.set()
+
+        if threading.current_thread() is threading.main_thread():
+            _invoke()
+        else:
+            try:
+                self.after(0, _invoke)
+                done_evt.wait(timeout=10.0)
+            except (tk.TclError, RuntimeError):
+                return False, "ui_unavailable", ""
+        return bool(res_box["ok"]), str(res_box["msg"]), str(res_box["skey"])
+
+    def start_collab_live_records(self, project_id):
+        from live_scheduler import PROJECT_TYPE_COLLAB
+        if bool(self.local_only_privacy_var.get()) or is_local_only_privacy_enabled():
+            return False
+        project = self.live_scheduler.get_project(project_id)
+        if not project or project.project_type != PROJECT_TYPE_COLLAB:
+            return False
+        members = [m for m in self.live_scheduler.list_project_items(project_id)
+                   if m.capture_strategy == "live_record" and m.status != "recording"]
+        active = len(self._active_live_records_snapshot())
+        if active + len(members) > self.MAX_CONCURRENT_LIVE_RECORDS:
+            from tkinter import messagebox
+            if messagebox.askyesno(t("collab.tab"), t("collab.limit")+" "+t("planner.btn_adjust_limit")+"?", parent=self):
+                self.open_settings_dialog()
+            return False
+        self.start_batch_live_records_staggered([
+            dict(url=m.url, title=m.title, uploader=m.streamer, quality=m.quality,
+                 live_quality=m.quality, live_from_start=m.live_from_start,
+                 schedule_item_id=m.id, target_group=m.target_group)
+            for m in members
+        ])
+        return True
+
+    def start_batch_live_records_staggered(
+        self,
+        job_specs: Sequence[Mapping[str, Any]],
+        *,
+        stagger_sec: float = 2.5,
+    ) -> int:
+        """批次啟動多路直播側錄（預設每路錯峰 2.5 秒非阻塞排程，避免瞬間 CPU／記憶體尖峰與 429 限流）。"""
+        specs = [dict(s) for s in (job_specs or ()) if isinstance(s, Mapping) and str(s.get("url") or "").strip()]
+        if not specs:
+            return 0
+        gap_ms = max(0, int(round(float(stagger_sec or 0.0) * 1000.0)))
+        for idx, spec in enumerate(specs):
+            def _launch_one(sp: dict[str, Any] = spec) -> None:
+                if getattr(self, "_shutdown_started", False):
+                    return
+                self._start_parallel_live_recording(
+                    str(sp["url"]).strip(),
+                    quality=str(sp.get("quality") or self.generic_quality_var.get().strip() or "最高畫質 MP4（預設）"),
+                    browser=sp.get("browser", self._get_selected_browser()),
+                    title=str(sp.get("title") or ""),
+                    uploader=str(sp.get("uploader") or ""),
+                    live_session_id=str(sp.get("live_session_id") or ""),
+                    live_from_start=bool(sp.get("live_from_start", False)),
+                    live_quality=str(sp.get("live_quality") or "best"),
+                    target_group=str(sp.get("target_group") or ""),
+                    schedule_item_id=str(sp.get("schedule_item_id") or ""),
+                )
+
+            if gap_ms <= 0 or idx == 0:
+                _launch_one()
+            else:
+                try:
+                    self.after(idx * gap_ms, _launch_one)
+                except (tk.TclError, RuntimeError):
+                    break
+        return len(specs)
+
     def _start_parallel_live_recording(
         self,
         url: str,
@@ -2907,10 +3096,17 @@ class ClipperApp(tk.Tk):
         uploader: str = "",
         live_session_id: str = "",
         live_from_start: bool = False,
+        live_quality: str = "best",
+        target_group: str = "",
+        schedule_item_id: str = "",
+        relay_order_index: int = 0,
     ) -> tuple[bool, str]:
-        """將進行中直播派發至獨立平行側錄池（預設最多 3 場並發），不進入一般 VOD 單線佇列。
+        """將進行中直播派發至獨立平行側錄池（預設 3 場，可調整 1～10 場），不進入一般 VOD 單線佇列。
         直播側錄輸出目錄一律導向 downloads/（out_dir 參數僅保留相容，不再沿用 video_downloads/）。"""
         now_ts = time.time()
+        record_start_utc = now_ts
+        record_start_iso = datetime.fromtimestamp(record_start_utc, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        eff_live_quality = normalize_live_quality_preset(live_quality)
         skey = compute_stream_key(url, live_session_id=live_session_id, recorded_at=now_ts)
         with self._live_record_lock:
             for existing in self._live_record_pool.values():
@@ -2933,6 +3129,9 @@ class ClipperApp(tk.Tk):
                 "uploader": uploader.strip(),
                 "live_session_id": live_session_id.strip(),
                 "started_at": now_ts,
+                "record_start_utc": record_start_utc,
+                "record_start_iso": record_start_iso,
+                "live_quality": eff_live_quality,
                 "token": token,
                 "out_dir": None,
             }
@@ -2948,7 +3147,19 @@ class ClipperApp(tk.Tk):
         except Exception as exc:
             with self._live_record_lock:
                 self._live_record_pool.pop(job_id, None)
+            if hasattr(self, "live_scheduler"):
+                self.live_scheduler.sync_sleep_inhibitor()
             return False, f"無法建立直播側錄資料夾：{exc}"
+
+        if hasattr(self, "live_scheduler"):
+            if schedule_item_id:
+                item = self.live_scheduler.get_item(schedule_item_id)
+                if item and item.project_type == "collab":
+                    self.live_scheduler.update_collab_item(item.id, actual_start_utc=record_start_utc,
+                                                           offset_source="record_utc", status="recording")
+            self.live_scheduler.sync_sleep_inhibitor()
+        if hasattr(self, "_notify_event_planner_refresh"):
+            self._notify_event_planner_refresh()
 
         # 只要有直播側錄啟動，立即讓一般 VOD 暫停禮讓並保留斷點
         self._pause_active_vod_for_live(active_cnt)
@@ -2963,6 +3174,8 @@ class ClipperApp(tk.Tk):
         snap_yt_sb = bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False
 
         def _live_worker() -> None:
+            rec_ok = False
+            rec_err = ""
             try:
                 safe_live_base = sanitize_filename(disp_title)[:48]
                 live_custom_name = f"{safe_live_base}_live_{job_id[:6]}"
@@ -2976,6 +3189,7 @@ class ClipperApp(tk.Tk):
                     live_from_start=live_from_start,
                     prefer_streamlink_twitch=snap_prefer_sl,
                     youtube_sponsorblock=snap_yt_sb,
+                    live_quality=eff_live_quality,
                     cancel_token=token,
                     log=self.log_generic,
                 )
@@ -2988,6 +3202,21 @@ class ClipperApp(tk.Tk):
                     fp = Path(f_one)
                     if fp.is_file():
                         saved_any = True
+                        if schedule_item_id and hasattr(self, "live_scheduler"):
+                            item = self.live_scheduler.get_item(schedule_item_id)
+                            if item and item.project_type == "collab":
+                                clips = list(item.downloaded_clips)
+                                clips.append(dict(path=str(fp), highlight_index=0, anchor_start=0.0,
+                                                  anchor_end=0.0, dl_start=0.0, dl_end=0.0, title=final_title))
+                                self.live_scheduler.update_collab_item(item.id, downloaded_clips=clips)
+                                project = self.live_scheduler.get_project(item.project_id)
+                                if project:
+                                    from live_scheduler import ensure_collab_dir, write_collab_manifest
+                                    try:
+                                        directory = ensure_collab_dir(project, self._live_record_output_dir())
+                                        write_collab_manifest(directory, project, self.live_scheduler.list_project_items(project.id))
+                                    except OSError as exc:
+                                        self.log_generic(str(exc))
                         # 直播側錄僅歸入本機直播庫，不寫入分頁 4 一般影片下載歷史
                         self._register_stream_file_to_library(
                             fp,
@@ -2997,7 +3226,12 @@ class ClipperApp(tk.Tk):
                             kind="live_record",
                             recorded_at=now_ts,
                             live_session_id=final_sess,
+                            record_start_utc=record_start_utc,
+                            record_start_iso=record_start_iso,
+                            target_group=target_group,
+                            relay_order_index=relay_order_index,
                         )
+                rec_ok = saved_any
                 if saved_any and token.user_stopped:
                     done_msg = "⏹ 已手動停止直播側錄，影片已安全存檔並自動歸入本機直播庫"
                     self.log(done_msg)
@@ -3005,14 +3239,27 @@ class ClipperApp(tk.Tk):
                 else:
                     self.log(tr_log(f"[平行直播側錄] 已完成存檔並自動歸庫：{final_title}"))
             except DownloadCancelledError as exc:
+                rec_ok = False
+                rec_err = str(exc)
                 msg = str(exc) if str(exc).startswith("⏹") else f"⏹ 已手動停止直播側錄：{disp_title}（{exc}）"
                 self.log(msg)
                 self.log_generic(msg)
             except Exception as exc:
+                rec_ok = False
+                rec_err = str(exc)
                 self.log_generic(tr_log(f"[平行直播側錄] 發生錯誤：{disp_title}（{exc}）"))
             finally:
                 with self._live_record_lock:
                     self._live_record_pool.pop(job_id, None)
+                if hasattr(self, "live_scheduler"):
+                    self.live_scheduler.mark_recording_completed(
+                        skey,
+                        item_id=schedule_item_id,
+                        success=rec_ok,
+                        error=rec_err,
+                    )
+                if hasattr(self, "_notify_event_planner_refresh"):
+                    self._notify_event_planner_refresh()
                 try:
                     self.after(0, self._sync_live_stop_buttons)
                 except (tk.TclError, RuntimeError):
@@ -5202,6 +5449,179 @@ class ClipperApp(tk.Tk):
 
         self._run_in_thread(_bg)
 
+    def open_app_update_dialog(self, result: Any, parent: Optional[tk.Misc] = None) -> Any:
+        """單一實例開啟新手友善更新引導視窗。"""
+        existing = getattr(self, "_update_dialog_window", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.destroy()
+            except Exception:
+                pass
+            self._update_dialog_window = None
+
+        from ui_dialogs import AppUpdateDialog
+
+        def _on_skip(ver: str) -> None:
+            self.skipped_update_version = str(ver or "").strip()
+            if os.environ.get("VTPULSE_TEST_MODE", "").strip() != "1":
+                self._save_config()
+
+        dlg = AppUpdateDialog(
+            self,
+            result,
+            parent=parent,
+            app_dir=Path(__file__).resolve().parent,
+            on_skip=_on_skip,
+        )
+        self._update_dialog_window = dlg
+        return dlg
+
+    def _schedule_startup_update_check(self) -> None:
+        """開機延遲後於背景靜默檢查 GitHub 新版本（尊重開關、僅本機模式、測試環境與 24 小時冷卻）。"""
+        if getattr(self, "_startup_update_checked", False) or getattr(self, "_shutdown_started", False):
+            return
+        self._startup_update_checked = True
+        app_name = Path(sys.argv[0] or "").name.lower()
+        if (
+            "test_gui_smoke" in app_name
+            or "unittest" in sys.modules
+            or "pytest" in sys.modules
+        ):
+            return
+
+        from version import (
+            APP_VERSION,
+            STATUS_LOCAL_ONLY,
+            check_github_update,
+            should_auto_check_update,
+            should_notify_update,
+        )
+
+        auto_enabled = bool(self.auto_check_updates_var.get()) if hasattr(self, "auto_check_updates_var") else True
+        local_only_now = bool(self.local_only_privacy_var.get()) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        last_ts = float(getattr(self, "last_update_check_ts", 0.0) or 0.0)
+        if not should_auto_check_update(
+            auto_check_enabled=auto_enabled,
+            local_only=local_only_now,
+            last_check_ts=last_ts,
+        ):
+            return
+
+        def _worker() -> None:
+            res = check_github_update(current_version=APP_VERSION, local_only=local_only_now)
+
+            ts_recorded = [False]
+
+            def _done(retries_left: int = 8) -> None:
+                if getattr(self, "_shutdown_started", False) or not self.winfo_exists():
+                    return
+                if not ts_recorded[0]:
+                    ts_recorded[0] = True
+                    if res.status != STATUS_LOCAL_ONLY:
+                        self.last_update_check_ts = time.time()
+                        if os.environ.get("VTPULSE_TEST_MODE", "").strip() != "1":
+                            self._save_config()
+                if not should_notify_update(res, getattr(self, "skipped_update_version", ""), is_manual=False):
+                    return
+                env_win = getattr(self, "_env_check_window", None)
+                if env_win is not None:
+                    try:
+                        if env_win.winfo_exists():
+                            if retries_left > 0:
+                                self.after(3000, lambda: _done(retries_left - 1))
+                            return
+                    except Exception:
+                        pass
+                self.open_app_update_dialog(res)
+
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, name="vtp-startup-update-check", daemon=True).start()
+
+    def check_for_updates_manual(
+        self,
+        parent: Optional[tk.Misc] = None,
+        button: Optional[ttk.Button] = None,
+    ) -> None:
+        """手動檢查更新（繞過 24 小時冷卻與 skipped_update_version；僅本機模式立即攔截）。"""
+        if getattr(self, "_manual_update_checking", False):
+            return
+        dlg_parent = parent if (parent is not None and parent.winfo_exists()) else self
+        local_only_now = bool(self.local_only_privacy_var.get()) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        if local_only_now:
+            messagebox.showinfo(
+                t("env_check.update_title"),
+                t("env_check.update_local_only_msg"),
+                parent=dlg_parent,
+            )
+            return
+
+        from version import (
+            APP_VERSION,
+            STATUS_LOCAL_ONLY,
+            STATUS_UP_TO_DATE,
+            check_github_update,
+            should_notify_update,
+        )
+
+        self._manual_update_checking = True
+        if button is not None:
+            try:
+                if button.winfo_exists():
+                    button.configure(state="disabled")
+            except tk.TclError:
+                pass
+
+        def _worker() -> None:
+            res = check_github_update(current_version=APP_VERSION, local_only=local_only_now)
+
+            def _done() -> None:
+                self._manual_update_checking = False
+                if button is not None:
+                    try:
+                        if button.winfo_exists():
+                            button.configure(state="normal")
+                    except tk.TclError:
+                        pass
+                if getattr(self, "_shutdown_started", False) or not self.winfo_exists():
+                    return
+                eff_parent = dlg_parent if (dlg_parent is not None and dlg_parent.winfo_exists()) else self
+                if res.status == STATUS_LOCAL_ONLY:
+                    messagebox.showinfo(
+                        t("env_check.update_title"),
+                        t("env_check.update_local_only_msg"),
+                        parent=eff_parent,
+                    )
+                elif should_notify_update(res, getattr(self, "skipped_update_version", ""), is_manual=True):
+                    self.open_app_update_dialog(res, parent=eff_parent)
+                elif res.status == STATUS_UP_TO_DATE:
+                    messagebox.showinfo(
+                        t("env_check.update_title"),
+                        t("env_check.update_up_to_date_msg", current=res.current_version),
+                        parent=eff_parent,
+                    )
+                else:
+                    messagebox.showwarning(
+                        t("env_check.update_title"),
+                        t("env_check.update_error_msg", error=res.error or "unknown"),
+                        parent=eff_parent,
+                    )
+
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        threading.Thread(target=_worker, name="vtp-manual-update-check", daemon=True).start()
+
     def _show_cuda_runtime_welcome(self) -> None:
         """Show a centered, delayed Toplevel with a fixed three-choice footer."""
         win = tk.Toplevel(self)
@@ -6608,6 +7028,19 @@ class ClipperApp(tk.Tk):
                 self.prefer_streamlink_twitch_var.set(bool(data["prefer_streamlink_twitch"]))
             if "youtube_sponsorblock" in data and hasattr(self, "youtube_sponsorblock_var"):
                 self.youtube_sponsorblock_var.set(bool(data["youtube_sponsorblock"]))
+            if "auto_check_updates" in data and hasattr(self, "auto_check_updates_var"):
+                self.auto_check_updates_var.set(bool(data["auto_check_updates"]))
+            if "max_concurrent_live_records" in data:
+                self.MAX_CONCURRENT_LIVE_RECORDS = clamp_max_concurrent_live_records(
+                    data.get("max_concurrent_live_records"), default=3
+                )
+            if "skipped_update_version" in data:
+                self.skipped_update_version = str(data.get("skipped_update_version") or "").strip()
+            if "last_update_check_ts" in data:
+                try:
+                    self.last_update_check_ts = max(0.0, float(data.get("last_update_check_ts") or 0.0))
+                except (TypeError, ValueError):
+                    self.last_update_check_ts = 0.0
             if "streamer_memory_enabled" in data:
                 self.streamer_memory_enabled_var.set(bool(data["streamer_memory_enabled"]))
             if "srt_engine" in data and str(data["srt_engine"]) in ENGINE_KEY_TO_LABEL:
@@ -6834,6 +7267,16 @@ class ClipperApp(tk.Tk):
                     if getattr(self, "youtube_sponsorblock_var", None) is not None
                     else False
                 ),
+                "auto_check_updates": (
+                    bool(self.auto_check_updates_var.get())
+                    if getattr(self, "auto_check_updates_var", None) is not None
+                    else True
+                ),
+                "max_concurrent_live_records": clamp_max_concurrent_live_records(
+                    getattr(self, "MAX_CONCURRENT_LIVE_RECORDS", 3), default=3
+                ),
+                "skipped_update_version": str(getattr(self, "skipped_update_version", "") or "").strip(),
+                "last_update_check_ts": float(getattr(self, "last_update_check_ts", 0.0) or 0.0),
                 "streamer_memory_enabled": bool(self.streamer_memory_enabled_var.get()),
                 "srt_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.srt_engine_lbl_var.get()), ENGINE_AUTO),
                 "tab1_asr_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.tab1_asr_engine_lbl_var.get()), ENGINE_AUTO),
@@ -11104,6 +11547,13 @@ class ClipperApp(tk.Tk):
                 return True
         except Exception:
             pass
+        sched = getattr(self, "live_scheduler", None)
+        if sched is not None:
+            try:
+                if sched.has_waiting_items():
+                    return True
+            except Exception:
+                pass
         if bool(getattr(self, "_sheet_window_running", False)):
             return True
         sheet_win = getattr(self, "_sheet_window", None)
@@ -11142,12 +11592,24 @@ class ClipperApp(tk.Tk):
         win.grab_set()
         buttons = ttk.Frame(win)
         buttons.pack(side="bottom", fill="x", padx=16, pady=(6, 14))
+        has_waiting_sched = bool(getattr(self, "live_scheduler", None) and self.live_scheduler.has_waiting_items())
+        exit_msg = (
+            t("planner.exit_confirm_with_schedule")
+            if has_waiting_sched
+            else "目前仍有下載或分析工作正在執行。完全結束會停止這些工作並中斷插件連線，確定要結束嗎？"
+        )
         ttk.Label(
             win,
-            text="目前仍有下載或分析工作正在執行。完全結束會停止這些工作並中斷插件連線，確定要結束嗎？",
+            text=exit_msg,
             wraplength=500, justify="left",
         ).pack(side="top", anchor="w", padx=16, pady=(16, 10))
         ttk.Button(buttons, text="取消", command=win.destroy).pack(side="right", padx=(6, 0))
+        if has_waiting_sched and not parent_hidden:
+            def _minimize_to_tray_and_wait() -> None:
+                win.destroy()
+                self.background_run_var.set(True)
+                self._on_close()
+            ttk.Button(buttons, text=t("planner.btn_minimize_tray"), command=_minimize_to_tray_and_wait).pack(side="right", padx=(6, 0))
         ttk.Button(buttons, text="完全結束程式", command=lambda: (win.destroy(), self._shutdown_and_exit())).pack(side="right")
         win.protocol("WM_DELETE_WINDOW", win.destroy)
         self._fit_dialog_to_content(win, min_w=430, max_w=620, min_h=140, max_h=260)
@@ -11214,6 +11676,12 @@ class ClipperApp(tk.Tk):
             except Exception:
                 pass
         self._stop_local_bridge(silent=True)
+        sched = getattr(self, "live_scheduler", None)
+        if sched is not None:
+            try:
+                sched.stop()
+            except Exception:
+                pass
         if self._tray_icon is not None:
             self._tray_icon.stop()
             self._tray_icon = None
@@ -11344,12 +11812,17 @@ class ClipperApp(tk.Tk):
         start_sec: Optional[float] = None,
         end_sec: Optional[float] = None,
         live_session_id: str = "",
+        record_start_utc: Optional[float] = None,
+        record_start_iso: str = "",
+        target_group: str = "",
+        relay_order_index: int = 0,
     ) -> None:
         """安全透過主執行緒將即時側錄／背景下載／IN-OUT 區間檔案依 stream_key 歸併至本機直播庫。"""
         supported = {".mp4", ".mkv", ".mov", ".flv", ".ts", ".webm", ".m4v", ".avi", ".mpg", ".mpeg", ".m2ts"}
         if not file_path or not file_path.is_file() or file_path.suffix.lower() not in supported:
             return
         rec_ts = float(recorded_at) if recorded_at is not None else time.time()
+        eff_title = format_relay_leg_title(title, relay_order_index) if int(relay_order_index or 0) > 0 else title
 
         def _do_merge() -> None:
             if getattr(self, "_shutdown_started", False):
@@ -11358,22 +11831,38 @@ class ClipperApp(tk.Tk):
                 self.external_vod_records,
                 file_path,
                 source_url,
-                title=title,
+                title=eff_title,
                 uploader=uploader,
                 kind=kind,
                 recorded_at=rec_ts,
                 start_sec=start_sec,
                 end_sec=end_sec,
                 live_session_id=live_session_id,
+                record_start_utc=record_start_utc,
+                record_start_iso=record_start_iso,
             )
-            if is_new and self.auto_group_enabled_var.get():
+            if int(relay_order_index or 0) > 0:
+                rec_obj = self.external_vod_records.get(entry_key)
+                if isinstance(rec_obj, dict):
+                    cur_ct = str(rec_obj.get("custom_title") or eff_title or "").strip()
+                    rec_obj["custom_title"] = format_relay_leg_title(cur_ct, relay_order_index)
+            tgt_grp = str(target_group or "").strip()
+            if tgt_grp:
+                if not any(
+                    isinstance(g, dict) and str(g.get("name") or "").strip() == tgt_grp
+                    for g in self.vod_groups
+                ):
+                    self.vod_groups.append({"name": tgt_grp, "color": "#4f46e5"})
+                self.vod_group_map[entry_key] = tgt_grp
+            elif is_new and self.auto_group_enabled_var.get():
                 rec = self.external_vod_records.get(entry_key) or {}
                 self._auto_assign_vod_group(
                     entry_key,
-                    str(rec.get("custom_title") or title),
+                    str(rec.get("custom_title") or eff_title),
                     str(rec.get("custom_uploader") or uploader),
                 )
-            self._save_config()
+            if os.environ.get("VTPULSE_TEST_MODE", "").strip() != "1":
+                self._save_config()
             if self._library_window and self._library_window.winfo_exists():
                 self._library_window.refresh_library()
             rec_title = str((self.external_vod_records.get(entry_key) or {}).get("custom_title") or title or file_path.stem)

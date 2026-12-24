@@ -1498,7 +1498,7 @@ class EnvCheckDialog(tk.Toplevel):
         self.header_status_var.set(t("env_check.update_checking"))
 
         def _worker() -> None:
-            res = check_github_update(current_version=APP_VERSION, local_only=False)
+            res = check_github_update(current_version=APP_VERSION, local_only=local_only_now)
 
             def _done() -> None:
                 self._checking_update = False
@@ -1514,17 +1514,12 @@ class EnvCheckDialog(tk.Toplevel):
                         parent=self,
                     )
                 elif res.status == STATUS_UPDATE_AVAILABLE:
-                    if messagebox.askyesno(
-                        t("env_check.update_title"),
-                        t(
-                            "env_check.update_available_msg",
-                            current=res.current_version,
-                            latest=res.latest_version,
-                            url=res.release_url,
-                        ),
-                        parent=self,
-                    ):
-                        webbrowser.open(res.release_url)
+                    if hasattr(self.app, "open_app_update_dialog"):
+                        self.app.open_app_update_dialog(res, parent=self)
+                    else:
+                        from ui_dialogs import AppUpdateDialog
+
+                        AppUpdateDialog(self.app, res, parent=self)
                 elif res.status == STATUS_UP_TO_DATE:
                     messagebox.showinfo(
                         t("env_check.update_title"),

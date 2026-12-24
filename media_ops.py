@@ -932,7 +932,7 @@ def normalize_vod_segments(raw_segments: Any) -> List[dict[str, Any]]:
         dur = _safe_finite_float(item.get("duration_sec"), 0.0) or 0.0
         start_sec = _safe_finite_float(item.get("start_sec"), None)
         end_sec = _safe_finite_float(item.get("end_sec"), None)
-        out.append({
+        seg_row: dict[str, Any] = {
             "path": raw_p,
             "kind": str(item.get("kind") or "live_record").strip(),
             "recorded_at": rec_at,
@@ -940,7 +940,14 @@ def normalize_vod_segments(raw_segments: Any) -> List[dict[str, Any]]:
             "start_sec": start_sec,
             "end_sec": end_sec,
             "label": str(item.get("label") or "").strip(),
-        })
+        }
+        rec_start_utc = _safe_finite_float(item.get("record_start_utc"), None)
+        if rec_start_utc is not None and rec_start_utc > 0.0:
+            seg_row["record_start_utc"] = rec_start_utc
+        rec_start_iso = str(item.get("record_start_iso") or "").strip()
+        if rec_start_iso:
+            seg_row["record_start_iso"] = rec_start_iso
+        out.append(seg_row)
     out.sort(key=lambda s: (1 if s.get("kind") == "merged" else 0, float(s.get("recorded_at") or 0.0)))
     return out
 
@@ -996,6 +1003,8 @@ def register_stream_recording_to_library(
     end_sec: Optional[float] = None,
     live_session_id: str = "",
     label: str = "",
+    record_start_utc: Optional[float] = None,
+    record_start_iso: str = "",
 ) -> tuple[str, bool, int]:
     """
     將直播即時側錄檔（.mkv/.mp4）或插件背景下載／IN-OUT 區間片段依 stream_key 智慧歸併至本機直播庫。
@@ -1029,6 +1038,17 @@ def register_stream_recording_to_library(
         "end_sec": float(end_sec) if end_sec is not None else None,
         "label": str(label or "").strip(),
     }
+    if record_start_utc is not None and float(record_start_utc) > 0.0:
+        utc_f = float(record_start_utc)
+        new_seg["record_start_utc"] = utc_f
+        iso_s = str(record_start_iso or "").strip()
+        if not iso_s:
+            from datetime import datetime, timezone
+
+            iso_s = datetime.fromtimestamp(utc_f, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new_seg["record_start_iso"] = iso_s
+    elif str(record_start_iso or "").strip():
+        new_seg["record_start_iso"] = str(record_start_iso).strip()
 
     # 1. 先以 stream_key 尋找既有直播庫條目；若無 stream_key 則比對完全相同檔案路徑
     matched_key: Optional[str] = None

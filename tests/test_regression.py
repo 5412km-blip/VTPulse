@@ -13067,6 +13067,722 @@ class TestSecurityHardeningRound2(unittest.TestCase):
             failed_arg = fake_self._show_delete_failed_dialog.call_args[0][0]
             self.assertEqual(len(failed_arg), 2)
 
+    def test_should_auto_check_update_policy(self) -> None:
+        import version
+
+        now = 1_800_000_000.0
+        clean_env: dict[str, str] = {}
+        # 關閉自動檢查 -> False
+        self.assertFalse(version.should_auto_check_update(False, False, 0.0, now_ts=now, env=clean_env))
+        # 僅本機模式（明確傳參或環境變數）-> False
+        self.assertFalse(version.should_auto_check_update(True, True, 0.0, now_ts=now, env=clean_env))
+        self.assertFalse(
+            version.should_auto_check_update(True, None, 0.0, now_ts=now, env={"VTCLIP_LOCAL_ONLY_PRIVACY": "1"})
+        )
+        # 測試與略過旗標 -> False
+        self.assertFalse(
+            version.should_auto_check_update(True, False, 0.0, now_ts=now, env={"VTPULSE_TEST_MODE": "1"})
+        )
+        self.assertFalse(
+            version.should_auto_check_update(True, False, 0.0, now_ts=now, env={"VTPULSE_SKIP_UPDATE_CHECK": "1"})
+        )
+        # 24 小時冷卻期內 -> False；滿 24 小時 -> True
+        self.assertFalse(
+            version.should_auto_check_update(True, False, now - 3600.0, now_ts=now, env=clean_env)
+        )
+        self.assertTrue(
+            version.should_auto_check_update(
+                True, False, now - version.UPDATE_CHECK_COOLDOWN_SEC - 1.0, now_ts=now, env=clean_env
+            )
+        )
+        # 首次檢查（last_check_ts=0）-> True
+        self.assertTrue(version.should_auto_check_update(True, False, 0.0, now_ts=now, env=clean_env))
+
+    def test_should_notify_update_skip_and_manual_override(self) -> None:
+        import version
+
+        avail = version.UpdateCheckResult(
+            status=version.STATUS_UPDATE_AVAILABLE,
+            current_version="1.0.0",
+            latest_version="1.0.1",
+            release_name="v1.0.1",
+            release_notes="修復多項問題",
+        )
+        up_to_date = version.UpdateCheckResult(
+            status=version.STATUS_UP_TO_DATE,
+            current_version="1.0.0",
+            latest_version="1.0.0",
+        )
+        self.assertFalse(version.should_notify_update(up_to_date, "", is_manual=False))
+        self.assertFalse(version.should_notify_update(up_to_date, "", is_manual=True))
+        # 自動檢查遇略過同版號 -> 略過；高於略過版號 -> 恢復通知
+        self.assertFalse(version.should_notify_update(avail, "v1.0.1", is_manual=False))
+        self.assertTrue(version.should_notify_update(avail, "1.0.0", is_manual=False))
+        self.assertTrue(version.should_notify_update(avail, "", is_manual=False))
+        # 手動檢查強制繞過 skipped_version
+        self.assertTrue(version.should_notify_update(avail, "1.0.1", is_manual=True))
+
+    def test_check_github_update_draft_prerelease_notes_and_open_public_url(self) -> None:
+        import io
+        import local_bridge
+        import version
+
+        # 1. draft / prerelease 絕不誤判為正式可更新版本
+        res_draft = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v2.0.0",
+                "name": "Draft 2.0",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v2.0.0",
+                "draft": True,
+                "prerelease": False,
+                "body": "draft notes",
+            },
+        )
+        self.assertEqual(res_draft.status, version.STATUS_UP_TO_DATE)
+
+        res_pre = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v2.0.0-beta.1",
+                "name": "Beta 2.0",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v2.0.0-beta.1",
+                "draft": False,
+                "prerelease": True,
+                "body": "pre notes",
+            },
+        )
+        self.assertEqual(res_pre.status, version.STATUS_UP_TO_DATE)
+
+        # 2. release_notes 清洗控制字元並截斷至 MAX_RELEASE_NOTES_LEN
+        huge_body = "重點1\x00\x07\r\n" + ("A" * (version.MAX_RELEASE_NOTES_LEN + 500))
+        res_ok = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.0.1",
+                "name": "VTPulse 1.0.1",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.0.1",
+                "draft": False,
+                "prerelease": False,
+                "body": huge_body,
+            },
+        )
+        self.assertEqual(res_ok.status, version.STATUS_UPDATE_AVAILABLE)
+        self.assertEqual(res_ok.latest_version, "1.0.1")
+        self.assertNotIn("\x00", res_ok.release_notes)
+        self.assertNotIn("\x07", res_ok.release_notes)
+        self.assertLessEqual(len(res_ok.release_notes), version.MAX_RELEASE_NOTES_LEN)
+        self.assertTrue(res_ok.release_notes.endswith("…"))
+
+        # 3. 預設 fetcher 透過 local_bridge.open_public_url 安全連線（完全離線 mock）
+        seen_urls: list[str] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_open_public(req, timeout=6.0):
+            seen_urls.append(req.full_url)
+            payload = {
+                "tag_name": "v1.0.2",
+                "name": "VTPulse 1.0.2",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.0.2",
+                "body": "安全更新摘要",
+            }
+            return _FakeResp(json.dumps(payload).encode("utf-8"))
+
+        with mock.patch.object(local_bridge, "open_public_url", side_effect=_fake_open_public):
+            res_net = version.check_github_update(current_version="1.0.0", local_only=False)
+        self.assertEqual(res_net.status, version.STATUS_UPDATE_AVAILABLE)
+        self.assertEqual(res_net.latest_version, "1.0.2")
+        self.assertEqual(res_net.release_notes, "安全更新摘要")
+        self.assertEqual(seen_urls, [version.GITHUB_RELEASES_API_URL])
+
+    def test_max_concurrent_live_records_clamping_and_utc_segment_roundtrip(self) -> None:
+        import live_scheduler
+        import media_ops
+
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records(0), 1)
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records(-5), 1)
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records(1), 1)
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records(5), 5)
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records(10), 10)
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records(99), 10)
+        self.assertEqual(live_scheduler.clamp_max_concurrent_live_records("invalid", default=3), 3)
+
+        # 驗證分段 record_start_utc / record_start_iso 在歸庫與正規化後完整保留
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "live_01.mkv"
+            fp.write_bytes(b"fake_mkv")
+            records: dict[str, dict[str, Any]] = {}
+            utc_ts = 1766540000.5
+            key, is_new, cnt = media_ops.register_stream_recording_to_library(
+                records,
+                fp,
+                "https://www.twitch.tv/demo_chan",
+                title="Demo Live",
+                uploader="demo_chan",
+                kind="live_record",
+                recorded_at=utc_ts,
+                duration_sec=120.0,
+                record_start_utc=utc_ts,
+            )
+            self.assertTrue(is_new)
+            self.assertEqual(cnt, 1)
+            segs = media_ops.normalize_vod_segments(records[key]["segments"])
+            self.assertEqual(len(segs), 1)
+            self.assertAlmostEqual(segs[0]["record_start_utc"], utc_ts, places=2)
+            self.assertTrue(str(segs[0].get("record_start_iso") or "").endswith("Z"))
+
+    def test_live_quality_presets_for_ytdlp_streamlink_and_audio_only_probe(self) -> None:
+        # 驗證 5 種畫質在 Streamlink 與 yt-dlp 參數建構
+        expected_sl = {
+            "best": "best",
+            "1080p": "1080p60,1080p,best",
+            "720p": "720p60,720p,best",
+            "480p": "480p60,480p,best",
+            "audio_only": "audio_only",
+        }
+        expected_yt = {
+            "best": "bestvideo+bestaudio/best",
+            "1080p": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
+            "720p": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
+            "480p": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
+            "audio_only": "bestaudio/best",
+        }
+        for preset, sl_spec in expected_sl.items():
+            cmd = bot.build_streamlink_twitch_cmd("streamlink.exe", "https://www.twitch.tv/foo", (7, 6, 0), live_quality=preset)
+            self.assertIn(sl_spec, cmd)
+            self.assertNotIn("--twitch-disable-ads", cmd)
+            self.assertEqual(bot.get_ytdlp_live_format_spec(preset), expected_yt[preset])
+        self.assertEqual(bot.normalize_live_quality_preset("unknown_val"), "best")
+
+        # 驗證純音訊有效串流通過 _probe_has_valid_media_streams()
+        with tempfile.TemporaryDirectory() as td:
+            audio_mkv = Path(td) / "live_audio_only.mkv"
+            audio_mkv.write_bytes(b"audio_stream_bytes")
+            fake_proc = mock.Mock(
+                returncode=0,
+                stdout=json.dumps({"streams": [{"codec_type": "audio", "codec_name": "opus"}]}),
+            )
+            with mock.patch("bot.get_ffprobe_bin", return_value="ffprobe.exe"), \
+                 mock.patch("bot.subprocess.run", return_value=fake_proc):
+                self.assertTrue(bot._probe_has_valid_media_streams(audio_mkv))
+
+    def test_live_scheduler_tiered_polling_trigger_local_only_sleep_and_persistence(self) -> None:
+        import live_scheduler
+        from scripts import pre_release_check
+
+        self.assertTrue(pre_release_check.is_excluded_from_release("cache/live_schedules.json"))
+
+        # 1. 分級輪詢間隔純函式驗證
+        base_now = 1_800_000_000.0
+        wr_item = live_scheduler.ScheduledLiveItem(
+            id="wr1",
+            url="https://www.youtube.com/watch?v=WAIT1234567",
+            mode=live_scheduler.MODE_WAITING_ROOM,
+            scheduled_start_ts=base_now + 3600.0,
+            grace_minutes=60,
+        )
+        # >15 分鐘 -> 300s
+        self.assertEqual(live_scheduler.compute_next_poll_interval(wr_item, base_now), 300.0)
+        # <=15 分鐘 -> 30s
+        self.assertEqual(live_scheduler.compute_next_poll_interval(wr_item, base_now + 3000.0), 30.0)
+        # 容錯期內 -> 30s
+        self.assertEqual(live_scheduler.compute_next_poll_interval(wr_item, base_now + 3600.0 + 1800.0), 30.0)
+        # 超過容錯 -> None（expired）
+        self.assertIsNone(live_scheduler.compute_next_poll_interval(wr_item, base_now + 3600.0 + 3601.0))
+        self.assertTrue(live_scheduler.is_schedule_expired(wr_item, base_now + 3600.0 + 3601.0))
+
+        win_item = live_scheduler.ScheduledLiveItem(
+            id="cw1",
+            url="https://www.twitch.tv/streamer_a",
+            mode=live_scheduler.MODE_CHANNEL_WINDOW,
+            scheduled_start_ts=base_now + 2000.0,
+            window_end_ts=base_now + 5600.0,
+        )
+        # 窗前 >5 分鐘 -> 300s
+        self.assertEqual(live_scheduler.compute_next_poll_interval(win_item, base_now), 300.0)
+        # 進入提前 5 分鐘熱身窗內 -> 30s
+        self.assertEqual(live_scheduler.compute_next_poll_interval(win_item, base_now + 1800.0), 30.0)
+        # 超過 window_end_ts -> None
+        self.assertIsNone(live_scheduler.compute_next_poll_interval(win_item, base_now + 5601.0))
+
+        # 2. 狀態機：僅本機模式攔截、偵測開播觸發、防休眠啟用／釋放、持久化往返保留預留欄位
+        with tempfile.TemporaryDirectory() as td:
+            sched_file = Path(td) / "live_schedules.json"
+            sleep_calls: list[int] = []
+            inhibitor = live_scheduler.WindowsSleepInhibitor(
+                executor=sleep_calls.append,
+                platform_is_windows=True,
+            )
+            now_box = [base_now]
+            local_only_flag = [True]
+            active_recs_box = [0]
+            probed_urls: list[str] = []
+            triggered_items: list[live_scheduler.ScheduledLiveItem] = []
+
+            def _fake_probe(u: str, _lo: Optional[bool]) -> dict[str, Any]:
+                probed_urls.append(u)
+                return {
+                    "ok": True,
+                    "is_live": True,
+                    "live_status": "is_live",
+                    "release_timestamp": 0.0,
+                    "title": "Live Started!",
+                    "uploader": "VTuberA",
+                    "error": "",
+                }
+
+            def _fake_trigger(it: live_scheduler.ScheduledLiveItem) -> tuple[bool, str, str]:
+                triggered_items.append(it)
+                active_recs_box[0] += 1
+                return True, "ok", f"skey:{it.id}"
+
+            mgr = live_scheduler.LiveScheduleManager(
+                storage_path=sched_file,
+                prober=_fake_probe,
+                on_trigger_record=_fake_trigger,
+                is_local_only=lambda: local_only_flag[0],
+                get_max_concurrent=lambda: 5,
+                get_active_live_count=lambda: active_recs_box[0],
+                sleep_inhibitor=inhibitor,
+                clock=lambda: now_box[0],
+            )
+            added = mgr.add_item(
+                url="https://www.youtube.com/watch?v=LIVE9999999",
+                mode=live_scheduler.MODE_WAITING_ROOM,
+                title="Midnight Stream",
+                streamer="VTuberA",
+                scheduled_start_ts=base_now + 600.0,
+                grace_minutes=60,
+                quality="720p",
+                live_from_start=True,
+                target_group="企劃分類",
+                project_id="proj_01",
+                project_type="relay",
+                order_index=2,
+                role="anchor",
+            )
+            # 加入待命預約 -> 立即啟用防休眠（ES_CONTINUOUS | ES_SYSTEM_REQUIRED，不含 ES_DISPLAY_REQUIRED）
+            self.assertTrue(inhibitor.active)
+            self.assertEqual(sleep_calls[-1], live_scheduler.ES_CONTINUOUS | live_scheduler.ES_SYSTEM_REQUIRED)
+
+            # 僅本機模式下絕不呼叫 prober
+            self.assertEqual(mgr.tick_once(now_ts=base_now), 0)
+            self.assertEqual(probed_urls, [])
+
+            # 關閉僅本機模式 -> 偵測 is_live=True 立即觸發錄影
+            local_only_flag[0] = False
+            self.assertEqual(mgr.tick_once(now_ts=base_now + 10.0), 1)
+            self.assertEqual(len(triggered_items), 1)
+            self.assertEqual(triggered_items[0].quality, "720p")
+            self.assertTrue(triggered_items[0].live_from_start)
+            cur_item = mgr.get_item(added.id)
+            self.assertIsNotNone(cur_item)
+            self.assertEqual(cur_item.status, live_scheduler.STATUS_RECORDING)
+
+            # 持久化重載驗證預留欄位完整往返保留
+            mgr2 = live_scheduler.LiveScheduleManager(
+                storage_path=sched_file,
+                sleep_inhibitor=live_scheduler.WindowsSleepInhibitor(executor=lambda _f: None, platform_is_windows=True),
+            )
+            reloaded = mgr2.load()
+            self.assertEqual(len(reloaded), 1)
+            self.assertEqual(reloaded[0].project_id, "proj_01")
+            self.assertEqual(reloaded[0].project_type, "relay")
+            self.assertEqual(reloaded[0].order_index, 2)
+            self.assertEqual(reloaded[0].role, "anchor")
+            self.assertEqual(reloaded[0].target_group, "企劃分類")
+
+            # 側錄完成且無其他待命預約 -> 釋放防休眠（ES_CONTINUOUS）
+            active_recs_box[0] = 0
+            mgr.mark_recording_completed(f"skey:{added.id}", item_id=added.id, success=True)
+            self.assertFalse(inhibitor.active)
+            self.assertEqual(sleep_calls[-1], live_scheduler.ES_CONTINUOUS)
+
+    def test_youtube_waiting_room_html_probe_and_ytdlp_fallback_regression(self) -> None:
+        import io
+        import live_scheduler
+        import local_bridge
+
+        # 1. Python 3.9.9 ISO-8601 (Z 與 +09:00 / +00:00) 時間解析驗證
+        ts_z = live_scheduler._parse_iso_or_epoch_ts("2026-12-24T12:00:00Z")
+        ts_p09 = live_scheduler._parse_iso_or_epoch_ts("2026-12-24T21:00:00+09:00")
+        ts_p00 = live_scheduler._parse_iso_or_epoch_ts("2026-12-24T12:00:00+00:00")
+        self.assertGreater(ts_z, 0.0)
+        self.assertAlmostEqual(ts_z, ts_p09, places=1)
+        self.assertAlmostEqual(ts_z, ts_p00, places=1)
+
+        # 2. 四種 YouTube HTML 情境（LIVE_STREAM_OFFLINE + scheduledStartTime / startTimestamp Z / isLiveNow / was_live）
+        def _wrap_html(player_obj: dict[str, Any]) -> str:
+            return f"<html><head></head><body><script>var ytInitialPlayerResponse = {json.dumps(player_obj, ensure_ascii=False)};</script></body></html>"
+
+        html_upcoming_slate = _wrap_html({
+            "playabilityStatus": {
+                "status": "LIVE_STREAM_OFFLINE",
+                "liveStreamability": {
+                    "liveStreamabilityRenderer": {
+                        "offlineSlate": {
+                            "liveStreamOfflineSlateRenderer": {
+                                "scheduledStartTime": "1798120800"
+                            }
+                        }
+                    }
+                },
+            },
+            "videoDetails": {
+                "title": "【#ホロクリスマス歌枠リレー】karaoke wawa is real!! HO HO HO",
+                "author": "Takanashi Kiara Ch. hololive-EN",
+                "isUpcoming": True,
+            },
+        })
+        r1 = live_scheduler.parse_youtube_watch_html_probe(html_upcoming_slate, now_ts=1798100000.0)
+        self.assertTrue(r1["ok"])
+        self.assertFalse(r1["is_live"])
+        self.assertEqual(r1["live_status"], "is_upcoming")
+        self.assertEqual(r1["scheduled_start_ts"], 1798120800.0)
+        self.assertIn("karaoke wawa", r1["title"])
+        self.assertIn("Takanashi Kiara", r1["uploader"])
+
+        html_upcoming_iso = _wrap_html({
+            "playabilityStatus": {"status": "LIVE_STREAM_OFFLINE"},
+            "microformat": {
+                "playerMicroformatRenderer": {
+                    "title": {"simpleText": "ISO Upcoming Stream"},
+                    "ownerChannelName": "VTuber ISO",
+                    "liveBroadcastDetails": {
+                        "isLiveNow": False,
+                        "startTimestamp": "2026-12-25T13:00:00Z",
+                    },
+                }
+            },
+        })
+        r2 = live_scheduler.parse_youtube_watch_html_probe(html_upcoming_iso, now_ts=1798100000.0)
+        self.assertTrue(r2["ok"])
+        self.assertFalse(r2["is_live"])
+        self.assertEqual(r2["live_status"], "is_upcoming")
+        self.assertEqual(r2["title"], "ISO Upcoming Stream")
+        self.assertEqual(r2["uploader"], "VTuber ISO")
+        self.assertAlmostEqual(r2["scheduled_start_ts"], live_scheduler._parse_iso_or_epoch_ts("2026-12-25T13:00:00Z"), places=1)
+
+        html_live_now = _wrap_html({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"title": "Live Now!", "author": "VTuber Live", "isLive": True},
+            "microformat": {
+                "playerMicroformatRenderer": {
+                    "liveBroadcastDetails": {"isLiveNow": True, "startTimestamp": "2026-12-24T11:00:00+00:00"}
+                }
+            },
+        })
+        r3 = live_scheduler.parse_youtube_watch_html_probe(html_live_now, now_ts=1798110000.0)
+        self.assertTrue(r3["ok"])
+        self.assertTrue(r3["is_live"])
+        self.assertEqual(r3["live_status"], "is_live")
+
+        html_was_live = _wrap_html({
+            "playabilityStatus": {"status": "OK"},
+            "videoDetails": {"title": "Ended Stream", "author": "VTuber Ended"},
+            "microformat": {
+                "playerMicroformatRenderer": {
+                    "liveBroadcastDetails": {
+                        "isLiveNow": False,
+                        "startTimestamp": "2026-12-23T10:00:00Z",
+                        "endTimestamp": "2026-12-23T12:00:00Z",
+                    }
+                }
+            },
+        })
+        r4 = live_scheduler.parse_youtube_watch_html_probe(html_was_live, now_ts=1798110000.0)
+        self.assertTrue(r4["ok"])
+        self.assertFalse(r4["is_live"])
+        self.assertEqual(r4["live_status"], "was_live")
+
+        # 3. 完整 probe_live_schedule_url() 對 YouTube 走 open_public_url 且不啟動 yt-dlp
+        class _FakeHtmlResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with mock.patch.object(local_bridge, "open_public_url", return_value=_FakeHtmlResp(html_upcoming_slate.encode("utf-8"))) as m_open, \
+             mock.patch("live_scheduler.subprocess.run", side_effect=AssertionError("YouTube 公開頁成功時不應啟動 yt-dlp")):
+            res_yt = live_scheduler.probe_live_schedule_url("https://www.youtube.com/watch?v=nifz9WhmamE", local_only=False)
+        self.assertTrue(res_yt["ok"])
+        self.assertEqual(res_yt["source"], "youtube_html")
+        self.assertEqual(res_yt["live_status"], "is_upcoming")
+        m_open.assert_called_once()
+
+        # 4. 僅本機模式嚴格阻擋 YouTube 輕量探測，絕不呼叫 open_public_url
+        with mock.patch.object(local_bridge, "open_public_url", side_effect=AssertionError("僅本機模式不得連網")):
+            res_lo = live_scheduler.probe_live_schedule_url("https://www.youtube.com/watch?v=nifz9WhmamE", local_only=True)
+        self.assertFalse(res_lo["ok"])
+        self.assertTrue(res_lo["local_only"])
+
+        # 5. 非 YouTube 網址走 yt-dlp 備援並帶入 --ignore-no-formats-error
+        seen_cmds: list[list[str]] = []
+
+        def _fake_ytdlp(cmd, **_kw):
+            seen_cmds.append(list(cmd))
+            return mock.Mock(
+                returncode=0,
+                stdout=json.dumps({"is_live": True, "live_status": "is_live", "title": "Twitch Live", "uploader": "tw_ch"}),
+                stderr="",
+            )
+
+        with mock.patch("bot._get_yt_dlp_bin", return_value="yt-dlp.exe"), \
+             mock.patch("bot._get_js_runtime_args", return_value=[]), \
+             mock.patch("live_scheduler.subprocess.run", side_effect=_fake_ytdlp):
+            res_tw = live_scheduler.probe_live_schedule_url("https://www.twitch.tv/tw_ch", local_only=False)
+        self.assertTrue(res_tw["ok"])
+        self.assertTrue(res_tw["is_live"])
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn("--ignore-no-formats-error", seen_cmds[0])
+
+    def test_relay_bulk_url_extract_and_schedule_sort(self) -> None:
+        import live_scheduler
+
+        bulk_text = (
+            "🎄 聖誕歌回接力時程表！\n"
+            "20:00 第一棒（https://www.youtube.com/watch?v=AAA11111111）。\n"
+            "20:30 第二棒【https://youtu.be/BBB22222222】！\n"
+            "重複測試：https://www.youtube.com/watch?v=AAA11111111,\n"
+            "21:00 第三棒 https://www.youtube.com/live/CCC33333333?si=abc...\n"
+        )
+        urls = live_scheduler.extract_urls_from_bulk_text(bulk_text)
+        self.assertEqual(
+            urls,
+            [
+                "https://www.youtube.com/watch?v=AAA11111111",
+                "https://youtu.be/BBB22222222",
+                "https://www.youtube.com/live/CCC33333333?si=abc",
+            ],
+        )
+
+        # 排序：有開播時間者早到晚，無時間者保留原序排於後方，重編連續 1..N
+        t0 = 1_800_000_000.0
+        items = [
+            live_scheduler.ScheduledLiveItem(id="u1", url="https://youtu.be/u1", scheduled_start_ts=0.0, order_index=9),
+            live_scheduler.ScheduledLiveItem(id="late", url="https://youtu.be/late", scheduled_start_ts=t0 + 7200, order_index=5),
+            live_scheduler.ScheduledLiveItem(id="early", url="https://youtu.be/early", scheduled_start_ts=t0 + 1800, order_index=3),
+            live_scheduler.ScheduledLiveItem(id="u2", url="https://youtu.be/u2", scheduled_start_ts=0.0, order_index=1),
+            live_scheduler.ScheduledLiveItem(id="mid", url="https://youtu.be/mid", scheduled_start_ts=t0 + 3600, order_index=2),
+        ]
+        ordered = live_scheduler.sort_relay_items_by_schedule(items)
+        self.assertEqual([it.id for it in ordered], ["early", "mid", "late", "u1", "u2"])
+        self.assertEqual([it.order_index for it in ordered], [1, 2, 3, 4, 5])
+
+    def test_relay_sliding_overlap_handoff_skip_pause_local_only_and_v1_compat(self) -> None:
+        import live_scheduler
+
+        t_2000 = 1_800_000_000.0
+        t_2100 = t_2000 + 3600.0
+        t_2200 = t_2000 + 7200.0
+
+        with tempfile.TemporaryDirectory() as td:
+            sched_path = Path(td) / "live_schedules.json"
+            # 1. 驗證向後相容第一階段舊格式（無 projects 鍵）
+            sched_path.write_text(
+                json.dumps({
+                    "version": 1,
+                    "items": [
+                        {"id": "legacy1", "url": "https://www.youtube.com/watch?v=LEGACY00001", "title": "Legacy Item"}
+                    ],
+                }),
+                encoding="utf-8",
+            )
+            now_box = [t_2000]
+            local_only_box = [False]
+            live_map: dict[str, bool] = {}
+            probed_calls: list[str] = []
+            triggered: list[live_scheduler.ScheduledLiveItem] = []
+            active_cnt_box = [0]
+            sleep_calls: list[int] = []
+
+            def _prober(u: str, _lo: Optional[bool]) -> dict[str, Any]:
+                probed_calls.append(u)
+                is_lv = bool(live_map.get(u, False))
+                return {
+                    "ok": True,
+                    "is_live": is_lv,
+                    "live_status": "is_live" if is_lv else "is_upcoming",
+                    "release_timestamp": 0.0,
+                    "title": "",
+                    "uploader": "",
+                    "error": "",
+                }
+
+            def _trigger(it: live_scheduler.ScheduledLiveItem) -> tuple[bool, str, str]:
+                triggered.append(it)
+                active_cnt_box[0] += 1
+                return True, "ok", f"skey:{it.id}"
+
+            mgr = live_scheduler.LiveScheduleManager(
+                storage_path=sched_path,
+                prober=_prober,
+                on_trigger_record=_trigger,
+                is_local_only=lambda: local_only_box[0],
+                get_max_concurrent=lambda: 3,
+                get_active_live_count=lambda: active_cnt_box[0],
+                sleep_inhibitor=live_scheduler.WindowsSleepInhibitor(executor=sleep_calls.append, platform_is_windows=True),
+                clock=lambda: now_box[0],
+            )
+            loaded_legacy = mgr.load()
+            self.assertEqual(len(loaded_legacy), 1)
+            self.assertEqual(loaded_legacy[0].id, "legacy1")
+            self.assertEqual(mgr.list_projects(), [])
+            mgr.remove_items(["legacy1"])
+
+            # 2. 建立 3 棒接力企劃（20:00、21:00、22:00）
+            proj = mgr.create_project("聖誕歌回接力", default_quality="720p", auto_group=True)
+            legs = mgr.add_relay_legs(
+                proj.id,
+                [
+                    {"url": "https://www.youtube.com/watch?v=RELAYLEG001", "title": "棒1", "scheduled_start_ts": t_2000},
+                    {"url": "https://www.youtube.com/watch?v=RELAYLEG002", "title": "棒2", "scheduled_start_ts": t_2100},
+                    {"url": "https://www.youtube.com/watch?v=RELAYLEG003", "title": "棒3", "scheduled_start_ts": t_2200},
+                ],
+                sort_by_schedule=True,
+            )
+            leg1, leg2, leg3 = legs[0], legs[1], legs[2]
+
+            # 20:00 第 1 棒開播轉 recording
+            live_map[leg1.url] = True
+            mgr.tick_once(now_ts=t_2000)
+            self.assertEqual(mgr.get_item(leg1.id).status, live_scheduler.STATUS_RECORDING)
+            self.assertEqual(len(triggered), 1)
+
+            # 20:05 距第 2 棒還有 55 分鐘（>15 分鐘），但第 2 棒應進入交接預監控（30 秒高頻），第 3 棒維持 300 秒
+            t_2005 = t_2000 + 300.0
+            handoff_set = mgr.get_handoff_watch_ids(now_ts=t_2005)
+            self.assertIn(leg2.id, handoff_set)
+            self.assertNotIn(leg3.id, handoff_set)
+            self.assertEqual(
+                live_scheduler.compute_next_poll_interval(mgr.get_item(leg2.id), t_2005, force_handoff_watch=True),
+                30.0,
+            )
+            self.assertEqual(
+                live_scheduler.compute_next_poll_interval(mgr.get_item(leg3.id), t_2005, force_handoff_watch=False),
+                300.0,
+            )
+
+            # 20:57 第 2 棒提早開播（第 1 棒仍在錄製中）-> 立即並發開錄不阻塞
+            t_2057 = t_2100 - 180.0
+            live_map[leg2.url] = True
+            mgr.tick_once(now_ts=t_2057)
+            self.assertEqual(mgr.get_item(leg2.id).status, live_scheduler.STATUS_RECORDING)
+            self.assertEqual(len(triggered), 2)
+            self.assertEqual(triggered[1].target_group, "聖誕歌回接力")
+
+            # 第 1 棒錄完轉 completed -> 滑動窗口推進，第 3 棒立即升級為交接預監控（30 秒）
+            active_cnt_box[0] = 1
+            mgr.mark_recording_completed(f"skey:{leg1.id}", item_id=leg1.id, success=True)
+            self.assertEqual(mgr.get_item(leg1.id).status, live_scheduler.STATUS_COMPLETED)
+            handoff_after = mgr.get_handoff_watch_ids(now_ts=t_2057 + 30.0)
+            self.assertIn(leg3.id, handoff_after)
+
+            # skip_relay_leg 與 set_project_enabled(False) 驗證
+            leg4 = mgr.add_relay_legs(
+                proj.id,
+                [{"url": "https://www.youtube.com/watch?v=RELAYLEG004", "title": "棒4", "scheduled_start_ts": t_2200 + 3600.0}],
+                sort_by_schedule=True,
+            )[0]
+            self.assertTrue(mgr.skip_relay_leg(leg3.id))
+            self.assertEqual(mgr.get_item(leg3.id).status, live_scheduler.STATUS_SKIPPED)
+            self.assertIn(leg4.id, mgr.get_handoff_watch_ids(now_ts=t_2057 + 60.0))
+
+            mgr.set_project_enabled(proj.id, False)
+            self.assertEqual(mgr.get_item(leg4.id).status, live_scheduler.STATUS_PAUSED)
+            self.assertEqual(mgr.get_item(leg2.id).status, live_scheduler.STATUS_RECORDING)  # 不影響錄製中
+
+            # 僅本機模式下批次探測與輪詢均絕不呼叫 prober
+            probed_calls.clear()
+            local_only_box[0] = True
+            batch_res = live_scheduler.probe_relay_urls_batch(
+                ["https://www.youtube.com/watch?v=LO123456789"],
+                local_only=True,
+                prober=_prober,
+                delay_sec=0.0,
+            )
+            self.assertTrue(batch_res[0]["local_only"])
+            self.assertEqual(mgr.tick_once(now_ts=t_2057 + 120.0), 0)
+            self.assertEqual(probed_calls, [])
+
+            # 含 projects 的新格式持久化往返驗證
+            mgr_reload = live_scheduler.LiveScheduleManager(
+                storage_path=sched_path,
+                sleep_inhibitor=live_scheduler.WindowsSleepInhibitor(executor=lambda _f: None, platform_is_windows=True),
+            )
+            mgr_reload.load()
+            self.assertEqual(len(mgr_reload.list_projects(live_scheduler.PROJECT_TYPE_RELAY)), 1)
+            self.assertEqual(mgr_reload.list_projects()[0].name, "聖誕歌回接力")
+
+    def test_relay_auto_group_and_leg_prefix_without_breaking_stream_key(self) -> None:
+        import types
+        import live_scheduler
+
+        self.assertEqual(live_scheduler.format_relay_leg_title("歌回測試", 1), "[01] 歌回測試")
+        self.assertEqual(live_scheduler.format_relay_leg_title("[01] 歌回測試", 1), "[01] 歌回測試")
+        self.assertEqual(live_scheduler.format_relay_leg_title("歌回測試", 12), "[12] 歌回測試")
+
+        with tempfile.TemporaryDirectory() as td:
+            f1 = Path(td) / "relay_leg1_part1.mkv"
+            f2 = Path(td) / "relay_leg1_part2.mkv"
+            f1.write_bytes(b"seg1")
+            f2.write_bytes(b"seg2")
+            dummy = types.SimpleNamespace(
+                _shutdown_started=False,
+                external_vod_records={},
+                vod_groups=[],
+                vod_group_map={},
+                auto_group_enabled_var=types.SimpleNamespace(get=lambda: False),
+                _library_window=None,
+                _save_config=mock.Mock(),
+                log=mock.Mock(),
+                after=lambda _ms, fn: fn(),
+            )
+            url = "https://www.youtube.com/watch?v=RELAYKEY999"
+            with mock.patch.dict(os.environ, {"VTPULSE_TEST_MODE": "1"}, clear=False):
+                converter.ClipperApp._register_stream_file_to_library(
+                    dummy,
+                    f1,
+                    url,
+                    title="聖誕歌回第一棒",
+                    uploader="Kiara",
+                    kind="live_record",
+                    recorded_at=1_800_000_000.0,
+                    target_group="聖誕歌回接力",
+                    relay_order_index=1,
+                )
+                converter.ClipperApp._register_stream_file_to_library(
+                    dummy,
+                    f2,
+                    url,
+                    title="聖誕歌回第一棒",
+                    uploader="Kiara",
+                    kind="live_record",
+                    recorded_at=1_800_000_600.0,
+                    target_group="聖誕歌回接力",
+                    relay_order_index=1,
+                )
+            # 同場 stream_key 維持歸併為單一卡片，且標題保留單一 [01] 前綴、自動建立並歸入目標分類
+            self.assertEqual(len(dummy.external_vod_records), 1)
+            entry_key, rec = next(iter(dummy.external_vod_records.items()))
+            self.assertEqual(len(rec["segments"]), 2)
+            self.assertEqual(rec["custom_title"], "[01] 聖誕歌回第一棒")
+            self.assertEqual(dummy.vod_group_map.get(entry_key), "聖誕歌回接力")
+            self.assertTrue(any(g.get("name") == "聖誕歌回接力" for g in dummy.vod_groups))
+
+
+from test_collab import CollabTests
+
 
 if __name__ == "__main__":
     unittest.main()

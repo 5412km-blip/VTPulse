@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import json
 import os
 import re
-from typing import Callable, Optional, Tuple
+import time
+from typing import Callable, Mapping, Optional, Tuple
 import urllib.error
 import urllib.request
 
@@ -14,6 +15,8 @@ APP_VERSION = "1.0.0"
 GITHUB_REPO = "5412km-blip/VTPulse"
 GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
+UPDATE_CHECK_COOLDOWN_SEC = 86400
+MAX_RELEASE_NOTES_LEN = 2500
 
 STATUS_UPDATE_AVAILABLE = "update_available"
 STATUS_UP_TO_DATE = "up_to_date"
@@ -35,6 +38,7 @@ class UpdateCheckResult:
     release_url: str = GITHUB_RELEASES_PAGE_URL
     release_name: str = ""
     error: str = ""
+    release_notes: str = ""
 
 
 def parse_semver(version_text: str) -> Optional[Tuple[Tuple[int, ...], Tuple[Tuple[int, object], ...]]]:
@@ -109,6 +113,75 @@ def is_local_only_privacy_enabled(local_only: Optional[bool] = None) -> bool:
     return os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
 
 
+def _sanitize_release_notes(raw_body: object, max_len: int = MAX_RELEASE_NOTES_LEN) -> str:
+    """清理 GitHub Release body 異常控制字元並加上合理長度上限。"""
+    if raw_body is None:
+        return ""
+    text = str(raw_body).replace("\r\n", "\n").replace("\r", "\n").replace("\t", "  ")
+    cleaned = "".join(ch for ch in text if ch == "\n" or (ord(ch) >= 32 and ord(ch) != 127))
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return ""
+    if max_len > 0 and len(cleaned) > max_len:
+        return cleaned[: max_len - 1].rstrip() + "…"
+    return cleaned
+
+
+def should_auto_check_update(
+    auto_check_enabled: bool,
+    local_only: Optional[bool],
+    last_check_ts: float,
+    now_ts: Optional[float] = None,
+    cooldown_sec: float = UPDATE_CHECK_COOLDOWN_SEC,
+    env: Optional[Mapping[str, str]] = None,
+) -> bool:
+    """判斷開機背景是否應執行靜默更新檢查（尊重開關、僅本機模式、測試旗標與 24 小時冷卻）。"""
+    if not bool(auto_check_enabled):
+        return False
+    env_map = env if env is not None else os.environ
+    if str(env_map.get("VTPULSE_TEST_MODE", "")).strip() == "1":
+        return False
+    if str(env_map.get("VTPULSE_SKIP_UPDATE_CHECK", "")).strip() == "1":
+        return False
+    if local_only is not None:
+        if bool(local_only):
+            return False
+    else:
+        if str(env_map.get("VTCLIP_LOCAL_ONLY_PRIVACY", "")).strip() == "1":
+            return False
+    cur_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        last_ts = float(last_check_ts or 0.0)
+    except (TypeError, ValueError):
+        last_ts = 0.0
+    try:
+        cd = max(0.0, float(cooldown_sec))
+    except (TypeError, ValueError):
+        cd = float(UPDATE_CHECK_COOLDOWN_SEC)
+    if last_ts > 0.0 and (cur_ts - last_ts) < cd:
+        return False
+    return True
+
+
+def should_notify_update(
+    result: UpdateCheckResult,
+    skipped_version: str = "",
+    *,
+    is_manual: bool = False,
+) -> bool:
+    """判斷檢查結果是否應彈出更新引導視窗（手動檢查一律繞過 skipped_version）。"""
+    if not isinstance(result, UpdateCheckResult) or result.status != STATUS_UPDATE_AVAILABLE:
+        return False
+    if is_manual:
+        return True
+    skipped = str(skipped_version or "").strip()
+    if skipped and result.latest_version:
+        cmp_skip = compare_semver(result.latest_version, skipped)
+        if cmp_skip == 0:
+            return False
+    return True
+
+
 def _default_https_json_fetcher(url: str, timeout: float, user_agent: str) -> dict:
     if not str(url or "").lower().startswith("https://"):
         raise ValueError("https_required")
@@ -120,8 +193,16 @@ def _default_https_json_fetcher(url: str, timeout: float, user_agent: str) -> di
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+    try:
+        from local_bridge import open_public_url as _open_public_url
+    except ImportError:
+        _open_public_url = None
+    if _open_public_url is not None:
+        with _open_public_url(req, timeout=float(timeout)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    else:
+        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("invalid_json_object")
@@ -185,9 +266,20 @@ def check_github_update(
 
     tag_name = str(payload.get("tag_name") or "").strip()
     release_name = str(payload.get("name") or tag_name).strip()
+    release_notes = _sanitize_release_notes(payload.get("body"))
     html_url = str(payload.get("html_url") or "").strip()
     if not html_url.lower().startswith("https://"):
         html_url = GITHUB_RELEASES_PAGE_URL
+
+    if payload.get("draft") is True or payload.get("prerelease") is True:
+        return UpdateCheckResult(
+            status=STATUS_UP_TO_DATE,
+            current_version=cur,
+            latest_version=cur,
+            release_url=html_url,
+            release_name=release_name,
+            release_notes=release_notes,
+        )
 
     if not tag_name:
         return UpdateCheckResult(
@@ -206,6 +298,7 @@ def check_github_update(
             release_url=html_url,
             release_name=release_name,
             error="unparseable_version",
+            release_notes=release_notes,
         )
 
     if cmp_val < 0:
@@ -215,6 +308,7 @@ def check_github_update(
             latest_version=tag_name.lstrip("vV"),
             release_url=html_url,
             release_name=release_name,
+            release_notes=release_notes,
         )
 
     return UpdateCheckResult(
@@ -223,4 +317,5 @@ def check_github_update(
         latest_version=tag_name.lstrip("vV"),
         release_url=html_url,
         release_name=release_name,
+        release_notes=release_notes,
     )

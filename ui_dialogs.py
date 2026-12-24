@@ -10,14 +10,25 @@ import copy
 import json
 import os
 import re
+import subprocess
 import sys
+import webbrowser
 from i18n import apply_i18n_to_widget_tree, t, tr_log
 
 from i18n import tr_text
 import threading
 
 import tkinter as tk
-from ui_theme import calculate_centered_geometry, create_scrollable_frame, enable_drag_multi_select, get_screen_work_area, style_toplevel_window
+from ui_theme import (
+    FONT_BODY,
+    FONT_TITLE,
+    calculate_centered_geometry,
+    create_scrollable_frame,
+    create_scrollable_readonly_text,
+    enable_drag_multi_select,
+    get_screen_work_area,
+    style_toplevel_window,
+)
 
 
 
@@ -1341,6 +1352,13 @@ class AppSettingsDialog(tk.Toplevel):
             value=bool(getattr(app, "youtube_sponsorblock_var", tk.BooleanVar(value=False)).get())
         )
 
+        self.auto_check_updates_var = tk.BooleanVar(
+            value=bool(getattr(app, "auto_check_updates_var", tk.BooleanVar(value=True)).get())
+        )
+
+        _cur_max_live = max(1, min(10, int(getattr(app, "MAX_CONCURRENT_LIVE_RECORDS", 3) or 3)))
+        self.max_concurrent_live_records_var = tk.IntVar(value=_cur_max_live)
+
         self.plugin_stream_mode_var = tk.StringVar(
 
             value=app.BRIDGE_STREAM_MODE_LABELS.get(app.bridge_stream_mode_var.get(), app.BRIDGE_STREAM_MODE_LABELS["full_analyze"])
@@ -1555,6 +1573,39 @@ class AppSettingsDialog(tk.Toplevel):
             variable=self.youtube_sponsorblock_var,
 
         ).pack(anchor="w", padx=10, pady=(0, 6))
+
+        update_row = ttk.Frame(dl_frame)
+        update_row.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Checkbutton(
+            update_row,
+            text=t("settings.auto_check_updates"),
+            variable=self.auto_check_updates_var,
+        ).pack(side="left", anchor="w")
+        self.check_update_btn = ttk.Button(
+            update_row,
+            text=t("settings.btn_check_update_now"),
+            command=self._check_update_now,
+        )
+        self.check_update_btn.pack(side="right", padx=(8, 0))
+
+        live_cap_row = ttk.Frame(dl_frame)
+        live_cap_row.pack(fill="x", padx=10, pady=(0, 6))
+        ttk.Label(live_cap_row, text=t("settings.max_concurrent_live_label")).pack(side="left")
+        self.max_concurrent_live_spin = ttk.Spinbox(
+            live_cap_row,
+            from_=1,
+            to=10,
+            width=5,
+            textvariable=self.max_concurrent_live_records_var,
+        )
+        self.max_concurrent_live_spin.pack(side="left", padx=(6, 8))
+        ttk.Label(
+            live_cap_row,
+            text=t("settings.max_concurrent_live_hint"),
+            style="Muted.TLabel",
+            wraplength=440,
+            justify="left",
+        ).pack(side="left", fill="x", expand=True)
 
         plugin_row = ttk.Frame(dl_frame)
 
@@ -1922,6 +1973,10 @@ class AppSettingsDialog(tk.Toplevel):
 
 
 
+    def _check_update_now(self) -> None:
+        if hasattr(self.app, "check_for_updates_manual"):
+            self.app.check_for_updates_manual(parent=self, button=getattr(self, "check_update_btn", None))
+
     def _on_settings_mousewheel(self, event: tk.Event) -> str:
 
         self._settings_canvas.yview_scroll(int(-event.delta / 120), "units")
@@ -1955,6 +2010,8 @@ class AppSettingsDialog(tk.Toplevel):
             "background_run": self.background_run_var,
             "prefer_streamlink_twitch": self.prefer_streamlink_twitch_var,
             "youtube_sponsorblock": self.youtube_sponsorblock_var,
+            "auto_check_updates": self.auto_check_updates_var,
+            "max_concurrent_live_records": self.max_concurrent_live_records_var,
             "plugin_stream_mode": self.plugin_stream_mode_var,
             "plugin_quality": self.plugin_quality_var,
             "auto_group_enabled": self.auto_group_enabled_var,
@@ -2138,6 +2195,20 @@ class AppSettingsDialog(tk.Toplevel):
 
         if hasattr(self.app, "youtube_sponsorblock_var"):
             self.app.youtube_sponsorblock_var.set(bool(self.youtube_sponsorblock_var.get()))
+
+        if hasattr(self.app, "auto_check_updates_var"):
+            self.app.auto_check_updates_var.set(bool(self.auto_check_updates_var.get()))
+
+        try:
+            raw_cap = int(str(self._safe_var_raw(self.max_concurrent_live_records_var) or "3"))
+        except (TypeError, ValueError):
+            raw_cap = 3
+        clamped_cap = max(1, min(10, raw_cap))
+        self.max_concurrent_live_records_var.set(clamped_cap)
+        if hasattr(self.app, "_set_max_concurrent_live_records"):
+            self.app._set_max_concurrent_live_records(clamped_cap)
+        else:
+            self.app.MAX_CONCURRENT_LIVE_RECORDS = clamped_cap
 
         mode_lookup = {label: key for key, label in self.app.BRIDGE_STREAM_MODE_LABELS.items()}
 
@@ -3514,6 +3585,228 @@ class AdvancedMcpDialog(tk.Toplevel):
                 pass
         self._dirty_trace_records.clear()
         self.app._advanced_mcp_window = None
+        if self.winfo_exists():
+            self.destroy()
+
+
+class AppUpdateDialog(tk.Toplevel):
+    """新手友善的「發現新版本與安全更新引導」視窗（固定底列優先＋可捲動更新說明與 4 步驟覆蓋指引）。"""
+
+    def __init__(
+        self,
+        app: "ClipperApp",
+        result: Any,
+        *,
+        parent: Optional[tk.Misc] = None,
+        app_dir: Optional[Path] = None,
+        on_skip: Optional[Callable[[str], None]] = None,
+    ) -> None:
+        owner = parent if (parent is not None and parent.winfo_exists()) else app
+        super().__init__(owner)
+        self.app = app
+        self._owner = owner
+        self.result = result
+        self.app_dir = Path(app_dir) if app_dir is not None else Path(__file__).resolve().parent
+        self._on_skip = on_skip
+        self._vtp_manual_show = True
+        self._wrap_labels: List[ttk.Label] = []
+
+        self.withdraw()
+        self.title(t("update_dlg.title"))
+        try:
+            self.transient(owner)
+        except tk.TclError:
+            pass
+
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", lambda _e: self._on_close())
+        self._prepare_geometry_and_show()
+
+    def _build_ui(self) -> None:
+        # 固定底列優先（Fixed Footer First）
+        self.footer_frame = ttk.Frame(self)
+        self.footer_frame.pack(side="bottom", fill="x", padx=14, pady=(6, 12))
+
+        self.download_btn = ttk.Button(
+            self.footer_frame,
+            text=t("update_dlg.btn_download"),
+            command=self._open_release_page,
+        )
+        self.download_btn.pack(side="left")
+
+        self.skip_btn = ttk.Button(
+            self.footer_frame,
+            text=t("update_dlg.btn_skip"),
+            command=self._skip_this_version,
+        )
+        self.skip_btn.pack(side="right", padx=(8, 0))
+
+        self.later_btn = ttk.Button(
+            self.footer_frame,
+            text=t("update_dlg.btn_later"),
+            command=self._on_close,
+        )
+        self.later_btn.pack(side="right")
+
+        # 中段可捲動主內容區
+        scroll_outer, body, canvas, _sb = create_scrollable_frame(self)
+        scroll_outer.pack(side="top", fill="both", expand=True, padx=14, pady=(12, 4))
+        self._scroll_canvas = canvas
+        self._content_frame = body
+
+        # 1. 版本標題列
+        cur_ver = str(getattr(self.result, "current_version", "") or "").lstrip("vV")
+        lat_ver = str(getattr(self.result, "latest_version", "") or "").lstrip("vV")
+        rel_name = str(getattr(self.result, "release_name", "") or "").strip()
+
+        header_box = ttk.Frame(body)
+        header_box.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            header_box,
+            text=t("update_dlg.version_banner", current=cur_ver, latest=lat_ver),
+            font=FONT_TITLE,
+        ).pack(anchor="w")
+        if rel_name and rel_name.lstrip("vV") != lat_ver:
+            rel_lbl = ttk.Label(
+                header_box,
+                text=t("update_dlg.release_name_prefix", name=rel_name),
+                justify="left",
+                wraplength=580,
+            )
+            rel_lbl.pack(anchor="w", pady=(2, 0))
+            self._wrap_labels.append(rel_lbl)
+
+        # 2. 本次更新重點（唯讀可捲動文字框）
+        notes_lf = ttk.LabelFrame(body, text=t("update_dlg.notes_section"), padding=(10, 6))
+        notes_lf.pack(fill="x", pady=(0, 8))
+        raw_notes = str(getattr(self.result, "release_notes", "") or "").strip()
+        notes_text = raw_notes if raw_notes else t("update_dlg.notes_empty")
+        notes_outer, notes_widget, _notes_sb = create_scrollable_readonly_text(
+            notes_lf,
+            notes_text,
+            min_lines=4,
+            max_lines=8,
+            width=62,
+            font=FONT_BODY,
+        )
+        notes_outer.pack(fill="both", expand=True)
+        self._notes_text = notes_widget
+
+        # 3. 保留資料無痛更新步驟（4 步驟條列卡片）
+        guide_lf = ttk.LabelFrame(body, text=t("update_dlg.guide_section"), padding=(10, 6))
+        guide_lf.pack(fill="x", pady=(0, 8))
+        for key in ("update_dlg.step1", "update_dlg.step2", "update_dlg.step3", "update_dlg.step4"):
+            lbl = ttk.Label(guide_lf, text=t(key), justify="left", wraplength=580)
+            lbl.pack(anchor="w", fill="x", pady=(2, 4))
+            self._wrap_labels.append(lbl)
+
+        # 4. 目前程式資料夾快速定位列
+        dir_row = ttk.Frame(body)
+        dir_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(dir_row, text=t("update_dlg.app_dir_label")).pack(side="left")
+        self.app_dir_var = tk.StringVar(value=str(self.app_dir))
+        self.app_dir_entry = ttk.Entry(dir_row, textvariable=self.app_dir_var, state="readonly")
+        self.app_dir_entry.pack(side="left", fill="x", expand=True, padx=(6, 8))
+        self.open_dir_btn = ttk.Button(
+            dir_row,
+            text=t("update_dlg.btn_open_app_dir"),
+            command=self._open_app_dir,
+        )
+        self.open_dir_btn.pack(side="right")
+
+        def _sync_wrap(_event: tk.Event) -> None:
+            try:
+                avail = max(260, int(canvas.winfo_width()) - 46)
+                for wl in self._wrap_labels:
+                    if wl.winfo_exists():
+                        wl.configure(wraplength=avail)
+            except Exception:
+                pass
+
+        canvas.bind("<Configure>", _sync_wrap, add="+")
+
+    def _prepare_geometry_and_show(self) -> None:
+        try:
+            if not getattr(self, "_vtp_styled", False):
+                style_toplevel_window(self)
+            if not getattr(self, "_vtp_i18n_applied", False):
+                apply_i18n_to_widget_tree(self)
+                self._vtp_i18n_applied = True
+            self.update_idletasks()
+            work_area = get_screen_work_area(self)
+            wl, wt, wr, wb = work_area
+            work_w = max(320, wr - wl)
+            work_h = max(240, wb - wt)
+            max_w = max(320, int(work_w * 0.92))
+            max_h = max(240, int(work_h * 0.88))
+
+            content_w = max(self._content_frame.winfo_reqwidth(), self.footer_frame.winfo_reqwidth())
+            content_h = self._content_frame.winfo_reqheight()
+            footer_h = self.footer_frame.winfo_reqheight() + 24
+
+            req_w = min(max(660, content_w + 48), max_w)
+            req_h = min(max(420, content_h + footer_h + 24), max_h)
+
+            parent_bounds = None
+            if self._owner is not None and self._owner.winfo_exists() and self._owner.winfo_viewable():
+                parent_bounds = (
+                    self._owner.winfo_rootx(),
+                    self._owner.winfo_rooty(),
+                    self._owner.winfo_width(),
+                    self._owner.winfo_height(),
+                )
+            width, height, x, y = calculate_centered_geometry(req_w, req_h, work_area, parent_bounds)
+            width = min(width, max_w)
+            height = min(height, max_h)
+            self.minsize(min(520, width), min(360, height))
+            self.geometry(f"{width}x{height}+{x}+{y}")
+            self._vtp_prepared = True
+        except Exception:
+            pass
+        try:
+            self.deiconify()
+            self.lift()
+            self.focus_set()
+        except tk.TclError:
+            pass
+
+    def _open_release_page(self) -> None:
+        url = str(getattr(self.result, "release_url", "") or "").strip()
+        if url.lower().startswith("https://"):
+            webbrowser.open(url)
+
+    def _open_app_dir(self) -> None:
+        target = str(self.app_dir)
+        try:
+            if os.name == "nt":
+                subprocess.Popen(
+                    ["explorer.exe", target],
+                    creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", target])
+            else:
+                subprocess.Popen(["xdg-open", target])
+        except Exception as exc:
+            messagebox.showwarning(
+                t("update_dlg.title"),
+                t("update_dlg.open_dir_error", error=str(exc)),
+                parent=self,
+            )
+
+    def _skip_this_version(self) -> None:
+        ver = str(getattr(self.result, "latest_version", "") or "").strip()
+        if ver and callable(self._on_skip):
+            try:
+                self._on_skip(ver)
+            except Exception:
+                pass
+        self._on_close()
+
+    def _on_close(self) -> None:
+        if getattr(self.app, "_update_dialog_window", None) is self:
+            self.app._update_dialog_window = None
         if self.winfo_exists():
             self.destroy()
 
