@@ -1223,5 +1223,14 @@
   "planner_detail.quality_1080p": "1080p",
   "planner_detail.quality_720p": "720p",
   "planner_detail.quality_480p": "480p",
-  "planner_detail.quality_audio_only": "Audio"
+  "planner_detail.quality_audio_only": "Audio",
+  "recording.exit_confirm": "{count} live recordings are active. Closing now may leave unmerged .part files. Stop recording and exit?",
+  "recording.unmerged_warning": "This folder may contain unmerged recording files. Step 1 may lack audio or fail. Merge the files or download the VOD again first.",
+  "vod.edit_metadata": "✏️ Edit streamer / categories…",
+  "vod.streamer": "Streamer / channel",
+  "vod.categories": "Games / categories (comma-separated)",
+  "vod.batch_keep": "For multiple selections, blank fields keep existing values.",
+  "vod.save": "Save",
+  "bridge.thumbnail_avatar": "The target is an avatar or profile banner, not a video thumbnail. Use Download Image / GIF for avatars.",
+  "bridge.thumbnail_channel": "This is a channel homepage. Open a video or live page to download its thumbnail."
 }

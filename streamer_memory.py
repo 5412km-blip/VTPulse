@@ -54,6 +54,16 @@ _IGNORED_TITLE_TAGS = {
 }
 
 
+def _is_project_or_channel_tag(raw: str) -> bool:
+    """排除接力企劃與頻道標籤，避免當作遊戲名稱。"""
+    text = (raw or "").strip().lower()
+    return (
+        text.startswith("#")
+        or "#" in text
+        or any(word in text for word in ("リレー", "コラボ", "ホロライブ_", "hololive", "holostars"))
+    )
+
+
 def extract_game_type_tags_from_title(
     vod_title: str,
     known_streamers: Sequence[str] = (),
@@ -66,6 +76,8 @@ def extract_game_type_tags_from_title(
     tags: List[str] = []
 
     def _add(raw: str) -> None:
+        if _is_project_or_channel_tag(raw):
+            return
         cleaned = _EMOJI_STRIP_RE.sub("", raw).strip(" _-|/·・#！!？?")
         if not cleaned or len(cleaned) < 2 or len(cleaned) > 18:
             return
@@ -88,12 +100,7 @@ def extract_game_type_tags_from_title(
                 continue
             _add(p)
 
-    # 2. 標題內的 #Hashtag（排除 #台灣vtuber、#5 等）
-    for hm in _HASHTAG_RE.findall(title):
-        if not re.fullmatch(r"\d+", hm):
-            _add(hm)
-
-    # 3. 常見直播類型關鍵詞補齊
+    # Hashtag 常為主播或企劃名稱，僅採用下方已知類型關鍵詞。
     low_title = title.lower()
     for kw, label in _TYPE_KEYWORD_MAP:
         if kw.lower() in low_title and label not in tags:
@@ -140,21 +147,27 @@ def resolve_streamer_name(
     """自動推斷目前直播的主播名稱（群組優先 → 頻道名 → 標題括號，自動排除日期字串）"""
     generic_set = {str(g).strip().lower() for g in generic_group_names if str(g).strip()}
 
-    g = (group_name or "").strip()
-    if g and g.lower() not in generic_set and not _DATE_LIKE_RE.match(g):
-        return g[:32]
-
     up = (uploader or "").strip()
     if up:
         cleaned = _EMOJI_STRIP_RE.sub("", up).strip(" _-|/·・")
         cleaned = re.sub(r"\s*(Ch\.?|Channel|官方頻道|Official)$", "", cleaned, flags=re.IGNORECASE).strip()
         if cleaned:
-            return cleaned[:32]
+            return cleaned
+
+    g = (group_name or "").strip()
+    if g and g.lower() not in generic_set and not _DATE_LIKE_RE.match(g) and not _is_project_or_channel_tag(g) and "_" not in g:
+        return g[:32]
 
     title = (vod_title or "").strip()
     if title:
         matches = _BRACKET_RE.findall(title)
         for cand in reversed(matches):
+            if cand.startswith("ホロライブ_"):
+                name = cand.split("_", 1)[1].strip()
+                if name:
+                    return name
+            if _is_project_or_channel_tag(cand) or "_" in cand:
+                continue
             c = _EMOJI_STRIP_RE.sub("", cand).strip(" _-|/·・#")
             # 排除常見標籤如 #3D、#雜談、#歌回、#恐遊
             if not c or len(c) < 2:

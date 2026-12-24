@@ -1565,7 +1565,37 @@ async function run() {
     assert.strictEqual(sideNavOnlyPick.avatarUrl, "");
   }
 
-  process.stdout.write("browser extension offline regression tests: 24 passed\n");
+  {
+    const source = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const menu = [...source.matchAll(/menu_download_thumbnail:\s*"([^"]+)"/g)];
+    const buttons = [...source.matchAll(/btn_download_thumbnail:\s*"([^"]+)"/g)];
+    const directMenu = [...source.matchAll(/menu_download_video:\s*"([^"]+)"/g)];
+    const directButtons = [...source.matchAll(/btn_download_direct:\s*"([^"]+)"/g)];
+    const mediaTitles = [...source.matchAll(/card_detected_media:\s*"([^"]+)"/g)];
+    assert.strictEqual(menu.length, 4);
+    assert.strictEqual(buttons.length, 4);
+    assert.strictEqual(directMenu.length, 4);
+    assert.strictEqual(directButtons.length, 4);
+    assert.strictEqual(mediaTitles.length, 4);
+    for (const match of mediaTitles) {
+      assert.ok(match[1].startsWith("📡 "), "Detected media titles should use the antenna icon");
+    }
+    for (const match of [...menu, ...buttons]) {
+      assert.ok(match[1].startsWith("⬇️ "), "Thumbnail labels should use the download icon");
+      assert.ok(!/VTPulse:|VTSpulse:/.test(match[1]));
+    }
+    for (const match of [...directMenu, ...directButtons]) {
+      assert.ok(match[1].startsWith("🎞️ "), "Direct video labels should use the film icon");
+    }
+    for (const lang of ["zh_TW", "en", "ja", "ko"]) {
+      const messages = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "browser_extension", "_locales", lang, "messages.json"), "utf8"));
+      assert.ok(messages.menu_download_video.message.startsWith("🎞️ "));
+      assert.ok(messages.menu_download_thumbnail.message.startsWith("⬇️ "));
+      assert.ok(messages.card_detected_media.message.startsWith("📡 "));
+      assert.ok(!/VTPulse:|VTSpulse:/.test(messages.menu_download_video.message + messages.menu_download_thumbnail.message));
+    }
+  }
+  process.stdout.write("browser extension offline regression tests: passed\n");
 }
 
 run().catch((error) => {

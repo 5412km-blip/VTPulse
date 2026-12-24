@@ -6,5 +6,23 @@
   "extDesc": {
     "message": "配信URL、一括ダウンロード、視聴タイムスタンプ、動画のIN/OUT区間をVTPulseへ送信します。Alt+I/Oで時点を設定し、Alt+Aで区間を追加、Alt+MでINとOUTを順に設定できます。",
     "description": "Extension description in Japanese."
+  },
+  "menu_download_thumbnail": {
+    "message": "⬇️ 動画サムネイル画像を保存"
+  },
+  "btn_download_thumbnail": {
+    "message": "⬇️ 動画サムネイルを保存"
+  },
+  "err_target_is_image": {
+    "message": "対象は画像またはアイコンです。「画像 / GIF を保存」をご利用ください。"
+  },
+  "menu_download_video": {
+    "message": "🎞️ 動画をそのまま保存"
+  },
+  "btn_download_direct": {
+    "message": "🎞️ 動画をそのまま保存"
+  },
+  "card_detected_media": {
+    "message": "📡 検出されたページメディア"
   }
 }

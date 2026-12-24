@@ -6,5 +6,23 @@
   "extDesc": {
     "message": "Send livestream URLs, batch downloads, watch markers, and video IN/OUT ranges to VTPulse. Use Alt+I/O to set points, Alt+A to add a range, and Alt+M to cycle IN and OUT.",
     "description": "Extension description in English."
+  },
+  "menu_download_thumbnail": {
+    "message": "⬇️ Download Video Thumbnail"
+  },
+  "btn_download_thumbnail": {
+    "message": "⬇️ Download Video Thumbnail"
+  },
+  "err_target_is_image": {
+    "message": "The selected target is an image or avatar. Please use Download Image / GIF instead."
+  },
+  "menu_download_video": {
+    "message": "🎞️ Direct Video Download"
+  },
+  "btn_download_direct": {
+    "message": "🎞️ Direct Video Download"
+  },
+  "card_detected_media": {
+    "message": "📡 Detected Page Media"
   }
 }

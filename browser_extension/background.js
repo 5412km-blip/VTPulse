@@ -322,7 +322,7 @@ async function focusApp() {
 }
 
 const IMAGE_OR_STATIC_EXT_RE = /\.(?:jpe?g|png|webp|gif|svg|avif|ico|bmp|tiff?|css|js|mjs|woff2?|ttf|otf|eot|map)(?:$|[?#])/i;
-const AVATAR_OR_IMAGE_HOST_RE = /(?:^|\.)(?:yt3\.ggpht\.com|yt3\.googleusercontent\.com|i\.ytimg\.com|pbs\.twimg\.com\/profile_images|abs\.twimg\.com|static-cdn\.jtvnw\.net\/jtv_user_pictures|i\d*\.hdslb\.com\/bfs\/face|avatars\.githubusercontent\.com)/i;
+const AVATAR_OR_IMAGE_HOST_RE = /(?:^|\.)(?:yt3\.ggpht\.com|yt3\.googleusercontent\.com|pbs\.twimg\.com\/profile_(?:images|banners)|abs\.twimg\.com|static-cdn\.jtvnw\.net\/jtv_user_pictures|i\d*\.hdslb\.com\/bfs\/face|avatars\.githubusercontent\.com)/i;
 const TWITCH_GENERIC_LOGO_RE = /(?:ttv-static-metadata|twitch[_-]?logo|static\.twitchcdn\.net\/assets\/|static-cdn\.jtvnw\.net\/jtv_user_pictures\/xarth\/|jtvnw\.net\/[^?#]*(?:default[_-]?share|og[_-]?image|twitch[_-]?share))/i;
 const MAJOR_VIDEO_HOST_RE = /(?:^|\.)(?:youtube\.com|youtu\.be|twitch\.tv|bilibili\.com|b23\.tv|x\.com|twitter\.com|instagram\.com|facebook\.com|fb\.watch|tiktok\.com|douyin\.com|threads\.net|threads\.com|nicovideo\.jp|vimeo\.com|dailymotion\.com|weibo\.com)$/i;
 const MEDIA_STREAM_EXT_RE = /\.(?:m3u8|mpd|mp4|webm|m4v|mov|mp3|m4a|aac|ogg|opus|flv|ts)(?:$|[?#])/i;
@@ -1159,6 +1159,20 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
     }
   }
   if (info && info.menuItemId === "clipper-download-thumbnail") {
+    let avatar = false;
+    if (info.mediaType === "image") {
+      avatar = /(?:yt3\.(?:ggpht|googleusercontent)\.com\/|pbs\.twimg\.com\/profile_(?:images|banners)\/|hdslb\.com\/bfs\/face\/|profile_image|jtv_user_pictures)/i.test(String(info.srcUrl || ""));
+      try {
+        const context = await chrome.tabs.sendMessage(tabId, {
+          type: "CHECK_THUMBNAIL_AVATAR_CONTEXT", srcUrl: info.srcUrl || ""
+        }, { frameId: info.frameId || 0 });
+        avatar = Boolean(context && context.avatar);
+      } catch (_e) {}
+    }
+    if (avatar) {
+      showTabNotice(tabId, _t("err_target_is_image"), true).catch(() => {});
+      return;
+    }
     const domThumbnails = tabId >= 0 ? await probeTabThumbnails(tabId, info.srcUrl || "", info.linkUrl || "") : [];
     const thumbTarget = resolveThumbnailContextTarget(info, tab, { domThumbnails });
     if (!thumbTarget.ok) {

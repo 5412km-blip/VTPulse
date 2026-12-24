@@ -544,13 +544,13 @@ _LIVE_MIN_VALID_BYTES = 512 * 1024  # 直播側錄須大於 512 KB 並具有效�
 
 
 def _probe_has_valid_media_streams(media_path: Path) -> bool:
-    """透過 ffprobe 確認檔案具備至少一條有效視訊或音訊串流（ffprobe 不可用時以檔大小退回 True）。"""
+    """透過 ffprobe 確認檔案具備至少一條有效視訊或音訊串流。"""
     if not media_path.is_file():
         return False
     try:
         ffprobe_bin = get_ffprobe_bin()
     except Exception:
-        return True
+        return False
     try:
         res = subprocess.run(
             [
@@ -586,7 +586,7 @@ def _probe_has_valid_media_streams(media_path: Path) -> bool:
                 return True
         return False
     except FileNotFoundError:
-        return True
+        return False
     except Exception as exc:
         import logging
 
@@ -639,25 +639,56 @@ def _resolve_non_overwriting_video_target(
         idx += 1
 
 
-def _cleanup_invalid_live_part_files(candidates: List[Path], extra_files: Optional[List[Path]] = None) -> None:
-    """僅在確認完全沒有大於 512 KB 的有效錄影檔後，才清理 0 位元組或無效殘留的 .part／.ytdl 檔。"""
-    targets: List[Path] = list(candidates)
-    if extra_files:
-        targets.extend(extra_files)
-    seen: set[Path] = set()
-    for p in targets:
-        if p in seen:
-            continue
-        seen.add(p)
+def _cleanup_invalid_live_part_files(
+    candidates: List[Path], extra_files: Optional[List[Path]] = None, *, manual_stop: bool = False
+) -> None:
+    """僅清理手動停止後、沒有分軌伴隨檔的極小無效暫存。"""
+    if not manual_stop:
+        return
+    paths = set(candidates + (extra_files or []))
+    def is_track(name: str) -> bool:
+        name = name.lower()
+        return bool(re.search(r"\.f\d+\.", name) or ".ytdl" in name or ".part-frag" in name)
+
+    # 先檢查整批及所有所在目錄，避免清掉任何可供復原的分軌。
+    try:
+        if any(is_track(p.name) for p in paths):
+            return
+        for parent in {p.parent for p in paths}:
+            if any(is_track(sibling.name) for sibling in parent.iterdir()):
+                return
+    except OSError:
+        return
+    for p in paths:
         try:
-            if not p.is_file():
-                continue
-            name_low = p.name.lower()
-            size = p.stat().st_size
-            if name_low.endswith((".part", ".ytdl")) or size == 0 or size <= _LIVE_MIN_VALID_BYTES:
+            if (p.name.lower().endswith(".part") and not p.is_symlink() and p.is_file()
+                    and p.stat().st_size <= 64 * 1024 and not _probe_has_valid_media_streams(p)):
                 p.unlink()
         except OSError:
             pass
+
+
+def cleanup_verified_mkv_fragments(final_path: Path) -> None:
+    """僅清理已驗證合併檔的同名片段與續傳索引。"""
+    if final_path.suffix.lower() != ".mkv":
+        return
+    if re.search(r"\.f\d+$|\.temp$", final_path.stem, re.IGNORECASE):
+        return
+    try:
+        if not final_path.is_file() or final_path.stat().st_size <= _LIVE_MIN_VALID_BYTES:
+            return
+        if not _probe_has_valid_media_streams(final_path):
+            return
+        stem = re.escape(final_path.stem)
+        pattern = re.compile(r"^" + stem + r"(?:\.f\d+)?\.(?:mkv|m4a|webm|mp4)(?:\.part-Frag\d+\.part|(?:\.part)?\.ytdl)$", re.IGNORECASE)
+        for candidate in final_path.parent.iterdir():
+            if candidate != final_path and pattern.fullmatch(candidate.name) and candidate.is_file():
+                try:
+                    candidate.unlink()
+                except OSError:
+                    pass
+    except OSError:
+        return
 
 
 def _finalize_live_recorded_part_file(
@@ -665,12 +696,14 @@ def _finalize_live_recorded_part_file(
     log: Optional[Callable[[str], None]] = None,
     min_bytes: int = _LIVE_MIN_VALID_BYTES,
     verify_streams: bool = True,
+    *,
+    manual_stop: bool = False,
 ) -> Optional[Path]:
     """
     安全收尾順序：
     1. 先逐一檢查大於 512 KB 且具備有效影音串流的 .mkv / .mkv.part / .ts.part，絕不先刪暫存檔。
     2. 找到有效檔案立即將 .mkv.part / .ts.part 重新命名為正式檔，並清理殘留 .ytdl。
-    3. 只有在完全找不到任何有效檔案時，才刪除 0 位元組或無效殘留空檔並回傳 None。
+    3. 找不到有效檔案時，僅於手動停止後清理無分軌伴隨檔的極小無效暫存。
     """
     ordered = sorted(
         [p for p in candidates if p.is_file()],
@@ -712,7 +745,7 @@ def _finalize_live_recorded_part_file(
                         timeout=60,
                         **_win_no_window_kwargs(),
                     )
-                    if res.returncode == 0 and target_mkv.is_file() and target_mkv.stat().st_size > min_bytes:
+                    if res.returncode == 0 and target_mkv.is_file() and target_mkv.stat().st_size > min_bytes and _probe_has_valid_media_streams(target_mkv):
                         remux_ok = True
                         final_path = target_mkv
                         try:
@@ -744,20 +777,10 @@ def _finalize_live_recorded_part_file(
             final_path = p
 
         if final_path is not None:
-            # 僅清理與此檔案對應的殘留 .ytdl，不動正式影音檔
-            for ytdl_cand in (
-                p.with_name(p.name + ".ytdl"),
-                final_path.with_name(final_path.name + ".ytdl"),
-                final_path.with_name(final_path.name + ".part.ytdl"),
-            ):
-                try:
-                    if ytdl_cand.is_file():
-                        ytdl_cand.unlink()
-                except OSError:
-                    pass
+            cleanup_verified_mkv_fragments(final_path)
             return final_path
 
-    _cleanup_invalid_live_part_files(ordered)
+    _cleanup_invalid_live_part_files(ordered, manual_stop=manual_stop)
     return None
 
 
@@ -2217,7 +2240,9 @@ def record_twitch_live_with_streamlink(
                 cancel_token.unregister_proc(ff_proc)
 
     # 嚴禁先刪暫存檔！先檢查 >512KB 且經 ffprobe 驗收有效影音串流後將 .mkv.part 轉正為 .mkv
-    saved_mkv = _finalize_live_recorded_part_file([target_part_path], log=log)
+    saved_mkv = _finalize_live_recorded_part_file(
+        [target_part_path], log=log, manual_stop=bool(cancel_token and cancel_token.user_stopped)
+    )
     combined_err = "\n".join(stderr_lines)
     if saved_mkv is not None and saved_mkv.is_file() and saved_mkv.stat().st_size > _LIVE_MIN_VALID_BYTES:
         recorded_cuts = ad_tracker.finalize(time.monotonic())
@@ -2226,7 +2251,9 @@ def record_twitch_live_with_streamlink(
         return 0, combined_err, saved_mkv
 
     # 若未寫入任何有效影片（開錄前失敗或未滿 512KB），清理無效殘留檔並回報失敗以便呼叫端退回 yt-dlp
-    _cleanup_invalid_live_part_files([target_part_path])
+    _cleanup_invalid_live_part_files(
+        [target_part_path], manual_stop=bool(cancel_token and cancel_token.user_stopped)
+    )
     sl_rc = sl_proc.returncode if (sl_proc is not None and sl_proc.returncode is not None) else 1
     return (sl_rc if sl_rc != 0 else 1), combined_err, None
 
@@ -4075,7 +4102,9 @@ def download_vod_assets(
                     key=lambda p: p.stat().st_size if p.exists() else 0,
                     reverse=True,
                 )
-                saved_live = _finalize_live_recorded_part_file(recorded_cands, log=log)
+                saved_live = _finalize_live_recorded_part_file(
+                    recorded_cands, log=log, manual_stop=bool(cancel_token and cancel_token.user_stopped)
+                )
                 if saved_live is not None and saved_live.is_file() and saved_live.stat().st_size > _LIVE_MIN_VALID_BYTES:
                     live_stopped_saved = True
                     returncode = 0
@@ -4085,6 +4114,7 @@ def download_vod_assets(
                     _cleanup_invalid_live_part_files(
                         recorded_cands,
                         extra_files=[p for p in out_dir.glob(f"{prefix}*") if p.is_file() and p.name.lower().endswith((".part", ".ytdl"))],
+                        manual_stop=cancel_token.user_stopped,
                     )
                     raise DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
             elif cancel_token.is_paused_for_live:
@@ -4136,23 +4166,12 @@ def download_vod_assets(
     ]
     video_file = vid_candidates[0] if vid_candidates else None
     unmerged_leftovers = [p for p in out_dir.glob(f"{prefix}*") if p.is_file() and _is_ytdlp_unmerged_stream_file(p)]
+    if video_file is not None:
+        cleanup_verified_mkv_fragments(video_file)
     if download_video and video_file is None and unmerged_leftovers:
-        for leftover in unmerged_leftovers:
-            try:
-                leftover.unlink()
-            except OSError:
-                pass
-        if log:
-            log(tr_log(f"[yt-dlp] 偵測到 {len(unmerged_leftovers)} 個未完成／未合併的分軌暫存檔（無完整影音），已自動清理並回報失敗。"))
         if returncode == 0:
             returncode = 1
-    elif unmerged_leftovers:
-        # 即使主檔已完成，也順手清掉同前綴殘留的 .part / .ytdl / 分軌暫存
-        for leftover in unmerged_leftovers:
-            try:
-                leftover.unlink()
-            except OSError:
-                pass
+
     raw_chat_candidates = (
         list(out_dir.glob(f"{prefix}*.live_chat.json"))
         + list(out_dir.glob(f"{prefix}*.danmaku.xml"))
@@ -5008,7 +5027,9 @@ def download_generic_video(
                 key=lambda p: p.stat().st_size if p.exists() else 0,
                 reverse=True,
             )
-            saved_live = _finalize_live_recorded_part_file(new_cands, log=log)
+            saved_live = _finalize_live_recorded_part_file(
+                new_cands, log=log, manual_stop=bool(cancel_token and cancel_token.user_stopped)
+            )
             if saved_live is not None and saved_live.is_file() and saved_live.stat().st_size > _LIVE_MIN_VALID_BYTES:
                 if log:
                     log(tr_log(f"⏹ 已手動停止直播側錄，影片已安全存檔：{saved_live.name}"))
@@ -5019,7 +5040,9 @@ def download_generic_video(
                 and p.name.lower().endswith((".part", ".ytdl"))
                 and (not expected_live_stem or p.name.startswith(expected_live_stem))
             ]
-            _cleanup_invalid_live_part_files(new_cands, extra_files=extra_parts)
+            _cleanup_invalid_live_part_files(
+                new_cands, extra_files=extra_parts, manual_stop=bool(cancel_token and cancel_token.user_stopped)
+            )
             raise DownloadCancelledError("⏹ 已手動停止直播側錄（尚未寫入有效影音內容）。")
 
         live_stopped_saved = False
@@ -5397,6 +5420,7 @@ def _canonical_media_key(u: str) -> str:
 _YT_ID_11_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _THUMB_AVATAR_EXCLUDE_RE = re.compile(
     r"(?:yt3\.ggpht\.com|yt3\.googleusercontent\.com|pbs\.twimg\.com/profile_images|"
+    r"pbs\.twimg\.com/profile_banners|"
     r"static-cdn\.jtvnw\.net/jtv_user_pictures|i\d*\.hdslb\.com/bfs/face|"
     r"avatars\.githubusercontent\.com|/(?:avatar|profile_images|user_pictures)/)",
     re.I,
@@ -5513,6 +5537,10 @@ def resolve_video_thumbnail_url(
     from local_bridge import _is_valid_bridge_url
 
     target = str(url or "").strip()
+    if _THUMB_AVATAR_EXCLUDE_RE.search(target) or _THUMB_AVATAR_EXCLUDE_RE.search(str(candidate_thumbnail_url or "")):
+        raise ValueError(t("bridge.thumbnail_avatar"))
+    if not candidate_thumbnail_url and _YT_CHANNEL_RE.search(target):
+        raise ValueError(t("bridge.thumbnail_channel"))
     if not target or not _is_valid_bridge_url(target):
         return "", ""
 

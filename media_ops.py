@@ -1455,6 +1455,35 @@ def find_source_vod_for_clip(clip_path: Path, downloads_dir: Path) -> Optional[P
             return mp4
     return None
 
+def has_unmerged_recording_files(folder: Path) -> bool:
+    """偵測只有分軌或續傳暫存、尚無有效完整影片的資料夾。"""
+    from bot import _probe_has_valid_media_streams
+
+    try:
+        files = [p for p in folder.iterdir() if p.is_file()]
+    except OSError:
+        return False
+    track_re = re.compile(r"\.f\d+\.", re.IGNORECASE)
+    temporary = any(
+        p.name.lower().endswith((".part", ".ytdl")) or track_re.search(p.name)
+        for p in files
+    )
+    separate_audio = any(p.suffix.lower() in (".m4a", ".aac", ".opus", ".mp3", ".wav") for p in files)
+    temporary = temporary or separate_audio
+    if not temporary:
+        return False
+    for p in files:
+        if p.suffix.lower() not in (".mkv", ".mp4", ".webm", ".ts") or track_re.search(p.name):
+            continue
+        try:
+            if (p.stat().st_size > 512 * 1024 and _probe_has_valid_media_streams(p)
+                    and (not separate_audio or probe_audio_tracks(p))):
+                return False
+        except OSError:
+            continue
+    return True
+
+
 def scan_local_vod_library(
     downloads_dir: Path,
     clips_base_dir: Path,

@@ -1223,5 +1223,14 @@
   "planner_detail.quality_1080p": "1080p",
   "planner_detail.quality_720p": "720p",
   "planner_detail.quality_480p": "480p",
-  "planner_detail.quality_audio_only": "音声のみ"
+  "planner_detail.quality_audio_only": "音声のみ",
+  "recording.exit_confirm": "現在 {count} 件のライブを録画中です。終了すると未結合の .part ファイルが残る可能性があります。録画を停止して終了しますか？",
+  "recording.unmerged_warning": "このフォルダーには未結合の録画ファイルがある可能性があります。Step 1 では音声が欠けたり失敗したりする場合があります。先に結合するか VOD を再取得してください。",
+  "vod.edit_metadata": "✏️ 配信者／ゲーム・種類を編集…",
+  "vod.streamer": "配信者／チャンネル名",
+  "vod.categories": "ゲーム／種類（カンマ区切り）",
+  "vod.batch_keep": "複数選択時、空欄の項目は現在の値を保持します。",
+  "vod.save": "保存",
+  "bridge.thumbnail_avatar": "対象はアイコンまたはプロフィールバナーです。アイコンは「画像／GIF を保存」をご利用ください。",
+  "bridge.thumbnail_channel": "この URL はチャンネルのホームです。動画または配信ページを開いてください。"
 }

@@ -1223,5 +1223,14 @@
   "planner_detail.quality_1080p": "1080p",
   "planner_detail.quality_720p": "720p",
   "planner_detail.quality_480p": "480p",
-  "planner_detail.quality_audio_only": "僅音訊"
+  "planner_detail.quality_audio_only": "僅音訊",
+  "recording.exit_confirm": "目前仍有 {count} 場直播正在側錄中，直接關閉可能造成檔案未合併並遺留 .part 暫存檔。確定要停止並退出嗎？",
+  "recording.unmerged_warning": "此資料夾疑似為尚未完成影音合併的側錄暫存檔，直接執行 Step 1 可能缺少聲音或失敗。建議先合併或重新下載 VOD。",
+  "vod.edit_metadata": "✏️ 編輯主播／遊戲類型…",
+  "vod.streamer": "主播／頻道名稱",
+  "vod.categories": "遊戲／類型（以逗號分隔）",
+  "vod.batch_keep": "批次編輯時，留白欄位會保留原值。",
+  "vod.save": "儲存",
+  "bridge.thumbnail_avatar": "偵測到目標是頭像或個人橫幅，並非影片封面。若要下載頭像，請改用「下載圖片／GIF」。",
+  "bridge.thumbnail_channel": "此網址為頻道首頁，找不到單一影片封面。請開啟影片或直播頁面後再試一次。"
 }

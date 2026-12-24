@@ -8727,6 +8727,15 @@ class ClipperApp(tk.Tk):
         self._search_window = KeywordSearchWindow(self)
 
     def load_vod_entry_from_library(self, entry: LocalVodEntry) -> None:
+        from media_ops import has_unmerged_recording_files
+
+        folder = Path(__file__).resolve().parent / "downloads" / entry.folder_name
+        if entry.video_path:
+            folder = entry.video_path.parent
+        if has_unmerged_recording_files(folder):
+            message = t("recording.unmerged_warning")
+            self.log(message)
+            messagebox.showwarning(t("app.title"), message, parent=self)
         """從本機直播庫一鍵載入舊直播原片、配對彈幕／字幕，並自動載入該直播所有已切好的精華至清單"""
         self._current_vod_url = ""
         self._bridge_live_record_context = None
@@ -11593,8 +11602,11 @@ class ClipperApp(tk.Tk):
         buttons = ttk.Frame(win)
         buttons.pack(side="bottom", fill="x", padx=16, pady=(6, 14))
         has_waiting_sched = bool(getattr(self, "live_scheduler", None) and self.live_scheduler.has_waiting_items())
+        live_count = len(self._active_live_records_snapshot())
         exit_msg = (
-            t("planner.exit_confirm_with_schedule")
+            t("recording.exit_confirm", count=live_count)
+            if live_count
+            else t("planner.exit_confirm_with_schedule")
             if has_waiting_sched
             else "目前仍有下載或分析工作正在執行。完全結束會停止這些工作並中斷插件連線，確定要結束嗎？"
         )
@@ -11800,6 +11812,26 @@ class ClipperApp(tk.Tk):
                 return True
         return False
 
+    def _assign_project_vod_group(self, entry_key: str, project: str, uploader: str) -> None:
+        """將新歸庫場次放入企劃的主播子資料夾，保留既有歸屬。"""
+        valid = {format_vod_group_key(g) for g in self.vod_groups if g.get("name")}
+        current = self.vod_group_map.get(entry_key, "")
+        if current and current in valid:
+            return
+        project = project.strip()
+        if not project:
+            return
+        if project not in valid:
+            self.vod_groups.append({"name": project, "color": "#4f46e5"})
+        leaf = uploader.replace("/", " ").replace("\\", " ").strip()
+        target = project
+        if leaf:
+            target = project + VOD_GROUP_SEP + leaf
+            if target not in valid:
+                self.vod_groups.append({"name": leaf, "parent": project, "color": "", "keywords": ""})
+        self.vod_group_map[entry_key] = target
+        self.log(tr_log(f"[自動分類] 已歸類至群組「{target}」。"))
+
     def _register_stream_file_to_library(
         self,
         file_path: Path,
@@ -11848,12 +11880,10 @@ class ClipperApp(tk.Tk):
                     rec_obj["custom_title"] = format_relay_leg_title(cur_ct, relay_order_index)
             tgt_grp = str(target_group or "").strip()
             if tgt_grp:
-                if not any(
-                    isinstance(g, dict) and str(g.get("name") or "").strip() == tgt_grp
-                    for g in self.vod_groups
-                ):
-                    self.vod_groups.append({"name": tgt_grp, "color": "#4f46e5"})
-                self.vod_group_map[entry_key] = tgt_grp
+                rec = self.external_vod_records.get(entry_key) or {}
+                self._assign_project_vod_group(
+                    entry_key, tgt_grp, str(rec.get("custom_uploader") or uploader or "").strip()
+                )
             elif is_new and self.auto_group_enabled_var.get():
                 rec = self.external_vod_records.get(entry_key) or {}
                 self._auto_assign_vod_group(

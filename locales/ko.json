@@ -1223,5 +1223,14 @@
   "planner_detail.quality_1080p": "1080p",
   "planner_detail.quality_720p": "720p",
   "planner_detail.quality_480p": "480p",
-  "planner_detail.quality_audio_only": "오디오만"
+  "planner_detail.quality_audio_only": "오디오만",
+  "recording.exit_confirm": "현재 라이브 {count}개를 녹화 중입니다. 종료하면 병합되지 않은 .part 파일이 남을 수 있습니다. 녹화를 중지하고 종료할까요?",
+  "recording.unmerged_warning": "이 폴더에 병합되지 않은 녹화 파일이 있을 수 있습니다. Step 1에서 오디오가 없거나 실패할 수 있습니다. 먼저 병합하거나 VOD를 다시 다운로드하세요.",
+  "vod.edit_metadata": "✏️ 스트리머 / 게임 유형 편집…",
+  "vod.streamer": "스트리머 / 채널 이름",
+  "vod.categories": "게임 / 유형 (쉼표로 구분)",
+  "vod.batch_keep": "여러 항목 선택 시 빈 필드는 기존 값을 유지합니다.",
+  "vod.save": "저장",
+  "bridge.thumbnail_avatar": "대상이 프로필 사진 또는 배너입니다. 프로필 사진은 이미지 / GIF 다운로드를 이용하세요.",
+  "bridge.thumbnail_channel": "채널 홈페이지입니다. 영상 또는 라이브 페이지를 열어 썸네일을 다운로드하세요."
 }

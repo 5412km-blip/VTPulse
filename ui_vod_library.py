@@ -2487,6 +2487,51 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
+    def _edit_selected_vod_metadata(self) -> None:
+        entries = self._get_selected_vod_entries()
+        if not entries:
+            return
+        dlg = tk.Toplevel(self)
+        dlg.title(t("vod.edit_metadata"))
+        dlg.transient(self)
+        dlg.grab_set()
+        box = ttk.Frame(dlg, padding=12)
+        box.pack(fill="both", expand=True)
+        single = entries[0] if len(entries) == 1 else None
+        tags = self.app.get_vod_meta_tags(single.folder_name, single.title, single.uploader)[1] if single else []
+        streamer = tk.StringVar(value=single.uploader if single else "")
+        categories = tk.StringVar(value=", ".join(tags))
+        ttk.Label(box, text=t("vod.streamer")).pack(anchor="w")
+        ttk.Entry(box, textvariable=streamer, width=48).pack(fill="x", pady=(2, 8))
+        ttk.Label(box, text=t("vod.categories")).pack(anchor="w")
+        ttk.Entry(box, textvariable=categories, width=48).pack(fill="x", pady=(2, 8))
+        if not single:
+            ttk.Label(box, text=t("vod.batch_keep"), wraplength=400).pack(anchor="w")
+
+        def save() -> None:
+            name = streamer.get().strip()
+            raw_tags = categories.get().strip()
+            clean_tags = list(dict.fromkeys(s.strip() for s in re.split(r"[,，、]", raw_tags) if s.strip()))
+            self._push_vod_list_undo()
+            for entry in entries:
+                key = entry.folder_name
+                record = self.app.external_vod_records.get(key)
+                if record is None:
+                    record = self.app.vod_library_overrides.setdefault(key, {})
+                if name or single:
+                    record["custom_uploader"] = name
+                meta = self.app.vod_tags_map.setdefault(key, {})
+                if name or single:
+                    meta["streamers"] = [name] if name else []
+                if raw_tags or single:
+                    meta["tags"] = clean_tags
+            self.app._save_config()
+            dlg.destroy()
+            self.refresh_library()
+
+        ttk.Button(box, text=t("vod.save"), command=save).pack(anchor="e", pady=(8, 0))
+        self.app._fit_dialog_to_content(dlg, min_w=380, max_w=560, min_h=180, max_h=330)
+
     def _edit_selected_vod_record(self) -> None:
 
         entries = self._get_selected_vod_entries()
@@ -2901,6 +2946,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         menu.add_command(label=tr_text("★ 載入至主畫面"), command=self._load_selected_to_main)
 
+        menu.add_command(label=t("vod.edit_metadata"), command=self._edit_selected_vod_metadata)
         menu.add_command(label=tr_text("✏️ 編輯標題與紀錄…"), command=self._edit_selected_vod_record)
 
         menu.add_separator()

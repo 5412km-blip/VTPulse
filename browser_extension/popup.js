@@ -718,7 +718,8 @@ function applyLiveRangeLockUI() {
   const directBtn = $("downloadDirect");
   if (directBtn) {
     directBtn.textContent = locked ? _t("btn_download_live_mkv") : _t("btn_download_direct");
-    directBtn.title = locked ? _t("btn_download_live_mkv") : "";
+    directBtn.title = directBtn.textContent;
+    directBtn.setAttribute("aria-label", directBtn.textContent);
   }
   if (rowEl) rowEl.classList.toggle("stacked", locked);
   if (dlBtn) {

@@ -483,6 +483,19 @@
     };
   }, true);
 
+  function isAvatarThumbnailContext(srcUrl) {
+    const src = String(srcUrl || "");
+    const target = lastContextState.target;
+    if (!target || Date.now() - lastContextState.ts > 15000) return false;
+    const closest = (selector) => typeof target.closest === "function" && target.closest(selector);
+    if (closest('video, a#thumbnail, ytd-thumbnail, .video-thumbnail, [data-a-target="preview-card-image-link"]')) return false;
+    if (/i\.ytimg\.com\/vi\/|previews-ttv\/live_user_/i.test(src)) return false;
+    if (closest('ytd-channel-avatar-renderer, #avatar, yt-spec-avatar-shape, .tw-avatar, [class*="profile-image"], [class*="avatar"]')) return true;
+    if (/(?:yt3\.(?:ggpht|googleusercontent)\.com\/|pbs\.twimg\.com\/profile_(?:images|banners)\/|hdslb\.com\/bfs\/face\/|profile_image|jtv_user_pictures)/i.test(src)) return true;
+    const alt = String(target.getAttribute && target.getAttribute("alt") || "");
+    return /(?:avatar|profile (?:image|icon)|頭像|アイコン|프로필)/i.test(alt);
+  }
+
   function _extractTwitchChannelFromHref(rawHref) {
     try {
       const u = new URL(String(rawHref || ""), location.href);
@@ -658,6 +671,10 @@
   // 供 Popup 抓取目前頁面 <video> 播放時間與進行中直播狀態
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message || typeof message.type !== "string") return false;
+    if (message.type === "CHECK_THUMBNAIL_AVATAR_CONTEXT") {
+      sendResponse({ avatar: Boolean(isAvatarThumbnailContext(message.srcUrl)) });
+      return false;
+    }
     if (message.type === "GET_TWITCH_CONTEXT_AVATAR") {
       sendResponse(findTwitchAvatarNearContext("context"));
       return false;

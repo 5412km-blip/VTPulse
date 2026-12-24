@@ -6,5 +6,23 @@
   "extDesc": {
     "message": "방송 URL, 일괄 다운로드, 시청 타임스탬프 및 영상 IN/OUT 구간을 VTPulse로 전송합니다. Alt+I/O로 시점을 설정하고, Alt+A로 구간을 추가하며, Alt+M으로 IN과 OUT을 차례로 설정할 수 있습니다.",
     "description": "Extension description in Korean."
+  },
+  "menu_download_thumbnail": {
+    "message": "⬇️ 영상 썸네일 이미지 다운로드"
+  },
+  "btn_download_thumbnail": {
+    "message": "⬇️ 영상 썸네일 다운로드"
+  },
+  "err_target_is_image": {
+    "message": "대상이 이미지 또는 프로필 사진입니다. 이미지 / GIF 다운로드 기능을 이용해 주세요."
+  },
+  "menu_download_video": {
+    "message": "🎞️ 영상 바로 다운로드"
+  },
+  "btn_download_direct": {
+    "message": "🎞️ 영상 바로 다운로드"
+  },
+  "card_detected_media": {
+    "message": "📡 감지된 페이지 미디어"
   }
 }

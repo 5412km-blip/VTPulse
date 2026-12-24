@@ -2057,7 +2057,11 @@ class TestBugFixAndSecurityRegressions(unittest.TestCase):
             tiny_part.write_bytes(b"0" * 512)
             zero_part = base / "live_zero.mkv.part"
             zero_part.write_bytes(b"")
-            res_none = bot._finalize_live_recorded_part_file([tiny_part, zero_part])
+            res_keep = bot._finalize_live_recorded_part_file([tiny_part, zero_part])
+            self.assertIsNone(res_keep)
+            self.assertTrue(tiny_part.exists())
+            self.assertTrue(zero_part.exists())
+            res_none = bot._finalize_live_recorded_part_file([tiny_part, zero_part], manual_stop=True)
             self.assertIsNone(res_none)
             self.assertFalse(tiny_part.exists())
             self.assertFalse(zero_part.exists())
@@ -13748,6 +13752,9 @@ class TestSecurityHardeningRound2(unittest.TestCase):
                 log=mock.Mock(),
                 after=lambda _ms, fn: fn(),
             )
+            dummy._assign_project_vod_group = types.MethodType(
+                converter.ClipperApp._assign_project_vod_group, dummy
+            )
             url = "https://www.youtube.com/watch?v=RELAYKEY999"
             with mock.patch.dict(os.environ, {"VTPULSE_TEST_MODE": "1"}, clear=False):
                 converter.ClipperApp._register_stream_file_to_library(
@@ -13777,8 +13784,11 @@ class TestSecurityHardeningRound2(unittest.TestCase):
             entry_key, rec = next(iter(dummy.external_vod_records.items()))
             self.assertEqual(len(rec["segments"]), 2)
             self.assertEqual(rec["custom_title"], "[01] 聖誕歌回第一棒")
-            self.assertEqual(dummy.vod_group_map.get(entry_key), "聖誕歌回接力")
+            self.assertEqual(dummy.vod_group_map.get(entry_key), "聖誕歌回接力 / Kiara")
             self.assertTrue(any(g.get("name") == "聖誕歌回接力" for g in dummy.vod_groups))
+            self.assertTrue(any(g.get("name") == "Kiara" and g.get("parent") == "聖誕歌回接力"
+                                for g in dummy.vod_groups))
+            self.assertEqual(rec["stream_key"], converter.compute_stream_key(url, recorded_at=1_800_000_000.0))
 
 
 class PlannerDisplayTests(unittest.TestCase):
@@ -13807,6 +13817,7 @@ class PlannerDisplayTests(unittest.TestCase):
 
 
 from test_collab import CollabTests
+from test_recording_library_features import RecordingLibraryTests
 
 
 if __name__ == "__main__":
