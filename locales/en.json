@@ -138,7 +138,7 @@
   "tab2.custom_model": "Custom Model Filename (Opt):",
   "tab2.format_lbl": "Format:",
   "tab2.output_stems": "Output Stems:",
-  "tab2.stem_both": "Both (Vocals + BGM)",
+  "tab2.stem_both": "2 Files (Vocals + BGM)",
   "tab2.stem_vocals": "Vocals Only",
   "tab2.stem_inst": "Instrumental Only",
   "tab2.fp16": "GPU FP16 Acceleration",
@@ -1237,5 +1237,10 @@
   "tab3.glossary_auto": "Auto (filename / AI)",
   "generic.resolving": "Resolving video information...",
   "generic.merging": "Merging / remuxing files...",
-  "generic.downloading": "Downloading"
+  "generic.downloading": "Downloading",
+  "vsep.progress_separating": "Separating ({pct}%)",
+  "vsep.progress_separating_detail": "Separating ({pct}% | {detail})",
+  "vsep.progress_downloading_model": "Downloading model ({pct}%)",
+  "vsep.progress_downloading_model_detail": "Downloading model ({pct}% | {detail})",
+  "vsep.log_auto_dual_for_remux": "[Vocal Sep] Video remux or custom remix requires both stems; auto-upgraded to 2-file separation."
 }

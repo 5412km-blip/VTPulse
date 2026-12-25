@@ -138,7 +138,7 @@
   "tab2.custom_model": "カスタムモデル名(任意)：",
   "tab2.format_lbl": "形式：",
   "tab2.output_stems": "出力トラック：",
-  "tab2.stem_both": "両方（ボーカル＋伴奏）",
+  "tab2.stem_both": "2ファイル（ボーカル＋伴奏）",
   "tab2.stem_vocals": "ボーカルのみ",
   "tab2.stem_inst": "伴奏／BGM のみ",
   "tab2.fp16": "GPU FP16 高速化",
@@ -1237,5 +1237,10 @@
   "tab3.glossary_auto": "自動識別（ファイル名／AI）",
   "generic.resolving": "動画情報を取得中...",
   "generic.merging": "ファイルを結合／変換中...",
-  "generic.downloading": "ダウンロード中"
+  "generic.downloading": "ダウンロード中",
+  "vsep.progress_separating": "分離処理中 ({pct}%)",
+  "vsep.progress_separating_detail": "分離処理中 ({pct}%｜{detail})",
+  "vsep.progress_downloading_model": "モデル取得中 ({pct}%)",
+  "vsep.progress_downloading_model_detail": "モデル取得中 ({pct}%｜{detail})",
+  "vsep.log_auto_dual_for_remux": "[ボーカル分離] 動画書き出し・リミックスに両方が必要なため、自動で2ファイル分離に切り替えました。"
 }

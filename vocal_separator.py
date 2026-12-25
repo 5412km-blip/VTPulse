@@ -11,8 +11,9 @@ ZFTurbo MSST / MSST-GUI 精選預設與雙模型集成、adefossez/demucs 多軌
 from __future__ import annotations
 
 import json
-from i18n import tr_log
+from i18n import t, tr_log
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import urllib.request
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from bot import get_ffmpeg_bin
 
@@ -977,6 +978,203 @@ def resolve_job_models(job: SeparationJob) -> Tuple[str, str]:
     return preset.model_filename, ""
 
 
+def _resolve_single_stem(job: SeparationJob, is_video: bool) -> str:
+    """依音軌輸出模式與影片回封／混音需求判定 single_stem（空字串代表輸出雙檔案）。"""
+    mode = str(job.stem_mode or "both").strip().lower()
+    is_vocals_only = mode == "vocals"
+    is_inst_only = mode in ("instrumental", "inst")
+
+    need_vocals = (not is_inst_only) or bool(job.export_remix) or (bool(is_video) and bool(job.remux_video_vocals))
+    need_inst = (not is_vocals_only) or bool(job.export_remix) or (bool(is_video) and bool(job.remux_video_inst))
+
+    if need_vocals and need_inst:
+        return ""
+    if need_vocals:
+        return "Vocals"
+    if need_inst:
+        return "Instrumental"
+    return ""
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+_TQDM_BAR_RE = re.compile(
+    r"^(?:(?P<desc>[^|\r\n]{1,80}?):\s*)?"
+    r"(?P<pct>\d{1,3}(?:\.\d+)?)%\|(?P<bar>[\s\u2500-\u25ff#=\-\.\*0-9]*)\|(?:\s*(?P<tail>.*?))?\s*$"
+)
+_TQDM_NOTOTAL_RE = re.compile(
+    r"^(?:(?P<desc>[^|\r\n]{1,80}?):\s*)?"
+    r"(?P<done>\d+(?:\.\d+)?\s*(?:[kKMGTPE]?i?B|it|seconds))"
+    r"\s*\[(?P<timing>\d+:\d{2}[^\]\r\n]*?(?:i?B/s|it/s|s/it|seconds/s|s/seconds)[^\]\r\n]*)\]\s*$",
+    re.IGNORECASE,
+)
+_TQDM_BYTE_RATE_RE = re.compile(
+    r"(?:(?<![A-Za-z])(?:\d+(?:\.\d+)?|\?)\s*[kKMGTPE]?i?B/s\b|\bs/[kKMGTPE]?i?B\b)",
+    re.IGNORECASE,
+)
+_TQDM_ITER_RATE_RE = re.compile(
+    r"(?:(?<![A-Za-z])it/s\b|\bs/it\b|(?<![A-Za-z])seconds/s\b|\bs/seconds\b)",
+    re.IGNORECASE,
+)
+_TQDM_BYTE_COUNT_RE = re.compile(
+    r"^\d+(?:\.\d+)?\s*[kKMGTPE]?i?B?\s*/\s*\d+(?:\.\d+)?\s*(?:[kKMGTPE]i?B?|[iI]?B)$"
+)
+
+
+def _parse_tqdm_progress_line(raw_segment: str) -> Optional[Dict[str, Any]]:
+    """解析單段 tqdm 進度條（區分模型下載與推論分離進度）；若是一般日誌則回傳 None。"""
+    if not raw_segment:
+        return None
+    cleaned = _ANSI_ESCAPE_RE.sub("", raw_segment).strip()
+    if not cleaned:
+        return None
+    if (
+        cleaned.startswith("[WORKER_")
+        or " - INFO - " in cleaned
+        or " - WARNING - " in cleaned
+        or " - ERROR - " in cleaned
+        or " - CRITICAL - " in cleaned
+    ):
+        return None
+
+    m_bar = _TQDM_BAR_RE.match(cleaned)
+    if m_bar:
+        pct_f = float(m_bar.group("pct"))
+        if pct_f < 0.0 or pct_f > 100.0:
+            return None
+        pct = int(round(pct_f))
+        desc = (m_bar.group("desc") or "").strip()
+        tail = (m_bar.group("tail") or "").strip()
+        counts = tail.split("[", 1)[0].strip() if "[" in tail else tail
+        bracket = tail.split("[", 1)[1].rsplit("]", 1)[0] if ("[" in tail and "]" in tail) else ""
+
+        if _TQDM_BYTE_RATE_RE.search(bracket):
+            kind = "download"
+        elif _TQDM_ITER_RATE_RE.search(bracket):
+            kind = "inference"
+        elif re.search(r"download|fetch|\.(?:ckpt|onnx|pth|th|safetensors)\b", desc, re.IGNORECASE):
+            kind = "download"
+        elif counts and _TQDM_BYTE_COUNT_RE.match(counts):
+            kind = "download"
+        else:
+            kind = "inference"
+
+        return {
+            "pct": pct,
+            "kind": kind,
+            "detail": counts,
+        }
+
+    m_nt = _TQDM_NOTOTAL_RE.match(cleaned)
+    if m_nt:
+        done = m_nt.group("done").strip()
+        timing = m_nt.group("timing")
+        kind = "download" if _TQDM_BYTE_RATE_RE.search(timing) else "inference"
+        return {
+            "pct": None,
+            "kind": kind,
+            "detail": done,
+        }
+    return None
+
+
+def _consume_worker_stdout(
+    stream: Iterable[str],
+    *,
+    log_cb: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[int, str], None]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    on_cancel: Optional[Callable[[], None]] = None,
+    is_ensemble: bool = False,
+    chain_deverb: bool = False,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """讀取隔離分離子行程輸出：將 tqdm 進度條轉為 progress_cb 更新並過濾不洗版 log_cb，保留所有關鍵日誌。"""
+    result_payload: Optional[Dict[str, Any]] = None
+    last_err = ""
+    stage_start, stage_end = (10, 50) if is_ensemble else (15, 80)
+    last_progress_sig: Optional[Tuple[int, str]] = None
+
+    for raw_line in stream:
+        if cancel_event and cancel_event.is_set():
+            if on_cancel is not None:
+                on_cancel()
+            raise RuntimeError(tr_log("使用者已取消分離任務。"))
+        for seg in raw_line.splitlines():
+            line = seg.rstrip()
+            if not line:
+                continue
+            if line.startswith("[WORKER_RESULT]"):
+                try:
+                    result_payload = json.loads(line[len("[WORKER_RESULT]"):])
+                except Exception:
+                    pass
+            elif line.startswith("[WORKER_ERROR]"):
+                last_err = line[len("[WORKER_ERROR]"):].strip()
+                if log_cb:
+                    log_cb(tr_log(f"[錯誤] {last_err}"))
+            elif line.startswith("[WORKER_PROGRESS]"):
+                try:
+                    pct = int(line[len("[WORKER_PROGRESS]"):].strip())
+                    if pct == 10:
+                        stage_start, stage_end = 10, 50
+                    elif pct == 15:
+                        stage_start, stage_end = 15, 80
+                    elif pct == 50:
+                        stage_start, stage_end = 50, 80
+                    elif pct == 80:
+                        stage_start, stage_end = 80, (85 if chain_deverb else 92)
+                    elif pct == 85:
+                        stage_start, stage_end = 85, 92
+                    if progress_cb:
+                        gui_pct = min(92, pct)
+                        status_msg = t("vsep.progress_separating", pct=pct)
+                        last_progress_sig = (gui_pct, status_msg)
+                        progress_cb(gui_pct, status_msg)
+                except Exception:
+                    pass
+            elif line.startswith("[WORKER_STATUS]"):
+                msg = line[len("[WORKER_STATUS]"):].strip()
+                if log_cb:
+                    log_cb(tr_log(f"[人聲分離] {msg}"))
+                if progress_cb:
+                    progress_cb(-1, tr_log(msg))
+            else:
+                tqdm_info = _parse_tqdm_progress_line(line)
+                if tqdm_info is not None:
+                    if progress_cb:
+                        raw_pct = tqdm_info["pct"]
+                        detail = str(tqdm_info.get("detail") or "").strip()
+                        is_dl = tqdm_info["kind"] == "download"
+                        if raw_pct is not None:
+                            if is_dl:
+                                gui_pct = min(92, max(0, int(raw_pct)))
+                                status_msg = (
+                                    t("vsep.progress_downloading_model_detail", pct=raw_pct, detail=detail)
+                                    if detail
+                                    else t("vsep.progress_downloading_model", pct=raw_pct)
+                                )
+                            else:
+                                span = max(0, stage_end - stage_start)
+                                gui_pct = min(92, stage_start + int(round((int(raw_pct) * span) / 100.0)))
+                                status_msg = (
+                                    t("vsep.progress_separating_detail", pct=raw_pct, detail=detail)
+                                    if detail
+                                    else t("vsep.progress_separating", pct=raw_pct)
+                                )
+                            cur_sig = (gui_pct, status_msg)
+                            if cur_sig != last_progress_sig:
+                                last_progress_sig = cur_sig
+                                progress_cb(gui_pct, status_msg)
+                        elif detail:
+                            cur_sig = (-1, detail)
+                            if cur_sig != last_progress_sig:
+                                last_progress_sig = cur_sig
+                                progress_cb(-1, detail)
+                    continue
+                if log_cb:
+                    log_cb(line)
+    return result_payload, last_err
+
+
 def run_separation_job(
     job: SeparationJob,
     log_cb: Optional[Callable[[str], None]] = None,
@@ -1017,14 +1215,11 @@ def run_separation_job(
     ffmpeg_bin = get_ffmpeg_bin()
     ffmpeg_dir = str(Path(ffmpeg_bin).parent) if ffmpeg_bin and Path(ffmpeg_bin).is_file() else ""
 
-    # 計算 single_stem 參數（若需要混音或同時回封兩軌，則強制輸出雙軌）
-    need_both = job.export_remix or (is_video and job.remux_video_vocals and job.remux_video_inst)
-    single_stem = ""
-    if not need_both:
-        if job.stem_mode == "vocals":
-            single_stem = "Vocals"
-        elif job.stem_mode == "instrumental":
-            single_stem = "Instrumental"
+    # 計算 single_stem 參數（若影片回封或混音與單軌選擇衝突，自動升級為雙檔案分離避免缺檔略過）
+    requested_single = str(job.stem_mode or "both").strip().lower() in ("vocals", "instrumental", "inst")
+    single_stem = _resolve_single_stem(job, is_video)
+    if requested_single and not single_stem and log_cb:
+        log_cb(t("vsep.log_auto_dual_for_remux"))
 
     temp_ctx = tempfile.TemporaryDirectory(prefix="vt_sep_in_")
     try:
@@ -1090,38 +1285,15 @@ def run_separation_job(
         result_payload: Optional[Dict[str, Any]] = None
         last_err = ""
         try:
-            for raw_line in proc.stdout:
-                if cancel_event and cancel_event.is_set():
-                    _terminate_process_tree(proc, wait_sec=3.0)
-                    raise RuntimeError(tr_log("使用者已取消分離任務。"))
-                line = raw_line.rstrip()
-                if not line:
-                    continue
-                if line.startswith("[WORKER_RESULT]"):
-                    try:
-                        result_payload = json.loads(line[len("[WORKER_RESULT]"):])
-                    except Exception:
-                        pass
-                elif line.startswith("[WORKER_ERROR]"):
-                    last_err = line[len("[WORKER_ERROR]"):].strip()
-                    if log_cb:
-                        log_cb(tr_log(f"[錯誤] {last_err}"))
-                elif line.startswith("[WORKER_PROGRESS]"):
-                    try:
-                        pct = int(line[len("[WORKER_PROGRESS]"):].strip())
-                        if progress_cb:
-                            progress_cb(min(92, pct), tr_log(f"分離處理中 ({pct}%)"))
-                    except Exception:
-                        pass
-                elif line.startswith("[WORKER_STATUS]"):
-                    msg = line[len("[WORKER_STATUS]"):].strip()
-                    if log_cb:
-                        log_cb(tr_log(f"[人聲分離] {msg}"))
-                    if progress_cb:
-                        progress_cb(-1, msg)
-                else:
-                    if log_cb:
-                        log_cb(line)
+            result_payload, last_err = _consume_worker_stdout(
+                proc.stdout,
+                log_cb=log_cb,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                on_cancel=lambda: _terminate_process_tree(proc, wait_sec=3.0),
+                is_ensemble=bool(ensemble_model),
+                chain_deverb=bool(job.chain_deverb and primary_model != DEVERB_MODEL_FILENAME),
+            )
             try:
                 rc = proc.wait(timeout=3600)
             except subprocess.TimeoutExpired as exc:

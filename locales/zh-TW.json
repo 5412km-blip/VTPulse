@@ -138,7 +138,7 @@
   "tab2.custom_model": "自訂模型檔名(選填)：",
   "tab2.format_lbl": "格式：",
   "tab2.output_stems": "輸出音軌：",
-  "tab2.stem_both": "雙軌（人聲＋背景）",
+  "tab2.stem_both": "雙檔案（人聲＋背景）",
   "tab2.stem_vocals": "僅人聲",
   "tab2.stem_inst": "僅背景／伴奏",
   "tab2.fp16": "GPU FP16 加速",
@@ -1237,5 +1237,10 @@
   "tab3.glossary_auto": "自動識別（依檔名／AI）",
   "generic.resolving": "正在解析影片資訊...",
   "generic.merging": "正在合併／轉存檔案...",
-  "generic.downloading": "下載中"
+  "generic.downloading": "下載中",
+  "vsep.progress_separating": "分離處理中 ({pct}%)",
+  "vsep.progress_separating_detail": "分離處理中 ({pct}%｜{detail})",
+  "vsep.progress_downloading_model": "下載模型中 ({pct}%)",
+  "vsep.progress_downloading_model_detail": "下載模型中 ({pct}%｜{detail})",
+  "vsep.log_auto_dual_for_remux": "[人聲分離] 偵測到影片回封或混音需同時使用人聲與背景，已自動升級為雙檔案分離。"
 }

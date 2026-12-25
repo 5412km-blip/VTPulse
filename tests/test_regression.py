@@ -1424,6 +1424,321 @@ class TestVocalSeparator(unittest.TestCase):
         p_media = src.find('self.notebook.add(media_tab')
         self.assertTrue(0 < p_vod < p_sep < p_srt < p_dl < p_media)
 
+    def test_vocal_sep_dual_files_copy_and_obs_track_boundary(self) -> None:
+        """驗證分頁 2「雙檔案」四語文案對齊，且 OBS 多音軌偵測／單軌抽取維持「音軌」語意邊界。"""
+        import tkinter as tk
+        from tkinter import ttk
+        import ui_vocal_sep as uvs
+
+        expected_stem_both = {
+            "zh-TW": "雙檔案（人聲＋背景）",
+            "en": "2 Files (Vocals + BGM)",
+            "ja": "2ファイル（ボーカル＋伴奏）",
+            "ko": "2개 파일 (보컬 + 배경음)",
+        }
+        prev_lang = i18n.get_language()
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            nb = ttk.Notebook(root)
+            tab = uvs.VocalSeparatorTab(nb, app=None)
+            for lang, expected_txt in expected_stem_both.items():
+                i18n.set_language(lang)
+                i18n.apply_i18n_to_widget_tree(tab)
+                self.assertEqual(i18n.t("tab2.stem_both"), expected_txt)
+                self.assertEqual(str(tab.stem_both_rb.cget("text")), expected_txt)
+            # 確認 OBS 多音軌相關文案仍維持「音軌」字樣未遭誤改
+            i18n.set_language("zh-TW")
+            self.assertIn("音軌", i18n.t("tab2.track_select"))
+            self.assertIn("音軌", i18n.t("tab2.extract_all_tracks"))
+        finally:
+            i18n.set_language(prev_lang)
+            root.destroy()
+
+    def test_vocal_separator_tqdm_progress_parsed_and_filtered_from_log(self) -> None:
+        """驗證 vocal_separator 處理子行程輸出時：tqdm 下載與推論進度觸發 progress_cb 但不進 log_cb，關鍵 INFO/WARNING/ERROR 完整保留。"""
+        import io
+        import vocal_separator as vs
+
+        prev_lang = i18n.get_language()
+        i18n.set_language("zh-TW")
+        try:
+            dl_parsed = vs._parse_tqdm_progress_line("24%|██▍ | 220M/913M [00:09<00:24, 28.1MiB/s]")
+            self.assertEqual(dl_parsed, {"pct": 24, "kind": "download", "detail": "220M/913M"})
+            inf_parsed = vs._parse_tqdm_progress_line("10%|█ | 8/79 [00:06<00:51, 1.38it/s]")
+            self.assertEqual(inf_parsed, {"pct": 10, "kind": "inference", "detail": "8/79"})
+            demucs_parsed = vs._parse_tqdm_progress_line("45%|████▌     | 1.20k/2.67k [00:15<00:18, 80.0seconds/s]")
+            self.assertEqual(demucs_parsed, {"pct": 45, "kind": "inference", "detail": "1.20k/2.67k"})
+            self.assertIsNone(
+                vs._parse_tqdm_progress_line(
+                    "2026-12-26 06:40:01,100 - INFO - separator - Loading model model_bs_roformer.ckpt..."
+                )
+            )
+
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                src_video = base / "singing_clip.mp4"
+                src_video.write_bytes(b"fake_mp4")
+                extracted_wav = base / "extracted.wav"
+                extracted_wav.write_bytes(b"RIFF0000WAVEfmt ")
+                out_dir = base / "out"
+                out_dir.mkdir()
+                raw_vocals = out_dir / "singing_clip_(Vocals).wav"
+                raw_inst = out_dir / "singing_clip_(Instrumental).wav"
+                raw_vocals.write_bytes(b"vocals")
+                raw_inst.write_bytes(b"inst")
+
+                result_json = json.dumps(
+                    {
+                        "ok": True,
+                        "device": "CUDA (RTX 4070)",
+                        "output_files": [str(raw_vocals), str(raw_inst)],
+                        "vocals_path": str(raw_vocals),
+                        "instrumental_path": str(raw_inst),
+                    },
+                    ensure_ascii=False,
+                )
+                worker_stdout_lines = [
+                    "[WORKER_STATUS] 推論裝置：CUDA (RTX 4070)\n",
+                    "[WORKER_PROGRESS] 15\n",
+                    "[WORKER_STATUS] 載入模型：model_bs_roformer_ep_317_sdr_12.9755.ckpt\n",
+                    "2026-12-26 06:40:01,100 - INFO - separator - Loading model model_bs_roformer_ep_317_sdr_12.9755.ckpt...\n",
+                    "  0%|          | 0.00/913M [00:00<?, ?iB/s]\r 24%|██▍       | 220M/913M [00:09<00:24, 28.1MiB/s]\r100%|██████████| 913M/913M [00:32<00:00, 28.5MiB/s]\n",
+                    "[WORKER_STATUS] 正在分離音軌（model_bs_roformer_ep_317_sdr_12.9755.ckpt）...\n",
+                    "2026-12-26 06:40:33,200 - INFO - separator - Starting separation process for audio_file_path: extracted.wav\n",
+                    "  0%|          | 0/79 [00:00<?, ?it/s]\n",
+                    " 10%|█         | 8/79 [00:06<00:51, 1.38it/s]\n",
+                    " 65%|██████▌   | 51/79 [00:37<00:20, 1.37s/it]\r100%|██████████| 79/79 [00:58<00:00, 1.36it/s]\n",
+                    "2026-12-26 06:41:31,400 - WARNING - separator - Peak amplitude clipped slightly during normalization\n",
+                    "2026-12-26 06:41:31,800 - INFO - separator - Saving Vocals stem to singing_clip_(Vocals).wav\n",
+                    "2026-12-26 06:41:32,200 - INFO - separator - Separation duration: 00:00:58.60\n",
+                    "[WORKER_PROGRESS] 80\n",
+                    "[WORKER_STATUS] 二階段串接：對人聲軌進行去混響（De-Reverb）...\n",
+                    "[WORKER_PROGRESS] 85\n",
+                    " 50%|█████     | 40/79 [00:12<00:12, 3.12it/s]\n",
+                    "[WORKER_PROGRESS] 100\n",
+                    f"[WORKER_RESULT]{result_json}\n",
+                ]
+
+                class _FakeProc:
+                    def __init__(self, lines: list[str], rc: int = 0) -> None:
+                        self.stdout = io.StringIO("".join(lines))
+                        self._rc = rc
+                        self.pid = 99999
+
+                    def wait(self, timeout: Optional[float] = None) -> int:
+                        return self._rc
+
+                    def poll(self) -> Optional[int]:
+                        return self._rc
+
+                logs: list[str] = []
+                progs: list[tuple[int, str]] = []
+                job = vs.SeparationJob(
+                    input_path=src_video,
+                    output_dir=out_dir,
+                    chain_deverb=True,
+                )
+                with mock.patch.object(vs, "is_separator_installed", return_value=True), \
+                     mock.patch.object(vs, "ensure_worker_script", return_value=Path("sep_worker.py")), \
+                     mock.patch.object(vs, "_extract_audio_for_separation", return_value=extracted_wav), \
+                     mock.patch.object(vs.subprocess, "Popen", return_value=_FakeProc(worker_stdout_lines, 0)):
+                    res = vs.run_separation_job(
+                        job,
+                        log_cb=logs.append,
+                        progress_cb=lambda pct, msg: progs.append((pct, msg)),
+                        local_only=False,
+                    )
+
+                self.assertEqual(res.device_used, "CUDA (RTX 4070)")
+                # 1. tqdm 模型下載與分離推論進度皆有觸發 progress_cb
+                self.assertTrue(
+                    any(pct == 24 and "24%" in msg and "220M/913M" in msg for pct, msg in progs),
+                    f"未收到模型下載進度回呼: {progs}",
+                )
+                self.assertTrue(
+                    any(pct > 15 and "10%" in msg and "8/79" in msg for pct, msg in progs),
+                    f"未收到分離推論 10% 進度回呼: {progs}",
+                )
+                self.assertTrue(
+                    any(pct >= 85 and "50%" in msg and "40/79" in msg for pct, msg in progs),
+                    f"未收到二階段去混響 50% 進度回呼: {progs}",
+                )
+                # 2. 日誌框絕無任何 tqdm 進度條刷屏
+                joined_logs = "\n".join(logs)
+                self.assertNotIn("%|", joined_logs)
+                self.assertNotIn("28.1MiB/s", joined_logs)
+                self.assertNotIn("1.38it/s", joined_logs)
+                self.assertNotIn("██", joined_logs)
+                # 3. 關鍵日誌（FFmpeg 抽音、推論裝置、載入模型、開始分離、去混響、寫入檔案、耗時、WARNING）完整保留
+                for expected_kw in (
+                    "FFmpeg 抽取指定無損音軌",
+                    "推論裝置：CUDA (RTX 4070)",
+                    "載入模型：model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                    "Loading model model_bs_roformer_ep_317_sdr_12.9755.ckpt",
+                    "正在分離音軌",
+                    "Starting separation process",
+                    "WARNING - separator - Peak amplitude clipped",
+                    "Saving Vocals stem",
+                    "Separation duration: 00:00:58.60",
+                    "二階段串接：對人聲軌進行去混響",
+                ):
+                    self.assertIn(expected_kw, joined_logs)
+
+                # 4. 驗證錯誤訊息與 WORKER_ERROR 仍正常寫入 log_cb
+                err_logs: list[str] = []
+                err_lines = [
+                    "2026-12-26 06:42:00,000 - ERROR - separator - Failed to allocate tensor\n",
+                    " 10%|█         | 8/79 [00:06<00:51, 1.38it/s]\n",
+                    "[WORKER_ERROR] CUDA out of memory\n",
+                ]
+                with mock.patch.object(vs, "is_separator_installed", return_value=True), \
+                     mock.patch.object(vs, "ensure_worker_script", return_value=Path("sep_worker.py")), \
+                     mock.patch.object(vs, "_extract_audio_for_separation", return_value=extracted_wav), \
+                     mock.patch.object(vs.subprocess, "Popen", return_value=_FakeProc(err_lines, 1)):
+                    with self.assertRaises(RuntimeError):
+                        vs.run_separation_job(job, log_cb=err_logs.append, local_only=False)
+                joined_err = "\n".join(err_logs)
+                self.assertIn("ERROR - separator - Failed to allocate tensor", joined_err)
+                self.assertIn("CUDA out of memory", joined_err)
+                self.assertNotIn("%|", joined_err)
+        finally:
+            i18n.set_language(prev_lang)
+
+    def test_vocal_separator_single_stem_remux_conflict_guard(self) -> None:
+        """驗證影片回封／混音與單軌選擇衝突時自動升級為雙檔案分離，無衝突與純音檔輸入則維持單軌省算力。"""
+        import io
+        import vocal_separator as vs
+
+        dummy_vid = Path("sample.mp4")
+        dummy_aud = Path("sample.wav")
+        out_dir = Path("out")
+
+        # 1. 影片輸入衝突情境：皆須自動升級為雙檔案（single_stem == ""）
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_vid, output_dir=out_dir, stem_mode="vocals", remux_video_inst=True),
+                is_video=True,
+            ),
+            "",
+        )
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_vid, output_dir=out_dir, stem_mode="instrumental", remux_video_vocals=True),
+                is_video=True,
+            ),
+            "",
+        )
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_vid, output_dir=out_dir, stem_mode="vocals", export_remix=True),
+                is_video=True,
+            ),
+            "",
+        )
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_vid, output_dir=out_dir, stem_mode="instrumental", export_remix=True),
+                is_video=True,
+            ),
+            "",
+        )
+
+        # 2. 影片輸入無衝突情境：維持單軌不浪費算力
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_vid, output_dir=out_dir, stem_mode="vocals", remux_video_vocals=True),
+                is_video=True,
+            ),
+            "Vocals",
+        )
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_vid, output_dir=out_dir, stem_mode="instrumental", remux_video_inst=True),
+                is_video=True,
+            ),
+            "Instrumental",
+        )
+
+        # 3. 純音檔輸入（is_video=False）：不執行影片回封，維持原本單軌
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_aud, output_dir=out_dir, stem_mode="vocals", remux_video_inst=True),
+                is_video=False,
+            ),
+            "Vocals",
+        )
+        self.assertEqual(
+            vs._resolve_single_stem(
+                vs.SeparationJob(input_path=dummy_aud, output_dir=out_dir, stem_mode="instrumental", remux_video_vocals=True),
+                is_video=False,
+            ),
+            "Instrumental",
+        )
+
+        # 4. 整合檢查：run_separation_job 遇到衝突時不帶 --single-stem 並於 log_cb 輸出提示
+        prev_lang = i18n.get_language()
+        i18n.set_language("zh-TW")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                base = Path(td)
+                src_vid = base / "clip.mp4"
+                src_vid.write_bytes(b"mp4")
+                ext_wav = base / "ext.wav"
+                ext_wav.write_bytes(b"wav")
+                odir = base / "out"
+                odir.mkdir()
+                v_file = odir / "clip_(Vocals).wav"
+                i_file = odir / "clip_(Instrumental).wav"
+                v_file.write_bytes(b"v")
+                i_file.write_bytes(b"i")
+                payload = json.dumps(
+                    {
+                        "ok": True,
+                        "device": "CPU",
+                        "output_files": [str(v_file), str(i_file)],
+                        "vocals_path": str(v_file),
+                        "instrumental_path": str(i_file),
+                    }
+                )
+                seen_cmds: list[list[str]] = []
+                logs: list[str] = []
+
+                class _FakeProc:
+                    def __init__(self) -> None:
+                        self.stdout = io.StringIO(f"[WORKER_RESULT]{payload}\n")
+                        self.pid = 88888
+
+                    def wait(self, timeout: Optional[float] = None) -> int:
+                        return 0
+
+                    def poll(self) -> Optional[int]:
+                        return 0
+
+                def _fake_popen(cmd, **_kw):
+                    seen_cmds.append(list(cmd))
+                    return _FakeProc()
+
+                job = vs.SeparationJob(
+                    input_path=src_vid,
+                    output_dir=odir,
+                    stem_mode="vocals",
+                    remux_video_inst=True,
+                )
+                with mock.patch.object(vs, "is_separator_installed", return_value=True), \
+                     mock.patch.object(vs, "ensure_worker_script", return_value=Path("sep_worker.py")), \
+                     mock.patch.object(vs, "_extract_audio_for_separation", return_value=ext_wav), \
+                     mock.patch.object(vs, "_remux_video_with_audio", side_effect=lambda _v, _a, dst: (dst.write_bytes(b"mp4"), dst)[1]), \
+                     mock.patch.object(vs.subprocess, "Popen", side_effect=_fake_popen):
+                    res = vs.run_separation_job(job, log_cb=logs.append, local_only=False)
+
+                self.assertEqual(len(seen_cmds), 1)
+                self.assertNotIn("--single-stem", seen_cmds[0])
+                self.assertTrue(any(i18n.t("vsep.log_auto_dual_for_remux") in ln for ln in logs), logs)
+                self.assertTrue(any(p.name.endswith("_純伴奏.mp4") for p in res.extra_outputs))
+        finally:
+            i18n.set_language(prev_lang)
+
 
 class TestVTPulseUpgrades(unittest.TestCase):
     def test_similar_tag_matching_and_auto_group_dedupe(self) -> None:

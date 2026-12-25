@@ -138,7 +138,7 @@
   "tab2.custom_model": "커스텀 모델 파일명(선택):",
   "tab2.format_lbl": "형식:",
   "tab2.output_stems": "출력 트랙:",
-  "tab2.stem_both": "듀얼 (보컬 + 배경음)",
+  "tab2.stem_both": "2개 파일 (보컬 + 배경음)",
   "tab2.stem_vocals": "보컬만",
   "tab2.stem_inst": "배경음 / 반주만",
   "tab2.fp16": "GPU FP16 가속",
@@ -1237,5 +1237,10 @@
   "tab3.glossary_auto": "자동 식별 (파일명 / AI)",
   "generic.resolving": "동영상 정보 확인 중...",
   "generic.merging": "파일 병합 / 변환 중...",
-  "generic.downloading": "다운로드 중"
+  "generic.downloading": "다운로드 중",
+  "vsep.progress_separating": "분리 처리 중 ({pct}%)",
+  "vsep.progress_separating_detail": "분리 처리 중 ({pct}% | {detail})",
+  "vsep.progress_downloading_model": "모델 다운로드 중 ({pct}%)",
+  "vsep.progress_downloading_model_detail": "모델 다운로드 중 ({pct}% | {detail})",
+  "vsep.log_auto_dual_for_remux": "[보컬 분리] 영상 리먹싱 또는 리믹스에 보컬과 배경음이 모두 필요해 자동으로 2개 파일 분리로 전환했습니다."
 }

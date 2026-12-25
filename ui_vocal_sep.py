@@ -200,7 +200,14 @@ class VocalSeparatorTab(ttk.Frame):
         row1 = ttk.Frame(cfg_frame)
         row1.pack(fill="x", padx=6, pady=(2, 4))
         ttk.Label(row1, text="輸出音軌：").pack(side="left")
-        ttk.Radiobutton(row1, text="雙軌（人聲＋背景）", variable=self.stem_mode_var, value="both").pack(side="left", padx=(2, 8))
+        self.stem_both_rb = ttk.Radiobutton(
+            row1,
+            text=t("tab2.stem_both"),
+            variable=self.stem_mode_var,
+            value="both",
+        )
+        self.stem_both_rb._vtp_i18n_key = "tab2.stem_both"
+        self.stem_both_rb.pack(side="left", padx=(2, 8))
         ttk.Radiobutton(row1, text="僅人聲", variable=self.stem_mode_var, value="vocals").pack(side="left", padx=(0, 8))
         ttk.Radiobutton(row1, text="僅背景／伴奏", variable=self.stem_mode_var, value="instrumental").pack(side="left", padx=(0, 14))
 
