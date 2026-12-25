@@ -1232,5 +1232,10 @@
   "vod.batch_keep": "批次編輯時，留白欄位會保留原值。",
   "vod.save": "儲存",
   "bridge.thumbnail_avatar": "偵測到目標是頭像或個人橫幅，並非影片封面。若要下載頭像，請改用「下載圖片／GIF」。",
-  "bridge.thumbnail_channel": "此網址為頻道首頁，找不到單一影片封面。請開啟影片或直播頁面後再試一次。"
+  "bridge.thumbnail_channel": "此網址為頻道首頁，找不到單一影片封面。請開啟影片或直播頁面後再試一次。",
+  "tab3.glossary_choice": "詞庫選擇",
+  "tab3.glossary_auto": "自動識別（依檔名／AI）",
+  "generic.resolving": "正在解析影片資訊...",
+  "generic.merging": "正在合併／轉存檔案...",
+  "generic.downloading": "下載中"
 }

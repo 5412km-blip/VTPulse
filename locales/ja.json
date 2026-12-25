@@ -1232,5 +1232,10 @@
   "vod.batch_keep": "複数選択時、空欄の項目は現在の値を保持します。",
   "vod.save": "保存",
   "bridge.thumbnail_avatar": "対象はアイコンまたはプロフィールバナーです。アイコンは「画像／GIF を保存」をご利用ください。",
-  "bridge.thumbnail_channel": "この URL はチャンネルのホームです。動画または配信ページを開いてください。"
+  "bridge.thumbnail_channel": "この URL はチャンネルのホームです。動画または配信ページを開いてください。",
+  "tab3.glossary_choice": "用語集選択",
+  "tab3.glossary_auto": "自動識別（ファイル名／AI）",
+  "generic.resolving": "動画情報を取得中...",
+  "generic.merging": "ファイルを結合／変換中...",
+  "generic.downloading": "ダウンロード中"
 }

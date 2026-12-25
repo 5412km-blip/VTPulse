@@ -1232,5 +1232,10 @@
   "vod.batch_keep": "여러 항목 선택 시 빈 필드는 기존 값을 유지합니다.",
   "vod.save": "저장",
   "bridge.thumbnail_avatar": "대상이 프로필 사진 또는 배너입니다. 프로필 사진은 이미지 / GIF 다운로드를 이용하세요.",
-  "bridge.thumbnail_channel": "채널 홈페이지입니다. 영상 또는 라이브 페이지를 열어 썸네일을 다운로드하세요."
+  "bridge.thumbnail_channel": "채널 홈페이지입니다. 영상 또는 라이브 페이지를 열어 썸네일을 다운로드하세요.",
+  "tab3.glossary_choice": "용어집 선택",
+  "tab3.glossary_auto": "자동 식별 (파일명 / AI)",
+  "generic.resolving": "동영상 정보 확인 중...",
+  "generic.merging": "파일 병합 / 변환 중...",
+  "generic.downloading": "다운로드 중"
 }

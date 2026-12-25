@@ -50,6 +50,26 @@ except Exception:
     rust_core = None  # type: ignore[assignment]
 
 _YTDLP_PCT_RE = re.compile(r"\[download\]\s+(\d+(?:\.\d+)?)%")
+_YTDLP_FRAG_RE = re.compile(r"\(frag(?:ment)?\s+(\d+)\s*/\s*(\d+)\)", re.IGNORECASE)
+
+
+def _parse_generic_download_progress(line: str) -> Optional[tuple[float, str]]:
+    """Parse yt-dlp progress without assuming a known total size."""
+    if "[Merger]" in line or "[ExtractAudio]" in line or "[VideoRemuxer]" in line:
+        return -1.0, tr_log("正在合併／轉存檔案...")
+    if not line.startswith("[download]"):
+        return None
+    match = _YTDLP_PCT_RE.search(line)
+    if match:
+        pct = max(0.0, min(100.0, float(match.group(1))))
+        return pct, tr_log("下載中")
+    frag = _YTDLP_FRAG_RE.search(line)
+    if frag and int(frag.group(2)) > 0:
+        pct = min(100.0, 100.0 * int(frag.group(1)) / int(frag.group(2)))
+        return pct, tr_log("下載中")
+    detail = line[len("[download]"):].strip()
+    return -1.0, f"{tr_log('下載中')} {detail}".strip()
+
 _MEAN_VOL_RE = re.compile(r"mean_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
 _MAX_VOL_RE = re.compile(r"max_volume:\s*(-?\d+(?:\.\d+)?)\s*dB")
 _YT_VIDEO_ID_RE = re.compile(
@@ -4694,7 +4714,7 @@ def download_generic_video(
 
                 def _seg_prog(pct: float, msg: str, _i: int = idx_s) -> None:
                     if progress_cb:
-                        overall = ((_i - 1) + (pct / 100.0)) / total_segs * 88.0
+                        overall = ((_i - 1) + (pct / 100.0)) / total_segs * 88.0 if pct >= 0 else -1.0
                         progress_cb(overall, tr_log(f"分段 {_i}/{total_segs}：{msg}"))
 
                 res_seg = download_generic_video(
@@ -4934,14 +4954,11 @@ def download_generic_video(
                         if live_record_mode:
                             progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
                         else:
-                            m = _YTDLP_PCT_RE.search(line)
-                            if m:
-                                pct = float(m.group(1))
-                                progress_cb(pct, tr_log(f"下載中... {pct:.1f}%"))
-                            elif "[Merger]" in line or "[ExtractAudio]" in line:
-                                progress_cb(99.0, tr_log("正在合併／轉存檔案..."))
+                            progress = _parse_generic_download_progress(line)
+                            if progress is not None:
+                                progress_cb(*progress)
                             elif "Downloading item " in line:
-                                progress_cb(5.0, line.split("Downloading ", 1)[-1][:30])
+                                progress_cb(-1.0, tr_log("正在解析影片資訊..."))
                     cand = Path(line)
                     if cand.is_file():
                         try:

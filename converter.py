@@ -991,6 +991,7 @@ class ClipperApp(tk.Tk):
         self.srt_same_dir_var = tk.BooleanVar(value=True)
         self.srt_out_dir_var = tk.StringVar(value=str(Path(__file__).resolve().parent / "clips"))
         self.srt_use_glossary_var = tk.BooleanVar(value=True)
+        self.srt_glossary_group_override = ""
         self.srt_hw_info_var = tk.StringVar(value="硬體偵測中...")
         self.ui_theme_var = tk.StringVar(value=DEFAULT_THEME_NAME)
         self.ui_language_var = tk.StringVar(
@@ -1643,9 +1644,13 @@ class ClipperApp(tk.Tk):
         self.generic_stop_btn = ttk.Button(act_bar, text="停止下載", command=self.stop_generic_download, state="disabled")
         self.generic_stop_btn.pack(side="left", padx=(0, 8))
         ttk.Button(act_bar, text="清空網址", command=lambda: self.generic_url_text.delete("1.0", "end")).pack(side="left", padx=(0, 12))
-        ttk.Label(act_bar, textvariable=self.generic_status_var, width=28, anchor="w").pack(side="left", padx=(0, 6))
-        ttk.Progressbar(act_bar, variable=self.generic_progress_var, maximum=100.0, mode="determinate").pack(
+        self.generic_progress_bar = ttk.Progressbar(act_bar, variable=self.generic_progress_var, maximum=100.0, mode="determinate")
+        self.generic_progress_bar.pack(
             side="left", fill="x", expand=True
+        )
+
+        ttk.Label(parent, textvariable=self.generic_status_var, anchor="w", wraplength=700).pack(
+            fill="x", padx=10, pady=(0, 3)
         )
 
         opt_frame = ttk.LabelFrame(parent, text="2. 下載設定（範圍、畫質與儲存位置）")
@@ -2351,11 +2356,23 @@ class ClipperApp(tk.Tk):
                 except Exception as exc:
                     messagebox.showerror(tr_log("開啟失敗"), str(exc))
 
-    def _set_generic_progress(self, percent: float, status: str) -> None:
-        pct = max(0.0, min(100.0, float(percent)))
+    def _set_generic_progress(self, percent: Optional[float], status: str) -> None:
+        pct = -1.0 if percent is None else float(percent)
         def _upd() -> None:
-            self.generic_progress_var.set(pct)
-            self.generic_status_var.set(f"{status} ({pct:.0f}%)")
+            bar = self.generic_progress_bar
+            if pct < 0:
+                if str(bar.cget("mode")) != "indeterminate":
+                    bar.stop()
+                    bar.configure(mode="indeterminate")
+                    bar.start(12)
+                self.generic_status_var.set(status)
+            else:
+                if str(bar.cget("mode")) == "indeterminate":
+                    bar.stop()
+                    bar.configure(mode="determinate")
+                value = max(0.0, min(100.0, pct))
+                self.generic_progress_var.set(value)
+                self.generic_status_var.set(f"{status} ({value:.0f}%)")
         self.after(0, _upd)
 
     def _append_generic_history(self, status: str, url: str, fpath: Path, persist: bool = True) -> None:
@@ -2554,6 +2571,9 @@ class ClipperApp(tk.Tk):
         if not skip_initial_zh_walk:
             self._i18n_applied_once = True
             apply_i18n_to_widget_tree(self)
+            refresh_glossary = getattr(self, "_refresh_srt_glossary_choices", None)
+            if callable(refresh_glossary):
+                refresh_glossary()
             for child in self.winfo_children():
                 if isinstance(child, tk.Toplevel):
                     apply_i18n_to_widget_tree(child)
@@ -4067,7 +4087,7 @@ class ClipperApp(tk.Tk):
                     continue
 
             if not self._generic_dl_running:
-                self._set_generic_progress(5.0, tr_log(f"探測檔名 ({idx}/{len(urls)})..."))
+                self._set_generic_progress(-1, tr_log("正在解析影片資訊..."))
             self.log_generic(tr_log(f"[確認檔名 {idx}/{len(urls)}] 正在取得來源資訊：{target_u}"))
             try:
                 meta = probe_vod_metadata(target_u, out_dir, cookies_from_browser=browser or None)
@@ -4498,6 +4518,7 @@ class ClipperApp(tk.Tk):
                         tr_log(f"[全平台純下載] 開始{'（清單／頻道建資料夾）' if task.allow_playlist else ''}：{task.display_name or task.target_url}")
                     )
                     dl_start_ts = time.time()
+                    self._set_generic_progress(-1, tr_log("正在解析影片資訊..."))
                     try:
                         res = download_generic_video(
                             url=task.target_url,
@@ -5243,7 +5264,16 @@ class ClipperApp(tk.Tk):
 
         r3 = ttk.Frame(cfg_frame)
         r3.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Checkbutton(r3, text="套用「專名詞庫」提高辨識率", variable=self.srt_use_glossary_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(r3, text="套用「專名詞庫」提高辨識率", variable=self.srt_use_glossary_var,
+                        command=self._srt_glossary_toggle).pack(side="left", padx=(0, 8))
+        ttk.Label(r3, text="詞庫選擇").pack(side="left")
+        self.srt_glossary_cb = ttk.Combobox(r3, width=24, state="readonly")
+        self.srt_glossary_cb._vtp_i18n_skip = True
+        self.srt_glossary_cb.pack(side="left", padx=(4, 8))
+        self.srt_glossary_cb.bind("<<ComboboxSelected>>", self._srt_glossary_selected)
+        self._refresh_srt_glossary_choices()
+        r3 = ttk.Frame(cfg_frame)
+        r3.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Checkbutton(r3, text="AI 自動修正原文錯字", variable=self.srt_ai_proofread_var).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(
             r3,
@@ -6534,6 +6564,7 @@ class ClipperApp(tk.Tk):
             "model_name": llm_model,
             "base_url": llm_base_url,
             "glossary_ai_select": srt_glossary_ai_select,
+            "srt_glossary_group_override": getattr(self, "srt_glossary_group_override", ""),
             "local_only": srt_local_only,
         }
 
@@ -7149,6 +7180,8 @@ class ClipperApp(tk.Tk):
             elif str(data.get("whisper_glossary") or "").strip():
                 # 相容遷移舊版單欄詞庫至第一個群組
                 self.whisper_glossary_groups[0]["terms"] = str(data["whisper_glossary"]).strip()
+            self.srt_glossary_group_override = str(data.get("srt_glossary_group_override") or "")
+            self._refresh_srt_glossary_choices()
             self._update_auto_group_badge()
             self._update_cloud_cut_btn_label()
 
@@ -7228,6 +7261,8 @@ class ClipperApp(tk.Tk):
         self.log(tr_log(f"[設定] 已自動載入上次儲存的參數（{CONFIG_PATH.name}）。"))
 
     def _save_config(self) -> None:
+        if hasattr(self, "srt_glossary_cb"):
+            self._refresh_srt_glossary_choices()
         try:
             data = {
                 "background_run": bool(self.background_run_var.get()),
@@ -7302,6 +7337,7 @@ class ClipperApp(tk.Tk):
                 "srt_same_dir": bool(self.srt_same_dir_var.get()),
                 "srt_out_dir": self.srt_out_dir_var.get().strip(),
                 "srt_use_glossary": bool(self.srt_use_glossary_var.get()),
+                "srt_glossary_group_override": getattr(self, "srt_glossary_group_override", ""),
                 "srt_ai_proofread": bool(self.srt_ai_proofread_var.get()),
                 "ai_chunk_size": _safe_get_tk_int(self.ai_chunk_size_var, 5, min_val=1, max_val=30),
                 "ai_timeout_sec": _safe_get_tk_int(self.ai_timeout_sec_var, 90, min_val=20, max_val=300),
@@ -12654,6 +12690,28 @@ class ClipperApp(tk.Tk):
         except Exception:
             pass
 
+    def _refresh_srt_glossary_choices(self) -> None:
+        cb = getattr(self, "srt_glossary_cb", None)
+        if cb is None:
+            return
+        keys = [format_vod_group_key(g) for g in self.whisper_glossary_groups
+                if g.get("enabled", True) and format_vod_group_key(g)]
+        self._srt_glossary_keys = [""] + list(dict.fromkeys(keys))
+        if self.srt_glossary_group_override not in self._srt_glossary_keys:
+            self.srt_glossary_group_override = ""
+        cb.configure(values=[tr_text("自動識別（依檔名／AI）")] + self._srt_glossary_keys[1:],
+                     state="readonly" if self.srt_use_glossary_var.get() else "disabled")
+        cb.current(self._srt_glossary_keys.index(self.srt_glossary_group_override))
+
+    def _srt_glossary_selected(self, _event: Any = None) -> None:
+        index = self.srt_glossary_cb.current()
+        self.srt_glossary_group_override = self._srt_glossary_keys[index] if 0 <= index < len(self._srt_glossary_keys) else ""
+        self._save_config()
+
+    def _srt_glossary_toggle(self) -> None:
+        self._refresh_srt_glossary_choices()
+        self._save_config()
+
     def _select_glossary_for_context(
         self,
         *,
@@ -12668,6 +12726,12 @@ class ClipperApp(tk.Tk):
     ) -> List[dict[str, Any]]:
         """讀取詞庫前，由 AI（或本機規則）先確認本次需要載入哪些專名詞庫資料夾"""
         p = params_override or {}
+        override = str(p.get("srt_glossary_group_override") or "")
+        groups = self.whisper_glossary_groups
+        if override and any(format_vod_group_key(g) == override and g.get("enabled", True) for g in groups):
+            return [g for g in groups if g.get("enabled", True) and str(g.get("terms", "")).strip()
+                    and (format_vod_group_key(g) == override or str(g.get("parent", "")).strip() == override
+                         or resolve_glossary_scope(g, groups) in (GLOSSARY_SCOPE_DAILY, GLOSSARY_SCOPE_MANUAL))]
         provider = str(p["provider"] if "provider" in p else self.llm_provider_var.get()).strip() or LLM_PROVIDER_GEMINI
         model_name = str(p["model_name"] if "model_name" in p else self.model_var.get()).strip() or "gemini-3.5-flash-lite"
         base_url = str(p["base_url"] if "base_url" in p else self.llm_base_url_var.get()).strip() or DEFAULT_OPENAI_BASE_URL

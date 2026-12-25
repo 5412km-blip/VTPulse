@@ -13820,5 +13820,63 @@ from test_collab import CollabTests
 from test_recording_library_features import RecordingLibraryTests
 
 
+class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
+    def test_manual_glossary_and_fallback(self):
+        from types import SimpleNamespace
+        groups = [
+            {"name": "Daily", "scope": "daily", "terms": "日常"},
+            {"name": "Forced", "scope": "manual", "terms": "必選"},
+            {"name": "Alice", "scope": "streamer", "terms": "愛麗絲[en]=Alice"},
+            {"name": "Child", "parent": "Alice", "scope": "streamer", "terms": "子詞"},
+            {"name": "Bob", "scope": "streamer", "terms": "鮑勃"},
+            {"name": "Off", "parent": "Alice", "enabled": False, "terms": "停用"},
+        ]
+        app = SimpleNamespace(whisper_glossary_groups=groups, log=lambda *a: None)
+        params = {"srt_glossary_group_override": "Alice"}
+        selected = converter.ClipperApp._select_glossary_for_context(
+            app, filename="rough_cut_01.mp4", params_override=params)
+        self.assertEqual([g["name"] for g in selected], ["Daily", "Forced", "Alice", "Child"])
+        tokens = converter.ClipperApp._collect_enabled_glossary_raw_tokens(app, selected)
+        _, pairs = whisper_engine.parse_glossary_entries(tokens, target_lang="en", strict_lang_only=True)
+        self.assertIn(("愛麗絲", "Alice"), pairs)
+        for override in ("", "Deleted"):
+            with mock.patch.object(converter, "select_relevant_glossary_groups", return_value=(groups[:1], "")) as auto, \
+                 mock.patch.object(converter, "get_gemini_api_key", return_value=""):
+                result = converter.ClipperApp._select_glossary_for_context(
+                    app, filename="rough_cut_01.mp4",
+                    params_override={"srt_glossary_group_override": override, "provider": "gemini",
+                                     "model_name": "test", "base_url": "test",
+                                     "glossary_ai_select": False, "local_only": False})
+                self.assertEqual(result, groups[:1])
+                auto.assert_called_once()
+
+    def test_progress_modes_and_fragment(self):
+        from types import SimpleNamespace
+        bar = mock.Mock()
+        bar.cget.return_value = "determinate"
+        def configure(**kwargs):
+            bar.cget.return_value = kwargs["mode"]
+        bar.configure.side_effect = configure
+        app = SimpleNamespace(generic_progress_bar=bar, generic_progress_var=mock.Mock(),
+                              generic_status_var=mock.Mock(), after=lambda delay, fn: fn())
+        update = lambda pct, msg: converter.ClipperApp._set_generic_progress(app, pct, msg)
+        update(None, "resolve")
+        self.assertEqual(bar.cget("mode"), "indeterminate")
+        bar.start.assert_called_once_with(12)
+        update(-1, "speed")
+        app.generic_status_var.set.assert_called_with("speed")
+        update(42, "download")
+        self.assertEqual(bar.cget("mode"), "determinate")
+        app.generic_progress_var.set.assert_called_with(42)
+        update(-1, "merge")
+        update(0, "stopped")
+        self.assertEqual(bar.cget("mode"), "determinate")
+        self.assertEqual(bot._parse_generic_download_progress("[download] (frag 3/8)")[0], 37.5)
+        self.assertEqual(bot._parse_generic_download_progress("[download] 12.5% of 2MiB")[0], 12.5)
+        pct, msg = bot._parse_generic_download_progress("[download] 2MiB at 1MiB/s")
+        self.assertEqual(pct, -1)
+        self.assertIn("1MiB/s", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

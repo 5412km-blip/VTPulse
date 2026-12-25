@@ -1232,5 +1232,10 @@
   "vod.batch_keep": "For multiple selections, blank fields keep existing values.",
   "vod.save": "Save",
   "bridge.thumbnail_avatar": "The target is an avatar or profile banner, not a video thumbnail. Use Download Image / GIF for avatars.",
-  "bridge.thumbnail_channel": "This is a channel homepage. Open a video or live page to download its thumbnail."
+  "bridge.thumbnail_channel": "This is a channel homepage. Open a video or live page to download its thumbnail.",
+  "tab3.glossary_choice": "Glossary",
+  "tab3.glossary_auto": "Auto (filename / AI)",
+  "generic.resolving": "Resolving video information...",
+  "generic.merging": "Merging / remuxing files...",
+  "generic.downloading": "Downloading"
 }
