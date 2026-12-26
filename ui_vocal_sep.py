@@ -13,7 +13,7 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from ui_theme import enable_drag_multi_select
+from ui_theme import bind_tree_standard_shortcuts, enable_drag_multi_select
 from typing import Any, Dict, List, Optional
 
 from media_ops import (
@@ -386,8 +386,9 @@ class VocalSeparatorTab(ttk.Frame):
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<Double-1>", self._on_tree_double_click)
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select_probe_tracks)
-        self.tree.bind("<Delete>", lambda _e: self._remove_selected())
+        bind_tree_standard_shortcuts(self.tree, on_delete=self._remove_selected)
 
         # 若主程式有 tkinterdnd2 拖曳支援，綁定至佇列樹狀列表
         try:
@@ -1021,6 +1022,21 @@ class VocalSeparatorTab(ttk.Frame):
                 _open_path_in_os(it.outputs[0].parent)
             elif it.path.is_file():
                 _open_path_in_os(it.path.parent)
+
+    def _on_tree_right_click(self, event: tk.Event) -> None:
+        row = self.tree.identify_row(event.y)
+        if row and row not in self.tree.selection():
+            self.tree.selection_set(row)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=t("lib.open_folder"), command=self._on_tree_double_click)
+        menu.add_command(label=tr_text("📝 送純人聲至 SRT 頁"), command=self._send_vocals_to_srt_tab)
+        menu.add_separator()
+        menu.add_command(label=tr_text("移除選取"), command=self._remove_selected)
+        menu.add_command(label=tr_text("清空佇列"), command=self._clear_queue)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     # ==========================================================
     # 批次執行分離

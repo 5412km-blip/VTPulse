@@ -253,7 +253,7 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
   - 每次開啟插件彈窗時自動呼叫 `GET /api/status`（需驗證 `X-Clipper-Token`）同步進行中任務；無任何任務或主程式未開啟時顯示「目前無進行中任務」並停用停止按鈕防止誤按。
   - 若目前分頁網址（依正規化 `stream_key`／網址比對）正在平行側錄中，彈窗頂部會醒目顯示紅色按鈕「**⏹ 停止錄製此直播（安全存檔）**」，點擊後送出 `POST /api/stop`（僅針對該場 `stream_key` 優雅寫入 MKV 檔尾並歸檔，平行側錄池中的其他場次不受影響；若全部直播皆已結束則自動喚醒暫停禮讓的 VOD 續傳）。
   - 任務列表區條列所有活躍側錄／下載任務（含已錄製時間與待執行佇列筆數），每列皆可單獨「⏹ 停止」；同時有 2 場以上活躍任務時額外顯示「⏹ 全部停止」（寫入所有 MKV 檔尾並清空待下載佇列）。點擊後按鈕暫時進入「停止中…」防連點狀態，並於 1.5 秒後自動重新整理狀態列表。
-- `local_bridge.py` 使用 Python 標準函式庫，在 `127.0.0.1` 提供本機 HTTP API（含 `GET /api/ping`、`GET /api/status`、`POST /api/stop`、`POST /api/send_url`、`POST /api/send_range` 與 `POST /api/send_urls_batch`）；敏感狀態讀取與寫入／停止操作一律使用 `X-Clipper-Token` 驗證，插件自動讀取配對設定檔。
+- `local_bridge.py` 使用 Python 標準函式庫，在 `127.0.0.1` 提供本機 HTTP API（含 `GET /api/ping`、`GET /api/status`、`GET /api/highlights`、`GET/POST /api/channels`、`POST /api/probe_channel`、`POST /api/schedule_live`、`GET /api/library`、`GET /api/env_status`、`POST /api/env_install`、`POST /api/stop`、`POST /api/send_url`、`POST /api/send_range` 與 `POST /api/send_urls_batch`）；除 `/api/ping` 外一律驗證 `X-Clipper-Token`，且所有對外網址皆通過字面與 DNS 解析後私網 IP 檢查。
 - 插件背景操作會透過 Tkinter 主執行緒排入工作；直接下載預設不喚醒主視窗。需要調整細節時才開啟主程式設定或主畫面。
 - 連線的前提是主程式仍在執行，或已啟用背景運行。完全結束程式後，本機橋接服務會關閉。
 
@@ -261,9 +261,13 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
 
 若希望讓 Claude Desktop、Cursor 等支援 MCP（Model Context Protocol）的外部 AI 用戶端協助排程下載或建立看台標記，可直接啟用獨立零依賴的 `vtpulse_mcp_server.py`：
 
-- **白名單工具**：預設僅開放 `vtpulse_status`、`vtpulse_get_highlights`（唯讀候選精華；標題上限 200 字、摘要上限 500 字並移除控制字元）、`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（單次上限 50 筆）與 `vtpulse_add_marker`，嚴格驗證僅接受公開 `http(s)://` 網址，絕不開放讀寫本機檔案、執行任意指令或讀取設定檔／金鑰。
+- **白名單工具（預設開放 13 支，含選配停止共 14 支）**：
+  - **唯讀查詢（5 支）**：`vtpulse_status`、`vtpulse_get_highlights`（分頁 1 候選精華起訖時間、標題與摘要；標題上限 200 字、摘要上限 500 字並移除控制字元）、`vtpulse_list_channels`（常剪主播清單）、`vtpulse_list_library`（本機直播庫與下載歷史摘要，去敏感化不含硬碟路徑）與 `vtpulse_check_env`（環境健檢摘要與可安裝白名單）。
+  - **下載與標記排程（4 支）**：`vtpulse_send_url`、`vtpulse_send_range`、`vtpulse_send_urls_batch`（單次上限 50 筆）與 `vtpulse_add_marker`，嚴格驗證僅接受通過 DNS 解析檢查的公開 `http(s)://` 網址。
+  - **受管寫入、頻道探測與白名單安裝（4 支）**：`vtpulse_save_channel`（僅寫入 `cache/channel_aliases.json`）、`vtpulse_probe_channel`（探測公開頻道直播／待機室）、`vtpulse_schedule_live`（僅寫入 `cache/live_schedules.json`；省略畫質採用系統設定預設值，啟用「🔒 僅本機模式」時附帶明確 `local_only_warning` 提示不會背景輪詢）與 `vtpulse_install_env_component`（嚴格白名單 `yt_dlp`、`streamlink`、`ffmpeg`、`deno`、`cuda_runtime` 官方元件安裝器，含互斥鎖與僅本機模式攔截）。
+  - **明確安全邊界**：絕不開放任意讀寫本機檔案、執行任意指令或讀取 `config.json`／API Key／橋接 Token；所有連網探測與官方元件安裝皆嚴格遵守「🔒 僅本機模式」。
 - **防提示詞注入護欄**：`vtpulse_stop` 預設停用，避免不受信任網頁內容誘使 AI 誤停正在錄製的直播；若確實需要，須於啟動參數顯式加上 `--allow-stop`（或設定 `VTPULSE_MCP_ALLOW_STOP=1`），且僅允許停止單一明確 `stream_key`（拒絕 `all` 與萬用字元）。
-- **誠實隱私邊界**：`vtpulse_mcp_server.py` 強制只連線至 `127.0.0.1` 本機橋接並全程遮罩 Token，絕不對外部 AI 傳送金鑰；但回傳給雲端 AI 用戶端的任務狀態或標題資訊，會隨對話送往該 AI 供應商，請依自身隱私需求斟酌使用。
+- **誠實隱私邊界**：`vtpulse_mcp_server.py` 強制只連線至 `127.0.0.1` 本機橋接並全程遮罩 Token，絕不對外部 AI 傳送金鑰；但回傳給雲端 AI 用戶端的任務狀態、標題或精華摘要會隨對話送往該 AI 供應商，請依自身隱私需求斟酌使用。
 
 `claude_desktop_config.json` 精簡設定範例（亦可直接在「系統設定 → 🧪 進階選用（MCP）」使用「⚡ 一鍵連結全部已偵測到的 AI」一次完成 Claude Desktop／Google Antigravity／ChatGPT Desktop & Codex 設定；若需啟用單場停止功能，可於 `args` 末尾選配加上 `"--allow-stop"`）：
 
@@ -405,8 +409,8 @@ AI 會依選定的 Gemini 或 OpenAI 相容／本機端點設定分析。分析�
    - VOD 頁的 Out 會沿用區間下載；直播頁的 Out 會把 IN–OUT 與備註送入主程式候選清單，同時備份到該網址的插件多段清單。主程式未連線時會保留插件備份並提示。
    - 從本機直播庫載入 `.mkv` 側錄分段時，程式依 IN／OUT 建立時間、分段開錄時間與實際片長換算相對秒數；待匯入清單中屬於其他分段的標記會保留，方便載入下一段時再匯入。
    - 試聽與剪裁若遇到標記時間超出目前側錄分段片長，會將初始播放位置與可編輯範圍限制在有效片長內，並顯示提醒供重新微調。
-4. **平行直播側錄池（最多 3 場並發）、安全停止存檔順序與 VOD 禮讓斷點續傳**：
-   - 進行中的直播會自動分流至獨立的「平行直播側錄池」，錄影存入 `downloads/<日期_安全標題_stream_key 摘要>/` 專屬資料夾；同一 `stream_key` 中斷重錄會重用資料夾。每場以 `.mkv` 抗損毀容器錄製，上限 3 場互不阻塞，並自動讓一般 VOD 下載優雅暫停（完整保留 `.part`／`.ytdl` 斷點檔並插回佇列最前端）。已登記的舊側錄路徑仍可讀取。
+4. **平行直播側錄池（支援 1～10 場並發，預設 3 場）、安全停止存檔順序與 VOD 禮讓斷點續傳**：
+   - 進行中的直播會自動分流至獨立的「平行直播側錄池」，錄影存入 `downloads/<日期_安全標題_stream_key 摘要>/` 專屬資料夾；同一 `stream_key` 中斷重錄會重用資料夾。每場以 `.mkv` 抗損毀容器錄製，上限可於系統設定自訂 1～10 場（預設 3 場）互不阻塞，並自動讓一般 VOD 下載優雅暫停（完整保留 `.part`／`.ytdl` 斷點檔並插回佇列最前端）。已登記的舊側錄路徑仍可讀取。
    - **手動停止安全存檔順序**：手動停止直播側錄時先標記 `user_stopped` 並發送優雅中斷（寫入 `q` 或 `CTRL_BREAK_EVENT`，最多等待 5 秒讓 MKV 檔尾寫入完成），**嚴禁在檢查與還原前先刪暫存檔**；子程序退出後先驗證大於 512 KB 且具備 `ffprobe` 有效影音串流的 `.mkv`／`.mkv.part`，將 `.mkv.part` 轉正並清理殘留 `.ytdl` 後自動歸入本機直播庫；僅在完全沒有有效檔案時才清除 0 位元組空檔並輸出中性提示。
    - 待所有直播側錄結束並自動歸入本機直播庫後，自動喚醒先前的 VOD 任務無縫續傳；同時錄製 2 場以上直播時，按「⏹ 停止」會彈出勾選視窗讓您指定單場或全部優雅存檔。
 

@@ -49,6 +49,7 @@ from live_scheduler import (
     _is_channel_page_url as _sched_is_channel_url,
     clamp_max_concurrent_live_records,
     collect_known_channels,
+    compute_collab_member_offset,
     format_relay_leg_title,
     parse_schedule_time_input,
     probe_channel_streams,
@@ -592,6 +593,7 @@ from ui_theme import (
     DEFAULT_THEME_NAME,
     THEME_ORDER,
     apply_theme,
+    bind_tree_standard_shortcuts,
     enable_drag_multi_select,
     get_screen_work_area,
     install_toplevel_auto_prepare,
@@ -609,6 +611,23 @@ BRIDGE_STREAM_MODE_LABELS = {
     "full_assets": "下載完整原片＋彈幕",
     "full_analyze": "下載完整原片＋彈幕＋自動分析",
 }
+
+
+def _map_generic_quality_to_live_preset(label: Any) -> str:
+    """將系統設定／分頁 4 預設下載畫質標籤對應為 LIVE_QUALITY_PRESETS 鍵值（無效則退回 best）。"""
+    raw = to_canonical_zh(str(label or "").strip())
+    low = raw.lower()
+    if low in ("best", "1080p", "720p", "480p", "audio_only"):
+        return low
+    if "1080" in low:
+        return "1080p"
+    if "720" in low:
+        return "720p"
+    if "480" in low:
+        return "480p"
+    if "音訊" in raw or "audio" in low or "mp3" in low:
+        return "audio_only"
+    return "best"
 
 
 def parse_cloud_trim_time(raw: str) -> Optional[float]:
@@ -2040,9 +2059,10 @@ class ClipperApp(tk.Tk):
         self.generic_queue_tree.bind("<ButtonPress-1>", self._on_generic_queue_press)
         self.generic_queue_tree.bind("<B1-Motion>", self._on_generic_queue_drag)
         self.generic_queue_tree.bind("<ButtonRelease-1>", self._on_generic_queue_release)
-        self.generic_queue_tree.bind("<Delete>", lambda _e: self._remove_selected_generic_task())
-        self.generic_queue_tree.bind("<BackSpace>", lambda _e: self._remove_selected_generic_task())
-        self._bind_tree_select_all(self.generic_queue_tree)
+        bind_tree_standard_shortcuts(
+            self.generic_queue_tree,
+            on_delete=self._remove_selected_generic_task,
+        )
 
         q_ctrl = ttk.Frame(q_frame)
         q_ctrl.pack(fill="x", padx=6, pady=(0, 4))
@@ -3392,7 +3412,7 @@ class ClipperApp(tk.Tk):
                 self.open_settings_dialog()
             return False
         self.start_batch_live_records_staggered([
-            dict(url=m.url, title=m.title, uploader=m.streamer, quality=m.quality,
+            dict(url=m.url, title=m.title, uploader=m.streamer,
                  live_quality=m.quality, live_from_start=m.live_from_start,
                  schedule_item_id=m.id, target_group=m.target_group)
             for m in members
@@ -3506,8 +3526,20 @@ class ClipperApp(tk.Tk):
             if schedule_item_id:
                 item = self.live_scheduler.get_item(schedule_item_id)
                 if item and item.project_type == "collab":
-                    self.live_scheduler.update_collab_item(item.id, actual_start_utc=record_start_utc,
-                                                           offset_source="record_utc", status="recording")
+                    self.live_scheduler.update_collab_item(
+                        item.id,
+                        actual_start_utc=record_start_utc,
+                        offset_source="record_utc",
+                        status="recording",
+                    )
+                    proj = self.live_scheduler.get_project(item.project_id) if item.project_id else None
+                    if proj is not None:
+                        members = self.live_scheduler.list_project_items(proj.id)
+                        anchor = next((m for m in members if m.id == proj.anchor_item_id), None)
+                        if anchor is not None:
+                            for m in members:
+                                off, src = compute_collab_member_offset(anchor, m)
+                                self.live_scheduler.update_collab_item(m.id, offset_sec=off, offset_source=src)
             self.live_scheduler.sync_sleep_inhibitor()
         if hasattr(self, "_notify_event_planner_refresh"):
             self._notify_event_planner_refresh()
@@ -5493,10 +5525,8 @@ class ClipperApp(tk.Tk):
         self.srt_tree.configure(yscrollcommand=sb.set)
         self.srt_tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
-        self.srt_tree.bind("<Delete>", lambda _e: self._srt_remove_selected())
-        self.srt_tree.bind("<BackSpace>", lambda _e: self._srt_remove_selected())
         self.srt_tree.bind("<Double-1>", lambda _e: self._srt_preview_selected())
-        self.srt_tree.bind("<Control-a>", lambda _e: (self.srt_tree.selection_set(self.srt_tree.get_children()), "break")[1])
+        bind_tree_standard_shortcuts(self.srt_tree, on_delete=self._srt_remove_selected)
 
         # 3. 引擎與模型設定（適配 NVIDIA / AMD / Intel / CPU）
         cfg_frame = ttk.LabelFrame(parent, text="2. 轉錄引擎與輸出設定（NVIDIA 優先用 CUDA；AMD / Intel 可搭配本機 GGML .bin 模型）")
@@ -6010,6 +6040,10 @@ class ClipperApp(tk.Tk):
         ).pack(side="right")
         win.protocol("WM_DELETE_WINDOW", _later)
         self._fit_dialog_to_content(win, min_w=500, max_w=650, min_h=160, max_h=260)
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
 
     def _start_cuda_runtime_installation(self) -> None:
         """Run pip only in bin/cuda_runtime and marshal all progress to Tk with after()."""
@@ -6039,6 +6073,10 @@ class ClipperApp(tk.Tk):
         output.pack(side="top", fill="both", expand=True, padx=14, pady=6)
         win.protocol("WM_DELETE_WINDOW", lambda: None)
         self._fit_dialog_to_content(win, min_w=520, max_w=760, min_h=300, max_h=520)
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
 
         def _append_line(line: str) -> None:
             if not win.winfo_exists():
@@ -6657,6 +6695,10 @@ class ClipperApp(tk.Tk):
         dlg.protocol("WM_DELETE_WINDOW", _on_close)
         ttk.Button(bot_row, text="關閉", command=_on_close).pack(side="right")
         self._fit_dialog_to_content(dlg, min_w=700, min_h=430)
+        try:
+            dlg.grab_set()
+        except tk.TclError:
+            pass
 
     def _srt_pick_ggml_cli(self) -> None:
         p = filedialog.askopenfilename(
@@ -7125,12 +7167,16 @@ class ClipperApp(tk.Tk):
             return
         dlg = tk.Toplevel(self)
         dlg.title(tr_text(f"SRT 字幕預覽 - {srt_p.name}"))
-        dlg.geometry("680x500")
-        box = scrolledtext.ScrolledText(dlg, font=("Consolas", 10), wrap="word")
-        box.pack(fill="both", expand=True, padx=10, pady=10)
+        dlg.transient(self)
+        footer = ttk.Frame(dlg)
+        footer.pack(side="bottom", fill="x", padx=10, pady=(0, 10))
+        ttk.Button(footer, text=t("common.close"), command=dlg.destroy).pack(side="right")
+        box = scrolledtext.ScrolledText(dlg, font=("Consolas", 10), wrap="word", width=76, height=22)
+        box.pack(side="top", fill="both", expand=True, padx=10, pady=(10, 6))
         box.insert("1.0", srt_p.read_text(encoding="utf-8", errors="ignore"))
         box.configure(state="disabled")
-        self._fit_dialog_to_content(dlg, min_w=500, max_w=900, min_h=320, max_h=760)
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        self._fit_dialog_to_content(dlg, min_w=520, max_w=900, min_h=340, max_h=760)
 
     def _srt_open_out_dir(self) -> None:
         sel = self.srt_tree.selection()
@@ -10724,6 +10770,9 @@ class ClipperApp(tk.Tk):
             "port": int(self.bridge_port_var.get() or DEFAULT_BRIDGE_PORT),
             "browser": self._get_selected_browser() or "",
             "local_only": bool(self.local_only_privacy_var.get()),
+            "default_live_quality": _map_generic_quality_to_live_preset(
+                self.generic_quality_var.get() if hasattr(self, "generic_quality_var") else ""
+            ),
             "clips_dir": self.out_dir_var.get().strip() if hasattr(self, "out_dir_var") else "",
             "whisper_device": str(self.whisper_device_var.get() or "auto").strip() if hasattr(self, "whisper_device_var") else "auto",
             "llm_provider": str(self.llm_provider_var.get() or "gemini").strip() if hasattr(self, "llm_provider_var") else "gemini",
@@ -11058,9 +11107,16 @@ class ClipperApp(tk.Tk):
         if start_ts > 0.0 and end_ts > 0.0 and end_ts <= start_ts:
             raise ValueError(tr_log("end_time 必須晚於 start_time。"))
 
+        snap_dict = self._bridge_snapshot if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
         raw_quality = payload.get("quality")
         if raw_quality is None or not str(raw_quality).strip():
-            quality = "best"
+            snap_q = str(snap_dict.get("default_live_quality") or "").strip().lower()
+            if not snap_q and hasattr(self, "generic_quality_var"):
+                try:
+                    snap_q = _map_generic_quality_to_live_preset(self.generic_quality_var.get())
+                except Exception:
+                    snap_q = "best"
+            quality = normalize_live_quality_preset(snap_q or "best")
         else:
             q_cand = str(raw_quality).strip().lower()
             if q_cand not in LIVE_QUALITY_PRESETS:
@@ -11096,7 +11152,10 @@ class ClipperApp(tk.Tk):
         except (tk.TclError, RuntimeError):
             pass
 
-        return {
+        is_local = bool(snap_dict.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        resp: dict[str, Any] = {
             "ok": True,
             "schedule": {
                 "id": item.id,
@@ -11113,6 +11172,10 @@ class ClipperApp(tk.Tk):
                 "window_end_time": _sched_format_iso(item.window_end_ts),
             },
         }
+        if is_local:
+            resp["local_only"] = True
+            resp["local_only_warning"] = t("planner.local_only_banner")
+        return resp
 
     def _queue_bridge_set_language(self, payload: dict[str, Any]) -> dict[str, Any]:
         """接收瀏覽器插件 POST /api/set_language：於主執行緒二次檢查鎖定狀態後安全切換語系（防 TOCTOU）。"""
@@ -11470,6 +11533,10 @@ class ClipperApp(tk.Tk):
         win.protocol("WM_DELETE_WINDOW", win.destroy)
         _sync_bridge_canvas()
         self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=600)
+        try:
+            win.grab_set()
+        except tk.TclError:
+            pass
         status_var.set(self._bridge_status_text())
 
         def _update_status() -> None:
@@ -14436,6 +14503,7 @@ class ClipperApp(tk.Tk):
             # 使用置頂提示視窗並延遲再次抬升，確保不會被剛跳出來的 Chrome / Edge 視窗蓋住
             tip = tk.Toplevel(self)
             tip.title(tr_text(f"已開啟 {label} 專屬登入視窗"))
+            tip.transient(self)
             tip.attributes("-topmost", True)
             msg = (
                 f"已在獨立視窗開啟 {label}！\n\n"

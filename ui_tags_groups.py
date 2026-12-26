@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import tkinter as tk
-from ui_theme import create_scrollable_readonly_text, enable_drag_multi_select
+from ui_theme import bind_tree_standard_shortcuts, create_scrollable_readonly_text, enable_drag_multi_select
 from i18n import tr_log, t
 from i18n import tr_text
 
@@ -693,9 +693,11 @@ class VodGroupManagerDialog(tk.Toplevel):
         self.tree.bind("<F2>", lambda _e: (self._quick_rename_selected(), "break")[1])
         self.tree.bind("<Alt-Up>", lambda _e: (self._move_selected(-1), "break")[1])
         self.tree.bind("<Alt-Down>", lambda _e: (self._move_selected(1), "break")[1])
-        self.tree.bind("<Delete>", lambda _e: (self._delete_selected(), "break")[1])
-        self.tree.bind("<Control-a>", lambda _e: (self.tree.selection_set(self._all_folder_iids()), "break")[1])
-        self.tree.bind("<Control-A>", lambda _e: (self.tree.selection_set(self._all_folder_iids()), "break")[1])
+        bind_tree_standard_shortcuts(
+            self.tree,
+            on_delete=self._delete_selected,
+            get_all_iids=self._all_folder_iids,
+        )
         self._drag_helper = _FolderTreeDragHelper(
             owner=self,
             tree=self.tree,

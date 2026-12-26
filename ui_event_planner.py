@@ -38,6 +38,7 @@ from live_scheduler import (
     probe_relay_urls_batch,
 )
 from ui_theme import (
+    bind_tree_standard_shortcuts,
     calculate_centered_geometry,
     create_scrollable_frame,
     enable_drag_multi_select,
@@ -343,7 +344,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         self._schedule_detail = add_readonly_details(list_lf)
         self.tree.bind("<<TreeviewSelect>>", lambda e: self._update_details(self.tree, self._item_ids_by_row, self._schedule_detail))
         self.tree.bind("<Button-3>", self._on_tree_right_click)
-        self.tree.bind("<Delete>", lambda _e: self._remove_selected())
+        bind_tree_standard_shortcuts(self.tree, on_delete=self._remove_selected)
 
     def _update_schedule_headings(self):
         for col in self._schedule_columns:
@@ -855,7 +856,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         self.relay_tree.bind("<Button-4>", self._hide_relay_tip, add="+")
         self.relay_tree.bind("<Button-5>", self._hide_relay_tip, add="+")
         self.relay_tree.bind("<Button-3>", self._on_relay_tree_right_click)
-        self.relay_tree.bind("<Delete>", lambda _e: self._remove_selected_relay_legs())
+        bind_tree_standard_shortcuts(self.relay_tree, on_delete=self._remove_selected_relay_legs)
 
     def _current_relay_project(self) -> Optional[EventProject]:
         mgr = getattr(self.app, "live_scheduler", None)

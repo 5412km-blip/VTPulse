@@ -9,7 +9,12 @@ from i18n import t
 from live_scheduler import (PROJECT_TYPE_COLLAB, compute_collab_member_offset,
     extract_urls_from_bulk_text, probe_relay_urls_batch, resolve_collab_output_dir,
     ensure_collab_dir, write_collab_manifest)
-from ui_theme import create_scrollable_frame, enable_drag_multi_select, center_window_on_parent
+from ui_theme import (
+    bind_tree_standard_shortcuts,
+    center_window_on_parent,
+    create_scrollable_frame,
+    enable_drag_multi_select,
+)
 
 
 def parse_collab_time(value):
@@ -79,14 +84,23 @@ class CollabPlannerMixin:
             self._collab_tree.column(col, width=140 if col == "title" else 90, minwidth=60, stretch=True)
         self._collab_tree.pack(fill="both", expand=True)
         enable_drag_multi_select(self._collab_tree)
+        bind_tree_standard_shortcuts(self._collab_tree, on_delete=self._collab_remove)
         self._collab_tree.bind("<Button-3>", lambda e: self._collab_menu(e, actions))
         ranges = ttk.LabelFrame(body, text=t("collab.ranges"), padding=6)
         ranges.pack(fill="both", expand=True, padx=4, pady=4)
-        self._range_tree = ttk.Treeview(ranges, columns=("idx","start","end","title"), show="headings", height=3)
+        self._range_tree = ttk.Treeview(
+            ranges,
+            columns=("idx", "start", "end", "title"),
+            show="headings",
+            height=3,
+            selectmode="extended",
+        )
         for col in ("idx","start","end","title"):
             self._range_tree.heading(col, text="#" if col == "idx" else t("collab.col_"+col))
             self._range_tree.column(col, width=120)
         self._range_tree.pack(fill="x")
+        enable_drag_multi_select(self._range_tree)
+        bind_tree_standard_shortcuts(self._range_tree, on_delete=self._collab_remove_range)
         row = ttk.Frame(ranges)
         row.pack(fill="x")
         for key, action in (("import",self._collab_import),("add",self._collab_add_range),("remove",self._collab_remove_range)):
@@ -166,9 +180,20 @@ class CollabPlannerMixin:
         dlg.withdraw()
         dlg.title(t(title))
         dlg.transient(self)
-        body = ttk.Frame(dlg, padding=12)
-        body.pack(fill="both", expand=True)
+        result = []
         fields = []
+
+        def accept():
+            result.extend(w.get("1.0","end").strip() if multiline else w.get().strip() for w in fields)
+            dlg.destroy()
+
+        foot = ttk.Frame(dlg)
+        foot.pack(side="bottom", fill="x", padx=12, pady=(0, 10))
+        ttk.Button(foot, text=t("collab.ok"), command=accept).pack(side="right")
+        ttk.Button(foot, text=t("collab.cancel"), command=dlg.destroy).pack(side="right", padx=(0, 6))
+
+        body = ttk.Frame(dlg, padding=(12, 12, 12, 6))
+        body.pack(side="top", fill="both", expand=True)
         for i, label in enumerate(labels):
             ttk.Label(body, text=t(label)).pack(anchor="w")
             if multiline:
@@ -179,17 +204,12 @@ class CollabPlannerMixin:
                 w.insert(0, initial[i] if initial else "")
             w.pack(fill="x", pady=(0,8))
             fields.append(w)
-        result = []
-        def accept():
-            result.extend(w.get("1.0","end").strip() if multiline else w.get().strip() for w in fields)
-            dlg.destroy()
-        foot = ttk.Frame(body)
-        foot.pack(fill="x")
-        ttk.Button(foot,text=t("collab.ok"),command=accept).pack(side="right")
-        ttk.Button(foot,text=t("collab.cancel"),command=dlg.destroy).pack(side="right")
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
         self.app._fit_dialog_to_content(dlg, min_w=320, max_w=700, min_h=140, max_h=500)
-        dlg.after(0, dlg.deiconify)
-        dlg.grab_set()
+        try:
+            dlg.grab_set()
+        except tk.TclError:
+            pass
         self.wait_window(dlg)
         return result
 
@@ -271,7 +291,7 @@ class CollabPlannerMixin:
             mgr.update_collab_project(p.id,anchor_item_id=selected[0].id)
             for m in mgr.list_project_items(p.id):
                 mgr.update_collab_item(m.id, role="anchor" if m.id==selected[0].id else "companion")
-            self._collab_auto()
+            self._collab_auto(manual=True)
 
     def _collab_strategy(self):
         mgr = self.app.live_scheduler
@@ -301,15 +321,16 @@ class CollabPlannerMixin:
         members = mgr.list_project_items(p.id)
         anchor = next((m for m in members if m.id==p.anchor_item_id),None)
         if anchor:
-            for m in members:
-                if not manual and m.id != anchor.id and m.manual_sync_sec is not None and anchor.manual_sync_sec is not None:
-                    offset = anchor.actual_start_utc-m.actual_start_utc
-                    source = "record_utc" if m.capture_strategy=="live_record" else "metadata"
-                    if not (m.actual_start_utc and anchor.actual_start_utc):
-                        offset, source = m.offset_sec, "unset"
-                else:
-                    offset, source = compute_collab_member_offset(anchor,m)
-                mgr.update_collab_item(m.id,offset_sec=offset,offset_source=source)
+            if not manual:
+                for m in members:
+                    if m.manual_sync_sec is not None:
+                        mgr.update_collab_item(m.id, manual_sync_sec=None)
+                members = mgr.list_project_items(p.id)
+                anchor = next((m for m in members if m.id==p.anchor_item_id), None)
+            if anchor:
+                for m in members:
+                    offset, source = compute_collab_member_offset(anchor, m)
+                    mgr.update_collab_item(m.id, offset_sec=offset, offset_source=source)
         self._collab_refresh()
 
     def _collab_manual(self):
@@ -399,11 +420,19 @@ class CollabPlannerMixin:
         self._collab_token = DownloadCancelToken()
         token = self._collab_token
         browser = self.app._get_selected_browser()
+        local_only = self._collab_local_only()
         self._collab_status.set(t("collab.working"))
         def worker():
             try:
-                results = download_collab_ranges(self.app.live_scheduler,p,self._collab_base(),cancel_token=token,browser=browser,
-                    progress=lambda mid,n: self.after(0,lambda: self._collab_status.set(t("collab.working")+" "+str(n))))
+                results = download_collab_ranges(
+                    self.app.live_scheduler,
+                    p,
+                    self._collab_base(),
+                    cancel_token=token,
+                    browser=browser,
+                    local_only=local_only,
+                    progress=lambda mid,n: self.after(0,lambda: self._collab_status.set(t("collab.working")+" "+str(n))),
+                )
                 message = t("collab.done")+" "+str(len(results))
                 if any(status=="still_live" for _,status in results):
                     message += " "+t("collab.still_live")

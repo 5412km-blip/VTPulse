@@ -7,7 +7,7 @@ import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 def drag_multi_select_indices(anchor: int, current: int, count: int, additive: bool = False, selected: Optional[List[int]] = None) -> List[int]:
@@ -1529,3 +1529,32 @@ def install_toplevel_auto_prepare() -> None:
     PreparedToplevel.__name__ = "Toplevel"
     tk.Toplevel = PreparedToplevel
     _TOPLEVEL_AUTO_PREPARE_INSTALLED = True
+
+
+def bind_tree_standard_shortcuts(
+    tree: ttk.Treeview,
+    *,
+    on_delete: Optional[Callable[[], Any]] = None,
+    get_all_iids: Optional[Callable[[], Any]] = None,
+) -> None:
+    """為 ttk.Treeview 統一綁定標準全選（Ctrl+A／Ctrl+Shift+A）與刪除（Delete／BackSpace）快捷鍵。"""
+
+    def _select_all(_event: Optional[tk.Event] = None) -> str:
+        try:
+            iids = tuple(get_all_iids()) if callable(get_all_iids) else tree.get_children()
+            if iids:
+                tree.selection_set(iids)
+        except tk.TclError:
+            pass
+        return "break"
+
+    tree.bind("<Control-a>", _select_all)
+    tree.bind("<Control-A>", _select_all)
+
+    if callable(on_delete):
+        def _delete_sel(_event: Optional[tk.Event] = None) -> str:
+            on_delete()
+            return "break"
+
+        tree.bind("<Delete>", _delete_sel)
+        tree.bind("<BackSpace>", _delete_sel)

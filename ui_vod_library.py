@@ -25,7 +25,7 @@ import hashlib
 import copy
 
 import tkinter as tk
-from ui_theme import create_scrollable_readonly_text, enable_drag_multi_select
+from ui_theme import bind_tree_standard_shortcuts, create_scrollable_readonly_text, enable_drag_multi_select
 from ui_tags_groups import (
     _FolderTreeDragHelper,
     VodGroupManagerDialog,
@@ -571,9 +571,11 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.folder_tree.bind("<F2>", lambda _e: (self._quick_rename_selected_folder_from_lib(), "break")[1])
 
-        self.folder_tree.bind("<Delete>", lambda _e: (self._quick_delete_selected_folder_from_lib(), "break")[1])
-        self.folder_tree.bind("<Control-a>", lambda _e: (self.folder_tree.selection_set(self._all_folder_tree_iids()), "break")[1])
-        self.folder_tree.bind("<Control-A>", lambda _e: (self.folder_tree.selection_set(self._all_folder_tree_iids()), "break")[1])
+        bind_tree_standard_shortcuts(
+            self.folder_tree,
+            on_delete=self._quick_delete_selected_folder_from_lib,
+            get_all_iids=self._all_folder_tree_iids,
+        )
 
         self._folder_drag_helper = _FolderTreeDragHelper(
             owner=self,

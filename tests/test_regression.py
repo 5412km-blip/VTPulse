@@ -16026,6 +16026,270 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
         f_idx = cmd0.index("-f")
         self.assertEqual(cmd0[f_idx + 1], bot.get_ytdlp_live_format_spec("720p"))
 
+    def test_p1_2_collab_offset_priority_anchor_switch_and_live_quality(self) -> None:
+        """P1-2：連動手動校準→自動粗對齊與 FCPXML 偏移一致、切換主視角不洗掉手動校準、開錄參數正確走 live_quality。"""
+        from unittest import mock
+
+        import collab_ui
+        import collab_workflow
+        import converter
+        import live_scheduler as ls
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = ls.LiveScheduleManager(storage_path=Path(tmp) / "sched.json")
+            proj = mgr.create_project("測試連動", project_type=ls.PROJECT_TYPE_COLLAB)
+            added = mgr.add_collab_members(
+                proj.id,
+                [
+                    {
+                        "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                        "title": "主視角",
+                        "streamer": "Anchor",
+                        "quality": "1080p",
+                        "capture_strategy": "live_record",
+                        "actual_start_utc": 1000.0,
+                    },
+                    {
+                        "url": "https://www.youtube.com/watch?v=BBBBBBBBBBB",
+                        "title": "副視角",
+                        "streamer": "Comp",
+                        "quality": "720p",
+                        "capture_strategy": "live_record",
+                        "actual_start_utc": 940.0,
+                    },
+                ],
+            )
+            anchor_id, comp_id = added[0].id, added[1].id
+            mgr.update_collab_item(anchor_id, capture_strategy="live_record", quality="1080p", manual_sync_sec=100.0)
+            mgr.update_collab_item(comp_id, capture_strategy="live_record", quality="720p", manual_sync_sec=175.0)
+            mgr.update_collab_project(proj.id, highlight_ranges=[{"start": 10.0, "end": 40.0, "title": "片段1"}])
+
+            class _DummyMixin(collab_ui.CollabPlannerMixin):
+                def __init__(self, sched: Any, pid: str) -> None:
+                    self.app = mock.MagicMock()
+                    self.app.live_scheduler = sched
+                    self._collab_id = pid
+                    self._selected_items: list[Any] = []
+
+                def _collab_selected(self):
+                    return list(self._selected_items)
+
+                def _collab_refresh(self):
+                    pass
+
+            mixin = _DummyMixin(mgr, proj.id)
+
+            # 1. 切換主視角至 Comp：不得洗掉 manual_sync_sec，Anchor 偏移應為 100 - 175 = -75.0 (manual)
+            mixin._selected_items = [mgr.get_item(comp_id)]
+            mixin._collab_anchor()
+            a_item = mgr.get_item(anchor_id)
+            c_item = mgr.get_item(comp_id)
+            self.assertEqual(a_item.manual_sync_sec, 100.0)
+            self.assertEqual(c_item.manual_sync_sec, 175.0)
+            self.assertEqual(a_item.offset_sec, -75.0)
+            self.assertEqual(a_item.offset_source, "manual")
+
+            # 切回 Anchor 為主視角：Comp 偏移應為 +75.0 (manual)
+            mixin._selected_items = [mgr.get_item(anchor_id)]
+            mixin._collab_anchor()
+            c_item = mgr.get_item(comp_id)
+            self.assertEqual(c_item.offset_sec, 75.0)
+            self.assertEqual(c_item.offset_source, "manual")
+
+            # 2. 手動點擊「自動粗對齊」：清除 manual_sync_sec，UI 偏移與 compute_collab_member_offset / FCPXML 完全一致（1000-940=60.0）
+            mixin._collab_auto(manual=False)
+            a_item = mgr.get_item(anchor_id)
+            c_item = mgr.get_item(comp_id)
+            self.assertIsNone(a_item.manual_sync_sec)
+            self.assertIsNone(c_item.manual_sync_sec)
+            self.assertEqual(c_item.offset_sec, 60.0)
+            self.assertEqual(c_item.offset_source, "record_utc")
+            self.assertEqual(ls.compute_collab_member_offset(a_item, c_item), (60.0, "record_utc"))
+
+            fake_clip_a = Path(tmp) / "a.mp4"
+            fake_clip_c = Path(tmp) / "c.mp4"
+            fake_clip_a.write_bytes(b"0")
+            fake_clip_c.write_bytes(b"0")
+            mgr.update_collab_item(anchor_id, downloaded_clips=[{
+                "path": str(fake_clip_a), "highlight_index": 1,
+                "anchor_start": 10.0, "anchor_end": 40.0, "dl_start": 0.0, "dl_end": 55.0, "title": "片段1",
+            }])
+            mgr.update_collab_item(comp_id, downloaded_clips=[{
+                "path": str(fake_clip_c), "highlight_index": 1,
+                "anchor_start": 10.0, "anchor_end": 40.0, "dl_start": 55.0, "dl_end": 115.0, "title": "片段1",
+            }])
+            tracks = collab_workflow.collab_tracks(mgr.get_project(proj.id), mgr.list_project_items(proj.id))
+            comp_track = next(tr for tr in tracks if tr["lane"] == 1)
+            # dl_start(55.0) - offset(60.0) = -5.0（若誤用舊手動偏移 75.0 則會變 -20.0）
+            self.assertEqual(comp_track["timeline_start_sec"], -5.0)
+
+            # 3. start_collab_live_records 正確傳 live_quality 而不誤塞 quality="720p"
+            dummy_app = converter.ClipperApp.__new__(converter.ClipperApp)
+            dummy_app.live_scheduler = mgr
+            dummy_app.MAX_CONCURRENT_LIVE_RECORDS = 5
+            dummy_app.local_only_privacy_var = mock.MagicMock(get=lambda: False)
+            dummy_app._active_live_records_snapshot = lambda: []
+            stagger_specs: list[list[dict[str, Any]]] = []
+            dummy_app.start_batch_live_records_staggered = lambda specs: (stagger_specs.append(list(specs)) or len(specs))
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False):
+                ok_rec = converter.ClipperApp.start_collab_live_records(dummy_app, proj.id)
+            self.assertTrue(ok_rec)
+            self.assertEqual(len(stagger_specs), 1)
+            for sp in stagger_specs[0]:
+                self.assertIn(sp["live_quality"], ("1080p", "720p"))
+                self.assertNotIn("quality", sp)
+
+    def test_p1_5_mcp_schedule_live_default_quality_and_local_only_warning(self) -> None:
+        """P1-5：MCP vtpulse_schedule_live 省略 quality 套用系統預設畫質，且僅本機模式明確附帶 local_only_warning。"""
+        import json
+        import socket
+        from unittest import mock
+
+        import converter
+        import live_scheduler as ls
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        self.assertEqual(converter._map_generic_quality_to_live_preset("最高畫質 MP4（預設）"), "best")
+        self.assertEqual(converter._map_generic_quality_to_live_preset("1080p MP4"), "1080p")
+        self.assertEqual(converter._map_generic_quality_to_live_preset("720p MP4"), "720p")
+        self.assertEqual(converter._map_generic_quality_to_live_preset("480p MP4"), "480p")
+        self.assertEqual(converter._map_generic_quality_to_live_preset("僅下載音訊 (MP3)"), "audio_only")
+        self.assertEqual(converter._map_generic_quality_to_live_preset("unknown_val"), "best")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = ls.LiveScheduleManager(storage_path=Path(tmp) / "sched.json")
+            dummy_app = converter.ClipperApp.__new__(converter.ClipperApp)
+            dummy_app.live_scheduler = mgr
+            dummy_app._bridge_snapshot = {"default_live_quality": "720p", "local_only": True}
+            dummy_app.after = lambda _ms, _fn: None
+            dummy_app._start_live_scheduler_if_allowed = lambda: None
+
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = int(s.getsockname()[1])
+            tok = "vtp_p15_sched_tok"
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=tok,
+                get_status=lambda: {"connected": True},
+                on_send_url=lambda _p: "ok",
+                on_add_marker=lambda _p: None,
+                on_schedule_live=lambda payload: converter.ClipperApp._bridge_schedule_live(dummy_app, payload),
+            )
+            bridge.start()
+            try:
+                cfg = Path(tmp) / "bridge_config.json"
+                cfg.write_text(json.dumps({"port": port, "token": tok}), encoding="utf-8")
+                srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=cfg, timeout_sec=5.0))
+
+                with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False):
+                    r1 = srv.handle_message({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_schedule_live",
+                            "arguments": {"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ"},
+                        },
+                    })
+                    self.assertFalse(r1["result"]["isError"])
+                    d1 = json.loads(r1["result"]["content"][0]["text"])
+                    self.assertEqual(d1["schedule"]["quality"], "720p")
+                    self.assertTrue(d1.get("local_only"))
+                    self.assertTrue(bool(str(d1.get("local_only_warning") or "").strip()))
+
+                    # 關閉僅本機模式後不再回傳 local_only_warning，且預設畫質跟隨系統設定切換
+                    dummy_app._bridge_snapshot = {"default_live_quality": "480p", "local_only": False}
+                    r2 = srv.handle_message({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_schedule_live",
+                            "arguments": {"url": "https://www.youtube.com/watch?v=oHg5SJYRHA0"},
+                        },
+                    })
+                    self.assertFalse(r2["result"]["isError"])
+                    d2 = json.loads(r2["result"]["content"][0]["text"])
+                    self.assertEqual(d2["schedule"]["quality"], "480p")
+                    self.assertNotIn("local_only_warning", d2)
+            finally:
+                bridge.stop()
+
+    def test_p1_7_standard_tree_shortcuts_and_collab_range_drag_multiselect(self) -> None:
+        """P1-7：共用 bind_tree_standard_shortcuts 綁定 Ctrl+A／Delete／BackSpace，且各清單與連動 _range_tree 拖曳連選均已掛載。"""
+        import tkinter as tk
+        from tkinter import ttk
+
+        import ui_theme
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            tree = ttk.Treeview(root, columns=("c1",), show="headings", selectmode="extended")
+            i1 = tree.insert("", "end", values=("a",))
+            i2 = tree.insert("", "end", values=("b",))
+            deleted: list[int] = []
+            ui_theme.bind_tree_standard_shortcuts(tree, on_delete=lambda: deleted.append(len(tree.selection())))
+            for seq in ("<Control-a>", "<Control-A>", "<Delete>", "<BackSpace>"):
+                self.assertTrue(bool(tree.bind(seq)), f"Treeview 缺少綁定：{seq}")
+
+            # 直接呼叫綁定回呼驗證全選與刪除行為
+            import re as _re
+
+            cb_a = tree.bind("<Control-a>")
+            self.assertTrue(bool(cb_a))
+            m_a = _re.search(r"\[([^\s\]]+)", cb_a)
+            self.assertIsNotNone(m_a, cb_a)
+            tree.tk.call(m_a.group(1), *(["0"] * len(_re.findall(r"%[a-zA-Z#]", cb_a))))
+            self.assertEqual(set(tree.selection()), {i1, i2})
+            cb_bs = tree.bind("<BackSpace>")
+            m_bs = _re.search(r"\[([^\s\]]+)", cb_bs)
+            self.assertIsNotNone(m_bs, cb_bs)
+            tree.tk.call(m_bs.group(1), *(["0"] * len(_re.findall(r"%[a-zA-Z#]", cb_bs))))
+            self.assertEqual(deleted, [2])
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+        # 靜態確認目標清單與彈窗均已接入標準輔助與規範
+        proj_root = Path(__file__).resolve().parent.parent
+        checks = {
+            "converter.py": [
+                "bind_tree_standard_shortcuts(\n            self.generic_queue_tree",
+                "bind_tree_standard_shortcuts(self.srt_tree",
+                'dlg.title(tr_text(f"SRT 字幕預覽 - {srt_p.name}"))\n        dlg.transient(self)',
+            ],
+            "ui_vocal_sep.py": [
+                "bind_tree_standard_shortcuts(self.tree",
+                'self.tree.bind("<Button-3>", self._on_tree_right_click)',
+            ],
+            "ui_event_planner.py": [
+                "bind_tree_standard_shortcuts(self.tree",
+                "bind_tree_standard_shortcuts(self.relay_tree",
+            ],
+            "collab_ui.py": [
+                "bind_tree_standard_shortcuts(self._collab_tree",
+                "enable_drag_multi_select(self._range_tree)",
+                "bind_tree_standard_shortcuts(self._range_tree",
+                "local_only=local_only",
+            ],
+            "ui_vod_library.py": [
+                "bind_tree_standard_shortcuts(\n            self.folder_tree",
+            ],
+            "ui_tags_groups.py": [
+                "bind_tree_standard_shortcuts(\n            self.tree",
+            ],
+        }
+        for rel, snippets in checks.items():
+            src = (proj_root / rel).read_text(encoding="utf-8")
+            for sn in snippets:
+                self.assertIn(sn, src, f"{rel} 缺少預期接線片段：{sn!r}")
+        self.assertNotIn('dlg.geometry("680x500")', (proj_root / "converter.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

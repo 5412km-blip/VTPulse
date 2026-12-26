@@ -5,6 +5,20 @@
 
 ---
 
+## 2026-12-26
+
+### 全專案深度體檢修補、MCP 擴充、免 AI 純熱點總覽條與 Qt 剪裁自訂快捷鍵
+
+- **免 AI 純熱點自動降級與全片熱點總覽條互動選段（`converter.py`、`models.py`）**：未設定 AI API Key 或處於「🔒 僅本機模式」且無本機 Ollama／LM Studio 時，Step 1 自動以 `build_hotspot_only_clips()` 產出熱點候選片段；全片熱點總覽條支援滑鼠點擊與拖曳直接建立剪裁區間並連動預覽，分頁 3 新增專名詞庫群組覆寫選單與多段進度條強化。
+- **Qt 剪裁自訂快捷鍵、預覽影格保護與雙剪裁器對齊（`trim_qt.py`、`ui_trim_tk.py`、`converter.py`）**：Qt6 獨立剪裁視窗補齊自訂快捷鍵對話框、關閉彈窗後防黑屏影格刷新、`jump_start` 正確跳至 `start_sec`、`Esc` 安全停播關閉，以及取消關閉時仍透過 `result.json` 持久化異動鍵位；Tkinter 剪裁備援補齊「還原預設」四語按鈕、`_fit_dialog_to_content()` 自適應與保留精準／無損切片提示。
+- **MCP 伺服器擴充至 13 支白名單工具與契約修補（`vtpulse_mcp_server.py`、`local_bridge.py`、`converter.py`、`env_check.py`）**：新增常剪主播別名管理（`vtpulse_list_channels`／`vtpulse_save_channel`）、頻道探測（`vtpulse_probe_channel`）、預約排程（`vtpulse_schedule_live`，省略畫質改用系統預設值並於僅本機模式回報 `local_only_warning`）、本機直播庫唯讀摘要（`vtpulse_list_library`）與環境健檢／白名單官方元件安裝（`vtpulse_check_env`／`vtpulse_install_env_component`）；修補 `_get_bridge_highlights_snapshot()` 改讀 `HighlightClip.start_time`/`end_time` 並以 `format_clip_summary()` 產出摘要。
+- **四語 ASR 統一管線、SSRF 補洞、僅本機模式與連動／快捷鍵收斂（`whisper_engine.py`、`media_ops.py`、`local_bridge.py`、`env_check.py`、`collab_ui.py`、`bot.py`、`ui_sheet_batch.py`、`ui_theme.py`、`scripts/pre_release_check.py`）**：
+  - 抽出共用四語解析 `_resolve_asr_engine_key()`／`_resolve_asr_lang_code()` 修復英／日／韓介面下 10 處 ASR 引擎與語言查表失效，並將分頁 1 `media_ops.transcribe_with_whisper()` 統一委派至 `whisper_engine.transcribe_media_to_segments()`（完整支援 `custom:*`、GGML 參數、PyAV 19 墊片與 `local_files_only=True`）。
+  - 橋接 `preflight_video_download_url()` 與 `/api/send_url`、`/api/send_range`（含 `thumbnail_url`）、`/api/send_urls_batch` 全面升級為 `_is_valid_bridge_url_resolved()` 防 DNS 解析私網 IP 繞過；環境健檢精靈補上 WinGet 安裝僅本機攔截並修正 `_check_update()` 屬性名；補齊 Windows 4 處 `subprocess.Popen` 之 `CREATE_NO_WINDOW` 與發版自檢排除 `bin/`、`dist/`、`cache/`。
+  - 補齊 `_snapshot_pipeline_params()` 背景執行緒快照、`download_vod_assets()` 直播畫質傳遞、移除 CUDA 安裝尾部重複執行緒；修補連動多視角「自動粗對齊」與「切換主視角」偏移量優先序、開錄 `live_quality` 傳遞與 `record_utc` 偏移重算，並統一各主要清單 `Ctrl+A`／`<Delete>`／`<BackSpace>` 與彈窗 `transient`／`grab_set`／固定底列規範。
+
+---
+
 ## 2026-12-24
 
 ### 背景更新檢查、直播排程與連動多視角企劃

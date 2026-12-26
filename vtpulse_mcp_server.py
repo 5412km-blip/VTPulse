@@ -391,7 +391,7 @@ def _sanitize_schedule_payload(data: Any) -> Dict[str, Any]:
     """清洗 /api/schedule_live 回傳摘要。"""
     src = data if isinstance(data, dict) else {}
     sched = src.get("schedule") if isinstance(src.get("schedule"), dict) else src
-    return {
+    out: Dict[str, Any] = {
         "ok": bool(src.get("ok", True)),
         "schedule": {
             "id": _clean_text_strict(sched.get("id"), 64),
@@ -408,6 +408,12 @@ def _sanitize_schedule_payload(data: Any) -> Dict[str, Any]:
             "window_end_time": _clean_text_strict(sched.get("window_end_time"), 64),
         },
     }
+    if src.get("local_only"):
+        out["local_only"] = True
+    warn = _clean_text_strict(src.get("local_only_warning"), 300)
+    if warn:
+        out["local_only_warning"] = warn
+    return out
 
 
 class BridgeClient:
