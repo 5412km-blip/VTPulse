@@ -1631,36 +1631,6 @@ class KeywordSearchWindow(tk.Toplevel):
 
         use_glossary = bool(self.app.srt_use_glossary_var.get())
 
-
-
-        desc_engine = (
-
-            engine_lbl
-
-            if (engine_key in COHERE_ENGINES or engine_key == "whisper_cpp")
-
-            else f"{engine_lbl}（模型：{model_size}）"
-
-        )
-
-        if not messagebox.askyesno(
-
-            tr_log("確認建立完整語音索引"),
-
-            tr_log(f"即將使用「{desc_engine}」為以下直播建立全片繁體中文逐字稿（.srt），\n"
-
-            f"建立完成後全片每一句語音都能毫秒秒搜：\n\n{video_p.name}\n\n"
-
-            "（此引擎與模型僅限關鍵字秒搜暫時使用，不會改動字幕分頁設定；執行期間可隨時中止）"),
-
-            parent=self,
-
-        ):
-
-            return
-
-
-
         self._indexing_voice = True
 
         self._index_stop_evt.clear()

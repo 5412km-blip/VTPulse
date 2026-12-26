@@ -385,12 +385,13 @@ def tr_text(raw_text: str, *, _allow_log_fallback: bool = True, _lang: Optional[
             "ko": f"📁 {g} (이 폴더에 지정)",
         }.get(lang, raw_text)
 
-    # 帶多選後綴的右鍵選單（例如「打開資料夾（共 3 項）」或「📋 複製整列...（共 2 筆）　Ctrl+C」）
-    m_suf = re.match(r"^(.+?)（共 (\d+) (項|筆|場|個|支)）(.*)$", stripped)
+    # 帶多選後綴的右鍵選單（例如「📂 開啟所在資料夾（共 3 項）」或「📋 複製整列...（共 2 筆）　Ctrl+C」）
+    m_suf = re.match(r"^(.+?)（(?:共|已選) (\d+) (項|筆|場|個|支)）(.*)$", stripped)
     if m_suf:
         base_txt, cnt_s, _unit, tail_txt = m_suf.groups()
         base_map = {
             "打開資料夾": ("Open Folder", "フォルダを開く", "폴더 열기"),
+            "📂 開啟所在資料夾": ("📂 Open Folder", "📂 フォルダを開く", "📂 폴더 열기"),
             "複製原連結": ("Copy Original URL", "元 URL をコピー", "원본 URL 복사"),
             "在瀏覽器中打開連結": ("Open URL in Browser", "ブラウザで開く", "브라우저에서 열기"),
             "刪除檔案": ("Delete File", "ファイルを削除", "파일 삭제"),
@@ -429,6 +430,7 @@ def tr_text(raw_text: str, *, _allow_log_fallback: bool = True, _lang: Optional[
     else:
         # 處理沒有 suffix 時（suffix == ""）也命中 base_map 的選單項目
         _single_menu_map = {
+            "📂 開啟所在資料夾": ("📂 Open Folder", "📂 フォルダを開く", "📂 폴더 열기"),
             "刪除檔案": ("Delete File", "ファイルを削除", "파일 삭제"),
             "從清單移除／取消載入（不刪檔）": ("Remove from List (Keep Files)", "一覧から除外（ファイル保持）", "목록에서 제거 (파일 유지)"),
             "📋 複製整列（時間 / 發言者 / 命中內容）　Ctrl+C": ("📋 Copy Full Row (Time / Speaker / Text)\u3000Ctrl+C", "📋 行全体をコピー（時刻・発言者・内容）　Ctrl+C", "📋 전체 행 복사 (시간 / 발언자 / 내용)　Ctrl+C"),
@@ -576,6 +578,9 @@ _LOG_TAG_MAP: Dict[str, Tuple[str, str, str]] = {
     "[快取]": ("[Cache]", "[キャッシュ]", "[캐시]"),
     "[拖放]": ("[Drop]", "[ドラッグ＆ドロップ]", "[드래그 앤 드롭]"),
     "[自動分類]": ("[Auto-Group]", "[自動分類]", "[자동 분류]"),
+    "[環境健檢]": ("[Env Check]", "[環境チェック]", "[환경 점검]"),
+    "[MCP 設定]": ("[MCP Settings]", "[MCP 設定]", "[MCP 설정]"),
+    "[無損分軌完成]": ("[Track Split Done]", "[音声抽出完了]", "[트랙 추출 완료]"),
     "[字幕]": ("[Subtitle]", "[字幕]", "[자막]"),
     "[歌回]": ("[Singing]", "[歌枠]", "[노래 방송]"),
     "[免載整片自動備援]": ("[No-VOD Audio Fallback]", "[元動画省略・音声フォールバック]", "[원본 생략 오디오 폴백]"),

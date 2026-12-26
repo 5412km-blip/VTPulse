@@ -1519,7 +1519,7 @@ class ClipperApp(tk.Tk):
         self.cdp_login_btn = ttk.Button(top_auth_bar, text="登入帳號", command=self.run_open_cdp_login)
         self.cdp_login_btn.pack(side="left", padx=(6, 0))
         ttk.Button(top_auth_bar, text="測試登入", command=self.run_test_yt_login).pack(side="left", padx=(6, 8))
-        ttk.Button(top_auth_bar, text="系統設定", command=self.open_settings_dialog).pack(side="right")
+        ttk.Button(top_auth_bar, text="⚙ 系統設定", command=self.open_settings_dialog).pack(side="right")
         self.theme_cb = ttk.Combobox(
             top_auth_bar,
             textvariable=self.ui_theme_var,
@@ -1545,7 +1545,7 @@ class ClipperApp(tk.Tk):
         self.after(1000, self._poll_ui_language_lock)
         ttk.Label(top_auth_bar, text="🌐 語言：", style="Muted.TLabel").pack(side="right", padx=(0, 2))
         ttk.Button(top_auth_bar, text="🧩 瀏覽器插件", command=self.open_browser_bridge_dialog).pack(side="right", padx=(0, 6))
-        self.sheet_batch_btn = ttk.Button(top_auth_bar, text="表格批次", command=self.open_sheet_batch_window)
+        self.sheet_batch_btn = ttk.Button(top_auth_bar, text="📊 表格批次", command=self.open_sheet_batch_window)
         self.sheet_batch_btn.pack(side="right", padx=(0, 6))
         self.event_planner_btn = ttk.Button(top_auth_bar, text=t("planner.toolbar_btn"), command=self.open_event_planner_window)
         self.event_planner_btn.pack(side="right", padx=(0, 6))
@@ -1598,7 +1598,7 @@ class ClipperApp(tk.Tk):
         self._bind_auto_extract_urls(vod_url_entry, log_fn=self.log)
         self.vod_dl_btn = ttk.Button(dl_frame, text="下載並自動載入", command=self.run_download_and_load, style="Primary.TButton")
         self.vod_dl_btn.grid(row=0, column=2, sticky="ew", padx=(6, 3), pady=(6, 4))
-        self.vod_stop_dl_btn = ttk.Button(dl_frame, text="停止下載", command=self.stop_vod_download, state="disabled", style="Danger.TButton")
+        self.vod_stop_dl_btn = ttk.Button(dl_frame, text="⏹ 停止下載", command=self.stop_vod_download, state="disabled", style="Danger.TButton")
         self.vod_stop_dl_btn.grid(row=0, column=3, sticky="ew", padx=(3, 3), pady=(6, 4))
         self.batch_btn = ttk.Button(dl_frame, text="批次排程佇列 (0)", command=self.open_batch_queue_window)
         self.batch_btn.grid(row=0, column=4, sticky="ew", padx=(3, 6), pady=(6, 4))
@@ -1671,8 +1671,8 @@ class ClipperApp(tk.Tk):
 
         ttk.Label(src_frame, text="直播影片 (.mp4)：").grid(row=0, column=0, sticky="e", padx=6, pady=4)
         ttk.Entry(src_frame, textvariable=self.video_var, width=72).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
-        ttk.Button(src_frame, text="本機直播庫", command=self.open_vod_library_window).grid(row=0, column=2, sticky="ew", padx=(6, 4), pady=4)
-        ttk.Button(src_frame, text="關鍵字搜尋", command=self.open_keyword_search_window).grid(row=0, column=3, sticky="ew", padx=(0, 4), pady=4)
+        ttk.Button(src_frame, text="📚 本機直播庫", command=self.open_vod_library_window).grid(row=0, column=2, sticky="ew", padx=(6, 4), pady=4)
+        ttk.Button(src_frame, text="🔍 關鍵字搜尋", command=self.open_keyword_search_window).grid(row=0, column=3, sticky="ew", padx=(0, 4), pady=4)
         self.vod_more_btn = ttk.Button(src_frame, text="⋮", width=3, command=self._on_vod_more_click)
         self.vod_more_btn.grid(row=0, column=4, padx=(0, 6), pady=4)
         ttk.Label(src_frame, text="自動配對狀態：").grid(row=1, column=0, sticky="e", padx=6, pady=3)
@@ -1740,9 +1740,9 @@ class ClipperApp(tk.Tk):
             width=25,
         )
         self.model_cb.pack(side="left")
-        ttk.Button(model_box, text="AI 設定", command=self.open_api_key_dialog).pack(side="left", padx=(6, 0))
-        ttk.Button(model_box, text="專名詞庫", command=self.open_whisper_glossary_dialog).pack(side="left", padx=(4, 0))
-        ttk.Button(model_box, text="主播記憶", command=self.open_streamer_memory_dialog).pack(side="left", padx=(4, 0))
+        ttk.Button(model_box, text="🤖 AI 設定", command=self.open_api_key_dialog).pack(side="left", padx=(6, 0))
+        ttk.Button(model_box, text="📖 專名詞庫", command=self.open_whisper_glossary_dialog).pack(side="left", padx=(4, 0))
+        ttk.Button(model_box, text="🧠 主播記憶", command=self.open_streamer_memory_dialog).pack(side="left", padx=(4, 0))
 
         ttk.Label(param_frame, text="情境預設：").grid(row=2, column=3, sticky="e", **pad)
         preset_box = ttk.Frame(param_frame)
@@ -1899,7 +1899,7 @@ class ClipperApp(tk.Tk):
         self.write_memory_btn.pack(side="left", padx=(0, 6))
         ttk.Button(edit_bar, text="清空候選", command=self._clear_candidate_clips).pack(side="left", padx=(0, 6))
         ttk.Button(edit_bar, text=t("ui.clear_loaded_media"), command=self._clear_loaded_media).pack(side="left", padx=(0, 6))
-        ttk.Button(edit_bar, text="開啟切片資料夾", command=self._open_current_clip_dir).pack(side="left", padx=(0, 8))
+        ttk.Button(edit_bar, text="📂 開啟切片資料夾", command=self._open_current_clip_dir).pack(side="left", padx=(0, 8))
         ttk.Label(edit_bar, text="（保留於清單的片段將一併輸出｜支援 Ctrl+A 全選／Ctrl+Z 復原）", style="Muted.TLabel").pack(side="left")
 
         # ========================================
@@ -1972,7 +1972,7 @@ class ClipperApp(tk.Tk):
         act_bar.pack(fill="x", padx=8, pady=(2, 4))
         self.generic_dl_btn = ttk.Button(act_bar, text="★ 加入並開始下載", command=self.run_generic_download, style="Primary.TButton")
         self.generic_dl_btn.pack(side="left", padx=(2, 6))
-        self.generic_stop_btn = ttk.Button(act_bar, text="停止下載", command=self.stop_generic_download, state="disabled")
+        self.generic_stop_btn = ttk.Button(act_bar, text="⏹ 停止下載", command=self.stop_generic_download, state="disabled", style="Danger.TButton")
         self.generic_stop_btn.pack(side="left", padx=(0, 8))
         ttk.Button(act_bar, text="清空網址", command=lambda: self.generic_url_text.delete("1.0", "end")).pack(side="left", padx=(0, 12))
         self.generic_progress_bar = ttk.Progressbar(act_bar, variable=self.generic_progress_var, maximum=100.0, mode="determinate")
@@ -1995,11 +1995,11 @@ class ClipperApp(tk.Tk):
         ttk.Entry(g_rng, textvariable=self.generic_range_start_var, width=14).pack(side="left", padx=(4, 4))
         ttk.Label(g_rng, text="~ 結束").pack(side="left")
         ttk.Entry(g_rng, textvariable=self.generic_range_end_var, width=10).pack(side="left", padx=(4, 6))
-        ttk.Button(g_rng, text="+ 加入分段", command=self._add_generic_range_segment).pack(side="left", padx=(0, 4))
+        ttk.Button(g_rng, text="＋ 加入分段", command=self._add_generic_range_segment).pack(side="left", padx=(0, 4))
         ttk.Button(g_rng, text="清空範圍", width=10, command=self._clear_generic_ranges).pack(side="left", padx=(0, 8))
         ttk.Label(
             g_rng,
-            text="（例 30→000030、0100→000100；開始留空＝000000；可按「+ 加入分段」或打 30-0100,0200-0330）",
+            text="（例 30→000030、0100→000100；開始留空＝000000；可按「＋ 加入分段」或打 30-0100,0200-0330）",
             foreground="#555",
         ).pack(side="left")
 
@@ -2068,7 +2068,7 @@ class ClipperApp(tk.Tk):
         q_ctrl.pack(fill="x", padx=6, pady=(0, 4))
         ttk.Button(q_ctrl, text="⚡ 立即改下此項（先停目前）", command=self._prioritize_selected_generic_task).pack(side="left", padx=(0, 6))
         ttk.Button(q_ctrl, text="▶ 接續剩餘 / 重試", command=self._retry_failed_generic_tasks).pack(side="left", padx=(0, 6))
-        ttk.Button(q_ctrl, text="移除選中", command=self._remove_selected_generic_task).pack(side="left", padx=(0, 6))
+        ttk.Button(q_ctrl, text="移除選取", command=self._remove_selected_generic_task).pack(side="left", padx=(0, 6))
         ttk.Button(q_ctrl, text="🧹 清除剩餘進度", command=self._clear_pending_generic_tasks).pack(side="left")
 
         # 下載歷史紀錄與執行日誌並排顯示（省垂直空間且同時好觀看）
@@ -2261,7 +2261,7 @@ class ClipperApp(tk.Tk):
     ) -> None:
         suffix = f"（已選 {count} 筆）" if count > 1 else ""
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label=tr_text(f"打開資料夾{suffix}"), command=on_open_folder)
+        menu.add_command(label=tr_text(f"📂 開啟所在資料夾{suffix}"), command=on_open_folder)
         menu.add_command(label=tr_text(f"複製原連結{suffix}"), command=on_copy_url)
         menu.add_command(label=tr_text(f"在瀏覽器中打開連結{suffix}"), command=on_open_url)
         menu.add_separator()
@@ -2303,7 +2303,7 @@ class ClipperApp(tk.Tk):
         menu.add_command(label=tr_text("選擇外部影片 (.mp4)..."), command=self._pick_video)
         menu.add_separator()
         menu.add_command(
-            label=tr_text("打開資料夾"),
+            label=tr_text("📂 開啟所在資料夾"),
             command=self._vod_open_folder,
             state="normal" if has_local_media else "disabled",
         )
@@ -4340,7 +4340,10 @@ class ClipperApp(tk.Tk):
         return False
 
     def _confirm_ongoing_live_download(self, title: str) -> bool:
-        """偵測到正在開台中的直播時跳出警示確認，避免誤錄數小時撐爆硬碟"""
+        """偵測到正在開台中的直播時跳出警示確認（若使用者已關閉下載前確認則直接錄製並寫入日誌）"""
+        if bool(self.skip_download_confirm_var.get()):
+            self.log_generic(tr_log(f"[平行直播側錄] 偵測到「{title}」正在直播中，依設定自動免確認開始錄製。"))
+            return True
         res = [False]
         done = threading.Event()
 
@@ -5085,7 +5088,7 @@ class ClipperApp(tk.Tk):
         ).pack(side="left", padx=(4, 12))
         self.media_dl_btn = ttk.Button(opt_row, text="★ 開始下載圖片 / GIF", command=self.run_media_download, style="Primary.TButton")
         self.media_dl_btn.pack(side="left", padx=(0, 6))
-        self.media_stop_btn = ttk.Button(opt_row, text="停止下載", command=self.stop_media_download, state="disabled")
+        self.media_stop_btn = ttk.Button(opt_row, text="⏹ 停止下載", command=self.stop_media_download, state="disabled", style="Danger.TButton")
         self.media_stop_btn.pack(side="left", padx=(0, 8))
         ttk.Button(opt_row, text="清空網址", command=lambda: self.media_url_text.delete("1.0", "end")).pack(side="left")
 
@@ -5489,7 +5492,7 @@ class ClipperApp(tk.Tk):
         hw_bar.pack(fill="x", padx=10, pady=(8, 2))
         ttk.Label(hw_bar, text="本機加速狀態：", font=("Microsoft JhengHei UI", 9, "bold")).pack(side="left")
         ttk.Label(hw_bar, textvariable=self.srt_hw_info_var, foreground="#1a5fb4").pack(side="left", fill="x", expand=True, padx=(4, 6))
-        ttk.Button(hw_bar, text="重新偵測硬體", command=self._srt_detect_hw_async).pack(side="right")
+        ttk.Button(hw_bar, text="🔄 重新偵測硬體", command=self._srt_detect_hw_async).pack(side="right")
         self.srt_cuda_install_btn = ttk.Button(
             hw_bar, text=t("cuda_runtime.install_button"), command=self._start_cuda_runtime_installation,
         )
@@ -5504,7 +5507,7 @@ class ClipperApp(tk.Tk):
         ttk.Button(fbtn, text="選擇影片 / SRT 檔...", command=self._srt_add_files).pack(side="left", padx=(0, 6))
         ttk.Button(fbtn, text="加入整個資料夾...", command=self._srt_add_folder).pack(side="left", padx=(0, 6))
         ttk.Button(fbtn, text="🎵 歌詞／純文字對齊時間軸", command=self._open_lyrics_align_dialog).pack(side="left", padx=(0, 6))
-        ttk.Button(fbtn, text="移除選中", command=self._srt_remove_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(fbtn, text="移除選取", command=self._srt_remove_selected).pack(side="left", padx=(0, 6))
         ttk.Button(fbtn, text="清空清單", command=self._srt_clear_all).pack(side="left")
         ttk.Label(fbtn, text="（支援 MP4 / MKV / MP3 / WAV 與現成 SRT 直接翻譯）", foreground="#555").pack(side="right")
 
@@ -5577,7 +5580,7 @@ class ClipperApp(tk.Tk):
                 variable=self.srt_out_lang_vars[code],
                 command=self._srt_refresh_tree,
             ).pack(side="left", padx=(0, 6))
-        ttk.Button(r1b, text="專名詞庫（含翻譯對照）", command=self.open_whisper_glossary_dialog).pack(side="right")
+        ttk.Button(r1b, text="📖 專名詞庫（含翻譯對照）", command=self.open_whisper_glossary_dialog).pack(side="right")
 
         self.srt_engine_hint_var = tk.StringVar(
             value="提示：Cohere Transcribe 2（2B / 450M Nano）為選配隔離引擎，已開放全語系直跑；未安裝或執行期例外時將自動退回 Whisper。"
@@ -5633,7 +5636,7 @@ class ClipperApp(tk.Tk):
         ).pack(side="left", padx=(0, 8))
         self.srt_out_dir_entry = ttk.Entry(r3, textvariable=self.srt_out_dir_var, width=22)
         self.srt_out_dir_entry.pack(side="left", fill="x", expand=True, padx=(4, 4))
-        self.srt_out_dir_btn = ttk.Button(r3, text="目錄...", command=self._srt_pick_out_dir)
+        self.srt_out_dir_btn = ttk.Button(r3, text="瀏覽...", command=self._srt_pick_out_dir)
         self.srt_out_dir_btn.pack(side="left")
         self._srt_toggle_out_dir_state()
         self._sync_srt_engine_ui_states()
@@ -5645,11 +5648,11 @@ class ClipperApp(tk.Tk):
         self.srt_start_btn.pack(side="left", padx=(0, 6))
         self.srt_resume_btn = ttk.Button(act, text="▶ 接續剩餘進度", command=lambda: self._srt_start(resume_only=True))
         self.srt_resume_btn.pack(side="left", padx=(0, 6))
-        self.srt_stop_btn = ttk.Button(act, text="⏹ 停止", command=self._srt_stop, state="disabled")
+        self.srt_stop_btn = ttk.Button(act, text="⏹ 停止", command=self._srt_stop, state="disabled", style="Danger.TButton")
         self.srt_stop_btn.pack(side="left", padx=(0, 6))
         ttk.Button(act, text="🧹 清除剩餘進度", command=self._srt_clear_remaining).pack(side="left", padx=(0, 10))
         ttk.Button(act, text="預覽選中 SRT", command=self._srt_preview_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="開啟輸出資料夾", command=self._srt_open_out_dir).pack(side="left")
+        ttk.Button(act, text="📂 開啟輸出資料夾", command=self._srt_open_out_dir).pack(side="left")
 
         self.srt_status_var = tk.StringVar(value="待命（請先選擇一支或多支影片）")
         self.srt_prog_var = tk.DoubleVar(value=0.0)
@@ -6485,7 +6488,8 @@ class ClipperApp(tk.Tk):
                         _refresh_status()
                         self._sync_srt_engine_ui_states()
                         self.log(tr_log(f"[Cohere 安裝] ✅ {lbl_name} 獨立隔離後端已安裝完成並啟用！"))
-                        messagebox.showinfo(tr_log("安裝完成"), tr_log(f"{lbl_name} 已安裝完成並自動啟用！"), parent=dlg)
+                        if hasattr(self, "srt_status_var"):
+                            self.srt_status_var.set(tr_log(f"✓ {lbl_name} 已安裝完成並自動啟用"))
                         dlg.destroy()
 
                     dlg.after(0, _done_ok)
@@ -6527,6 +6531,7 @@ class ClipperApp(tk.Tk):
             btn_row,
             text="⏹ 取消安裝",
             state="disabled",
+            style="Danger.TButton",
             command=lambda: (cancel_evt.set(), prog_txt_var.set("正在取消安裝...")),
         )
         cancel_btn.pack(side="left", padx=(0, 6))
@@ -6574,7 +6579,7 @@ class ClipperApp(tk.Tk):
         def _copy_url() -> None:
             dlg.clipboard_clear()
             dlg.clipboard_append(GGML_MODELS_DOWNLOAD_URL)
-            messagebox.showinfo(tr_log("已複製"), tr_log("已將官方模型下載網址複製到剪貼簿！"), parent=dlg)
+            prog_lbl_var.set(tr_log("✓ 已將官方模型下載網址複製到剪貼簿"))
 
         ttk.Button(url_row, text="複製網址", command=_copy_url).pack(side="left")
 
@@ -6589,7 +6594,9 @@ class ClipperApp(tk.Tk):
             self._save_config()
             self._srt_detect_hw_async()
             self.log(tr_log(f"[GGML 模型] 已自動套用本機全顯卡模型：{target_file.name}"))
-            messagebox.showinfo(tr_log("已啟用"), tr_log(f"已自動套用 {target_file.name}，現在即可使用全顯卡 GPU 加速轉錄！"), parent=dlg)
+            prog_lbl_var.set(tr_log(f"✓ 已自動套用 {target_file.name}，現在即可使用全顯卡 GPU 加速轉錄！"))
+            if hasattr(self, "srt_status_var"):
+                self.srt_status_var.set(tr_log(f"✓ 已套用本機全顯卡模型：{target_file.name}"))
 
         def _start_download(fname: str) -> None:
             if dl_running[0]:
@@ -6661,7 +6668,7 @@ class ClipperApp(tk.Tk):
             ttk.Label(row_f, text=fsize, width=9, foreground="#555").pack(side="left")
             ttk.Label(row_f, text=fdesc, foreground="#222").pack(side="left", fill="x", expand=True, padx=(0, 8))
             exists_now = (models_dir / fname).is_file() and (models_dir / fname).stat().st_size > 10 * 1024 * 1024
-            b_txt = "✔ 已安裝（立即啟用）" if exists_now else "⬇ 一鍵下載並啟用"
+            b_txt = "✓ 已安裝（立即啟用）" if exists_now else "⬇ 一鍵下載並啟用"
             btn = ttk.Button(row_f, text=b_txt, width=18, command=lambda fn=fname: _start_download(fn))
             btn.pack(side="right")
             action_btns.append(btn)
@@ -6683,6 +6690,7 @@ class ClipperApp(tk.Tk):
             bot_row,
             text="⏹ 取消下載",
             state="disabled",
+            style="Danger.TButton",
             command=lambda: (cancel_evt.set(), prog_lbl_var.set("正在取消下載...")),
         )
         cancel_btn.pack(side="left")
@@ -6835,19 +6843,14 @@ class ClipperApp(tk.Tk):
             return
         rem = [it for it in self._srt_items if not str(it.get("status", "")).startswith("完成")]
         if not rem:
-            messagebox.showinfo(tr_log("提示"), tr_log("目前沒有未完成的剩餘轉檔項目。"))
-            return
-        if not messagebox.askyesno(
-            tr_log("清除剩餘進度"),
-            tr_log(f"確定要清除 {len(rem)} 支尚未完成／已中止的剩餘影片嗎？（已完成的紀錄會保留，誤按可按 Ctrl+Z 復原）"),
-        ):
+            self.srt_status_var.set(tr_log("目前沒有未完成的剩餘轉檔項目。"))
             return
         self._srt_push_undo()
         self._srt_items = [it for it in self._srt_items if str(it.get("status", "")).startswith("完成")]
         self._srt_refresh_tree()
         self.srt_prog_var.set(0.0)
-        self.srt_status_var.set(tr_log(f"已清除 {len(rem)} 筆剩餘轉檔進度。"))
-        self._srt_log(tr_log(f"[清除剩餘進度] 已清除 {len(rem)} 筆未完成轉檔項目。"))
+        self.srt_status_var.set(tr_log(f"已清除 {len(rem)} 筆剩餘轉檔進度（按 Ctrl+Z 可復原）。"))
+        self._srt_log(tr_log(f"[清除剩餘進度] 已清除 {len(rem)} 筆未完成轉檔項目（按 Ctrl+Z 可復原）。"))
 
     def _srt_start(self, resume_only: bool = False) -> None:
         if self._srt_running:
@@ -9416,7 +9419,7 @@ class ClipperApp(tk.Tk):
         else:
             menu.add_command(label=tr_text("▶ 試聽與剪裁（需本機原片或直播網址）"), state="disabled")
         if file_cnt > 0:
-            menu.add_command(label=tr_text("📂 打開切片所在資料夾"), command=self._open_selected_clip_folder)
+            menu.add_command(label=tr_text("📂 開啟切片所在資料夾"), command=self._open_selected_clip_folder)
         menu.add_command(label=tr_text("📂 手動挑選既有 Clip (.mp4) 載入..."), command=self.load_existing_clips_dialog)
         menu.add_separator()
         menu.add_command(label=tr_text(f"從清單移除／取消載入（不刪檔）{suffix}"), command=self._remove_selected_clips_from_list)
@@ -9733,7 +9736,7 @@ class ClipperApp(tk.Tk):
                     tag = "已覆蓋更新既有 Clip" if is_overwrite else "已依手動剪裁範圍無損輸出"
                     self._learn_from_clip_kept(clip)
                     self.log(tr_log(f"[單支輸出] {tag}：{out_file}"))
-                    self.after(0, lambda: messagebox.showinfo(tr_log("輸出完成"), f"{tag}：\n{out_file}", parent=self))
+                    self.after(0, lambda m=tr_log(f"✓ {tag}：{out_file.name}"): self.status_var.set(m))
                 except Exception as exc:
                     self.log(tr_log(f"[錯誤] 單支輸出失敗：{exc}"))
                     self.after(0, lambda err=str(exc): messagebox.showerror(tr_log("輸出失敗"), err, parent=self))
@@ -10729,11 +10732,7 @@ class ClipperApp(tk.Tk):
                     project_name=proj_title,
                 )
             self.log(tr_log(f"[匯出時間軸] 已匯出 {len(selected_clips)} 支精華至：{out_path}"))
-            messagebox.showinfo(
-                tr_log("匯出成功"),
-                tr_log(f"已無損匯出 {len(selected_clips)} 支精華時間軸（含原片時間碼與註解）：\n{out_path}\n\n"
-                "可直接於 DaVinci Resolve / Premiere Pro / Final Cut Pro 匯入時間軸繼續後製上字。"),
-            )
+            self.status_var.set(tr_log(f"✓ 已匯出 {len(selected_clips)} 支精華時間軸：{out_path.name}"))
         except Exception as exc:
             self.log(tr_log(f"[錯誤] 匯出時間軸失敗：{exc}"))
             messagebox.showerror(tr_log("匯出失敗"), str(exc))
@@ -11510,7 +11509,7 @@ class ClipperApp(tk.Tk):
         ttk.Button(advanced, text="重新產生 Token…", command=lambda: self._confirm_regenerate_bridge_token(status_var)).pack(anchor="w", pady=(5, 6))
         buttons = ttk.Frame(advanced)
         buttons.pack(fill="x")
-        ttk.Button(buttons, text="套用進階設定", command=_apply).pack(side="right")
+        ttk.Button(buttons, text="✓ 套用進階設定", command=_apply).pack(side="right")
 
         def _sync_bridge_canvas() -> None:
             win.update_idletasks()
@@ -13645,10 +13644,7 @@ class ClipperApp(tk.Tk):
             if unassigned_cnt > 0:
                 lines.append(f"\n（另有 {unassigned_cnt} 支未標示主播的 Clip 已略過）")
             self.log(tr_log(f"[主播記憶] 已寫入{kind_lbl}：" + "；".join(f"{n}({cnt}筆)" for n, cnt in stats.items())))
-            messagebox.showinfo(
-                tr_log(f"已寫入{kind_lbl}"),
-                tr_log(f"已自動將 {kind_lbl} 寫入對應主播記憶：\n\n" + "\n".join(lines)),
-            )
+            self.status_var.set(tr_log(f"✓ 已寫入{kind_lbl}至主播記憶（共 {sum(stats.values())} 筆）"))
 
         ttk.Button(btn_row, text="👍 寫入正例", command=lambda: _do_write("pos")).pack(side="left", padx=(0, 8))
         ttk.Button(btn_row, text="👎 寫入負例", command=lambda: _do_write("neg")).pack(side="left", padx=(0, 8))
@@ -13703,7 +13699,7 @@ class ClipperApp(tk.Tk):
                         else t("toolbar.sheet_batch_running")
                     )
                 else:
-                    txt = t("toolbar.sheet_batch_plain")
+                    txt = t("toolbar.sheet_batch")
                 self.sheet_batch_btn.configure(text=txt)
             except Exception:
                 pass
@@ -14414,7 +14410,8 @@ class ClipperApp(tk.Tk):
                 self._save_config()
                 engine_label = f"OpenAI 相容 ({new_url})" if new_prov == LLM_PROVIDER_OPENAI else f"Gemini ({loc_gem})"
                 self.log(tr_log(f"[AI 設定] 已更新後端為：{engine_label}，金鑰已同步存入 Windows 使用者環境變數。"))
-                messagebox.showinfo(tr_log("儲存成功"), tr_log(f"AI 後端設定已生效：{engine_label}"), parent=win)
+                if hasattr(self, "status_var"):
+                    self.status_var.set(tr_log(f"✓ AI 後端設定已生效：{engine_label}"))
                 dirty[0] = False
                 _close()
                 return True
@@ -15577,10 +15574,10 @@ class ClipperApp(tk.Tk):
                     tree.selection_set(row_id)
                 menu = tk.Menu(dlg, tearoff=0)
                 menu.add_command(label=tr_text("✏️ 修改 IN / OUT 時間"), command=_edit_selected)
-                menu.add_command(label=tr_text("🗑 刪除此區間"), command=_delete_selected)
+                menu.add_command(label=tr_text("移除此區間"), command=_delete_selected)
                 menu.tk_popup(event.x_root, event.y_root)
 
-        ttk.Button(add_row, text="➕ 加入區間", command=_add_range).pack(side="left")
+        ttk.Button(add_row, text="＋ 加入區間", command=_add_range).pack(side="left")
         in_ent.bind("<Return>", lambda _e: _add_range())
         out_ent.bind("<Return>", lambda _e: _add_range())
 
@@ -15592,7 +15589,7 @@ class ClipperApp(tk.Tk):
         tree.bind("<Control-A>", lambda _e: (tree.selection_set(tree.get_children()), "break")[1])
 
         ttk.Button(btn_bar, text="✏️ 修改選取", command=_edit_selected).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_bar, text="🗑 刪除選取", command=_delete_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(btn_bar, text="移除選取", command=_delete_selected).pack(side="left", padx=(0, 6))
         ttk.Button(btn_bar, text="🧹 清空全部", command=lambda: (self._clear_vod_ranges(), _refresh_tree())).pack(side="left", padx=(0, 6))
 
         def _apply_and_load_cloud() -> None:

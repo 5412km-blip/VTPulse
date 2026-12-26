@@ -170,7 +170,7 @@ class VocalSeparatorTab(ttk.Frame):
         ttk.Label(env_row, textvariable=self.env_status_var, anchor="w").pack(side="left", fill="x", expand=True)
         self.install_btn = ttk.Button(env_row, text="⬇️ 一鍵安裝分離引擎", command=self._start_install)
         self.install_btn.pack(side="right", padx=(4, 0))
-        ttk.Button(env_row, text="📁 模型快取", command=self._open_models_dir).pack(side="right", padx=(4, 0))
+        ttk.Button(env_row, text="📂 模型快取", command=self._open_models_dir).pack(side="right", padx=(4, 0))
         ttk.Button(env_row, text="🔄 重新偵測", command=self._refresh_env_status_async).pack(side="right", padx=(4, 0))
 
         # 2. 模型選擇與後處理設定
@@ -352,7 +352,7 @@ class VocalSeparatorTab(ttk.Frame):
 
         btn_bar_top = ttk.Frame(q_frame)
         btn_bar_top.pack(fill="x", padx=6, pady=(6, 2))
-        ttk.Button(btn_bar_top, text="➕ 新增音訊 / 影片", command=self._add_files_dialog).pack(side="left", padx=(0, 4))
+        ttk.Button(btn_bar_top, text="＋ 新增音訊 / 影片", command=self._add_files_dialog).pack(side="left", padx=(0, 4))
         ttk.Button(btn_bar_top, text="📁 加入整個資料夾", command=self._add_folder_dialog).pack(side="left", padx=(0, 4))
         ttk.Button(btn_bar_top, text="📥 帶入直播頁影片", command=self._import_from_tab1_video).pack(side="left", padx=(0, 4))
         ttk.Button(btn_bar_top, text="✂️ 帶入已切出精華", command=self._import_from_tab1_clips).pack(side="left", padx=(0, 4))
@@ -363,9 +363,9 @@ class VocalSeparatorTab(ttk.Frame):
         ttk.Button(btn_bar, text="移除選取", command=self._remove_selected).pack(side="left", padx=(0, 4))
         ttk.Button(btn_bar, text="清空佇列", command=self._clear_queue).pack(side="left")
 
-        self.stop_btn = ttk.Button(btn_bar, text="⏹️ 停止", command=self._stop_run, state="disabled")
+        self.stop_btn = ttk.Button(btn_bar, text="⏹ 停止", command=self._stop_run, state="disabled", style="Danger.TButton")
         self.stop_btn.pack(side="right", padx=(4, 0))
-        self.start_btn = ttk.Button(btn_bar, text="🚀 開始分離佇列", command=self._start_run, style="Primary.TButton")
+        self.start_btn = ttk.Button(btn_bar, text="★ 開始分離佇列", command=self._start_run, style="Primary.TButton")
         self.start_btn.pack(side="right")
 
         tree_wrap = ttk.Frame(q_frame)
@@ -873,13 +873,8 @@ class VocalSeparatorTab(ttk.Frame):
                     if not self.winfo_exists():
                         return
                     self.extract_all_tracks_btn.configure(state="normal")
-                    self.progress_text_var.set(tr_log(f"已抽出 {len(exported)} 條獨立音軌"))
-                    names = "\n".join(f"• {p.name}" for p in exported)
-                    messagebox.showinfo(
-                        tr_log("無損分軌完成"),
-                        tr_log(f"已成功匯出 {len(exported)} 條音軌至：\n{out_dir}\n\n{names}"),
-                        parent=self.winfo_toplevel(),
-                    )
+                    self.progress_text_var.set(tr_log(f"✓ 已抽出 {len(exported)} 條獨立音軌至：{out_dir.name}"))
+                    self.log(tr_log(f"[無損分軌完成] 已匯出 {len(exported)} 條音軌至：{out_dir}"))
 
                 self.after(0, _done)
             except Exception as exc:
@@ -933,7 +928,7 @@ class VocalSeparatorTab(ttk.Frame):
             messagebox.showinfo(
                 tr_log("沒有已切出精華"),
                 tr_log("第 1 頁目前沒有已切出的 .mp4 精華實體檔案。\n"
-                "請先於第 1 頁完成 Step 2 切片，或直接按「➕ 新增音訊 / 影片」選檔。"),
+                "請先於第 1 頁完成 Step 2 切片，或直接按「＋ 新增音訊 / 影片」選檔。"),
                 parent=self.winfo_toplevel(),
             )
             return
@@ -1178,7 +1173,7 @@ class VocalSeparatorTab(ttk.Frame):
                     ok_cnt += 1
                     self.log(tr_log(f"[完成] {it.path.name} → 共輸出 {len(all_out)} 個檔案（耗時 {res.elapsed_sec:.1f}s，{res.device_used}）"))
                 except Exception as exc:
-                    it.status = "❌ 失敗" if not self._cancel_event.is_set() else "⏹️ 已取消"
+                    it.status = "❌ 失敗" if not self._cancel_event.is_set() else "⏹ 已取消"
                     it.output_summary = str(exc).splitlines()[0][:80]
                     fail_cnt += 1
                     self.log(tr_log(f"[錯誤] {it.path.name}：{exc}"))

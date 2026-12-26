@@ -293,9 +293,9 @@ class LyricsAlignDialog(tk.Toplevel):
         # 3. 控制與進度
         ctrl = ttk.Frame(body)
         ctrl.pack(fill="x", pady=(0, 6))
-        self.run_btn = ttk.Button(ctrl, text="🚀 開始自動對齊並輸出 SRT", command=self._start_align)
+        self.run_btn = ttk.Button(ctrl, text="★ 開始自動對齊並輸出 SRT", command=self._start_align, style="Primary.TButton")
         self.run_btn.pack(side="left", padx=(0, 6))
-        self.stop_btn = ttk.Button(ctrl, text="⏹ 停止", command=self._stop_align, state="disabled")
+        self.stop_btn = ttk.Button(ctrl, text="⏹ 停止", command=self._stop_align, state="disabled", style="Danger.TButton")
         self.stop_btn.pack(side="left", padx=(0, 6))
         self.open_dir_btn = ttk.Button(ctrl, text="📂 開啟輸出資料夾", command=self._open_out_dir, state="disabled")
         self.open_dir_btn.pack(side="left", padx=(0, 6))
@@ -471,4 +471,7 @@ class LyricsAlignDialog(tk.Toplevel):
             self.app.notebook.select(self.app._vod_tab)
         if hasattr(self.app, "log"):
             self.app.log(tr_log(f"[歌詞對齊] 已將對齊完成字幕載入主頁：{self._last_output_srt.name}"))
-        messagebox.showinfo(tr_log("已載入"), tr_log(f"已將對齊完成的字幕載入第 1 頁：\n{self._last_output_srt.name}"), parent=self)
+        msg = tr_log(f"✓ 已將對齊完成字幕載入第 1 頁：{self._last_output_srt.name}")
+        self.status_var.set(msg)
+        if hasattr(self.app, "status_var"):
+            self.app.status_var.set(msg)

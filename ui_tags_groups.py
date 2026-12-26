@@ -778,6 +778,13 @@ class VodGroupManagerDialog(tk.Toplevel):
             text="🔄 依目前階層重算全部分類",
             command=self._reclassify_all,
         ).pack(side="left")
+        self.reclassify_status_var = tk.StringVar(value="")
+        ttk.Label(
+            close_bar,
+            textvariable=self.reclassify_status_var,
+            foreground="#15803d",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(side="left", padx=(8, 0))
         ttk.Button(close_bar, text="完成並關閉", command=self.destroy).pack(side="right")
         self._set_color("")
 
@@ -1262,20 +1269,12 @@ class VodGroupManagerDialog(tk.Toplevel):
         if not self.app.auto_group_enabled_var.get():
             messagebox.showinfo(tr_log("提示"), tr_log("目前自動分類為關閉狀態，請先開啟後再重算。"), parent=self)
             return
-        if not messagebox.askyesno(
-            tr_log("確認重新分類"),
-            tr_log("確定要依目前的資料夾階層與優先級策略，重新分類所有本機直播嗎？\n"
-            "（只會更新分類標籤，不會移動或刪除任何檔案）"),
-            parent=self,
-        ):
-            return
         total, matched = self.app.reclassify_all_vod_groups()
         self._refresh_list()
-        messagebox.showinfo(
-            tr_log("重新分類完成"),
-            tr_log(f"已依目前資料夾階層重新分類完成！\n共掃描 {total} 場本機直播，成功歸類 {matched} 場。"),
-            parent=self,
-        )
+        msg = tr_log(f"✓ 已重新分類完成：共掃描 {total} 場，成功歸類 {matched} 場")
+        if hasattr(self, "reclassify_status_var"):
+            self.reclassify_status_var.set(msg)
+        self.app.log(tr_log(f"[自動分類] {msg}"))
 
     def _add_group(self) -> None:
         name = self.name_var.get().strip()
@@ -1444,7 +1443,7 @@ class VodTagsEditDialog(tk.Toplevel):
         self.cancel_btn.pack(side="right")
         self.save_btn = ttk.Button(
             btn_bar,
-            text=tr_text("✓ 確定保存"),
+            text=tr_text("✓ 儲存變更"),
             command=self._save,
             style="Primary.TButton",
             state="disabled",
@@ -1621,7 +1620,7 @@ class VodTagsEditDialog(tk.Toplevel):
             ttk.Button(act_row, text=tr_text("改名"), command=_rename_selected).pack(side="left", padx=(0, 4))
             ttk.Button(act_row, text=tr_text("刪除已選"), command=_delete_selected).pack(side="left")
 
-            # 底部快速新增列（輸入後按 Enter 或點確定保存皆會加入並自動勾選）
+            # 底部快速新增列（輸入後按 Enter 或點儲存變更皆會加入並自動勾選）
             add_row = ttk.Frame(lf)
             add_row.pack(fill="x", padx=6, pady=(0, 6))
             ttk.Label(add_row, text=add_label).pack(side="left")

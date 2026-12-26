@@ -456,7 +456,7 @@ class SheetBatchWindow(tk.Toplevel):
         self.stop_btn = ttk.Button(act, text="⏸ 暫停", command=self._stop_batch, state="disabled")
         self.stop_btn.pack(side="left", padx=(0, 6))
         ttk.Button(act, text="🧹 清除剩餘進度", command=self._clear_remaining_progress).pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="移除選中列", command=self._remove_selected_rows).pack(side="left")
+        ttk.Button(act, text="移除選取", command=self._remove_selected_rows).pack(side="left")
         ttk.Button(act, text="💾 匯出 CSV", command=self._export_csv_dialog).pack(side="right", padx=(5, 0))
         self.push_wh_btn = ttk.Button(act, text="☁️ 回寫線上試算表", command=self._push_webhook_now)
         self.push_wh_btn.pack(side="right", padx=(5, 0))
@@ -708,7 +708,7 @@ class SheetBatchWindow(tk.Toplevel):
             self.status_var.set(tr_log(f"已將表單命名為「{clean}」（含網址、Webhook、下載模式與進度）。"))
             dlg.destroy()
 
-        ttk.Button(btn_row, text="確定保存", command=_confirm).pack(side="right", padx=(6, 0))
+        ttk.Button(btn_row, text="✓ 儲存變更", command=_confirm).pack(side="right", padx=(6, 0))
         ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side="right")
 
         ent.bind("<Return>", _confirm)
@@ -856,7 +856,7 @@ class SheetBatchWindow(tk.Toplevel):
         menu.add_command(label=tr_text("↗ 載入至主畫面"), command=self._load_selected_row_to_main)
         menu.add_command(label=tr_text("📝 檢視 / 編輯時間軸詳情"), command=self._show_selected_row_detail)
         menu.add_separator()
-        menu.add_command(label=tr_text("🗑 移除選中列"), command=self._remove_selected_rows)
+        menu.add_command(label=tr_text("移除選取"), command=self._remove_selected_rows)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -1673,8 +1673,8 @@ class SheetBatchWindow(tk.Toplevel):
         if not save_path:
             return
         out = export_rows_to_csv(self._rows, Path(save_path))
-        self.status_var.set(tr_log(f"已匯出登記表：{out}"))
-        messagebox.showinfo(tr_log("匯出完成"), tr_log(f"已將 {len(self._rows)} 列結果與時間軸匯出至：\n{out}"), parent=self)
+        self.status_var.set(tr_log(f"✓ 已匯出 {len(self._rows)} 列登記表：{out.name}"))
+        self.app.log(tr_log(f"[表格批次] 已匯出 {len(self._rows)} 列登記表至：{out}"))
 
     def _push_webhook_now(self) -> None:
         if bool(self.app.local_only_privacy_var.get()):
@@ -1729,8 +1729,8 @@ class SheetBatchWindow(tk.Toplevel):
                     self._annotate_rows_from_library(self._rows)
                     self._save_persisted_state()
                     self._refresh_tree()
-                    self.status_var.set(msg)
-                    messagebox.showinfo(tr_log("回寫成功"), msg, parent=self)
+                    self.status_var.set(f"✓ {msg}")
+                    self.app.log(tr_log(f"[表格批次] 回寫成功：{msg}"))
                 else:
                     self.status_var.set(msg)
                     messagebox.showerror(tr_log("回寫失敗"), msg, parent=self)
@@ -1840,25 +1840,6 @@ class SheetBatchWindow(tk.Toplevel):
                 if "已暫停" not in (r.status or "") and "上次中斷" not in (r.status or "")
             ]
             target_rows = interrupted + others
-            pending_cnt = sum(
-                1 for r in target_rows
-                if r.mode != "已登記精華"
-                and not (
-                    self.skip_done_var.get()
-                    and (
-                        r.status.strip().lower() in ("已完成", "done", "ok")
-                        or r.status.strip().startswith("檔案庫已有切片")
-                    )
-                )
-            )
-            if pending_cnt > 5:
-                if not messagebox.askyesno(
-                    tr_log("確認接續執行未完成項目"),
-                    tr_log(f"目前共有 {pending_cnt} 場尚未完成的直播（已完成／已有切片的會自動略過），確定要依序接續執行嗎？\n"
-                    "（若只想跑上次中斷的那幾場，請點「否」改按左邊的「★ 執行選中項目」）"),
-                    parent=self,
-                ):
-                    return
 
         # 若目標列中有需要呼叫 AI 找精華的項目，啟動下載前先預檢 API Key 避免跑完下載才報錯
         need_ai_sheet = any(

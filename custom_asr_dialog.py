@@ -122,7 +122,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         ).pack(side="left", padx=4)
         ttk.Button(
             tpl_row,
-            text="➕ 清空新增",
+            text="＋ 清空新增",
             command=self._clear_form,
         ).pack(side="right")
 
@@ -195,11 +195,11 @@ class CustomAsrManagerDialog(tk.Toplevel):
         # 4. 操作按鈕列
         btn_row = ttk.Frame(self)
         btn_row.pack(side="bottom", fill="x", padx=12, pady=(0, 6))
-        self.btn_save = ttk.Button(btn_row, text="💾 僅儲存設定", command=self._save_only)
+        self.btn_save = ttk.Button(btn_row, text="✓ 僅儲存設定", command=self._save_only)
         self.btn_save.pack(side="left", padx=(0, 6))
         self.btn_install = ttk.Button(btn_row, text="⬇️ 下載並安裝模型（獨立隔離環境）", command=self._start_install)
         self.btn_install.pack(side="left", padx=(0, 6))
-        self.btn_stop = ttk.Button(btn_row, text="⏹ 中止", state="disabled", command=self._stop_install)
+        self.btn_stop = ttk.Button(btn_row, text="⏹ 停止", state="disabled", style="Danger.TButton", command=self._stop_install)
         self.btn_stop.pack(side="left", padx=(0, 6))
         self.btn_delete = ttk.Button(btn_row, text="🗑️ 移除選取模型", command=self._delete_selected)
         self.btn_delete.pack(side="left", padx=(12, 0))
@@ -452,11 +452,11 @@ class CustomAsrManagerDialog(tk.Toplevel):
                     self._reload_list(select_id=installed.model_id)
                     self._notify_parent()
                     self._append_log(tr_log(f"=== 安裝完成！「{installed.engine_label}」已可於所有轉錄引擎選單直接使用 ==="))
-                    messagebox.showinfo(
-                        tr_log("安裝完成"),
-                        tr_log(f"「{installed.name}」已安裝完成！\n\n現在可在所有轉錄引擎下拉選單中選擇「{installed.engine_label}」直接使用。"),
-                        parent=self,
+                    self._append_log(
+                        tr_log(f"✅ 「{installed.name}」已安裝完成！現在可在轉錄引擎選單中選擇「{installed.engine_label}」。")
                     )
+                    if hasattr(self.app, "srt_status_var"):
+                        self.app.srt_status_var.set(tr_log(f"✓ 自訂語音模型「{installed.name}」已安裝完成"))
 
                 self.after(0, _ok)
             except Exception as exc:

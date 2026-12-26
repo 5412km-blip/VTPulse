@@ -2687,11 +2687,13 @@ class ClipTrimDialog(tk.Toplevel):
 
                 if not self._closed:
 
-                    ok_msg = f"{tag}：\n{out_file}"
+                    ok_msg = tr_log(f"✓ {tag}：{out_file.name}")
 
                     def _show_ok(msg: str = ok_msg) -> None:
                         if not self._closed and self.winfo_exists():
-                            messagebox.showinfo(tr_log("輸出完成"), msg, parent=self)
+                            self.play_status_var.set(msg)
+                        if hasattr(self.app, "status_var"):
+                            self.app.status_var.set(msg)
 
                     self.after(0, _show_ok)
 

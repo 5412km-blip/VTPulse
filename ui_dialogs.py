@@ -376,11 +376,13 @@ class BatchQueueWindow(tk.Toplevel):
 
             ctrl_bar,
 
-            text="停止排程",
+            text="⏹ 停止排程",
 
             command=self.app.stop_batch_queue,
 
             state="normal" if self.app._batch_running else "disabled",
+
+            style="Danger.TButton",
 
         )
 
@@ -605,19 +607,8 @@ class BatchQueueWindow(tk.Toplevel):
 
         if not rem:
 
-            messagebox.showinfo(tr_log("提示"), tr_log("目前沒有未完成的剩餘排程項目。"), parent=self)
-
-            return
-
-        if not messagebox.askyesno(
-
-            tr_log("清除剩餘進度"),
-
-            tr_log(f"確定要清除 {len(rem)} 筆尚未完成／中斷的剩餘排程嗎？（已完成的紀錄會保留，誤按可按 Ctrl+Z 復原）"),
-
-            parent=self,
-
-        ):
+            if hasattr(self.app, "status_var"):
+                self.app.status_var.set(tr_log("目前沒有未完成的剩餘排程項目。"))
 
             return
 
@@ -627,7 +618,10 @@ class BatchQueueWindow(tk.Toplevel):
 
         self.app._on_batch_jobs_changed()
 
-        self.app.log(tr_log(f"[批次排程] 已清除 {len(rem)} 筆剩餘未完成項目（按 Ctrl+Z 可復原）。"))
+        msg = tr_log(f"[批次排程] 已清除 {len(rem)} 筆剩餘未完成項目（按 Ctrl+Z 可復原）。")
+        self.app.log(msg)
+        if hasattr(self.app, "status_var"):
+            self.app.status_var.set(msg)
 
 
 
@@ -643,13 +637,16 @@ class BatchQueueWindow(tk.Toplevel):
 
             return
 
-        if messagebox.askyesno(tr_log("確認"), tr_log("確定要清空全部批次排程佇列嗎？（誤按可按 Ctrl+Z 復原）"), parent=self):
+        cnt = len(self.app.batch_jobs)
+        self._push_undo()
 
-            self._push_undo()
+        self.app.batch_jobs.clear()
 
-            self.app.batch_jobs.clear()
-
-            self.app._on_batch_jobs_changed()
+        self.app._on_batch_jobs_changed()
+        msg = tr_log(f"[批次排程] 已清空 {cnt} 筆排程佇列（按 Ctrl+Z 可復原）。")
+        self.app.log(msg)
+        if hasattr(self.app, "status_var"):
+            self.app.status_var.set(msg)
 
 
 
@@ -925,7 +922,10 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         note_act.pack(fill="x", padx=6, pady=(0, 6))
 
-        self.save_notes_btn = ttk.Button(note_act, text="儲存筆記", command=self._save_notes, state="disabled")
+        self.notes_status_var = tk.StringVar(value="")
+        ttk.Label(note_act, textvariable=self.notes_status_var, foreground="#15803d", font=("Microsoft JhengHei UI", 8)).pack(side="left")
+
+        self.save_notes_btn = ttk.Button(note_act, text="✓ 儲存筆記", command=self._save_notes, state="disabled")
         self.save_notes_btn.pack(side="right")
 
 
@@ -965,7 +965,7 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         self.pos_lb.bind("<Control-A>", lambda _e: (self.pos_lb.selection_set(0, "end"), "break")[1])
 
-        ttk.Button(pos_box, text="刪除選中正例", command=self._del_positive).pack(anchor="e", padx=6, pady=(0, 6))
+        ttk.Button(pos_box, text="移除選取正例", command=self._del_positive).pack(anchor="e", padx=6, pady=(0, 6))
 
 
 
@@ -996,7 +996,7 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         self.neg_lb.bind("<Control-A>", lambda _e: (self.neg_lb.selection_set(0, "end"), "break")[1])
 
-        ttk.Button(neg_box, text="刪除選中負例", command=self._del_negative).pack(anchor="e", padx=6, pady=(0, 6))
+        ttk.Button(neg_box, text="移除選取負例", command=self._del_negative).pack(anchor="e", padx=6, pady=(0, 6))
 
         self._undo_stack: List[dict[str, Any]] = []
 
@@ -1069,6 +1069,8 @@ class StreamerMemoryDialog(tk.Toplevel):
         self.neg_lb.delete(0, "end")
 
         self.notes_text.delete("1.0", "end")
+        if hasattr(self, "notes_status_var"):
+            self.notes_status_var.set("")
 
         prof = self.app.streamer_memory.get_profile(name) if name else None
 
@@ -1191,6 +1193,8 @@ class StreamerMemoryDialog(tk.Toplevel):
                 self.notes_text.edit_modified(False)
         except Exception:
             pass
+        if self._is_notes_dirty() and hasattr(self, "notes_status_var"):
+            self.notes_status_var.set("")
         self._update_notes_dirty_state()
 
     def _save_notes(self) -> None:
@@ -1204,8 +1208,10 @@ class StreamerMemoryDialog(tk.Toplevel):
         self._saved_notes_text = new_notes
         self.notes_text.edit_modified(False)
         self._update_notes_dirty_state()
-
-        messagebox.showinfo(tr_log("已儲存"), tr_log(f"已儲存「{self._current_streamer}」的專屬 AI 筆記！"), parent=self)
+        msg = tr_log(f"✓ 已儲存「{self._current_streamer}」的專屬 AI 筆記")
+        if hasattr(self, "notes_status_var"):
+            self.notes_status_var.set(msg)
+        self.app.log(tr_log(f"[主播記憶] {msg}"))
 
 
 
@@ -1791,7 +1797,15 @@ class AppSettingsDialog(tk.Toplevel):
 
             font=("Microsoft JhengHei UI", 8),
 
-        ).pack(anchor="w", padx=10, pady=(0, 6))
+        ).pack(anchor="w", padx=10, pady=(0, 2))
+
+        self.reclassify_status_var = tk.StringVar(value="")
+        ttk.Label(
+            grp_frame,
+            textvariable=self.reclassify_status_var,
+            foreground="#15803d",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=10, pady=(0, 4))
 
 
 
@@ -2181,20 +2195,6 @@ class AppSettingsDialog(tk.Toplevel):
 
             return
 
-        if not messagebox.askyesno(
-
-            tr_log("確認重新分類"),
-
-            tr_log("確定要依目前的「優先級策略」與「資料夾階層順序」，重新計算所有本機直播的群組分類嗎？\n"
-
-            "（只會更新分類標籤，不會移動或刪除任何影片／切片檔案）"),
-
-            parent=self,
-
-        ):
-
-            return
-
         self.app.auto_group_enabled_var.set(True)
 
         self.app.auto_group_create_streamer_var.set(bool(self.auto_group_create_streamer_var.get()))
@@ -2208,16 +2208,10 @@ class AppSettingsDialog(tk.Toplevel):
         )
 
         total, matched = self.app.reclassify_all_vod_groups()
-
-        messagebox.showinfo(
-
-            tr_log("重新分類完成"),
-
-            tr_log(f"已依新優先級重新分類完成！\n共掃描 {total} 場本機直播，成功歸類 {matched} 場。"),
-
-            parent=self,
-
-        )
+        msg = tr_log(f"✓ 已重新分類完成：共掃描 {total} 場本機直播，成功歸類 {matched} 場。")
+        if hasattr(self, "reclassify_status_var"):
+            self.reclassify_status_var.set(msg)
+        self.app.log(tr_log(f"[自動分類] {msg}"))
 
 
 
@@ -3148,6 +3142,13 @@ class AdvancedMcpDialog(tk.Toplevel):
             state="disabled",
         )
         self.save_btn.pack(side="left")
+        self.client_save_status_var = tk.StringVar(value="")
+        ttk.Label(
+            footer,
+            textvariable=self.client_save_status_var,
+            foreground="#15803d",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(side="left", padx=(8, 0))
         self.close_btn = ttk.Button(
             footer,
             text=t("mcp_adv.close_btn"),
@@ -3308,6 +3309,13 @@ class AdvancedMcpDialog(tk.Toplevel):
             command=self._copy_claude_config,
         )
         self.copy_cfg_btn.pack(side="left")
+        self.copy_status_var = tk.StringVar(value="")
+        ttk.Label(
+            copy_row,
+            textvariable=self.copy_status_var,
+            foreground="#15803d",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(side="left", padx=(8, 0))
 
         self.config_preview = tk.Text(sec_a, height=8, state="disabled", font=("Consolas", 9), wrap="none")
         self.config_preview.pack(fill="x", padx=10, pady=(2, 4))
@@ -3522,7 +3530,8 @@ class AdvancedMcpDialog(tk.Toplevel):
             self.clipboard_clear()
             self.clipboard_append(cfg_text)
             self.update_idletasks()
-            messagebox.showinfo(t("mcp_adv.copy_done_title"), t("mcp_adv.copy_done_msg"), parent=self)
+            if hasattr(self, "copy_status_var"):
+                self.copy_status_var.set("✓ " + t("mcp_adv.copy_done_title"))
         except Exception as exc:
             messagebox.showwarning(t("mcp_adv.title"), t("env_check.copy_fail_msg", error=str(exc)), parent=self)
 
@@ -3596,8 +3605,11 @@ class AdvancedMcpDialog(tk.Toplevel):
         return self._capture_client_snapshot() != self._initial_snapshot
 
     def _update_dirty_state(self, *_args: object) -> None:
+        dirty = self._is_dirty()
         if hasattr(self, "save_btn") and self.save_btn.winfo_exists():
-            self.save_btn.configure(state="normal" if self._is_dirty() else "disabled")
+            self.save_btn.configure(state="normal" if dirty else "disabled")
+        if dirty and hasattr(self, "client_save_status_var"):
+            self.client_save_status_var.set("")
 
     def _save_client_settings(self) -> None:
         self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))
@@ -3606,7 +3618,9 @@ class AdvancedMcpDialog(tk.Toplevel):
         self.app._save_config()
         self._initial_snapshot = self._capture_client_snapshot()
         self._update_dirty_state()
-        messagebox.showinfo(t("mcp_adv.save_done_title"), t("mcp_adv.save_done_msg"), parent=self)
+        if hasattr(self, "client_save_status_var"):
+            self.client_save_status_var.set("✓ " + t("mcp_adv.save_done_title"))
+        self.app.log(tr_log(f"[MCP 設定] {t('mcp_adv.save_done_msg')}"))
 
     def _request_close(self, _event: object = None) -> None:
         if self._is_dirty():

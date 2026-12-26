@@ -529,7 +529,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         ttk.Button(top_bar, text="＋ 匯入外部影片", command=self._import_external_vods).pack(side="left", padx=(0, 5))
 
-        ttk.Button(top_bar, text="↻", width=3, command=self.refresh_library).pack(side="left", padx=(0, 8))
+        ttk.Button(top_bar, text="🔄", width=3, command=self.refresh_library).pack(side="left", padx=(0, 8))
 
         self.summary_var = tk.StringVar(value="正在掃描本機直播庫...")
 
@@ -2175,6 +2175,7 @@ class VodLibraryWindow(tk.Toplevel):
         *,
         header_text: str = "",
         detail_text: str = "",
+        danger: bool = False,
         on_finish: Optional[Callable[[bool], None]] = None,
     ) -> tk.Toplevel:
         """建立固定底列優先（Fixed Footer First）且長內容自動轉為可捲動唯讀 Text 的確認彈窗。"""
@@ -2196,7 +2197,10 @@ class VodLibraryWindow(tk.Toplevel):
             if dlg.winfo_exists():
                 dlg.destroy()
 
-        confirm_button = ttk.Button(buttons, text=t(confirm_key), command=lambda: _finish(True))
+        confirm_btn_kw: dict[str, Any] = {"text": t(confirm_key), "command": lambda: _finish(True)}
+        if danger:
+            confirm_btn_kw["style"] = "Danger.TButton"
+        confirm_button = ttk.Button(buttons, **confirm_btn_kw)
         confirm_button._vtp_i18n_key = confirm_key
         confirm_button.pack(side="right", padx=(6, 0))
 
@@ -2259,6 +2263,7 @@ class VodLibraryWindow(tk.Toplevel):
         *,
         header_text: str = "",
         detail_text: str = "",
+        danger: bool = False,
     ) -> bool:
         answer = [False]
 
@@ -2271,6 +2276,7 @@ class VodLibraryWindow(tk.Toplevel):
             confirm_key=confirm_key,
             header_text=header_text,
             detail_text=detail_text,
+            danger=danger,
             on_finish=_on_finish,
         )
         self.wait_window(dlg)
@@ -2622,7 +2628,7 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-        ttk.Button(buttons, text="儲存", command=_save).pack(side="right", padx=(6, 0))
+        ttk.Button(buttons, text="✓ 儲存", command=_save).pack(side="right", padx=(6, 0))
 
         ttk.Button(buttons, text="取消", command=dlg.destroy).pack(side="right")
 
@@ -2690,21 +2696,6 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        names = "\n".join(f"• {entry.title}" for entry in entries)
-
-        if not self._ask_fitted_confirmation(
-
-            "確認移除建檔",
-
-            f"只會從直播庫移除索引，外部原始影片與切片都會保留。\n\n{names}",
-            confirm_key="lib.confirm_remove_record",
-            header_text=t("vod_lib.remove_external_header", count=len(entries)),
-            detail_text=names,
-
-        ):
-
-            return
-
         self._push_vod_list_undo()
 
         for entry in entries:
@@ -2716,6 +2707,9 @@ class VodLibraryWindow(tk.Toplevel):
         self.app._save_config()
 
         self.refresh_library()
+        msg = tr_log(f"✓ 已從直播庫移除 {len(entries)} 筆外部建檔索引（外部原檔與切片已保留；按 Ctrl+Z 可復原）")
+        self.summary_var.set(msg)
+        self.app.log(tr_log(f"[本機直播庫] {msg}"))
 
 
 
@@ -3266,20 +3260,16 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        preview = "\n".join(f"• {p.name}" for p in targets[:8])
+        detail_txt = "\n".join(f"• {p}" for p in targets)
+        header_txt = tr_log(f"確定要永久刪除以下 {len(targets)} 支精華切片嗎？（此動作無法復原）")
 
-        if len(targets) > 8:
-
-            preview += f"\n... 以及其他 {len(targets) - 8} 支切片"
-
-        if not messagebox.askyesno(
-
+        if not self._ask_fitted_confirmation(
             tr_log("確認刪除切片"),
-
-            tr_log(f"確定要永久刪除以下 {len(targets)} 支精華切片嗎？\n\n{preview}"),
-
-            parent=self,
-
+            f"{header_txt}\n\n{detail_txt}",
+            confirm_key="lib.confirm_delete",
+            header_text=header_txt,
+            detail_text=detail_txt,
+            danger=True,
         ):
 
             return
@@ -3955,19 +3945,10 @@ class VodLibraryWindow(tk.Toplevel):
 
                     if self.winfo_exists():
 
-                        self.seg_info_var.set(tr_log(f"✅ 無損合併完成：{merged.name}"))
+                        self.seg_info_var.set(tr_log(f"✓ 無損合併完成（共 {len(seg_paths)} 段）：{merged.name}"))
 
                         self.refresh_library()
-
-                        messagebox.showinfo(
-
-                            tr_log("無損合併完成"),
-
-                            tr_log(f"已無損合併 {len(seg_paths)} 個分段為單檔並更新至直播庫：\n{merged}"),
-
-                            parent=self,
-
-                        )
+                        self.app.log(tr_log(f"[本機直播庫] 已無損合併 {len(seg_paths)} 個分段為單檔：{merged}"))
 
 
 

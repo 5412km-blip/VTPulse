@@ -22,7 +22,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from i18n import UI_LANGUAGE_LABELS, apply_i18n_to_widget_tree, get_language, normalize_language_code, t
+from i18n import UI_LANGUAGE_LABELS, apply_i18n_to_widget_tree, get_language, normalize_language_code, t, tr_log
 from ui_theme import create_scrollable_frame
 from version import (
     APP_VERSION,
@@ -1463,10 +1463,11 @@ class EnvCheckDialog(tk.Toplevel):
             "sheet_has_webhook": sheet_has_wh,
         }
 
-    def _start_scan(self) -> None:
+    def _start_scan(self, *, post_notice: str = "") -> None:
         if self._scanning:
             return
         self._scanning = True
+        self._pending_post_notice = str(post_notice or "").strip()
         self.header_status_var.set(t("env_check.scanning"))
         self.rescan_btn.configure(state="disabled")
         snap = self._snapshot_app_inputs()
@@ -1515,11 +1516,17 @@ class EnvCheckDialog(tk.Toplevel):
         warn_cnt = sum(1 for it in report.items if it.status == STATUS_WARN)
         ok_cnt = sum(1 for it in report.items if it.status == STATUS_OK)
         if err_cnt > 0:
-            self.header_status_var.set(t("env_check.summary_has_error", errors=err_cnt, warns=warn_cnt, oks=ok_cnt))
+            summary_line = t("env_check.summary_has_error", errors=err_cnt, warns=warn_cnt, oks=ok_cnt)
         elif warn_cnt > 0:
-            self.header_status_var.set(t("env_check.summary_has_warn", warns=warn_cnt, oks=ok_cnt))
+            summary_line = t("env_check.summary_has_warn", warns=warn_cnt, oks=ok_cnt)
         else:
-            self.header_status_var.set(t("env_check.summary_all_ok", oks=ok_cnt))
+            summary_line = t("env_check.summary_all_ok", oks=ok_cnt)
+        post_notice = str(getattr(self, "_pending_post_notice", "") or "").strip()
+        self._pending_post_notice = ""
+        if post_notice:
+            self.header_status_var.set(f"✓ {post_notice}｜{summary_line}")
+        else:
+            self.header_status_var.set(summary_line)
 
         req_items = [it for it in report.items if it.group == GROUP_REQUIRED]
         opt_items = [it for it in report.items if it.group == GROUP_OPTIONAL]
@@ -1619,8 +1626,10 @@ class EnvCheckDialog(tk.Toplevel):
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
-                        messagebox.showinfo(t("env_check.ytdlp_dl_done_title"), msg, parent=self)
-                        self._start_scan()
+                        self.header_status_var.set(f"✓ {msg}")
+                        if hasattr(self.app, "log"):
+                            self.app.log(tr_log(f"[環境健檢] {msg}"))
+                        self._start_scan(post_notice=msg)
                     else:
                         self.header_status_var.set(msg)
                         if item.action_target and messagebox.askyesno(
@@ -1672,8 +1681,10 @@ class EnvCheckDialog(tk.Toplevel):
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
-                        messagebox.showinfo(t("env_check.streamlink_dl_done_title"), msg, parent=self)
-                        self._start_scan()
+                        self.header_status_var.set(f"✓ {msg}")
+                        if hasattr(self.app, "log"):
+                            self.app.log(tr_log(f"[環境健檢] {msg}"))
+                        self._start_scan(post_notice=msg)
                     else:
                         self.header_status_var.set(msg)
                         if item.action_target and messagebox.askyesno(
@@ -1758,12 +1769,11 @@ class EnvCheckDialog(tk.Toplevel):
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
-                        messagebox.showinfo(
-                            t("env_check.winget_done_title"),
-                            t("env_check.winget_done_msg", pkg=pkg_id),
-                            parent=self,
-                        )
-                        self._start_scan()
+                        done_msg = t("env_check.winget_done_msg", pkg=pkg_id)
+                        self.header_status_var.set(f"✓ {done_msg}")
+                        if hasattr(self.app, "log"):
+                            self.app.log(tr_log(f"[環境健檢] {done_msg}"))
+                        self._start_scan(post_notice=done_msg)
                     else:
                         messagebox.showwarning(
                             t("env_check.winget_fail_title"),
@@ -1786,11 +1796,7 @@ class EnvCheckDialog(tk.Toplevel):
             self.clipboard_clear()
             self.clipboard_append(text)
             self.update_idletasks()
-            messagebox.showinfo(
-                t("env_check.copy_done_title"),
-                t("env_check.copy_done_msg"),
-                parent=self,
-            )
+            self.header_status_var.set("✓ " + t("env_check.copy_done_msg"))
         except Exception as exc:
             messagebox.showwarning(
                 t("env_check.title"),
