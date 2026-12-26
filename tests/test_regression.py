@@ -16585,27 +16585,52 @@ class TestBatch3PersistenceAndInteractions(unittest.TestCase):
         finally:
             root.destroy()
 
-        # 3. QtShortcutConfigDialog.reject() 未儲存三鍵攔截
+        # 3. QtShortcutConfigDialog.reject() 未儲存三鍵攔截（自訂四語按鈕，不裸用英文 StandardButton）
         if importlib.util.find_spec("PySide6") is not None:
             import trim_qt
             import trim_shortcuts
-            from PySide6.QtWidgets import QApplication, QMessageBox
+            from PySide6.QtWidgets import QApplication
 
             _qapp = QApplication.instance() or QApplication([])
             base_map = dict(trim_shortcuts.SHORTCUT_PRESETS[trim_shortcuts.PRESET_DAVINCI])
             dlg = trim_qt.QtShortcutConfigDialog(None, base_map)
             try:
                 dlg.assign_combo_for_action("mark_in", "Q")
+
                 # Cancel -> 阻止關閉
-                with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
-                    dlg.reject()
+                box_cancel = dlg._build_unsaved_message_box()
+                with mock.patch.object(dlg, "_build_unsaved_message_box", return_value=box_cancel):
+                    with mock.patch.object(box_cancel, "exec", return_value=0):
+                        with mock.patch.object(box_cancel, "clickedButton", return_value=box_cancel._vtp_cancel_btn):
+                            dlg.reject()
                 self.assertIsNone(dlg.result_keymap)
                 self.assertEqual(dlg.result(), 0)
+                box_cancel.deleteLater()
+
                 # Save -> 觸發 _save_and_accept 並寫入 result_keymap
-                with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Save):
-                    dlg.reject()
+                box_save = dlg._build_unsaved_message_box()
+                with mock.patch.object(dlg, "_build_unsaved_message_box", return_value=box_save):
+                    with mock.patch.object(box_save, "exec", return_value=0):
+                        with mock.patch.object(box_save, "clickedButton", return_value=box_save._vtp_save_btn):
+                            dlg.reject()
                 self.assertIsNotNone(dlg.result_keymap)
                 self.assertEqual(dlg.result_keymap["mark_in"], "Q")
+                box_save.deleteLater()
+
+                # Discard -> 放棄變更並關閉（result_keymap 維持 None）
+                dlg2 = trim_qt.QtShortcutConfigDialog(None, base_map)
+                try:
+                    dlg2.assign_combo_for_action("mark_in", "W")
+                    box_discard = dlg2._build_unsaved_message_box()
+                    with mock.patch.object(dlg2, "_build_unsaved_message_box", return_value=box_discard):
+                        with mock.patch.object(box_discard, "exec", return_value=0):
+                            with mock.patch.object(box_discard, "clickedButton", return_value=box_discard._vtp_discard_btn):
+                                dlg2.reject()
+                    self.assertIsNone(dlg2.result_keymap)
+                    box_discard.deleteLater()
+                finally:
+                    dlg2.close()
+                    dlg2.deleteLater()
             finally:
                 dlg.close()
                 dlg.deleteLater()
@@ -16922,6 +16947,145 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
             self.assertIn("will NOT be removed or modified", res_b.stdout)
             self.assertIn("[ERROR] Could not provision a compatible Python", res_b.stdout)
             self.assertNotIn("[2/3]", res_b.stdout)
+
+    def test_qt_message_box_localization_and_all_i18n_keys_guard(self) -> None:
+        """永久守門：禁止 Qt QMessageBox 裸用未翻譯英文 StandardButton，且全專案字面翻譯鍵與四語語系檔 100% 對齊。"""
+        import ast
+        import importlib.util
+        import json
+        import os
+
+        # 1. 靜態 AST 守門：trim_qt.py 不可裸用 QMessageBox.StandardButton 或 QMessageBox.{question,information,warning,critical}
+        trim_qt_path = PROJECT_ROOT / "trim_qt.py"
+        trim_qt_src = trim_qt_path.read_text(encoding="utf-8")
+        trim_qt_tree = ast.parse(trim_qt_src, filename="trim_qt.py")
+        forbidden_qmb_methods = {"question", "information", "warning", "critical"}
+        for node in ast.walk(trim_qt_tree):
+            if isinstance(node, ast.Attribute) and node.attr == "StandardButton":
+                self.fail(
+                    f"trim_qt.py:L{node.lineno} 不可裸用未設定語系文字的 QMessageBox.StandardButton"
+                )
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                if (
+                    isinstance(node.func.value, ast.Name)
+                    and node.func.value.id == "QMessageBox"
+                    and node.func.attr in forbidden_qmb_methods
+                ):
+                    self.fail(
+                        f"trim_qt.py:L{node.lineno} 不可直接呼叫 QMessageBox.{node.func.attr}()，"
+                        "請改用實例化 QMessageBox 並依語系設定按鈕文字"
+                    )
+
+        # 2. 動態四語驗證：QtShortcutConfigDialog 未儲存彈窗三顆按鈕實際文字與傳入四語標籤及內文 100% 一致
+        if importlib.util.find_spec("PySide6") is not None:
+            import trim_qt
+            import trim_shortcuts
+            from PySide6.QtWidgets import QApplication
+
+            _qapp = QApplication.instance() or QApplication([])
+            base_map = dict(trim_shortcuts.SHORTCUT_PRESETS[trim_shortcuts.PRESET_DAVINCI])
+            prev_lang = i18n.get_language()
+            raw_english_buttons = {"Save", "Discard", "Cancel", "Yes", "No", "OK", "Reset"}
+            try:
+                for lang in ("zh-TW", "en", "ja", "ko"):
+                    i18n.set_language(lang)
+                    ui_labels = {
+                        "shortcut_unsaved_title": i18n.t("dialog.unsaved_title"),
+                        "shortcut_unsaved_msg": i18n.t("dialog.unsaved_three_way_save_discard_msg"),
+                        "shortcut_unsaved_save_btn": i18n.t("dialog.btn_save"),
+                        "shortcut_unsaved_discard_btn": i18n.t("dialog.btn_discard"),
+                        "shortcut_unsaved_cancel_btn": i18n.t("dialog.btn_cancel"),
+                    }
+                    dlg = trim_qt.QtShortcutConfigDialog(None, base_map, ui_labels=ui_labels)
+                    box = None
+                    try:
+                        box = dlg._build_unsaved_message_box()
+                        btn_texts = [b.text() for b in box.buttons()]
+                        expected_texts = [
+                            ui_labels["shortcut_unsaved_save_btn"],
+                            ui_labels["shortcut_unsaved_discard_btn"],
+                            ui_labels["shortcut_unsaved_cancel_btn"],
+                        ]
+                        self.assertEqual(
+                            set(btn_texts),
+                            set(expected_texts),
+                            f"[{lang}] Qt 未儲存彈窗按鈕文字與四語標籤不符：{btn_texts!r} vs {expected_texts!r}",
+                        )
+                        if lang != "en":
+                            for txt in btn_texts:
+                                self.assertNotIn(
+                                    txt.strip(),
+                                    raw_english_buttons,
+                                    f"[{lang}] Qt 未儲存彈窗露出裸英文按鈕：{txt!r}",
+                                )
+                        msg_text = box.text()
+                        for lbl in expected_texts:
+                            self.assertIn(
+                                lbl,
+                                msg_text,
+                                f"[{lang}] Qt 未儲存彈窗內文缺少對應按鈕字樣 {lbl!r}：{msg_text!r}",
+                            )
+                    finally:
+                        if box is not None:
+                            box.deleteLater()
+                        dlg.close()
+                        dlg.deleteLater()
+            finally:
+                i18n.set_language(prev_lang)
+
+        # 3. 驗證四份 locales/*.json 鍵集完全一致
+        locales_dir = PROJECT_ROOT / "locales"
+        locale_maps = {}
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            locale_maps[lang] = json.loads((locales_dir / f"{lang}.json").read_text(encoding="utf-8"))
+        base_keys = set(locale_maps["zh-TW"].keys())
+        for lang in ("en", "ja", "ko"):
+            lang_keys = set(locale_maps[lang].keys())
+            self.assertEqual(
+                lang_keys,
+                base_keys,
+                f"locales/{lang}.json 與 zh-TW.json 鍵集不一致："
+                f"缺少 {sorted(base_keys - lang_keys)[:10]}、多出 {sorted(lang_keys - base_keys)[:10]}",
+            )
+
+        # 4. 驗證全專案所有字面 t("...") / t_for_lang(..., "...") 鍵名皆 100% 存在於四份 locales/*.json
+        exclude_dirs = {
+            ".venv", "bin", "rust_core", "cache", "build", "dist", "__pycache__", "tests", ".git", "node_modules"
+        }
+        missing_refs = []
+        for dirpath, dirnames, filenames in os.walk(PROJECT_ROOT):
+            dirnames[:] = [d for d in dirnames if d not in exclude_dirs]
+            for fn in sorted(filenames):
+                if not fn.endswith(".py"):
+                    continue
+                py_path = Path(dirpath) / fn
+                rel = str(py_path.relative_to(PROJECT_ROOT))
+                tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=rel)
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.Call):
+                        continue
+                    if isinstance(node.func, ast.Name):
+                        cname = node.func.id
+                    elif isinstance(node.func, ast.Attribute):
+                        cname = node.func.attr
+                    else:
+                        continue
+                    key_val = None
+                    if cname == "t" and node.args:
+                        a0 = node.args[0]
+                        if isinstance(a0, ast.Constant) and isinstance(a0.value, str):
+                            key_val = a0.value
+                    elif cname == "t_for_lang" and len(node.args) >= 2:
+                        a1 = node.args[1]
+                        if isinstance(a1, ast.Constant) and isinstance(a1.value, str):
+                            key_val = a1.value
+                    if key_val is not None and key_val not in base_keys:
+                        missing_refs.append(f"{rel}:L{node.lineno} -> {key_val!r}")
+        self.assertEqual(
+            missing_refs,
+            [],
+            f"偵測到不存在於 locales/*.json 的翻譯鍵：{missing_refs[:20]}",
+        )
 
 
 if __name__ == "__main__":

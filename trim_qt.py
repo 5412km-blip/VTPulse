@@ -554,7 +554,10 @@ _DEFAULT_QT_SHORTCUT_LABELS: Dict[str, str] = {
     "shortcut_save_btn": "✓ 儲存並套用（切換為自訂）",
     "shortcut_cancel_btn": "取消",
     "shortcut_unsaved_title": "未儲存的變更",
-    "shortcut_unsaved_msg": "尚有未儲存的快捷鍵變更，要儲存並套用、放棄變更，或取消留在視窗嗎？",
+    "shortcut_unsaved_msg": "您有尚未儲存的變更。\n\n選擇「儲存」儲存並關閉、「放棄」放棄變更並關閉，或「取消」留在視窗。",
+    "shortcut_unsaved_save_btn": "儲存",
+    "shortcut_unsaved_discard_btn": "放棄",
+    "shortcut_unsaved_cancel_btn": "取消",
 }
 
 
@@ -763,22 +766,32 @@ class QtShortcutConfigDialog(QDialog):
         self.result_keymap = dict(self._keymap)
         self.accept()
 
+    def _build_unsaved_message_box(self) -> QMessageBox:
+        """建立已依語系套用四語文字的三鍵未儲存防呆對話框（不裸露 Qt 預設英文按鈕）。"""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle(self._lbl("shortcut_unsaved_title"))
+        box.setText(self._lbl("shortcut_unsaved_msg"))
+        save_btn = box.addButton(self._lbl("shortcut_unsaved_save_btn"), QMessageBox.ButtonRole.AcceptRole)
+        discard_btn = box.addButton(self._lbl("shortcut_unsaved_discard_btn"), QMessageBox.ButtonRole.DestructiveRole)
+        cancel_btn = box.addButton(self._lbl("shortcut_unsaved_cancel_btn"), QMessageBox.ButtonRole.RejectRole)
+        box.setDefaultButton(cancel_btn)
+        box.setEscapeButton(cancel_btn)
+        box._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+        box._vtp_discard_btn = discard_btn  # type: ignore[attr-defined]
+        box._vtp_cancel_btn = cancel_btn  # type: ignore[attr-defined]
+        return box
+
     def reject(self) -> None:
         self._cancel_record()
         if self._is_dirty():
-            btn = QMessageBox.question(
-                self,
-                self._lbl("shortcut_unsaved_title"),
-                self._lbl("shortcut_unsaved_msg"),
-                QMessageBox.StandardButton.Save
-                | QMessageBox.StandardButton.Discard
-                | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel,
-            )
-            if btn == QMessageBox.StandardButton.Save:
+            box = self._build_unsaved_message_box()
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked is getattr(box, "_vtp_save_btn", None):
                 self._save_and_accept()
                 return
-            if btn != QMessageBox.StandardButton.Discard:
+            if clicked is not getattr(box, "_vtp_discard_btn", None):
                 return
         super().reject()
 
