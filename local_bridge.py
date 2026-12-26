@@ -94,6 +94,21 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "shortcut_failed": "[啟動器] 略過自動建立桌面捷徑（不影響主程式使用）：{error}",
         "target_is_image": "目標網址為圖片或非影音靜態資源（{detail}），請改用「下載圖片／GIF」功能。",
         "thumbnail_not_found": "找不到可下載的影片封面圖片。",
+        "channels_not_enabled": "主程式尚未啟用主播頻道管理與預約排程橋接功能。",
+        "channels_read_failed": "無法讀取本機主播清單。",
+        "channel_save_failed": "無法儲存主播頻道設定。",
+        "probe_channel_failed": "探測頻道直播與待機室時發生錯誤。",
+        "schedule_live_failed": "建立預約直播排程時發生錯誤。",
+        "target_required": "請提供有效的頻道網址或主播名稱／綽號。",
+        "invalid_quality_preset": "不支援的畫質預設（僅允許 best、1080p、720p、480p、audio_only）。",
+        "library_not_enabled": "主程式尚未啟用本機直播庫查詢橋接功能。",
+        "library_read_failed": "無法讀取本機直播庫清單。",
+        "env_not_enabled": "主程式尚未啟用環境健檢與元件安裝橋接功能。",
+        "env_check_failed": "執行環境健檢時發生錯誤。",
+        "env_install_failed": "安裝環境元件時發生錯誤。",
+        "env_component_invalid": "不允許的環境元件名稱（僅接受官方白名單）。",
+        "env_local_only_blocked": "🔒 目前已啟用「僅本機模式」，已攔截並拒絕所有網路環境下載請求。",
+        "env_install_busy": "目前已有另一個環境元件安裝作業正在進行中，請稍候完成後再重試。",
     },
     "en": {
         "live_range_blocked": (
@@ -156,6 +171,21 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "shortcut_failed": "[Launcher] Skipped desktop shortcut creation (app continues normally): {error}",
         "target_is_image": "Target URL is an image or non-video static resource ({detail}). Please use Download Image / GIF instead.",
         "thumbnail_not_found": "No downloadable video thumbnail found.",
+        "channels_not_enabled": "Channel management and live scheduling bridge endpoints are not enabled in the main app.",
+        "channels_read_failed": "Unable to read local channel list.",
+        "channel_save_failed": "Unable to save channel alias settings.",
+        "probe_channel_failed": "Failed to probe channel live streams and waiting rooms.",
+        "schedule_live_failed": "Failed to create live recording schedule.",
+        "target_required": "Please provide a valid channel URL or streamer name/alias.",
+        "invalid_quality_preset": "Unsupported quality preset (allowed: best, 1080p, 720p, 480p, audio_only).",
+        "library_not_enabled": "Local VOD library bridge endpoint is not enabled in the main app.",
+        "library_read_failed": "Unable to read local VOD library list.",
+        "env_not_enabled": "Environment check and component install bridge endpoints are not enabled in the main app.",
+        "env_check_failed": "Failed to collect environment health status.",
+        "env_install_failed": "Failed to install environment component.",
+        "env_component_invalid": "Invalid environment component name (only official whitelist targets are allowed).",
+        "env_local_only_blocked": "🔒 Blocked: Local-Only Privacy Mode is enabled; all network environment downloads are rejected.",
+        "env_install_busy": "Another environment component installation is already in progress. Please wait and retry.",
     },
     "ja": {
         "live_range_blocked": (
@@ -218,6 +248,21 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "shortcut_failed": "[ランチャー] デスクトップショートカットの作成をスキップしました（起動には影響しません）：{error}",
         "target_is_image": "対象 URL は画像または動画以外の静的リソース（{detail}）です。「画像 / GIF を保存」をご利用ください。",
         "thumbnail_not_found": "保存可能な動画サムネイル画像が見つかりませんでした。",
+        "channels_not_enabled": "メインアプリでチャンネル管理および予約録画ブリッジ機能が有効になっていません。",
+        "channels_read_failed": "ローカルチャンネル一覧を読み込めませんでした。",
+        "channel_save_failed": "チャンネル設定を保存できませんでした。",
+        "probe_channel_failed": "チャンネルの配信・待機枠の検出中にエラーが発生しました。",
+        "schedule_live_failed": "予約録画スケジュールの登録に失敗しました。",
+        "target_required": "有効なチャンネル URL または配信者名／別名を指定してください。",
+        "invalid_quality_preset": "未対応の画質プリセットです（best、1080p、720p、480p、audio_only のみ対応）。",
+        "library_not_enabled": "メインアプリでローカル配信ライブラリ照会ブリッジ機能が有効になっていません。",
+        "library_read_failed": "ローカル配信ライブラリ一覧を読み込めませんでした。",
+        "env_not_enabled": "メインアプリで環境チェックおよびコンポーネント導入ブリッジ機能が有効になっていません。",
+        "env_check_failed": "環境チェックの実行中にエラーが発生しました。",
+        "env_install_failed": "環境コンポーネントの導入中にエラーが発生しました。",
+        "env_component_invalid": "許可されていない環境コンポーネント名です（公式ホワイトリストのみ対応）。",
+        "env_local_only_blocked": "🔒 ブロック済み：ローカル専用モードが有効なため、ネットワーク経由の環境ダウンロードを拒否しました。",
+        "env_install_busy": "別の環境コンポーネント導入が進行中です。完了後に再試行してください。",
     },
     "ko": {
         "live_range_blocked": (
@@ -280,6 +325,21 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "shortcut_failed": "[런처] 바탕화면 바로가기 생성을 건너뛰었습니다(앱 사용에는 영향 없음): {error}",
         "target_is_image": "대상 URL은 이미지 또는 비영상 정적 리소스({detail})입니다. '이미지 / GIF 다운로드' 기능을 이용해 주세요.",
         "thumbnail_not_found": "다운로드할 수 있는 영상 썸네일 이미지를 찾을 수 없습니다.",
+        "channels_not_enabled": "메인 앱에서 채널 관리 및 예약 녹화 브리지 기능이 활성화되어 있지 않습니다.",
+        "channels_read_failed": "로컬 채널 목록을 읽을 수 없습니다.",
+        "channel_save_failed": "채널 설정을 저장할 수 없습니다.",
+        "probe_channel_failed": "채널 라이브 및 대기방 탐색 중 오류가 발생했습니다.",
+        "schedule_live_failed": "예약 녹화 일정을 등록하지 못했습니다.",
+        "target_required": "유효한 채널 URL 또는 스트리머 이름/별칭을 입력하세요.",
+        "invalid_quality_preset": "지원하지 않는 화질 프리셋입니다 (best, 1080p, 720p, 480p, audio_only만 허용).",
+        "library_not_enabled": "메인 앱에서 로컬 라이브러리 조회 브리지 기능이 활성화되어 있지 않습니다.",
+        "library_read_failed": "로컬 라이브러리 목록을 읽을 수 없습니다.",
+        "env_not_enabled": "메인 앱에서 환경 점검 및 구성 요소 설치 브리지 기능이 활성화되어 있지 않습니다.",
+        "env_check_failed": "환경 상태를 점검하는 중 오류가 발생했습니다.",
+        "env_install_failed": "환경 구성 요소를 설치하는 중 오류가 발생했습니다.",
+        "env_component_invalid": "허용되지 않은 환경 구성 요소 이름입니다 (공식 화이트리스트만 허용).",
+        "env_local_only_blocked": "🔒 차단됨: 로컬 전용 모드가 활성화되어 네트워크 환경 다운로드 요청을 거부했습니다.",
+        "env_install_busy": "다른 환경 구성 요소 설치가 이미 진행 중입니다. 완료 후 다시 시도하세요.",
     },
 }
 
@@ -1577,6 +1637,13 @@ class LocalBridgeServer:
         check_live_url: Optional[Callable[[str], bool]] = None,
         on_cloud_trim_point: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         get_highlights: Optional[Callable[[], Mapping[str, Any]]] = None,
+        on_list_channels: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_save_channel: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_probe_channel: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_schedule_live: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_list_library: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_check_env: Optional[Callable[[], Mapping[str, Any]]] = None,
+        on_install_env_component: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.token = str(token)
@@ -1591,6 +1658,13 @@ class LocalBridgeServer:
         self.check_live_url = check_live_url
         self.on_cloud_trim_point = on_cloud_trim_point
         self.get_highlights = get_highlights
+        self.on_list_channels = on_list_channels
+        self.on_save_channel = on_save_channel
+        self.on_probe_channel = on_probe_channel
+        self.on_schedule_live = on_schedule_live
+        self.on_list_library = on_list_library
+        self.on_check_env = on_check_env
+        self.on_install_env_component = on_install_env_component
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -1913,6 +1987,92 @@ class LocalBridgeServer:
                     )
                     return
 
+                if path == "/api/channels":
+                    if not self._authorized():
+                        return
+                    if bridge.on_list_channels is None:
+                        self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    query_str = str((qs.get("query") or [""])[0] or "").strip()
+                    try:
+                        res = dict(bridge.on_list_channels({"query": query_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("channels_read_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("channels_read_failed")})
+                        return
+                    raw_channels = res.get("channels")
+                    if not isinstance(raw_channels, list):
+                        raw_channels = []
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "count": len(raw_channels),
+                            "channels": raw_channels[:200],
+                        },
+                    )
+                    return
+
+                if path == "/api/library":
+                    if not self._authorized():
+                        return
+                    if bridge.on_list_library is None:
+                        self._send_json(501, {"ok": False, "error": _bt("library_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    query_str = str((qs.get("query") or [""])[0] or "").strip()
+                    raw_limit = (qs.get("limit") or ["50"])[0]
+                    try:
+                        limit_val = int(raw_limit)
+                    except (TypeError, ValueError):
+                        limit_val = 50
+                    limit_val = max(1, min(limit_val, 200))
+                    try:
+                        res = dict(bridge.on_list_library({"query": query_str, "limit": limit_val}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("library_read_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("library_read_failed")})
+                        return
+                    raw_items = res.get("items")
+                    if not isinstance(raw_items, list):
+                        raw_items = []
+                    sliced_items = raw_items[:limit_val]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "count": len(sliced_items),
+                            "total": int(res.get("total", len(raw_items)) or len(sliced_items)),
+                            "items": sliced_items,
+                        },
+                    )
+                    return
+
+                if path == "/api/env_status":
+                    if not self._authorized():
+                        return
+                    if bridge.on_check_env is None:
+                        self._send_json(501, {"ok": False, "error": _bt("env_not_enabled")})
+                        return
+                    try:
+                        res = dict(bridge.on_check_env())
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("env_check_failed")})
+                        return
+                    res["ok"] = bool(res.get("ok", True))
+                    self._send_json(200 if res["ok"] else 500, res)
+                    return
+
                 self._send_json(404, {"ok": False, "error": _bt("not_found")})
 
             def do_POST(self) -> None:
@@ -1928,6 +2088,10 @@ class LocalBridgeServer:
                     "/api/set_language",
                     "/api/cloud_trim_point",
                     "/api/seek_ack",
+                    "/api/channels",
+                    "/api/probe_channel",
+                    "/api/schedule_live",
+                    "/api/env_install",
                 ):
                     self._send_json(404, {"ok": False, "error": _bt("not_found")})
                     return
@@ -1935,6 +2099,156 @@ class LocalBridgeServer:
                     return
                 body = self._read_json()
                 if body is None:
+                    return
+                if path == "/api/env_install":
+                    if bridge.on_install_env_component is None:
+                        self._send_json(501, {"ok": False, "error": _bt("env_not_enabled")})
+                        return
+                    raw_comp = body.get("component")
+                    if not isinstance(raw_comp, str) or not raw_comp.strip():
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "component": "",
+                                "status": "invalid_component",
+                                "message": _bt("env_component_invalid"),
+                                "error": _bt("env_component_invalid"),
+                            },
+                        )
+                        return
+                    try:
+                        res = dict(bridge.on_install_env_component({"component": raw_comp.strip()}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "component": "",
+                                "status": "invalid_component",
+                                "message": safe_msg or _bt("env_component_invalid"),
+                                "error": safe_msg or _bt("env_component_invalid"),
+                            },
+                        )
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            500,
+                            {
+                                "ok": False,
+                                "component": "",
+                                "status": "failed",
+                                "message": _bt("env_install_failed"),
+                                "error": _bt("env_install_failed"),
+                            },
+                        )
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    status_tag = str(res.get("status") or "")
+                    ok_flag = bool(res.get("ok", False))
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif status_tag == "invalid_component":
+                        http_code = 400
+                    elif status_tag == "local_only_blocked":
+                        http_code = 403
+                    elif status_tag == "busy":
+                        http_code = 409
+                    elif status_tag == "running":
+                        http_code = 202
+                    else:
+                        http_code = 200 if ok_flag else 500
+                    if not ok_flag and not res.get("error"):
+                        res["error"] = str(res.get("message") or _bt("env_install_failed"))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/channels":
+                    if bridge.on_save_channel is None:
+                        self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
+                        return
+                    raw_url = str(body.get("channel_url") or "").strip()
+                    if not raw_url or len(raw_url) > 300 or not _is_valid_bridge_url_resolved(raw_url):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                        return
+                    try:
+                        res = dict(bridge.on_save_channel(body))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("channel_save_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("channel_save_failed")})
+                        return
+                    res["ok"] = bool(res.get("ok", True))
+                    self._send_json(200 if res["ok"] else 400, res)
+                    return
+                if path == "/api/probe_channel":
+                    if bridge.on_probe_channel is None:
+                        self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
+                        return
+                    raw_target = str(body.get("target") or "").strip()
+                    if not raw_target:
+                        self._send_json(400, {"ok": False, "error": _bt("target_required")})
+                        return
+                    if (
+                        "://" in raw_target
+                        or raw_target.lower().startswith(("http:", "https:", "file:", "ftp:"))
+                    ) and not _is_valid_bridge_url_resolved(raw_target):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                        return
+                    try:
+                        res = dict(bridge.on_probe_channel(body))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("probe_channel_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("probe_channel_failed")})
+                        return
+                    ok_flag = bool(res.get("ok", True))
+                    self._send_json(200 if ok_flag else 400, res)
+                    return
+                if path == "/api/schedule_live":
+                    if bridge.on_schedule_live is None:
+                        self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
+                        return
+                    raw_url = str(body.get("url") or "").strip()
+                    raw_target = str(body.get("target") or "").strip()
+                    if not raw_url and not raw_target:
+                        self._send_json(400, {"ok": False, "error": _bt("target_required")})
+                        return
+                    if raw_url and not _is_valid_bridge_url_resolved(raw_url):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                        return
+                    if raw_target and (
+                        "://" in raw_target
+                        or raw_target.lower().startswith(("http:", "https:", "file:", "ftp:"))
+                    ) and not _is_valid_bridge_url_resolved(raw_target):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                        return
+                    raw_quality = body.get("quality")
+                    if raw_quality is not None and str(raw_quality).strip():
+                        q_val = str(raw_quality).strip().lower()
+                        if q_val not in ("best", "1080p", "720p", "480p", "audio_only"):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_quality_preset")})
+                            return
+                    try:
+                        res = dict(bridge.on_schedule_live(body))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("schedule_live_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("schedule_live_failed")})
+                        return
+                    ok_flag = bool(res.get("ok", True))
+                    res["ok"] = ok_flag
+                    self._send_json(201 if ok_flag else 400, res)
                     return
                 if path == "/api/set_language":
                     if bridge.on_set_language is None:

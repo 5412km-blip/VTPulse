@@ -27,8 +27,20 @@ import urllib.request
 import uuid
 
 from bot import normalize_live_quality_preset
+from i18n import tr_log
 
 DEFAULT_SCHEDULES_PATH = Path(__file__).resolve().parent / "cache" / "live_schedules.json"
+DEFAULT_CHANNEL_ALIASES_PATH = Path(__file__).resolve().parent / "cache" / "channel_aliases.json"
+
+MAX_CHANNEL_ALIASES_PER_ENTRY = 10
+MAX_LIST_CHANNELS = 200
+MAX_CHANNEL_NAME_LEN = 100
+MAX_CHANNEL_URL_LEN = 300
+MAX_PROBE_CHANNEL_ITEMS = 20
+MAX_PROBE_TITLE_LEN = 200
+
+_CHANNEL_ALIASES_LOCK = threading.Lock()
+_YT_INITIAL_DATA_RE = re.compile(r"(?:var\s+|window\[['\"]ytInitialData['\"]\]\s*=\s*|ytInitialData\s*=\s*)\{")
 
 MODE_WAITING_ROOM = "waiting_room"
 MODE_CHANNEL_WINDOW = "channel_window"
@@ -1718,3 +1730,755 @@ class LiveScheduleManager:
                 pass
         self._thread = None
         self.sleep_inhibitor.release()
+
+
+def _clean_strict_text(value: Any, max_len: int) -> str:
+    """移除所有控制字元（含換行、Tab、DEL）後去頭尾空白並截斷長度。"""
+    if value is None:
+        return ""
+    s = "".join(ch for ch in str(value) if ord(ch) >= 32 and ord(ch) != 127)
+    return s.strip()[:max_len]
+
+
+def _normalize_channel_url_key(url: str) -> str:
+    """將頻道網址正規化為去重比對鍵（小寫 host、移除尾斜線與常見 /streams /live 尾段）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw.casefold()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if host.startswith("www."):
+        host = host[4:]
+    path = (parsed.path or "").rstrip("/")
+    low_path = path.lower()
+    if host in ("youtube.com", "m.youtube.com"):
+        for suffix in ("/streams", "/live", "/featured", "/videos"):
+            if low_path.endswith(suffix) and len(path) > len(suffix):
+                path = path[: -len(suffix)]
+                break
+        host = "youtube.com"
+    return f"{host}{path}".casefold()
+
+
+def _is_channel_page_url(url: str) -> bool:
+    """判斷網址是否屬於頻道首頁／直播分頁（而非單一場次 watch?v= 影片頁）。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    path = (parsed.path or "").strip("/")
+    parts = [p for p in path.split("/") if p]
+    if host == "youtu.be":
+        return False
+    if host == "youtube.com" or host.endswith(".youtube.com"):
+        if not parts:
+            return False
+        first = parts[0].lower()
+        if first in ("watch", "shorts", "embed", "playlist"):
+            return False
+        if first == "live" and len(parts) >= 2:
+            return False
+        if first.startswith("@") or first in ("channel", "c", "user"):
+            return True
+        return False
+    if host == "twitch.tv" or host.endswith(".twitch.tv"):
+        if len(parts) == 1 and parts[0].lower() not in ("videos", "directory", "downloads", "jobs"):
+            return True
+        return False
+    if host == "live.bilibili.com":
+        return len(parts) == 1 and parts[0].isdigit()
+    return False
+
+
+def _to_youtube_streams_url(url: str) -> Optional[str]:
+    """將 YouTube 頻道網址正規化為 /streams 公開頁網址；非 YouTube 頻道回傳 None。"""
+    try:
+        parsed = urllib.parse.urlsplit(str(url or "").strip())
+    except ValueError:
+        return None
+    if parsed.scheme.lower() not in ("http", "https"):
+        return None
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not (host == "youtube.com" or host.endswith(".youtube.com")):
+        return None
+    path = (parsed.path or "").strip("/")
+    parts = [p for p in path.split("/") if p]
+    if not parts:
+        return None
+    first = parts[0]
+    first_low = first.lower()
+    if first_low in ("watch", "shorts", "embed", "playlist"):
+        return None
+    if first_low == "live" and len(parts) >= 2:
+        return None
+    if first.startswith("@"):
+        base_path = f"/{first}"
+    elif first_low in ("channel", "c", "user") and len(parts) >= 2:
+        base_path = f"/{first}/{parts[1]}"
+    else:
+        return None
+    return f"https://www.youtube.com{base_path}/streams"
+
+
+def parse_schedule_time_input(raw: Any) -> float:
+    """解析預約時間字串或時間戳（支援 ISO-8601、YYYY-MM-DD HH:MM[:SS] 本機時間、Unix 秒數）。
+
+    空白或 None 回傳 0.0；非空但格式無效時拋出 ValueError。
+    """
+    if raw is None:
+        return 0.0
+    if isinstance(raw, bool):
+        raise ValueError(tr_log("時間格式無效。"))
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val <= 0.0 or val != val or val == float("inf"):
+            raise ValueError(tr_log("時間戳記必須為大於 0 的有效數值。"))
+        return val
+    s = str(raw).strip()
+    if not s:
+        return 0.0
+    try:
+        num = float(s)
+        if num <= 0.0 or num != num or num == float("inf"):
+            raise ValueError(tr_log("時間戳記必須為大於 0 的有效數值。"))
+        return num
+    except ValueError:
+        pass
+    norm = s.replace("/", "-")
+    if norm.endswith(("Z", "z")):
+        norm = norm[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        dt = None
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M"):
+            try:
+                dt = datetime.strptime(norm, fmt)
+                break
+            except ValueError:
+                continue
+        if dt is None:
+            raise ValueError(
+                tr_log("時間格式無效，請使用 ISO-8601（如 2026-12-26T20:00:00+08:00）或 YYYY-MM-DD HH:MM。")
+            )
+    ts = dt.timestamp()
+    if ts <= 0.0:
+        raise ValueError(tr_log("時間必須晚於 1970-01-01。"))
+    return float(ts)
+
+
+def _format_local_iso(ts: float) -> str:
+    if not ts or ts <= 0.0:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(ts)).astimezone().isoformat(timespec="seconds")
+    except Exception:
+        return ""
+
+
+def load_channel_aliases(storage_path: Optional[Path] = None) -> List[Dict[str, Any]]:
+    """唯讀載入本機主播綽號與頻道網址設定（cache/channel_aliases.json）。"""
+    if storage_path is None and os.environ.get("VTPULSE_TEST_MODE", "").strip() == "1":
+        return []
+    path = Path(storage_path) if storage_path is not None else DEFAULT_CHANNEL_ALIASES_PATH
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return []
+    entries_raw = raw.get("channels") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+    if not isinstance(entries_raw, list):
+        return []
+
+    from local_bridge import _is_valid_bridge_url
+
+    result: List[Dict[str, Any]] = []
+    seen_keys: Set[str] = set()
+    for row in entries_raw:
+        if not isinstance(row, Mapping):
+            continue
+        name = _clean_strict_text(row.get("name"), MAX_CHANNEL_NAME_LEN)
+        url = _clean_strict_text(row.get("channel_url"), MAX_CHANNEL_URL_LEN)
+        if not name or not url or not _is_valid_bridge_url(url):
+            continue
+        aliases_out: List[str] = []
+        raw_aliases = row.get("aliases")
+        if isinstance(raw_aliases, list):
+            seen_a: Set[str] = {name.casefold()}
+            for a in raw_aliases:
+                ca = _clean_strict_text(a, MAX_CHANNEL_NAME_LEN)
+                if ca and ca.casefold() not in seen_a:
+                    seen_a.add(ca.casefold())
+                    aliases_out.append(ca)
+                    if len(aliases_out) >= MAX_CHANNEL_ALIASES_PER_ENTRY:
+                        break
+        dedup_key = _normalize_channel_url_key(url) or name.casefold()
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        result.append(
+            {
+                "name": name,
+                "channel_url": url,
+                "aliases": aliases_out,
+            }
+        )
+        if len(result) >= MAX_LIST_CHANNELS:
+            break
+    return result
+
+
+def save_channel_alias(
+    name: str,
+    channel_url: str,
+    aliases: Optional[Sequence[str]] = None,
+    *,
+    storage_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """驗證並原子寫入主播綽號與公開頻道網址至 cache/channel_aliases.json。"""
+    clean_name = _clean_strict_text(name, MAX_CHANNEL_NAME_LEN)
+    if not clean_name:
+        raise ValueError(tr_log("name（主播名稱）不可為空。"))
+    raw_url = str(channel_url or "").strip()
+    if not raw_url:
+        raise ValueError(tr_log("channel_url（頻道網址）不可為空。"))
+    if len(raw_url) > MAX_CHANNEL_URL_LEN:
+        raise ValueError(tr_log(f"channel_url 長度超過上限（{MAX_CHANNEL_URL_LEN} 字元）。"))
+
+    from local_bridge import _is_valid_bridge_url_resolved
+
+    if not _is_valid_bridge_url_resolved(raw_url):
+        raise ValueError(tr_log("channel_url 必須為有效的公開 http:// 或 https:// 網址（已拒絕本機／內網或無效位址）。"))
+    clean_url = _clean_strict_text(raw_url, MAX_CHANNEL_URL_LEN)
+
+    clean_aliases: List[str] = []
+    if aliases is not None:
+        if isinstance(aliases, (str, bytes)) or not isinstance(aliases, Sequence):
+            raise ValueError(tr_log("aliases 必須為字串陣列。"))
+        if len(aliases) > MAX_CHANNEL_ALIASES_PER_ENTRY:
+            raise ValueError(tr_log(f"aliases 最多僅允許 {MAX_CHANNEL_ALIASES_PER_ENTRY} 個項目。"))
+        seen_a: Set[str] = {clean_name.casefold()}
+        for item in aliases:
+            if not isinstance(item, str):
+                raise ValueError(tr_log("aliases 內的每一項都必須為字串。"))
+            ca = _clean_strict_text(item, MAX_CHANNEL_NAME_LEN)
+            if ca and ca.casefold() not in seen_a:
+                seen_a.add(ca.casefold())
+                clean_aliases.append(ca)
+
+    path = Path(storage_path) if storage_path is not None else DEFAULT_CHANNEL_ALIASES_PATH
+    can_write = (storage_path is not None) or (os.environ.get("VTPULSE_TEST_MODE", "").strip() != "1")
+
+    url_key = _normalize_channel_url_key(clean_url)
+    name_key = clean_name.casefold()
+    updated = False
+
+    with _CHANNEL_ALIASES_LOCK:
+        existing = load_channel_aliases(storage_path=path) if can_write else []
+        new_list: List[Dict[str, Any]] = []
+        for entry in existing:
+            e_url_key = _normalize_channel_url_key(str(entry.get("channel_url") or ""))
+            e_name_key = str(entry.get("name") or "").casefold()
+            if (url_key and e_url_key == url_key) or (e_name_key == name_key):
+                if not updated:
+                    merged_aliases = list(clean_aliases)
+                    if aliases is None:
+                        merged_aliases = list(entry.get("aliases") or [])[:MAX_CHANNEL_ALIASES_PER_ENTRY]
+                    new_list.append(
+                        {
+                            "name": clean_name,
+                            "channel_url": clean_url,
+                            "aliases": merged_aliases,
+                        }
+                    )
+                    clean_aliases = merged_aliases
+                    updated = True
+                continue
+            new_list.append(entry)
+        if not updated:
+            new_list.append(
+                {
+                    "name": clean_name,
+                    "channel_url": clean_url,
+                    "aliases": clean_aliases,
+                }
+            )
+        if can_write:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "updated_ts": float(time.time()),
+                "channels": new_list[:MAX_LIST_CHANNELS],
+            }
+            tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex[:6]}.tmp")
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(str(tmp_path), str(path))
+
+    return {
+        "name": clean_name,
+        "channel_url": clean_url,
+        "aliases": clean_aliases,
+        "updated": updated,
+    }
+
+
+def _scan_vod_library_channels(downloads_dir: Optional[Path], max_entries: int = 300) -> List[Dict[str, str]]:
+    """唯讀掃描本機直播庫 .info.json 中的主播名稱與頻道網址（絕不回傳任何本機檔案路徑）。"""
+    if downloads_dir is None:
+        return []
+    root = Path(downloads_dir)
+    if not root.is_dir():
+        return []
+
+    from local_bridge import _is_valid_bridge_url
+
+    found: List[Dict[str, str]] = []
+    scanned = 0
+    try:
+        subdirs = sorted(
+            (p for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")),
+            key=lambda p: p.stat().st_mtime if p.exists() else 0.0,
+            reverse=True,
+        )
+    except OSError:
+        return []
+
+    for sub in subdirs:
+        if scanned >= max_entries:
+            break
+        try:
+            info_path = next(sub.glob("*.info.json"), None)
+        except OSError:
+            continue
+        if info_path is None or not info_path.is_file():
+            continue
+        scanned += 1
+        try:
+            data = json.loads(info_path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        name = _clean_strict_text(data.get("uploader") or data.get("channel") or "", MAX_CHANNEL_NAME_LEN)
+        raw_url = str(data.get("channel_url") or data.get("uploader_url") or "").strip()
+        url = _clean_strict_text(raw_url, MAX_CHANNEL_URL_LEN) if (raw_url and _is_valid_bridge_url(raw_url)) else ""
+        if name or url:
+            found.append({"name": name, "channel_url": url})
+    return found
+
+
+def collect_known_channels(
+    *,
+    aliases_path: Optional[Path] = None,
+    schedule_items: Optional[Sequence[ScheduledLiveItem]] = None,
+    vod_downloads_dir: Optional[Path] = None,
+    query: str = "",
+    limit: int = MAX_LIST_CHANNELS,
+) -> List[Dict[str, Any]]:
+    """彙整別名簿、預約排程與本機直播庫中的常剪主播清單（去重、清洗、上限 200 筆，不洩漏本機路徑）。"""
+    from local_bridge import _is_valid_bridge_url
+
+    merged: List[Dict[str, Any]] = []
+    by_url_key: Dict[str, Dict[str, Any]] = {}
+    by_name_key: Dict[str, Dict[str, Any]] = {}
+
+    def _upsert(name: str, channel_url: str, aliases: Sequence[str], source: str) -> None:
+        c_name = _clean_strict_text(name, MAX_CHANNEL_NAME_LEN)
+        c_url = _clean_strict_text(channel_url, MAX_CHANNEL_URL_LEN)
+        if c_url and not _is_valid_bridge_url(c_url):
+            c_url = ""
+        if not c_name and not c_url:
+            return
+        u_key = _normalize_channel_url_key(c_url) if c_url else ""
+        n_key = c_name.casefold() if c_name else ""
+
+        target_rec: Optional[Dict[str, Any]] = None
+        if u_key and u_key in by_url_key:
+            target_rec = by_url_key[u_key]
+        elif n_key and n_key in by_name_key:
+            target_rec = by_name_key[n_key]
+
+        if target_rec is None:
+            rec: Dict[str, Any] = {
+                "name": c_name or c_url[:MAX_CHANNEL_NAME_LEN],
+                "channel_url": c_url,
+                "aliases": [],
+                "sources": [source],
+            }
+            merged.append(rec)
+            if u_key:
+                by_url_key[u_key] = rec
+            if n_key:
+                by_name_key[n_key] = rec
+            target_rec = rec
+        else:
+            if not target_rec["channel_url"] and c_url:
+                target_rec["channel_url"] = c_url
+                if u_key:
+                    by_url_key[u_key] = target_rec
+            if (not target_rec["name"] or target_rec["name"].startswith("http")) and c_name:
+                target_rec["name"] = c_name
+                if n_key:
+                    by_name_key[n_key] = target_rec
+            if source not in target_rec["sources"]:
+                target_rec["sources"].append(source)
+
+        existing_a = {target_rec["name"].casefold()} | {a.casefold() for a in target_rec["aliases"]}
+        for a in aliases:
+            ca = _clean_strict_text(a, MAX_CHANNEL_NAME_LEN)
+            if ca and ca.casefold() not in existing_a and len(target_rec["aliases"]) < MAX_CHANNEL_ALIASES_PER_ENTRY:
+                existing_a.add(ca.casefold())
+                target_rec["aliases"].append(ca)
+
+    # 1. 別名簿優先
+    for entry in load_channel_aliases(storage_path=aliases_path):
+        _upsert(
+            str(entry.get("name") or ""),
+            str(entry.get("channel_url") or ""),
+            list(entry.get("aliases") or []),
+            "aliases",
+        )
+
+    # 2. 預約排程項目
+    for it in schedule_items or ():
+        s_name = _clean_strict_text(getattr(it, "streamer", ""), MAX_CHANNEL_NAME_LEN)
+        s_url = str(getattr(it, "url", "") or "").strip()
+        s_mode = str(getattr(it, "mode", "") or "")
+        ch_url = s_url if (s_mode == MODE_CHANNEL_WINDOW or _is_channel_page_url(s_url)) else ""
+        if s_name or ch_url:
+            _upsert(s_name, ch_url, (), "schedule")
+
+    # 3. 本機直播庫（僅在明確指定目錄或非測試模式下掃描）
+    eff_vod_dir = vod_downloads_dir
+    if eff_vod_dir is None and os.environ.get("VTPULSE_TEST_MODE", "").strip() != "1":
+        eff_vod_dir = Path(__file__).resolve().parent / "downloads"
+    for row in _scan_vod_library_channels(eff_vod_dir):
+        _upsert(row.get("name", ""), row.get("channel_url", ""), (), "library")
+
+    q = _clean_strict_text(query, MAX_CHANNEL_NAME_LEN).casefold()
+    if q:
+        filtered: List[Dict[str, Any]] = []
+        for rec in merged:
+            hay_parts = [rec["name"], rec["channel_url"], *rec["aliases"]]
+            if any(q in str(p).casefold() for p in hay_parts if p):
+                filtered.append(rec)
+        merged = filtered
+
+    eff_limit = max(1, min(int(limit or MAX_LIST_CHANNELS), MAX_LIST_CHANNELS))
+    return merged[:eff_limit]
+
+
+def resolve_channel_target(
+    target: str,
+    *,
+    channels: Optional[Sequence[Mapping[str, Any]]] = None,
+    aliases_path: Optional[Path] = None,
+    schedule_items: Optional[Sequence[ScheduledLiveItem]] = None,
+    vod_downloads_dir: Optional[Path] = None,
+) -> Tuple[str, str, str]:
+    """將頻道網址或主播名稱／綽號解析為 (公開頻道網址, 對應主播名稱, 來源類型 'url'|'alias')。"""
+    raw = str(target or "").strip()
+    if not raw:
+        raise ValueError(tr_log("target 不可為空，請提供頻道網址或主播名稱。"))
+
+    from local_bridge import _is_valid_bridge_url_resolved
+
+    looks_like_url = "://" in raw or raw.lower().startswith(("http:", "https:", "file:", "ftp:"))
+    if looks_like_url:
+        if len(raw) > 2048 or not _is_valid_bridge_url_resolved(raw):
+            raise ValueError(tr_log("目標網址無效或指向非公開位址（僅允許公開 http:// 或 https:// 網址）。"))
+        clean_url = _clean_strict_text(raw, MAX_CHANNEL_URL_LEN)
+        known = list(channels) if channels is not None else collect_known_channels(
+            aliases_path=aliases_path,
+            schedule_items=schedule_items,
+            vod_downloads_dir=vod_downloads_dir,
+        )
+        u_key = _normalize_channel_url_key(clean_url)
+        matched_name = ""
+        for ch in known:
+            if u_key and _normalize_channel_url_key(str(ch.get("channel_url") or "")) == u_key:
+                matched_name = _clean_strict_text(ch.get("name"), MAX_CHANNEL_NAME_LEN)
+                break
+        return clean_url, matched_name, "url"
+
+    q = _clean_strict_text(raw, MAX_CHANNEL_NAME_LEN)
+    if not q:
+        raise ValueError(tr_log("target 不可為空或僅包含控制字元。"))
+    q_low = q.casefold()
+
+    known = list(channels) if channels is not None else collect_known_channels(
+        aliases_path=aliases_path,
+        schedule_items=schedule_items,
+        vod_downloads_dir=vod_downloads_dir,
+    )
+
+    # 1. 精確比對名稱或綽號
+    for ch in known:
+        c_url = str(ch.get("channel_url") or "").strip()
+        if not c_url:
+            continue
+        c_name = str(ch.get("name") or "").strip()
+        c_aliases = [str(a).strip() for a in (ch.get("aliases") or ()) if str(a).strip()]
+        if q_low == c_name.casefold() or any(q_low == a.casefold() for a in c_aliases):
+            if not _is_valid_bridge_url_resolved(c_url):
+                raise ValueError(tr_log(f"主播「{c_name}」已存頻道網址未通過公開安全檢查。"))
+            return _clean_strict_text(c_url, MAX_CHANNEL_URL_LEN), _clean_strict_text(c_name, MAX_CHANNEL_NAME_LEN), "alias"
+
+    # 2. 子字串模糊比對名稱或綽號
+    for ch in known:
+        c_url = str(ch.get("channel_url") or "").strip()
+        if not c_url:
+            continue
+        c_name = str(ch.get("name") or "").strip()
+        c_aliases = [str(a).strip() for a in (ch.get("aliases") or ()) if str(a).strip()]
+        if q_low in c_name.casefold() or any(q_low in a.casefold() for a in c_aliases):
+            if not _is_valid_bridge_url_resolved(c_url):
+                raise ValueError(tr_log(f"主播「{c_name}」已存頻道網址未通過公開安全檢查。"))
+            return _clean_strict_text(c_url, MAX_CHANNEL_URL_LEN), _clean_strict_text(c_name, MAX_CHANNEL_NAME_LEN), "alias"
+
+    raise ValueError(tr_log(f"找不到符合「{q}」且具備頻道網址的主播，請先使用 vtpulse_save_channel 儲存頻道網址，或直接提供公開網址。"))
+
+
+def _extract_yt_initial_data(html_text: str) -> Optional[Dict[str, Any]]:
+    """自 YouTube 頻道頁 HTML 解析 ytInitialData JSON 物件。"""
+    if not html_text:
+        return None
+    decoder = json.JSONDecoder()
+    for match in _YT_INITIAL_DATA_RE.finditer(html_text):
+        brace_idx = match.end() - 1
+        try:
+            obj, _end = decoder.raw_decode(html_text, brace_idx)
+        except (ValueError, TypeError):
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return None
+
+
+def _extract_yt_text(node: Any) -> str:
+    if isinstance(node, str):
+        return node
+    if isinstance(node, dict):
+        if isinstance(node.get("simpleText"), str):
+            return node["simpleText"]
+        runs = node.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict))
+    return ""
+
+
+def _iter_yt_video_renderers(obj: Any, out: List[Dict[str, Any]], depth: int = 0) -> None:
+    if depth > 40 or len(out) >= 120:
+        return
+    if isinstance(obj, dict):
+        vr = obj.get("videoRenderer")
+        if isinstance(vr, dict):
+            out.append(vr)
+        for v in obj.values():
+            if isinstance(v, (dict, list)):
+                _iter_yt_video_renderers(v, out, depth + 1)
+    elif isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, (dict, list)):
+                _iter_yt_video_renderers(item, out, depth + 1)
+
+
+def parse_youtube_channel_streams_html(
+    html_text: str,
+    *,
+    now_ts: Optional[float] = None,
+) -> List[Dict[str, Any]]:
+    """純函式解析 YouTube 頻道 /streams 頁 HTML，擷取直播中與即將開播待機室清單（已嚴格清洗，上限 20 筆）。"""
+    _now_f = time.time() if now_ts is None else float(now_ts)
+    data = _extract_yt_initial_data(str(html_text or ""))
+    if not isinstance(data, dict):
+        return []
+    renderers: List[Dict[str, Any]] = []
+    _iter_yt_video_renderers(data, renderers)
+
+    items: List[Dict[str, Any]] = []
+    seen_ids: Set[str] = set()
+    for vr in renderers:
+        vid = _clean_strict_text(vr.get("videoId"), 32)
+        if not vid or vid in seen_ids:
+            continue
+        if not re.match(r"^[A-Za-z0-9_-]{6,20}$", vid):
+            continue
+        title = _clean_strict_text(_extract_yt_text(vr.get("title")), MAX_PROBE_TITLE_LEN)
+        upcoming = vr.get("upcomingEventData") if isinstance(vr.get("upcomingEventData"), dict) else {}
+        sched_ts = _parse_iso_or_epoch_ts(upcoming.get("startTime"))
+
+        is_live = False
+        is_upcoming = bool(upcoming) or sched_ts > 0.0
+
+        badges = vr.get("badges")
+        if isinstance(badges, list):
+            for b in badges:
+                if not isinstance(b, dict):
+                    continue
+                mbr = b.get("metadataBadgeRenderer")
+                if isinstance(mbr, dict):
+                    style = str(mbr.get("style") or "").upper()
+                    label = str(mbr.get("label") or "").upper()
+                    if "LIVE_NOW" in style or style == "BADGE_STYLE_TYPE_LIVE_NOW" or label == "LIVE":
+                        is_live = True
+
+        overlays = vr.get("thumbnailOverlays")
+        if isinstance(overlays, list):
+            for ov in overlays:
+                if not isinstance(ov, dict):
+                    continue
+                tsr = ov.get("thumbnailOverlayTimeStatusRenderer")
+                if isinstance(tsr, dict):
+                    style = str(tsr.get("style") or "").upper()
+                    if style == "LIVE":
+                        is_live = True
+                    elif style == "UPCOMING":
+                        is_upcoming = True
+
+        if is_live:
+            status = "is_live"
+        elif is_upcoming:
+            status = "is_upcoming"
+        else:
+            continue
+
+        seen_ids.add(vid)
+        items.append(
+            {
+                "title": title,
+                "status": status,
+                "scheduled_start_ts": float(sched_ts),
+                "scheduled_start_time": _format_local_iso(sched_ts) if sched_ts > 0.0 else "",
+                "url": f"https://www.youtube.com/watch?v={vid}",
+            }
+        )
+
+    # 直播中優先，待機室依預定開播時間由近到遠排序
+    items.sort(
+        key=lambda x: (
+            0 if x["status"] == "is_live" else 1,
+            x["scheduled_start_ts"] if x["scheduled_start_ts"] > 0.0 else 1e18,
+        )
+    )
+    return items[:MAX_PROBE_CHANNEL_ITEMS]
+
+
+def probe_channel_streams(
+    target: str,
+    *,
+    local_only: Optional[bool] = None,
+    timeout: float = 12.0,
+    aliases_path: Optional[Path] = None,
+    schedule_items: Optional[Sequence[ScheduledLiveItem]] = None,
+    vod_downloads_dir: Optional[Path] = None,
+    channels: Optional[Sequence[Mapping[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """探測頻道目前的「直播中」與「即將開播待機室」清單（防 SSRF、遵守僅本機模式、嚴格清洗輸出）。"""
+    resolved_url, matched_name, resolved_from = resolve_channel_target(
+        target,
+        channels=channels,
+        aliases_path=aliases_path,
+        schedule_items=schedule_items,
+        vod_downloads_dir=vod_downloads_dir,
+    )
+    is_local = bool(local_only) if local_only is not None else (
+        os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+    )
+    if is_local:
+        return {
+            "ok": False,
+            "local_only": True,
+            "error": "目前已啟用「僅本機模式」，已阻擋對外頻道探測請求。",
+            "channel_name": matched_name,
+            "channel_url": resolved_url,
+            "resolved_from": resolved_from,
+            "count": 0,
+            "items": [],
+        }
+
+    from local_bridge import open_public_url
+
+    yt_streams_url = _to_youtube_streams_url(resolved_url)
+    if yt_streams_url:
+        req = urllib.request.Request(
+            yt_streams_url,
+            headers={
+                "User-Agent": _YOUTUBE_DESKTOP_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+            },
+            method="GET",
+        )
+        try:
+            with open_public_url(req, timeout=max(3.0, min(float(timeout), 15.0))) as resp:
+                raw_bytes = resp.read(_YOUTUBE_HTML_MAX_BYTES)
+            html_text = raw_bytes.decode("utf-8", errors="replace")
+        except Exception as exc:
+            return {
+                "ok": False,
+                "local_only": False,
+                "error": _clean_strict_text(str(exc), 200) or "頻道連線探測失敗。",
+                "channel_name": matched_name,
+                "channel_url": resolved_url,
+                "resolved_from": resolved_from,
+                "count": 0,
+                "items": [],
+            }
+        items = parse_youtube_channel_streams_html(html_text)
+        return {
+            "ok": True,
+            "local_only": False,
+            "channel_name": matched_name,
+            "channel_url": resolved_url,
+            "resolved_from": resolved_from,
+            "count": len(items),
+            "items": items[:MAX_PROBE_CHANNEL_ITEMS],
+        }
+
+    # 單場網址或非 YouTube 頻道：復用 probe_live_schedule_url（YouTube 直讀走 open_public_url，其他走 CREATE_NO_WINDOW yt-dlp）
+    res = probe_live_schedule_url(resolved_url, local_only=False, timeout=timeout)
+    if not res.get("ok"):
+        return {
+            "ok": False,
+            "local_only": bool(res.get("local_only")),
+            "error": _clean_strict_text(res.get("error") or "探測失敗。", 200),
+            "channel_name": matched_name,
+            "channel_url": resolved_url,
+            "resolved_from": resolved_from,
+            "count": 0,
+            "items": [],
+        }
+
+    items_out: List[Dict[str, Any]] = []
+    live_status = str(res.get("live_status") or "").strip().lower()
+    is_live = bool(res.get("is_live")) or live_status == "is_live"
+    is_upcoming = live_status == "is_upcoming"
+    if is_live or is_upcoming:
+        sched_ts = float(res.get("scheduled_start_ts") or res.get("release_timestamp") or 0.0)
+        items_out.append(
+            {
+                "title": _clean_strict_text(res.get("title"), MAX_PROBE_TITLE_LEN),
+                "status": "is_live" if is_live else "is_upcoming",
+                "scheduled_start_ts": sched_ts,
+                "scheduled_start_time": _format_local_iso(sched_ts) if sched_ts > 0.0 else "",
+                "url": _clean_strict_text(resolved_url, MAX_CHANNEL_URL_LEN),
+            }
+        )
+    uploader_name = matched_name or _clean_strict_text(res.get("uploader"), MAX_CHANNEL_NAME_LEN)
+    return {
+        "ok": True,
+        "local_only": False,
+        "channel_name": uploader_name,
+        "channel_url": resolved_url,
+        "resolved_from": resolved_from,
+        "count": len(items_out),
+        "items": items_out[:MAX_PROBE_CHANNEL_ITEMS],
+    }

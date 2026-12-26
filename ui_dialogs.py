@@ -1963,6 +1963,23 @@ class AppSettingsDialog(tk.Toplevel):
 
         pref_frame.columnconfigure(1, weight=1)
 
+        # 區塊 5：剪輯試聽快捷鍵設定
+        shortcut_frame = ttk.LabelFrame(content, text=t("settings.trim_shortcuts_section"))
+        shortcut_frame.pack(fill="x", padx=12, pady=4)
+        sc_row = ttk.Frame(shortcut_frame)
+        sc_row.pack(fill="x", padx=10, pady=6)
+        cur_preset = str(getattr(self.app, "trim_shortcut_preset", "") or "")
+        self.trim_shortcut_status_var = tk.StringVar(
+            value=t("settings.trim_shortcuts_current", preset=cur_preset)
+        )
+        ttk.Label(sc_row, textvariable=self.trim_shortcut_status_var).pack(side="left")
+        self.btn_trim_shortcuts = ttk.Button(
+            sc_row,
+            text=t("settings.trim_shortcuts_btn"),
+            command=self._open_trim_shortcuts_dialog,
+        )
+        self.btn_trim_shortcuts.pack(side="right")
+
         # 填充底部動作列按鈕（btn_bar 已於頂部優先 pack(side="bottom") 固定）
         self.save_btn = ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close, state="disabled")
         self.save_btn.pack(side="left")
@@ -1970,6 +1987,26 @@ class AppSettingsDialog(tk.Toplevel):
         ttk.Button(btn_bar, text=t("mcp_adv.open_btn"), command=self.app.open_advanced_mcp_dialog).pack(side="left", padx=(8, 0))
         self.cancel_btn = ttk.Button(btn_bar, text="取消", command=self._request_close)
         self.cancel_btn.pack(side="right")
+
+    def _open_trim_shortcuts_dialog(self) -> Any:
+        from trim_shortcuts import PRESET_CUSTOM, PRESET_DAVINCI, get_effective_keymap
+        from ui_trim_tk import ShortcutConfigDialog
+
+        preset = str(getattr(self.app, "trim_shortcut_preset", PRESET_DAVINCI) or PRESET_DAVINCI)
+        custom_map = dict(getattr(self.app, "trim_custom_shortcuts", {}) or {})
+        effective = get_effective_keymap(preset, custom_map)
+
+        def _on_saved(new_map: Dict[str, str]) -> None:
+            self.app.trim_custom_shortcuts = dict(new_map)
+            self.app.trim_shortcut_preset = PRESET_CUSTOM
+            if hasattr(self.app, "_save_config"):
+                self.app._save_config()
+            if hasattr(self, "trim_shortcut_status_var"):
+                self.trim_shortcut_status_var.set(
+                    t("settings.trim_shortcuts_current", preset=PRESET_CUSTOM)
+                )
+
+        return ShortcutConfigDialog(self, effective, _on_saved)
 
 
 

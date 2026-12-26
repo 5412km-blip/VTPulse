@@ -40,10 +40,20 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
 # 必須在 UI 對話框類別定義前安裝，讓 Toplevel 子類別也能使用隱藏建構流程。
 from live_scheduler import (
     LiveScheduleManager,
+    MODE_CHANNEL_WINDOW,
+    MODE_WAITING_ROOM,
     PROJECT_TYPE_RELAY,
     ScheduledLiveItem,
+    _clean_strict_text as _sched_clean_text,
+    _format_local_iso as _sched_format_iso,
+    _is_channel_page_url as _sched_is_channel_url,
     clamp_max_concurrent_live_records,
+    collect_known_channels,
     format_relay_leg_title,
+    parse_schedule_time_input,
+    probe_channel_streams,
+    resolve_channel_target,
+    save_channel_alias,
 )
 from ui_theme import install_toplevel_auto_prepare as _install_toplevel_auto_prepare
 _install_toplevel_auto_prepare()
@@ -495,6 +505,7 @@ from nle_export import (  # noqa: E402
     export_clips_to_edl,
     export_clips_to_fcpxml,
     probe_video_stream_info,
+    read_video_range_offset_sec,
 )
 
 
@@ -569,6 +580,7 @@ from i18n import (
     normalize_song_split_code,
     set_language,
     t,
+    t_for_lang,
     to_canonical_zh,
     tr_log,
     tr_text,
@@ -683,6 +695,296 @@ def should_prompt_nvidia_cuda_install(
         and not local_only
         and not dismissed
     )
+
+
+def build_hotspot_only_clips(
+    clusters: Sequence[HotspotCluster],
+    before_sec: float = 40.0,
+    after_sec: float = 30.0,
+    merge_gap_sec: float = 0.0,
+    video_duration: Optional[float] = None,
+    existing_intervals: Optional[Sequence[tuple[int, int]]] = None,
+    song_exclude_intervals: Optional[Sequence[tuple[int, int]]] = None,
+    ui_language: Optional[str] = None,
+) -> List[HighlightClip]:
+    """
+    免 AI 純熱點模式：將第一關熱點掃描結果（彈幕突波／YouTube 熱力圖／音訊突波）
+    套用合併間隔、前抓／後抓並夾限於有效片長內，直接轉為四語候選 HighlightClip 清單。
+    """
+    if not clusters:
+        return []
+
+    lang = normalize_language_code(ui_language) if ui_language else get_language()
+    tag = t_for_lang("hotspot_only.tag", lang)
+    sep_src = " + " if lang in ("en", "ko") else "＋"
+    sep_met = " | " if lang in ("en", "ko") else "｜"
+    eff_before = max(0.0, float(before_sec or 0.0))
+    eff_after = max(0.0, float(after_sec or 0.0))
+    eff_gap = max(0.0, float(merge_gap_sec or 0.0))
+    max_dur = float(video_duration) if (video_duration is not None and float(video_duration) > 0.0) else None
+
+    # 1. 先對相鄰原始熱點群組依 merge_gap_sec 合併（保留較高熱度與合併指標）
+    sorted_clusters = sorted(clusters, key=lambda c: (int(c.start_sec), int(c.end_sec)))
+    merged_groups: List[dict[str, Any]] = []
+    for cl in sorted_clusters:
+        cs = max(0, int(cl.start_sec))
+        ce = max(cs, int(cl.end_sec))
+        samples = list(getattr(cl, "sample_chats", None) or [])
+        hm_val = float(cl.heatmap_score) if getattr(cl, "heatmap_score", None) is not None else None
+        aud_peak = float(cl.audio_peak_db) if getattr(cl, "audio_peak_db", None) is not None else None
+        aud_mean = float(cl.audio_mean_db) if getattr(cl, "audio_mean_db", None) is not None else None
+        if merged_groups and (cs - merged_groups[-1]["end_sec"]) <= eff_gap:
+            g = merged_groups[-1]
+            g["end_sec"] = max(g["end_sec"], ce)
+            if int(cl.peak_count or 0) > g["peak_count"]:
+                g["peak_count"] = int(cl.peak_count or 0)
+                g["peak_sec"] = int(cl.peak_sec)
+            g["total_count"] += int(cl.total_count or 0)
+            g["samples"].extend(samples)
+            if hm_val is not None:
+                g["heatmap_score"] = max(g["heatmap_score"], hm_val) if g["heatmap_score"] is not None else hm_val
+            if aud_peak is not None:
+                g["audio_peak_db"] = max(g["audio_peak_db"], aud_peak) if g["audio_peak_db"] is not None else aud_peak
+            if aud_mean is not None:
+                g["audio_mean_db"] = max(g["audio_mean_db"], aud_mean) if g["audio_mean_db"] is not None else aud_mean
+        else:
+            merged_groups.append(
+                {
+                    "start_sec": cs,
+                    "end_sec": ce,
+                    "peak_sec": int(cl.peak_sec),
+                    "peak_count": int(cl.peak_count or 0),
+                    "total_count": int(cl.total_count or 0),
+                    "samples": samples,
+                    "heatmap_score": hm_val,
+                    "audio_peak_db": aud_peak,
+                    "audio_mean_db": aud_mean,
+                }
+            )
+
+    # 2. 展開前抓／後抓並夾限於有效片長內，若展開後相鄰重疊則合併避免重複候選
+    expanded: List[dict[str, Any]] = []
+    for g in merged_groups:
+        s_sec = max(0.0, float(g["start_sec"]) - eff_before)
+        e_sec = float(g["end_sec"]) + eff_after
+        if max_dur is not None:
+            s_sec = min(s_sec, max(0.0, max_dur - 1.0))
+            e_sec = min(max_dur, max(e_sec, s_sec + 1.0))
+            if e_sec <= s_sec:
+                e_sec = max_dur
+        elif e_sec <= s_sec:
+            e_sec = s_sec + 1.0
+        g_item = dict(g)
+        g_item["win_start"] = round(s_sec, 2)
+        g_item["win_end"] = round(e_sec, 2)
+        if expanded and g_item["win_start"] <= expanded[-1]["win_end"]:
+            prev = expanded[-1]
+            prev["win_end"] = max(prev["win_end"], g_item["win_end"])
+            if g_item["peak_count"] > prev["peak_count"]:
+                prev["peak_count"] = g_item["peak_count"]
+                prev["peak_sec"] = g_item["peak_sec"]
+            prev["total_count"] += g_item["total_count"]
+            prev["samples"].extend(g_item["samples"])
+            if g_item["heatmap_score"] is not None:
+                prev["heatmap_score"] = (
+                    max(prev["heatmap_score"], g_item["heatmap_score"])
+                    if prev["heatmap_score"] is not None
+                    else g_item["heatmap_score"]
+                )
+            if g_item["audio_peak_db"] is not None:
+                prev["audio_peak_db"] = (
+                    max(prev["audio_peak_db"], g_item["audio_peak_db"])
+                    if prev["audio_peak_db"] is not None
+                    else g_item["audio_peak_db"]
+                )
+        else:
+            expanded.append(g_item)
+
+    # 3. 轉換為帶四語標題與來源指標摘要的 HighlightClip，並套用既有切片／歌曲互斥過濾
+    out_clips: List[HighlightClip] = []
+    for g in expanded:
+        samples = g["samples"]
+        hm_score = g["heatmap_score"]
+        aud_peak = g["audio_peak_db"]
+        has_hm = bool(hm_score is not None and hm_score >= 0.45) or any(
+            ("[YouTube" in str(s)) and ("重播" in str(s) or "熱點" in str(s)) for s in samples
+        )
+        has_aud = any("音軌音量突波" in str(s) or "音量突波" in str(s) for s in samples)
+        has_chat = any(
+            str(s).strip()
+            and not str(s).startswith("[YouTube")
+            and not str(s).startswith("[音軌音量突波")
+            for s in samples
+        )
+
+        sources: List[str] = []
+        if has_chat:
+            sources.append(t_for_lang("hotspot_only.src_chat", lang))
+        if has_hm:
+            sources.append(t_for_lang("hotspot_only.src_heatmap", lang))
+        if has_aud or (not sources and aud_peak is not None):
+            sources.append(t_for_lang("hotspot_only.src_audio", lang))
+        if not sources:
+            sources.append(t_for_lang("hotspot_only.src_chat", lang))
+
+        metrics: List[str] = [
+            t_for_lang("hotspot_only.metric_heat", lang, score=int(g["peak_count"]))
+        ]
+        if hm_score is not None and hm_score > 0.0:
+            metrics.append(t_for_lang("hotspot_only.metric_replay", lang, pct=int(round(hm_score * 100.0))))
+        if aud_peak is not None:
+            metrics.append(t_for_lang("hotspot_only.metric_audio", lang, peak=float(aud_peak)))
+
+        sources_str = sep_src.join(sources)
+        metrics_str = sep_met.join(metrics)
+        pk_sec = int(max(0, g["peak_sec"]))
+        title = f"{tag} {sources[0]} {format_seconds(pk_sec)}"
+        reason = t_for_lang("hotspot_only.reason_fmt", lang, sources=sources_str, metrics=metrics_str)
+
+        clip = HighlightClip(
+            is_highlight=True,
+            start_time=float(g["win_start"]),
+            end_time=float(g["win_end"]),
+            title=title,
+            reason=reason,
+            peak_sec=pk_sec,
+            setup=sources_str,
+            punchline=metrics_str,
+            selected=True,
+        )
+        if existing_intervals and is_clip_overlapping_existing(clip, existing_intervals):
+            continue
+        if song_exclude_intervals and is_clip_overlapping_existing(
+            clip, song_exclude_intervals, min_overlap_sec=20.0, min_overlap_ratio=0.35
+        ):
+            continue
+        out_clips.append(clip)
+
+    out_clips.sort(key=lambda c: (c.start_time, c.end_time))
+    return out_clips
+
+
+def build_chat_density_curve(
+    chat_path: Path,
+    bins: int = 120,
+    total_duration_hint: Optional[float] = None,
+) -> List[dict[str, float]]:
+    """快速解析彈幕檔時間分布，產出正規化熱度曲線供全片總覽條即時預覽。"""
+    if not chat_path or not chat_path.is_file():
+        return []
+    try:
+        from bot import _py_extract_chat_events
+        events = _py_extract_chat_events(chat_path)
+    except Exception:
+        return []
+    if not events:
+        return []
+    max_t = max((float(ev[0]) for ev in events), default=0.0)
+    if total_duration_hint is not None and float(total_duration_hint) > max_t:
+        max_t = float(total_duration_hint)
+    if max_t <= 0.0:
+        return []
+    n_bins = max(24, min(240, int(bins)))
+    counts = [0.0] * n_bins
+    for ev in events:
+        t_sec = max(0.0, float(ev[0]))
+        w = max(1.0, float(ev[2]) if len(ev) >= 3 else 1.0)
+        idx = int(min(n_bins - 1, (t_sec / max_t) * n_bins))
+        counts[idx] += w
+    peak = max(counts) if counts else 0.0
+    if peak <= 0.0:
+        return []
+    step = max_t / float(n_bins)
+    curve: List[dict[str, float]] = []
+    for i, val in enumerate(counts):
+        curve.append(
+            {
+                "start_time": round(i * step, 3),
+                "end_time": round((i + 1) * step, 3),
+                "value": round(min(1.0, val / peak), 4),
+            }
+        )
+    return curve
+
+
+def overview_x_to_sec(
+    x: float,
+    canvas_width: float,
+    total_sec: float,
+    pad_x: float = 8.0,
+    range_offset_sec: float = 0.0,
+) -> tuple[float, float]:
+    """將熱點總覽條 Canvas X 座標換算為 (片內相對秒數, 含 _range_offset_sec 原片絕對秒數)。"""
+    offset = max(0.0, float(range_offset_sec or 0.0))
+    dur = float(total_sec or 0.0)
+    bar_w = float(canvas_width) - float(pad_x) * 2.0
+    if dur <= 0.0 or bar_w <= 0.0:
+        return 0.0, offset
+    ratio = (float(x) - float(pad_x)) / bar_w
+    ratio = max(0.0, min(1.0, ratio))
+    rel_sec = round(ratio * dur, 2)
+    return rel_sec, round(rel_sec + offset, 2)
+
+
+def build_overview_click_range(
+    center_sec: float,
+    before_sec: float,
+    after_sec: float,
+    total_sec: float,
+    min_duration_sec: float = 3.0,
+    range_offset_sec: float = 0.0,
+    apply_offset: bool = False,
+) -> tuple[float, float]:
+    """以點擊時間點為中心，套用前抓／後抓秒數並夾限於 [0, total_sec]（可選套用 _range_offset_sec）。"""
+    dur = max(0.0, float(total_sec or 0.0))
+    if dur <= 0.0:
+        return 0.0, 0.0
+    c = max(0.0, min(dur, float(center_sec)))
+    s = max(0.0, c - max(0.0, float(before_sec or 0.0)))
+    e = min(dur, c + max(0.0, float(after_sec or 0.0)))
+    min_d = max(1.0, float(min_duration_sec or 3.0))
+    if (e - s) < min_d:
+        if dur <= min_d:
+            s, e = 0.0, dur
+        else:
+            half = min_d * 0.5
+            s = max(0.0, c - half)
+            e = min(dur, s + min_d)
+            if (e - s) < min_d:
+                s = max(0.0, e - min_d)
+    offset = max(0.0, float(range_offset_sec or 0.0)) if apply_offset else 0.0
+    return round(s + offset, 2), round(e + offset, 2)
+
+
+def build_overview_drag_range(
+    x1: float,
+    x2: float,
+    canvas_width: float,
+    total_sec: float,
+    pad_x: float = 8.0,
+    min_duration_sec: float = 3.0,
+    range_offset_sec: float = 0.0,
+    apply_offset: bool = False,
+) -> tuple[float, float]:
+    """將熱點總覽條拖曳起訖 X 座標換算為有效區間 [start_sec, end_sec]（含最小片長防呆與 _range_offset_sec）。"""
+    dur = max(0.0, float(total_sec or 0.0))
+    if dur <= 0.0:
+        return 0.0, 0.0
+    lo_x, hi_x = (float(x1), float(x2)) if float(x1) <= float(x2) else (float(x2), float(x1))
+    s, _ = overview_x_to_sec(lo_x, canvas_width, dur, pad_x=pad_x, range_offset_sec=0.0)
+    e, _ = overview_x_to_sec(hi_x, canvas_width, dur, pad_x=pad_x, range_offset_sec=0.0)
+    min_d = max(1.0, float(min_duration_sec or 3.0))
+    if (e - s) < min_d:
+        if dur <= min_d:
+            s, e = 0.0, dur
+        else:
+            mid = (s + e) * 0.5
+            s = max(0.0, mid - min_d * 0.5)
+            e = min(dur, s + min_d)
+            if (e - s) < min_d:
+                s = max(0.0, e - min_d)
+    offset = max(0.0, float(range_offset_sec or 0.0)) if apply_offset else 0.0
+    return round(s + offset, 2), round(e + offset, 2)
 
 
 OPENAI_COMPAT_PRESETS: tuple[dict[str, Any], ...] = (
@@ -870,8 +1172,13 @@ class ClipperApp(tk.Tk):
         self._cloud_cut_active: bool = False
         self._last_download_video_only = False
         self._cached_video_duration: Optional[float] = None
+        self._range_offset_sec: float = 0.0
         self._timeline_rects: List[tuple[float, float, int]] = []
         self._current_heatmap: List[dict[str, float]] = []
+        self._chat_preview_curve: List[dict[str, float]] = []
+        self._overview_curve_gen: int = 0
+        self._overview_drag_state: Optional[dict[str, Any]] = None
+        self._overview_skip_next_release: bool = False
         self._discovered_gemini_models: List[str] = []
         self._discovered_openai_models: List[str] = []
         self.trim_shortcut_preset: str = PRESET_DAVINCI
@@ -1506,16 +1813,18 @@ class ClipperApp(tk.Tk):
         # 整場直播熱點總覽條（Source Timeline）
         overview_hdr = ttk.Frame(clip_frame)
         overview_hdr.pack(fill="x", padx=6, pady=(4, 1))
-        self.overview_info_var = tk.StringVar(value="整場直播熱點總覽：完成 Step 1 後將顯示全片爆點分布（點擊色塊可快速跳選）")
+        self.overview_info_var = tk.StringVar(value=t("overview.info_empty"))
         ttk.Label(overview_hdr, textvariable=self.overview_info_var, foreground="#444", font=("Microsoft JhengHei UI", 8)).pack(side="left")
 
         self.overview_canvas = tk.Canvas(clip_frame, height=34, bg="#1e1e1e", highlightthickness=1, highlightbackground="#444")
         self.overview_canvas.pack(fill="x", padx=6, pady=(0, 4))
         self.overview_canvas.bind("<Configure>", lambda _e: self._redraw_overview_timeline())
-        self.overview_canvas.bind("<Button-1>", self._on_overview_click)
+        self.overview_canvas.bind("<Button-1>", self._on_overview_press)
+        self.overview_canvas.bind("<B1-Motion>", self._on_overview_drag)
+        self.overview_canvas.bind("<ButtonRelease-1>", self._on_overview_release)
         self.overview_canvas.bind("<Double-1>", self._on_overview_double_click)
         self.overview_canvas.bind("<Motion>", self._on_overview_hover)
-        self.overview_canvas.bind("<Leave>", lambda _e: self._reset_overview_info())
+        self.overview_canvas.bind("<Leave>", self._on_overview_leave)
 
         tree_box = ttk.Frame(clip_frame)
         tree_box.pack(fill="both", expand=True, padx=6, pady=(0, 2))
@@ -2601,6 +2910,10 @@ class ClipperApp(tk.Tk):
             pass
         try:
             self._refresh_song_split_lock_ui()
+        except Exception:
+            pass
+        try:
+            self._reset_overview_info()
         except Exception:
             pass
         try:
@@ -7458,28 +7771,134 @@ class ClipperApp(tk.Tk):
         self._sync_ui_button_states()
 
     def _get_overview_total_sec(self) -> float:
-        max_clip = max((c.end_time for c in self.clips), default=0.0)
+        max_clip = max((float(c.end_time) for c in self.clips), default=0.0)
         max_cluster = max((float(c.end_sec) for c in self.clusters), default=0.0)
-        base = max(max_clip, max_cluster)
+        max_hm = max((float(seg.get("end_time", 0.0)) for seg in (self._current_heatmap or [])), default=0.0)
+        max_chat_curve = max((float(seg.get("end_time", 0.0)) for seg in (getattr(self, "_chat_preview_curve", None) or [])), default=0.0)
+        base = max(max_clip, max_cluster, max_hm, max_chat_curve)
         if self._cached_video_duration and self._cached_video_duration > 0:
-            return max(self._cached_video_duration, base)
-        return max(base * 1.05, 60.0) if base > 0 else 0.0
+            return max(float(self._cached_video_duration), base)
+        return max(base * 1.02, 60.0) if base > 0 else 0.0
+
+    def _get_overview_heat_at(self, rel_sec: float) -> Optional[float]:
+        """查詢目前載入的熱力圖或彈幕密度曲線在指定片內秒數的熱度值（0.0..1.0）。"""
+        curve = self._current_heatmap or getattr(self, "_chat_preview_curve", None) or []
+        if not curve:
+            return None
+        for seg in curve:
+            st = float(seg.get("start_time", 0.0))
+            et = float(seg.get("end_time", st))
+            if st <= rel_sec <= et:
+                return max(0.0, min(1.0, float(seg.get("value", 0.0))))
+        return None
+
+    def _load_overview_preview_curve_async(
+        self,
+        video_path: Optional[Path] = None,
+        chat_path: Optional[Path] = None,
+        info_path: Optional[Path] = None,
+    ) -> None:
+        """載入素材時立即嘗試載入 YouTube 熱力圖或背景快速解析彈幕曲線並繪製到總覽條。"""
+        self._overview_curve_gen = int(getattr(self, "_overview_curve_gen", 0)) + 1
+        cur_gen = self._overview_curve_gen
+        self._chat_preview_curve = []
+
+        # 讀取 .info.json 的 _range_offset_sec 與 duration 作為即時基準
+        probe_candidates: List[Path] = []
+        if info_path is not None and info_path.is_file():
+            probe_candidates.append(info_path)
+        if video_path is not None and video_path.is_file():
+            probe_candidates.append(video_path)
+        if chat_path is not None and chat_path.is_file():
+            probe_candidates.append(chat_path)
+
+        offset_sec = 0.0
+        info_dur: Optional[float] = None
+        for cand in probe_candidates:
+            info_f: Optional[Path] = None
+            if cand.name.endswith(".info.json") and cand.is_file():
+                info_f = cand
+            elif cand.is_file():
+                same_stem = cand.with_suffix(".info.json")
+                if same_stem.is_file():
+                    info_f = same_stem
+                else:
+                    found_infos = sorted(cand.parent.glob("*.info.json"))
+                    if found_infos:
+                        info_f = found_infos[0]
+            if info_f is not None and info_f.is_file():
+                offset_sec = read_video_range_offset_sec(info_f)
+                try:
+                    info_d = json.loads(info_f.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(info_d, dict) and info_d.get("duration"):
+                        d_val = float(info_d["duration"])
+                        if d_val > 0:
+                            info_dur = d_val
+                except Exception:
+                    pass
+                break
+        self._range_offset_sec = offset_sec
+        if info_dur and (not self._cached_video_duration or self._cached_video_duration <= 0):
+            self._cached_video_duration = info_dur
+
+        # 1. 優先直接載入 YouTube 熱力圖（同步、極快）
+        loaded_hm: List[dict[str, float]] = []
+        for cand in probe_candidates:
+            loaded_hm = load_youtube_heatmap(cand)
+            if loaded_hm:
+                break
+        if loaded_hm:
+            self._current_heatmap = loaded_hm
+            self._redraw_overview_timeline()
+            return
+
+        # 若無 YouTube 熱力圖，清空舊熱力圖避免殘留
+        self._current_heatmap = []
+        self._redraw_overview_timeline()
+
+        # 2. 若有彈幕檔，於背景執行緒快速計算彈幕密度預覽曲線
+        if chat_path is not None and chat_path.is_file():
+            target_chat = Path(chat_path)
+            dur_hint = self._cached_video_duration
+
+            def _parse_chat_curve() -> None:
+                curve = build_chat_density_curve(target_chat, bins=120, total_duration_hint=dur_hint)
+                if not curve:
+                    return
+
+                def _apply_curve() -> None:
+                    if int(getattr(self, "_overview_curve_gen", 0)) != cur_gen:
+                        return
+                    if self._current_heatmap:
+                        return
+                    self._chat_preview_curve = curve
+                    self._redraw_overview_timeline()
+
+                try:
+                    self.after(0, _apply_curve)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            self._run_in_thread(_parse_chat_curve)
 
     def _reset_overview_info(self) -> None:
         total_sec = self._get_overview_total_sec()
+        dur_str = format_seconds(int(total_sec)) if total_sec > 0 else "--:--:--"
         if self.clips:
             sel_cnt = sum(1 for c in self.clips if c.selected)
-            dur_str = format_seconds(int(total_sec)) if total_sec > 0 else "--:--:--"
             self.overview_info_var.set(
-                tr_log(f"整場直播熱點總覽（總長 {dur_str}｜共 {len(self.clips)} 支候選，已勾選 {sel_cnt} 支｜點擊跳選、雙擊剪裁）")
+                t("overview.info_clips_ready", dur=dur_str, count=len(self.clips), selected=sel_cnt)
             )
         elif self.clusters:
-            dur_str = format_seconds(int(total_sec)) if total_sec > 0 else "--:--:--"
             self.overview_info_var.set(
-                tr_log(f"整場直播熱點總覽（總長 {dur_str}｜Step 1 偵測到 {len(self.clusters)} 個熱點區間，待 AI 分析）")
+                t("overview.info_clusters_ready", dur=dur_str, count=len(self.clusters))
+            )
+        elif self._current_heatmap or getattr(self, "_chat_preview_curve", None):
+            self.overview_info_var.set(
+                t("overview.info_curve_ready", dur=dur_str)
             )
         else:
-            self.overview_info_var.set(tr_log("整場直播熱點總覽：完成 Step 1 後將顯示全片爆點分布（點擊色塊可快速跳選）"))
+            self.overview_info_var.set(t("overview.info_empty"))
 
     def _redraw_overview_timeline(self) -> None:
         if not hasattr(self, "overview_canvas") or not self.overview_canvas.winfo_exists():
@@ -7499,8 +7918,8 @@ class ClipperApp(tk.Tk):
         if total_sec <= 0:
             return
 
-        # 若有 YouTube「最多人重播」熱力圖，先於背景繪製金色重播熱度曲線；
-        # 若該片無 YouTube 熱力圖（例如會限／剛結束直播），但已有 Step 1 熱點分布，則改畫藍綠色熱度波浪曲線
+        # 優先順序：YouTube「最多人重播」金色熱力圖 → 彈幕快速預覽青藍曲線 → Step 1 熱點分布曲線
+        chat_curve = getattr(self, "_chat_preview_curve", None) or []
         if self._current_heatmap:
             base_y = h - 12
             max_hm_h = max(6.0, float(h - 16))
@@ -7515,6 +7934,20 @@ class ClipperApp(tk.Tk):
             pts.extend([w - pad_x, base_y])
             if len(pts) >= 8:
                 c.create_polygon(*pts, fill="#3d3422", outline="#a88b4a", width=1)
+        elif chat_curve:
+            base_y = h - 12
+            max_hm_h = max(6.0, float(h - 16))
+            pts = [pad_x, base_y]
+            for seg in chat_curve:
+                mid_t = (seg["start_time"] + seg["end_time"]) * 0.5
+                if mid_t < 0 or mid_t > total_sec:
+                    continue
+                px = pad_x + (mid_t / total_sec) * bar_w
+                py = base_y - max(0.0, min(1.0, seg["value"])) * max_hm_h
+                pts.extend([px, py])
+            pts.extend([w - pad_x, base_y])
+            if len(pts) >= 8:
+                c.create_polygon(*pts, fill="#1b3440", outline="#38bdf8", width=1)
         elif self.clusters:
             base_y = h - 12
             max_hm_h = max(6.0, float(h - 16))
@@ -7542,16 +7975,18 @@ class ClipperApp(tk.Tk):
             if len(pts) >= 8:
                 c.create_polygon(*pts, fill="#1b3440", outline="#38bdf8", width=1)
 
-        # 繪製每小時（或半小時）時間刻度
+        # 繪製每小時（或半小時）時間刻度（含 _range_offset_sec 顯示偏移）
+        offset_sec = max(0.0, float(getattr(self, "_range_offset_sec", 0.0) or 0.0))
         step = 3600 if total_sec >= 5400 else (1800 if total_sec >= 1800 else 600)
-        t = 0
-        while t <= total_sec:
-            x = pad_x + (t / total_sec) * bar_w
+        t_tick = 0
+        while t_tick <= total_sec:
+            x = pad_x + (t_tick / total_sec) * bar_w
             c.create_line(x, h - 12, x, h - 7, fill="#666")
-            lbl = f"{t // 3600}h" if step == 3600 else format_seconds(t)[:5]
-            anchor = "w" if t == 0 else ("e" if x > w - 34 else "center")
+            disp_t = int(round(t_tick + offset_sec))
+            lbl = f"{disp_t // 3600}h" if (step == 3600 and disp_t % 3600 == 0) else format_seconds(disp_t)[:5]
+            anchor = "w" if t_tick == 0 else ("e" if x > w - 34 else "center")
             c.create_text(x, h - 1, text=lbl, fill="#888", font=("Consolas", 7), anchor=f"s{anchor}" if anchor != "center" else "s")
-            t += step
+            t_tick += step
 
         # 若有 clips 畫出精華色塊；否則若只有 clusters 畫出淡藍色熱點分布
         if self.clips:
@@ -7560,9 +7995,15 @@ class ClipperApp(tk.Tk):
                 x2 = pad_x + (min(total_sec, max(clip.start_time, clip.end_time)) / total_sec) * bar_w
                 if x2 - x1 < 4:
                     x2 = min(w - pad_x, x1 + 4)
-                is_fallback = clip.title.startswith("[保底候選]")
+                is_fallback = clip.title.startswith(("[保底候選]", "[Fallback]", "[フォールバック候補]", "[대체 후보]"))
+                is_hotspot_only = clip.title.startswith(("[純熱點]", "[Hotspot Only]", "[ホットスポットのみ]", "[핫스팟 전용]"))
                 if clip.selected:
-                    fill = "#f39c12" if is_fallback else "#2ecc71"
+                    if is_fallback:
+                        fill = "#f39c12"
+                    elif is_hotspot_only:
+                        fill = "#06b6d4"
+                    else:
+                        fill = "#2ecc71"
                 else:
                     fill = "#555555"
                 is_cur = (self._selected_clip_idx == idx)
@@ -7584,7 +8025,232 @@ class ClipperApp(tk.Tk):
                 return idx
         return None
 
+    def _has_overview_preview_source(self) -> tuple[bool, Optional[Path], Optional[Path], str]:
+        """檢查目前是否具備可供總覽條開啟試聽預覽的媒體來源：(has_local_video, video_path, audio_path, vod_url)。"""
+        video_str = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+        media_path = Path(video_str) if video_str else Path()
+        _video_exts = {".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".flv", ".avi", ".mpg", ".mpeg", ".m2ts"}
+        _audio_exts = {".mp3", ".m4a", ".wav", ".opus", ".m4b", ".aac", ".flac"}
+        has_local_video = bool(media_path.is_file() and media_path.suffix.lower() in _video_exts)
+        has_local_audio = bool(media_path.is_file() and media_path.suffix.lower() in _audio_exts)
+        vod_url = self._resolve_current_vod_url()
+        return (
+            has_local_video,
+            media_path if has_local_video else None,
+            media_path if has_local_audio else None,
+            vod_url,
+        )
+
+    def _commit_overview_candidate(self, clip: HighlightClip) -> int:
+        """總覽條點擊／拖曳預覽確認（按套用）後才寫入候選清單，並套用既有去重防呆。"""
+        dup_idx = ClipperApp._find_duplicate_in_candidates(self.clips, clip)
+        self._push_clip_undo()
+        if dup_idx is None:
+            self.clips.append(clip)
+            dup_idx = len(self.clips) - 1
+            msg = t(
+                "overview.added_candidate_log",
+                start=format_seconds(int(clip.start_time)),
+                end=format_seconds(int(clip.end_time)),
+                title=clip.title,
+            )
+        else:
+            old = self.clips[dup_idx]
+            old.start_time, old.end_time = clip.start_time, clip.end_time
+            old.peak_sec = clip.peak_sec
+            old.manual_trimmed = True
+            msg = t("overview.duplicate_candidate_log")
+        self._selected_clip_idx = dup_idx
+        self._refresh_clip_tree()
+        if hasattr(self, "clip_tree") and self.clip_tree.winfo_exists():
+            self.clip_tree.selection_set(str(dup_idx))
+            self.clip_tree.see(str(dup_idx))
+            self._on_clip_select()
+        self._redraw_overview_timeline()
+        self._save_clips_draft()
+        self._sync_ui_button_states()
+        self.log(msg)
+        return dup_idx
+
+    def _open_overview_selection_preview(
+        self,
+        start_sec: float,
+        end_sec: float,
+        center_sec: float,
+        *,
+        is_drag: bool = False,
+    ) -> bool:
+        """以總覽條點擊／拖曳產生的暫存區間開啟試聽預覽；按套用才加入候選清單，取消不新增。"""
+        if end_sec <= start_sec:
+            return False
+        has_local_video, video_path, audio_path, vod_url = self._has_overview_preview_source()
+        if not has_local_video and not vod_url and audio_path is None:
+            self.log(t("overview.preview_unavailable_log"))
+            return False
+
+        tag = t("overview.manual_clip_tag")
+        reason = t("overview.manual_clip_reason_drag") if is_drag else t("overview.manual_clip_reason_click")
+        pending_clip = HighlightClip(
+            is_highlight=True,
+            start_time=float(start_sec),
+            end_time=float(end_sec),
+            title=f"{tag} {format_seconds(int(max(0.0, center_sec)))}",
+            reason=reason,
+            peak_sec=int(round(max(0.0, center_sec))),
+            selected=True,
+            manual_trimmed=True,
+        )
+        if has_local_video and video_path is not None:
+            return bool(
+                self.open_local_trim_preview(
+                    len(self.clips),
+                    video_path,
+                    prefer_qt=True,
+                    initial_playhead_sec=center_sec,
+                    clip_override=pending_clip,
+                    on_apply=self._commit_overview_candidate,
+                )
+            )
+        if vod_url:
+            self._open_cloud_clip_trim_dialog(
+                len(self.clips),
+                vod_url,
+                open_browser_now=True,
+                pending_clip=pending_clip,
+                on_apply=self._commit_overview_candidate,
+            )
+            return True
+        if audio_path is not None:
+            return bool(
+                self.open_local_trim_preview(
+                    len(self.clips),
+                    audio_path,
+                    prefer_qt=True,
+                    initial_playhead_sec=center_sec,
+                    clip_override=pending_clip,
+                    on_apply=self._commit_overview_candidate,
+                )
+            )
+        return False
+
+    def _clear_overview_drag_visuals(self) -> None:
+        if hasattr(self, "overview_canvas") and self.overview_canvas.winfo_exists():
+            self.overview_canvas.delete("overview_drag_sel")
+
+    def _on_overview_press(self, event: tk.Event) -> None:
+        total_sec = self._get_overview_total_sec()
+        if total_sec <= 0:
+            self._overview_drag_state = None
+            return
+        self._overview_drag_state = {
+            "start_x": float(event.x),
+            "cur_x": float(event.x),
+            "dragging": False,
+            "hit_idx": self._hit_test_overview(event.x),
+        }
+
+    def _on_overview_drag(self, event: tk.Event) -> None:
+        state = getattr(self, "_overview_drag_state", None)
+        if not state:
+            return
+        total_sec = self._get_overview_total_sec()
+        if total_sec <= 0 or not hasattr(self, "overview_canvas") or not self.overview_canvas.winfo_exists():
+            return
+        cur_x = float(event.x)
+        state["cur_x"] = cur_x
+        if abs(cur_x - float(state["start_x"])) < 6.0:
+            return
+        state["dragging"] = True
+        c = self.overview_canvas
+        w = max(200, c.winfo_width())
+        h = max(28, c.winfo_height())
+        pad_x = 8.0
+        x1 = max(pad_x, min(float(w) - pad_x, min(float(state["start_x"]), cur_x)))
+        x2 = max(pad_x, min(float(w) - pad_x, max(float(state["start_x"]), cur_x)))
+        c.delete("overview_drag_sel")
+        c.create_rectangle(
+            x1, 2, x2, h - 11,
+            fill="#38bdf8",
+            stipple="gray25",
+            outline="#facc15",
+            width=2,
+            tags="overview_drag_sel",
+        )
+        offset_sec = max(0.0, float(getattr(self, "_range_offset_sec", 0.0) or 0.0))
+        s_rel, e_rel = build_overview_drag_range(
+            x1, x2, float(w), total_sec, pad_x=pad_x, min_duration_sec=3.0, range_offset_sec=0.0, apply_offset=False
+        )
+        s_disp = s_rel + offset_sec
+        e_disp = e_rel + offset_sec
+        self.overview_info_var.set(
+            t(
+                "overview.drag_hint",
+                start=format_seconds(int(s_disp)),
+                end=format_seconds(int(e_disp)),
+                sec=max(1, int(round(e_rel - s_rel))),
+            )
+        )
+
+    def _on_overview_release(self, event: tk.Event) -> None:
+        ClipperApp._clear_overview_drag_visuals(self)
+        if getattr(self, "_overview_skip_next_release", False):
+            self._overview_skip_next_release = False
+            self._overview_drag_state = None
+            return
+        state = getattr(self, "_overview_drag_state", None)
+        self._overview_drag_state = None
+        if not state:
+            return
+        total_sec = self._get_overview_total_sec()
+        if total_sec <= 0 or not hasattr(self, "overview_canvas") or not self.overview_canvas.winfo_exists():
+            return
+        w = max(200, self.overview_canvas.winfo_width())
+        pad_x = 8.0
+        start_x = float(state["start_x"])
+        end_x = float(event.x)
+        offset_sec = max(0.0, float(getattr(self, "_range_offset_sec", 0.0) or 0.0))
+        has_local_video, _vp, audio_path, _vod_url = self._has_overview_preview_source()
+        apply_offset = (not has_local_video) and (audio_path is None) and (offset_sec > 0.0)
+
+        if state.get("dragging") and abs(end_x - start_x) >= 6.0:
+            s_sec, e_sec = build_overview_drag_range(
+                start_x,
+                end_x,
+                float(w),
+                total_sec,
+                pad_x=pad_x,
+                min_duration_sec=3.0,
+                range_offset_sec=offset_sec,
+                apply_offset=apply_offset,
+            )
+            self._reset_overview_info()
+            self._open_overview_selection_preview(s_sec, e_sec, (s_sec + e_sec) * 0.5, is_drag=True)
+            return
+
+        hit_idx = state.get("hit_idx")
+        if hit_idx is not None and (0 <= hit_idx < len(self.clips)):
+            self.clip_tree.selection_set(str(hit_idx))
+            self.clip_tree.see(str(hit_idx))
+            self._on_clip_select()
+            return
+
+        rel_sec, abs_sec = overview_x_to_sec(end_x, float(w), total_sec, pad_x=pad_x, range_offset_sec=offset_sec)
+        before_sec = _safe_get_tk_float(getattr(self, "before_sec_var", None), 40.0, min_val=0.0)
+        after_sec = _safe_get_tk_float(getattr(self, "after_sec_var", None), 30.0, min_val=0.0)
+        s_sec, e_sec = build_overview_click_range(
+            rel_sec,
+            before_sec,
+            after_sec,
+            total_sec,
+            min_duration_sec=3.0,
+            range_offset_sec=offset_sec,
+            apply_offset=apply_offset,
+        )
+        center = abs_sec if apply_offset else rel_sec
+        self._open_overview_selection_preview(s_sec, e_sec, center, is_drag=False)
+
     def _on_overview_click(self, event: tk.Event) -> None:
+        """向後相容既有呼叫入口：定位候選列。"""
         idx = self._hit_test_overview(event.x)
         if idx is None or not (0 <= idx < len(self.clips)):
             return
@@ -7593,23 +8259,70 @@ class ClipperApp(tk.Tk):
         self._on_clip_select()
 
     def _on_overview_double_click(self, event: tk.Event) -> None:
+        self._clear_overview_drag_visuals()
+        self._overview_drag_state = None
+        self._overview_skip_next_release = True
         idx = self._hit_test_overview(event.x)
-        if idx is None or not (0 <= idx < len(self.clips)):
+        if idx is not None and (0 <= idx < len(self.clips)):
+            self.clip_tree.selection_set(str(idx))
+            self._on_clip_select()
+            self.open_trim_dialog()
             return
-        self.clip_tree.selection_set(str(idx))
-        self._on_clip_select()
-        self.open_trim_dialog()
+        total_sec = self._get_overview_total_sec()
+        if total_sec <= 0 or not hasattr(self, "overview_canvas") or not self.overview_canvas.winfo_exists():
+            return
+        w = max(200, self.overview_canvas.winfo_width())
+        offset_sec = max(0.0, float(getattr(self, "_range_offset_sec", 0.0) or 0.0))
+        has_local_video, _vp, audio_path, _vod_url = self._has_overview_preview_source()
+        apply_offset = (not has_local_video) and (audio_path is None) and (offset_sec > 0.0)
+        rel_sec, abs_sec = overview_x_to_sec(float(event.x), float(w), total_sec, pad_x=8.0, range_offset_sec=offset_sec)
+        before_sec = _safe_get_tk_float(getattr(self, "before_sec_var", None), 40.0, min_val=0.0)
+        after_sec = _safe_get_tk_float(getattr(self, "after_sec_var", None), 30.0, min_val=0.0)
+        s_sec, e_sec = build_overview_click_range(
+            rel_sec,
+            before_sec,
+            after_sec,
+            total_sec,
+            min_duration_sec=3.0,
+            range_offset_sec=offset_sec,
+            apply_offset=apply_offset,
+        )
+        center = abs_sec if apply_offset else rel_sec
+        self._open_overview_selection_preview(s_sec, e_sec, center, is_drag=False)
 
     def _on_overview_hover(self, event: tk.Event) -> None:
-        idx = self._hit_test_overview(event.x)
-        if idx is None or not (0 <= idx < len(self.clips)):
-            self._reset_overview_info()
+        state = getattr(self, "_overview_drag_state", None)
+        if state and state.get("dragging"):
             return
-        clip = self.clips[idx]
-        state = "已勾選" if clip.selected else "未勾選"
-        self.overview_info_var.set(
-            f"#{idx + 1:02d} [{state}] {format_seconds(int(clip.start_time))} ~ {format_seconds(int(clip.end_time))}｜{clip.title}"
-        )
+        idx = self._hit_test_overview(event.x)
+        if idx is not None and (0 <= idx < len(self.clips)):
+            clip = self.clips[idx]
+            state_lbl = "已勾選" if clip.selected else "未勾選"
+            self.overview_info_var.set(
+                f"#{idx + 1:02d} [{state_lbl}] {format_seconds(int(clip.start_time))} ~ {format_seconds(int(clip.end_time))}｜{clip.title}"
+            )
+            return
+        total_sec = self._get_overview_total_sec()
+        if total_sec > 0 and hasattr(self, "overview_canvas") and self.overview_canvas.winfo_exists():
+            w = max(200, self.overview_canvas.winfo_width())
+            offset_sec = max(0.0, float(getattr(self, "_range_offset_sec", 0.0) or 0.0))
+            rel_sec, abs_sec = overview_x_to_sec(float(event.x), float(w), total_sec, pad_x=8.0, range_offset_sec=offset_sec)
+            heat = self._get_overview_heat_at(rel_sec)
+            disp_str = format_seconds(int(abs_sec))
+            if heat is not None:
+                self.overview_info_var.set(
+                    t("overview.hover_time_heat_hint", time=disp_str, pct=int(round(heat * 100.0)))
+                )
+            else:
+                self.overview_info_var.set(t("overview.hover_time_hint", time=disp_str))
+            return
+        self._reset_overview_info()
+
+    def _on_overview_leave(self, _event: tk.Event) -> None:
+        state = getattr(self, "_overview_drag_state", None)
+        if state and state.get("dragging"):
+            return
+        self._reset_overview_info()
 
     def _resolve_active_sheet_state_target(
         self,
@@ -8396,6 +9109,10 @@ class ClipperApp(tk.Tk):
         self._song_exclude_intervals = []
         self._cached_video_duration = None
         self._current_heatmap = []
+        self._chat_preview_curve = []
+        self._overview_curve_gen = int(getattr(self, "_overview_curve_gen", 0)) + 1
+        self._overview_drag_state = None
+        self._overview_skip_next_release = False
         self._timeline_rects = []
         self.url_var.set("")
         self.video_var.set("")
@@ -8805,6 +9522,10 @@ class ClipperApp(tk.Tk):
             self.vod_title_var.set(entry.title)
             self._current_vod_folder = entry.folder_name
             self._update_asset_status_label()
+            self._load_overview_preview_curve_async(
+                chat_path=entry.chat_path if (entry.chat_path and entry.chat_path.is_file()) else None,
+                info_path=entry.info_path if (entry.info_path and entry.info_path.is_file()) else None,
+            )
         self.vod_title_var.set(entry.title)
         self._current_vod_uploader = entry.uploader
 
@@ -8880,9 +9601,24 @@ class ClipperApp(tk.Tk):
         on_apply: Optional[Callable[[HighlightClip], None]] = None,
     ) -> None:
         """將 PySide6 60fps 剪裁視窗回傳的結果套用至清單，必要時立即無損輸出單支 Clip"""
+        cfg_changed = False
         new_preset = str(payload.get("shortcut_preset") or "").strip()
-        if new_preset and new_preset != self.trim_shortcut_preset:
+        if new_preset and new_preset in ALL_PRESET_NAMES and new_preset != self.trim_shortcut_preset:
             self.trim_shortcut_preset = new_preset
+            cfg_changed = True
+        raw_custom = payload.get("custom_shortcuts")
+        if isinstance(raw_custom, dict):
+            valid_actions = {act for act, _lbl, _boost in TRIM_ACTIONS}
+            merged_custom = dict(self.trim_custom_shortcuts)
+            for k, v in raw_custom.items():
+                if k in valid_actions:
+                    val = str(v or "").strip()
+                    if val:
+                        merged_custom[k] = val
+            if merged_custom != self.trim_custom_shortcuts:
+                self.trim_custom_shortcuts = merged_custom
+                cfg_changed = True
+        if cfg_changed:
             self._save_config()
 
         action = str(payload.get("action") or "cancel")
@@ -9270,6 +10006,22 @@ class ClipperApp(tk.Tk):
             "summary": build_clip_comment(clip) or "（無摘要）",
             "shortcut_preset": self.trim_shortcut_preset,
             "custom_shortcuts": dict(self.trim_custom_shortcuts),
+            "ui_labels": {
+                "custom_shortcuts_btn": t("trim.custom_shortcuts_btn"),
+                "shortcut_dialog_title": t("trim.shortcut_dialog_title"),
+                "shortcut_load_preset": t("trim.shortcut_load_preset"),
+                "shortcut_guide": t("trim.shortcut_guide"),
+                "shortcut_set_btn": t("trim.shortcut_set_btn"),
+                "shortcut_press_key": t("trim.shortcut_press_key"),
+                "shortcut_waiting": t("trim.shortcut_waiting"),
+                "shortcut_cancelled": t("trim.shortcut_cancelled"),
+                "shortcut_loaded_preset": t("trim.shortcut_loaded_preset"),
+                "shortcut_assigned": t("trim.shortcut_assigned"),
+                "shortcut_assigned_conflict": t("trim.shortcut_assigned_conflict"),
+                "shortcut_reset_btn": t("trim.shortcut_reset_btn"),
+                "shortcut_save_btn": t("trim.shortcut_save_btn"),
+                "shortcut_cancel_btn": t("trim.shortcut_cancel_btn"),
+            },
             "accurate_cut": bool(self.accurate_cut_var.get()) if hasattr(self, "accurate_cut_var") else False,
             "ready_file": str(ready_path),
         }
@@ -9979,6 +10731,12 @@ class ClipperApp(tk.Tk):
             },
             "port": int(self.bridge_port_var.get() or DEFAULT_BRIDGE_PORT),
             "browser": self._get_selected_browser() or "",
+            "local_only": bool(self.local_only_privacy_var.get()),
+            "clips_dir": self.out_dir_var.get().strip() if hasattr(self, "out_dir_var") else "",
+            "whisper_device": str(self.whisper_device_var.get() or "auto").strip() if hasattr(self, "whisper_device_var") else "auto",
+            "llm_provider": str(self.llm_provider_var.get() or "gemini").strip() if hasattr(self, "llm_provider_var") else "gemini",
+            "llm_base_url": str(self.llm_base_url_var.get() or "").strip() if hasattr(self, "llm_base_url_var") else "",
+            "sheet_has_webhook": bool(str(self.sheet_webhook_url_var.get() or "").strip()) if hasattr(self, "sheet_webhook_url_var") else False,
         }
         if schedule_next and self.winfo_exists():
             self._bridge_status_after_id = self.after(1000, self._refresh_bridge_snapshot)
@@ -10150,6 +10908,217 @@ class ClipperApp(tk.Tk):
             "highlights": highlights,
         }
 
+    def _bridge_list_library(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀查詢本機已下載／已側錄直播庫（彙整直播庫索引與 download_history.json，嚴禁碰 Tkinter 元件與洩漏本機路徑）。"""
+        from media_ops import collect_library_summary
+
+        root = Path(__file__).resolve().parent
+        downloads_dir = root / "downloads"
+        clips_raw = str(self._bridge_snapshot.get("clips_dir") or "").strip()
+        clips_base = Path(clips_raw) if clips_raw else (root / "clips")
+        query = str((params or {}).get("query") or "").strip()
+        try:
+            limit = int((params or {}).get("limit", 50))
+        except (TypeError, ValueError):
+            limit = 50
+        ext_records = dict(getattr(self, "external_vod_records", {}) or {})
+        overrides = dict(getattr(self, "vod_library_overrides", {}) or {})
+        return collect_library_summary(
+            downloads_dir,
+            clips_base,
+            external_records=ext_records,
+            entry_overrides=overrides,
+            download_history_path=DOWNLOAD_HISTORY_PATH,
+            query=query,
+            limit=limit,
+        )
+
+    def _bridge_check_env(self) -> dict[str, Any]:
+        """唯讀環境健檢摘要（供 GET /api/env_status 與 MCP vtpulse_check_env 使用，不碰 Tkinter 元件）。"""
+        from env_check import build_env_status_summary
+
+        root = Path(__file__).resolve().parent
+        snap = dict(self._bridge_snapshot) if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
+        is_local = bool(snap.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        sheet_profiles_cnt = 0
+        sheet_has_wh = bool(snap.get("sheet_has_webhook"))
+        try:
+            sp_file = root / "sheet_profiles.json"
+            if sp_file.is_file():
+                raw = json.loads(sp_file.read_text(encoding="utf-8"))
+                profs = raw.get("profiles") if isinstance(raw, dict) else (raw if isinstance(raw, list) else [])
+                if isinstance(profs, list):
+                    sheet_profiles_cnt = len(profs)
+                    if any(isinstance(p, dict) and str(p.get("webhook_url") or "").strip() for p in profs):
+                        sheet_has_wh = True
+        except Exception:
+            pass
+        return build_env_status_summary(
+            project_root=root,
+            whisper_device=str(snap.get("whisper_device") or "auto"),
+            llm_provider=str(snap.get("llm_provider") or "gemini"),
+            llm_base_url=str(snap.get("llm_base_url") or ""),
+            sheet_profiles_count=sheet_profiles_cnt,
+            sheet_has_webhook=sheet_has_wh,
+            local_only=is_local,
+        )
+
+    def _bridge_install_env_component(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """白名單單鍵安裝缺失環境元件（嚴格遵守僅本機模式與互斥鎖，UI 日誌回寫一律經 after(0, ...)）。"""
+        from env_check import install_env_component
+
+        root = Path(__file__).resolve().parent
+        snap = dict(self._bridge_snapshot) if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
+        is_local = bool(snap.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        comp = payload.get("component")
+
+        def _on_done(res: dict[str, Any]) -> None:
+            comp_name = str(res.get("component") or "")
+            msg_txt = str(res.get("message") or "")
+            tag = "OK" if res.get("ok") else "ERR"
+            line = f"[env_install] ({tag}) {comp_name}: {msg_txt}"
+            try:
+                self.after(0, lambda m=line: self.log(m))
+            except (tk.TclError, RuntimeError):
+                pass
+
+        return install_env_component(
+            comp,
+            project_root=root,
+            local_only=is_local,
+            wait_timeout_sec=45.0,
+            on_complete=_on_done,
+        )
+
+    def _bridge_list_channels(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀查詢常剪主播清單（彙整別名簿、預約排程與本機直播庫，不碰 Tkinter 元件、不洩漏本機路徑）。"""
+        query = str((params or {}).get("query") or "").strip()
+        sched_items = self.live_scheduler.list_items() if hasattr(self, "live_scheduler") else []
+        channels = collect_known_channels(
+            schedule_items=sched_items,
+            query=query,
+        )
+        return {
+            "ok": True,
+            "count": len(channels),
+            "channels": channels,
+        }
+
+    def _bridge_save_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """儲存／更新主播綽號與公開頻道網址至本機 cache/channel_aliases.json。"""
+        name = str(payload.get("name") or "")
+        channel_url = str(payload.get("channel_url") or "")
+        aliases = payload.get("aliases") if "aliases" in payload else None
+        saved = save_channel_alias(name=name, channel_url=channel_url, aliases=aliases)
+        return {
+            "ok": True,
+            "channel": saved,
+        }
+
+    def _bridge_probe_channel(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """探測指定頻道（支援主播名稱／綽號自動解析）目前直播與即將開播待機室。"""
+        target = str(payload.get("target") or "").strip()
+        sched_items = self.live_scheduler.list_items() if hasattr(self, "live_scheduler") else []
+        is_local = bool(self._bridge_snapshot.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        return probe_channel_streams(
+            target,
+            local_only=is_local,
+            schedule_items=sched_items,
+        )
+
+    def _bridge_schedule_live(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """透過執行緒安全方式寫入預約側錄或頻道時間窗排程（UI 更新經 after(0, ...)）。"""
+        from bot import LIVE_QUALITY_PRESETS
+
+        raw_url = str(payload.get("url") or "").strip()
+        raw_target = str(payload.get("target") or "").strip()
+        sched_items = self.live_scheduler.list_items() if hasattr(self, "live_scheduler") else []
+
+        resolved_streamer = ""
+        if raw_url:
+            final_url, matched_name, _src = resolve_channel_target(
+                raw_url,
+                schedule_items=sched_items,
+            )
+            resolved_streamer = matched_name
+            if raw_target and not resolved_streamer and "://" not in raw_target:
+                resolved_streamer = _sched_clean_text(raw_target, 100)
+        elif raw_target:
+            final_url, matched_name, _src = resolve_channel_target(
+                raw_target,
+                schedule_items=sched_items,
+            )
+            resolved_streamer = matched_name
+        else:
+            raise ValueError(tr_log("請至少提供 url 或 target。"))
+
+        start_ts = parse_schedule_time_input(payload.get("start_time"))
+        end_ts = parse_schedule_time_input(payload.get("end_time"))
+        if start_ts > 0.0 and end_ts > 0.0 and end_ts <= start_ts:
+            raise ValueError(tr_log("end_time 必須晚於 start_time。"))
+
+        raw_quality = payload.get("quality")
+        if raw_quality is None or not str(raw_quality).strip():
+            quality = "best"
+        else:
+            q_cand = str(raw_quality).strip().lower()
+            if q_cand not in LIVE_QUALITY_PRESETS:
+                raise ValueError(
+                    tr_log(f"不支援的畫質預設：{q_cand}（僅允許 {', '.join(LIVE_QUALITY_PRESETS)}）。")
+                )
+            quality = q_cand
+
+        title = _sched_clean_text(payload.get("title"), 200)
+        category = _sched_clean_text(payload.get("category"), 100)
+
+        if end_ts > 0.0 or _sched_is_channel_url(final_url):
+            mode = MODE_CHANNEL_WINDOW
+            if end_ts <= 0.0:
+                base_ts = start_ts if start_ts > 0.0 else time.time()
+                end_ts = base_ts + 4.0 * 3600.0
+        else:
+            mode = MODE_WAITING_ROOM
+
+        item = self.live_scheduler.add_item(
+            url=final_url,
+            mode=mode,
+            title=title or resolved_streamer,
+            streamer=resolved_streamer,
+            scheduled_start_ts=start_ts,
+            window_end_ts=end_ts if mode == MODE_CHANNEL_WINDOW else 0.0,
+            quality=quality,
+            target_group=category,
+        )
+        # 確保背景排程輪詢已啟動（透過主執行緒 after(0, ...) 執行，避免跨執行緒觸碰 Tk）
+        try:
+            self.after(0, self._start_live_scheduler_if_allowed)
+        except (tk.TclError, RuntimeError):
+            pass
+
+        return {
+            "ok": True,
+            "schedule": {
+                "id": item.id,
+                "url": item.url,
+                "mode": item.mode,
+                "status": item.status,
+                "title": item.title,
+                "streamer": item.streamer,
+                "quality": item.quality,
+                "category": item.target_group,
+                "scheduled_start_ts": item.scheduled_start_ts,
+                "scheduled_start_time": _sched_format_iso(item.scheduled_start_ts),
+                "window_end_ts": item.window_end_ts,
+                "window_end_time": _sched_format_iso(item.window_end_ts),
+            },
+        }
+
     def _queue_bridge_set_language(self, payload: dict[str, Any]) -> dict[str, Any]:
         """接收瀏覽器插件 POST /api/set_language：於主執行緒二次檢查鎖定狀態後安全切換語系（防 TOCTOU）。"""
         req_lang = normalize_language_code(payload.get("ui_language") or payload.get("lang"))
@@ -10313,6 +11282,13 @@ class ClipperApp(tk.Tk):
             check_live_url=self._bridge_check_live_url,
             on_cloud_trim_point=self._bridge_cloud_trim_point,
             get_highlights=self._get_bridge_highlights_snapshot,
+            on_list_channels=self._bridge_list_channels,
+            on_save_channel=self._bridge_save_channel,
+            on_probe_channel=self._bridge_probe_channel,
+            on_schedule_live=self._bridge_schedule_live,
+            on_list_library=self._bridge_list_library,
+            on_check_env=self._bridge_check_env,
+            on_install_env_component=self._bridge_install_env_component,
         )
         project_root = Path(__file__).resolve().parent
         def _bg_launcher_setup() -> None:
@@ -12033,6 +13009,11 @@ class ClipperApp(tk.Tk):
         self._current_vod_url = source_url
         self._update_asset_status_label()
         self._ensure_video_duration_async(video_path)
+        self._load_overview_preview_curve_async(
+            video_path=video_path,
+            chat_path=chat_path if chat_path.is_file() else None,
+            info_path=info_path if info_path.is_file() else None,
+        )
         self._maybe_auto_apply_preset_for_title(vod_title or stem)
         try:
             video_path.resolve().relative_to((Path(__file__).resolve().parent / "downloads").resolve())
@@ -14285,8 +15266,15 @@ class ClipperApp(tk.Tk):
                         new_uploader = ""
             self._current_vod_uploader = new_uploader
 
-            # 同步刷新 YouTube 熱力圖，避免沿用上一支直播的熱力圖曲線
-            self._current_heatmap = load_youtube_heatmap(Path(assets["video"])) if assets.get("video") else []
+            # 同步刷新 YouTube 熱力圖或彈幕密度預覽曲線，避免沿用上一支直播的熱力圖曲線
+            _dl_vid_p = Path(assets["video"]) if assets.get("video") else None
+            _dl_chat_p = Path(assets["chat"]) if assets.get("chat") else None
+            _dl_info_p = Path(assets["info_json"]) if assets.get("info_json") else None
+            self._load_overview_preview_curve_async(
+                video_path=_dl_vid_p if (_dl_vid_p and _dl_vid_p.is_file()) else None,
+                chat_path=_dl_chat_p if (_dl_chat_p and _dl_chat_p.is_file()) else None,
+                info_path=_dl_info_p if (_dl_info_p and _dl_info_p.is_file()) else None,
+            )
 
             self._update_asset_status_label()
             self._sync_ui_button_states()
@@ -15156,7 +16144,7 @@ class ClipperApp(tk.Tk):
             if has_video and video_path is not None:
                 self._register_external_vod_file(video_path)
 
-            if not has_chat and not has_video:
+            if not has_chat and not has_video and not self._current_heatmap:
                 self.log(tr_log("[錯誤] 找不到彈幕檔案，且未載入有效的直播影片，無法執行熱點預篩。"))
                 self.set_progress(0.0, tr_log("Step 1 熱點預篩失敗"))
                 return False
@@ -15298,7 +16286,10 @@ class ClipperApp(tk.Tk):
 
             # 若影片附帶 YouTube「最多人重播」熱力圖，融合加權既有熱點並補入高重播片段
             hm_probe_src = video_path if (has_video and video_path is not None) else (chat_path.parent if has_chat else None)
-            self._current_heatmap = load_youtube_heatmap(hm_probe_src) if hm_probe_src is not None else []
+            if hm_probe_src is not None:
+                loaded_hm = load_youtube_heatmap(hm_probe_src)
+                if loaded_hm:
+                    self._current_heatmap = loaded_hm
             if self._current_heatmap:
                 self.set_progress(74.0, tr_log("Step 1: 融合 YouTube 重播熱力圖中..."))
                 self.clusters, hm_added = fuse_heatmap_into_clusters(
@@ -15519,6 +16510,7 @@ class ClipperApp(tk.Tk):
         self,
         params_override: Optional[dict[str, Any]] = None,
         clip_dir_override: Optional[Path] = None,
+        allow_hotspot_fallback: bool = False,
     ) -> bool:
         p = params_override or {}
         whisper_device_state = {"device": str(p.get("whisper_device", "auto") or "auto")}
@@ -15556,7 +16548,62 @@ class ClipperApp(tk.Tk):
 
         cur_prov = str(p["provider"] if "provider" in p else self.llm_provider_var.get()).strip() or LLM_PROVIDER_GEMINI
         cur_burl = str(p["base_url"] if "base_url" in p else self.llm_base_url_var.get()).strip() or DEFAULT_OPENAI_BASE_URL
-        if self._is_cloud_llm_blocked(cur_prov, cur_burl, model_name, params_override=p):
+        llm_ready, llm_unavail_reason = ClipperApp._check_llm_availability(self, params_override=p)
+        use_hotspot_only = bool(p.get("hotspot_only_mode")) or (allow_hotspot_fallback and not llm_ready)
+        if use_hotspot_only:
+            eff_ui_lang = str(p.get("ui_language") or "").strip() or get_language()
+            reason_code = str(p.get("hotspot_only_reason") or llm_unavail_reason or "missing_gemini_key")
+            if reason_code == "local_only_blocked":
+                self.log(t_for_lang("log.hotspot_only_local_only", eff_ui_lang))
+            else:
+                self.log(t_for_lang("log.hotspot_only_no_key", eff_ui_lang))
+            before_sec = max(0, int(p["before_sec"] if "before_sec" in p else self.before_sec_var.get()))
+            after_sec = max(0, int(p["after_sec"] if "after_sec" in p else self.after_sec_var.get()))
+            merge_gap = max(0, int(p["merge_gap"] if "merge_gap" in p else self.merge_gap_var.get()))
+            eff_dur: Optional[float] = None
+            if video_path is not None and video_path.is_file():
+                eff_dur = get_video_duration(video_path)
+            if not eff_dur or eff_dur <= 0:
+                eff_dur = self._cached_video_duration or (
+                    self._get_overview_total_sec() if hasattr(self, "_get_overview_total_sec") else 0.0
+                ) or None
+            hotspot_clips = build_hotspot_only_clips(
+                target_clusters,
+                before_sec=before_sec,
+                after_sec=after_sec,
+                merge_gap_sec=merge_gap,
+                video_duration=eff_dur,
+                existing_intervals=self._existing_clip_intervals,
+                song_exclude_intervals=self._song_exclude_intervals,
+                ui_language=eff_ui_lang,
+            )
+            combined_clips = list(song_clips) + list(hotspot_clips)
+            combined_clips.sort(key=lambda c: (c.start_time, c.end_time))
+            self.clips = combined_clips
+            self._selected_clip_idx = 0 if combined_clips else None
+            self.after(0, lambda: self._refresh_clip_tree(sync_sheet=False))
+            if hasattr(self, "_redraw_overview_timeline"):
+                self.after(0, self._redraw_overview_timeline)
+            if hasattr(self, "_sync_ui_button_states"):
+                self.after(0, self._sync_ui_button_states)
+            if song_clips:
+                summary_lbl = t_for_lang(
+                    "hotspot_only.summary_songs_and_clips",
+                    eff_ui_lang,
+                    songs=len(song_clips),
+                    clips=len(hotspot_clips),
+                )
+            else:
+                summary_lbl = t_for_lang(
+                    "hotspot_only.summary_clips_only",
+                    eff_ui_lang,
+                    clips=len(hotspot_clips),
+                )
+            self.set_progress(100.0, t_for_lang("progress.hotspot_only_done", eff_ui_lang, summary=summary_lbl))
+            self.log(t_for_lang("log.hotspot_only_done", eff_ui_lang, summary=summary_lbl))
+            return bool(combined_clips)
+
+        if ClipperApp._is_cloud_llm_blocked(self, cur_prov, cur_burl, model_name, params_override=p):
             self.log(
                 tr_log("[🔒 僅本機模式] 已阻擋將直播逐字稿送往雲端 AI（會限內容保護）。\n"
                 "請至「AI 設定」切換為本機 Ollama / LM Studio（localhost），或取消勾選頂部「🔒 僅本機模式」。")
@@ -16012,6 +17059,30 @@ class ClipperApp(tk.Tk):
             return True
         return False
 
+    def _check_llm_availability(
+        self,
+        params_override: Optional[dict[str, Any]] = None,
+    ) -> tuple[bool, str]:
+        """檢查目前是否有可用 LLM；回傳 (is_ready, reason_code)，不彈出任何互動視窗。"""
+        p = params_override or {}
+        provider = str(p["provider"] if "provider" in p else self.llm_provider_var.get()).strip() or LLM_PROVIDER_GEMINI
+        base_url = str(p["base_url"] if "base_url" in p else self.llm_base_url_var.get()).strip() or DEFAULT_OPENAI_BASE_URL
+        model_name = str(
+            p["model_name"]
+            if "model_name" in p
+            else (self.model_var.get() if hasattr(self, "model_var") else "")
+        ).strip()
+        if ClipperApp._is_cloud_llm_blocked(self, provider, base_url, model_name, params_override=p):
+            return False, "local_only_blocked"
+        if provider == LLM_PROVIDER_GEMINI:
+            if get_gemini_api_key():
+                return True, ""
+            return False, "missing_gemini_key"
+        from llm_client import is_strict_loopback_url
+        if is_strict_loopback_url(base_url) or get_openai_api_key():
+            return True, ""
+        return False, "missing_openai_key"
+
     def _ensure_llm_api_key_ready(self, action_name: str = "AI 分析", parent: Optional[tk.Misc] = None) -> bool:
         """在耗時的下載／掃描／Whisper 轉錄開始前先預檢 AI API Key 與本機隱私鎖，避免跑完白工才報錯"""
         provider = self.llm_provider_var.get().strip() or LLM_PROVIDER_GEMINI
@@ -16138,17 +17209,20 @@ class ClipperApp(tk.Tk):
         chat_str = self.chat_var.get().strip()
         has_video = bool(video_str and Path(video_str).is_file())
         has_chat = bool(chat_str and Path(chat_str).is_file())
-        if not has_video and not has_chat:
+        if not has_video and not has_chat and not self._current_heatmap:
             messagebox.showwarning(tr_log("提示"), tr_log("請先下載或選擇有效的直播影片 (.mp4)！"))
             return
         _, is_songs_only = self._get_song_split_flags()
-        if not is_songs_only and not self._ensure_llm_api_key_ready("Step 1 AI 精華分析"):
-            return
         if has_video:
             self._register_external_vod_file(Path(video_str))
         if not self._batch_running:
             self._maybe_auto_apply_preset_for_title(self.vod_title_var.get().strip())
         run_params = self._snapshot_pipeline_params()
+        if not is_songs_only:
+            llm_ready, llm_reason = self._check_llm_availability(params_override=run_params)
+            if not llm_ready:
+                run_params["hotspot_only_mode"] = True
+                run_params["hotspot_only_reason"] = llm_reason
 
         self._step1_cancel_event.clear()
 
@@ -16163,7 +17237,7 @@ class ClipperApp(tk.Tk):
                     return
                 if self._step1_cancel_event.is_set():
                     return
-                self._do_gemini_analysis(params_override=run_params)
+                self._do_gemini_analysis(params_override=run_params, allow_hotspot_fallback=True)
             finally:
                 self._set_step1_running(False)
 

@@ -959,6 +959,312 @@ def format_diagnostic_report(report: EnvCheckReport) -> str:
     return sanitize_diagnostic_text("\n".join(lines))
 
 
+# 官方白名單：僅允許透過本機橋接／MCP 單鍵補齊之安全元件（嚴禁任意指令、網址或自訂路徑）
+ENV_INSTALL_WHITELIST: Tuple[str, ...] = (
+    "yt_dlp",
+    "streamlink",
+    "ffmpeg",
+    "deno",
+    "cuda_runtime",
+)
+
+_ACTION_KIND_TO_INSTALL_TARGET: Dict[str, str] = {
+    "download_ytdlp": "yt_dlp",
+    "download_streamlink": "streamlink",
+    "winget_ffmpeg": "ffmpeg",
+    "winget_deno": "deno",
+    "install_cuda": "cuda_runtime",
+}
+
+_WINGET_WHITELIST_PKG_IDS: Dict[str, str] = {
+    "ffmpeg": "Gyan.FFmpeg",
+    "deno": "DenoLand.Deno",
+}
+
+_ENV_API_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
+_ENV_API_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|;,)\]]+")
+_ENV_INSTALL_MUTEX = threading.Lock()
+
+
+def sanitize_env_api_text(text: Any, max_len: int = 500) -> str:
+    """將環境健檢／安裝回應文字嚴格去敏感化並清除控制字元（遮罩使用者路徑、實體磁碟路徑、API Key、Token 與 Webhook ID）。"""
+    s = sanitize_diagnostic_text(str(text or ""))
+    s = _ENV_API_WIN_PATH_RE.sub("<LOCAL_PATH>", s)
+    s = _ENV_API_UNC_PATH_RE.sub("<LOCAL_PATH>", s)
+    s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127)
+    return s.strip()[:max_len]
+
+
+def _refresh_env_caches_after_install() -> None:
+    """安裝完成後即時重整 Windows 行程 PATH 並清除舊探測快取。"""
+    try:
+        refresh_windows_process_path()
+    except Exception:
+        pass
+    try:
+        import bot
+
+        bot._YTDLP_SUPPORTS_JS_RT.clear()
+    except Exception:
+        pass
+
+
+def build_env_status_summary(
+    *,
+    report: Optional[EnvCheckReport] = None,
+    project_root: Optional[Path] = None,
+    whisper_device: str = "auto",
+    llm_provider: str = "gemini",
+    llm_base_url: str = "",
+    sheet_profiles_count: int = 0,
+    sheet_has_webhook: bool = False,
+    local_only: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """
+    唯讀環境健檢摘要（供 GET /api/env_status 與 MCP vtpulse_check_env 使用）：
+    - 所有 detail／summary／version 欄位皆經嚴格去敏感化與控制字元清洗。
+    - 狀態欄位正規化為 ok／warn／missing，並標示是否可透過白名單單鍵安裝與對應 install_target。
+    """
+    eff_local_only = (
+        bool(local_only) if local_only is not None else False
+    ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+
+    rep = report
+    if rep is None:
+        rep = collect_env_health_report(
+            project_root=project_root,
+            whisper_device=whisper_device,
+            llm_provider=llm_provider,
+            llm_base_url=llm_base_url,
+            sheet_profiles_count=sheet_profiles_count,
+            sheet_has_webhook=sheet_has_webhook,
+        )
+
+    out_items: List[Dict[str, Any]] = []
+    for it in rep.items:
+        if it.status == STATUS_ERROR:
+            norm_status = "missing"
+        elif it.status == STATUS_WARN:
+            norm_status = "warn"
+        else:
+            norm_status = "ok"
+
+        install_target = _ACTION_KIND_TO_INSTALL_TARGET.get(str(it.action_kind or "").strip(), "")
+        installable = bool(install_target and install_target in ENV_INSTALL_WHITELIST)
+        try:
+            disp_name = t(it.title_key) if it.title_key else it.key
+        except Exception:
+            disp_name = it.key
+
+        detail_parts = []
+        if it.summary:
+            detail_parts.append(str(it.summary).strip())
+        if it.detail and str(it.detail).strip() not in detail_parts:
+            detail_parts.append(str(it.detail).strip())
+        merged_detail = " — ".join(p for p in detail_parts if p)
+
+        out_items.append(
+            {
+                "id": sanitize_env_api_text(it.key, 64),
+                "name": sanitize_env_api_text(disp_name, 120),
+                "group": "required" if it.group == GROUP_REQUIRED else "optional",
+                "status": norm_status,
+                "detail": sanitize_env_api_text(merged_detail, 500),
+                "version": sanitize_env_api_text(it.version, 100),
+                "installable": installable,
+                "install_target": install_target if installable else "",
+            }
+        )
+
+    return {
+        "ok": True,
+        "local_only": eff_local_only,
+        "has_required_missing": bool(rep.has_required_missing),
+        "os_info": sanitize_env_api_text(rep.os_info, 120),
+        "python_version": sanitize_env_api_text(rep.python_version, 40),
+        "winget_available": bool(rep.winget_available),
+        "install_whitelist": list(ENV_INSTALL_WHITELIST),
+        "count": len(out_items),
+        "items": out_items,
+    }
+
+
+def _run_winget_whitelist_install(component: str, timeout_sec: float = 600.0) -> Tuple[bool, str]:
+    """透過 WinGet 安裝嚴格白名單內的官方套件（僅 Windows、帶 CREATE_NO_WINDOW、禁用 shell=True）。"""
+    pkg_id = _WINGET_WHITELIST_PKG_IDS.get(component, "")
+    if not pkg_id:
+        return False, "不支援的 WinGet 白名單元件。"
+    if os.name != "nt":
+        return False, "目前作業系統不支援 WinGet 自動安裝。"
+    if not shutil.which("winget"):
+        return False, "系統未偵測到 WinGet，請改由官方網站手動下載安裝。"
+    c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    try:
+        proc = subprocess.run(
+            [
+                "winget",
+                "install",
+                "--id",
+                pkg_id,
+                "-e",
+                "--accept-source-agreements",
+                "--accept-package-agreements",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(10.0, float(timeout_sec)),
+            env=_sanitized_probe_env(),
+            creationflags=c_flags,
+        )
+        if proc.returncode == 0:
+            return True, f"已透過 WinGet 安裝 {pkg_id}。"
+        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
+        err_line = tail[-1][:180] if tail else f"exit={proc.returncode}"
+        return False, f"WinGet 安裝 {pkg_id} 失敗：{err_line}"
+    except Exception as exc:
+        return False, f"WinGet 安裝 {pkg_id} 失敗：{str(exc)[:180]}"
+
+
+def install_env_component(
+    component: Any,
+    *,
+    project_root: Optional[Path] = None,
+    local_only: Optional[bool] = None,
+    wait_timeout_sec: float = 45.0,
+    on_complete: Optional[Callable[[Dict[str, Any]], None]] = None,
+) -> Dict[str, Any]:
+    """
+    嚴格白名單一鍵補齊缺失環境元件（供 POST /api/env_install 與 MCP vtpulse_install_env_component 使用）：
+    - 僅接受 ENV_INSTALL_WHITELIST 內之元件鍵名；拒絕任何自訂網址、路徑或任意指令。
+    - 嚴格遵守「🔒 僅本機模式」：啟用時直接攔截拒絕，絕不發起網路下載。
+    - 具備全域非阻塞安裝互斥鎖（防並發重複下載或互踩 bin/）。
+    - 於背景執行緒執行安裝並設等待逾時保護，絕不阻塞主執行緒或本機橋接伺服器。
+    - 完成後自動重整 PATH 並清除舊探測快取，回傳去敏感化結果。
+    """
+    if not isinstance(component, str):
+        return {
+            "ok": False,
+            "component": "",
+            "status": "invalid_component",
+            "http_status": 400,
+            "message": f"元件名稱必須為字串（允許白名單：{', '.join(ENV_INSTALL_WHITELIST)}）。",
+        }
+    comp = component.strip().lower()
+    if comp not in ENV_INSTALL_WHITELIST:
+        return {
+            "ok": False,
+            "component": sanitize_env_api_text(comp, 64),
+            "status": "invalid_component",
+            "http_status": 400,
+            "message": f"不允許的環境元件名稱（僅接受官方白名單：{', '.join(ENV_INSTALL_WHITELIST)}）。",
+        }
+
+    eff_local_only = (
+        bool(local_only) if local_only is not None else False
+    ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+    if eff_local_only:
+        return {
+            "ok": False,
+            "component": comp,
+            "status": "local_only_blocked",
+            "http_status": 403,
+            "message": "🔒 目前已啟用「僅本機模式」，已攔截並拒絕所有網路環境下載請求。",
+        }
+
+    if not _ENV_INSTALL_MUTEX.acquire(blocking=False):
+        return {
+            "ok": False,
+            "component": comp,
+            "status": "busy",
+            "http_status": 409,
+            "message": "目前已有另一個環境元件安裝作業正在進行中，請稍候完成後再重試。",
+        }
+
+    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
+    done_event = threading.Event()
+    result_box: Dict[str, Any] = {}
+
+    def _worker() -> None:
+        ok = False
+        raw_msg = ""
+        try:
+            if comp == "yt_dlp":
+                ok, raw_msg = download_standalone_yt_dlp(
+                    target_dir=root / "bin",
+                    local_only=False,
+                )
+            elif comp == "streamlink":
+                ok, raw_msg = download_standalone_streamlink(
+                    target_dir=root / "bin" / "streamlink",
+                    local_only=False,
+                )
+            elif comp in _WINGET_WHITELIST_PKG_IDS:
+                ok, raw_msg = _run_winget_whitelist_install(comp)
+            elif comp == "cuda_runtime":
+                import whisper_engine
+
+                res_cuda = whisper_engine.install_cuda_runtime(
+                    project_root=root,
+                    local_only=False,
+                )
+                ok = bool(res_cuda.get("runtime_ready", True)) if isinstance(res_cuda, dict) else True
+                raw_msg = (
+                    "已完成 Whisper CUDA 執行期隔離安裝。"
+                    if ok
+                    else "CUDA 執行期安裝已完成，但尚未偵測到就緒狀態，請重新檢視環境健檢。"
+                )
+            else:
+                ok = False
+                raw_msg = "不支援的環境元件。"
+            if ok:
+                _refresh_env_caches_after_install()
+        except Exception as exc:
+            ok = False
+            raw_msg = f"安裝 {comp} 失敗：{str(exc)[:180]}"
+        finally:
+            final_res: Dict[str, Any] = {
+                "ok": bool(ok),
+                "component": comp,
+                "status": "installed" if ok else "failed",
+                "http_status": 200 if ok else 500,
+                "message": sanitize_env_api_text(raw_msg, 300),
+            }
+            result_box["res"] = final_res
+            try:
+                _ENV_INSTALL_MUTEX.release()
+            except RuntimeError:
+                pass
+            done_event.set()
+            if on_complete is not None:
+                try:
+                    on_complete(dict(final_res))
+                except Exception:
+                    pass
+
+    worker = threading.Thread(target=_worker, daemon=True, name=f"vtp-env-install-{comp}")
+    worker.start()
+
+    eff_wait = max(0.05, float(wait_timeout_sec))
+    if done_event.wait(timeout=eff_wait):
+        return dict(result_box.get("res") or {
+            "ok": False,
+            "component": comp,
+            "status": "failed",
+            "http_status": 500,
+            "message": "安裝程序未回傳有效結果。",
+        })
+
+    return {
+        "ok": True,
+        "component": comp,
+        "status": "running",
+        "http_status": 202,
+        "message": f"元件 {comp} 安裝作業已在背景持續進行中，完成後將自動重整環境；請稍後呼叫 vtpulse_check_env 確認結果。",
+    }
+
+
 class EnvCheckDialog(tk.Toplevel):
     """視覺化環境健檢／首次啟動精靈（固定底部 footer ＋ 可捲動內容區 ＋ 非阻塞背景掃描）。"""
 

@@ -13,18 +13,24 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
-from PySide6.QtCore import QEvent, QObject, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QRectF, QSizeF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
-from PySide6.QtMultimediaWidgets import QVideoWidget
+from PySide6.QtMultimediaWidgets import QGraphicsVideoItem
 from PySide6.QtWidgets import (
     QApplication,
     QComboBox,
+    QDialog,
+    QFrame,
+    QGraphicsScene,
+    QGraphicsView,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
     QMainWindow,
     QPushButton,
+    QScrollArea,
     QSlider,
     QSizePolicy,
     QVBoxLayout,
@@ -33,7 +39,10 @@ from PySide6.QtWidgets import (
 
 from trim_shortcuts import (
     ALL_PRESET_NAMES,
+    PRESET_CUSTOM,
     PRESET_DAVINCI,
+    SHORTCUT_PRESETS,
+    TRIM_ACTIONS,
     _WIN_VK_TO_KEY,
     WinImeGuard,
     format_shortcut_hint,
@@ -473,14 +482,283 @@ class _WaveformSignals(QObject):
     ready = Signal(int, list, float, float)
 
 
-class _QtImeWrapper:
-    """讓 trim_shortcuts.WinImeGuard 可直接操作 Qt QMainWindow 的 HWND"""
+class VideoPreviewView(QGraphicsView):
+    """以 QGraphicsView + QGraphicsVideoItem 繪製影片預覽（避免 Windows 下 QVideoWidget 遇 Modal 彈窗黑屏）"""
 
-    def __init__(self, win: QMainWindow) -> None:
+    def __init__(self, parent: Optional[QWidget] = None) -> None:
+        super().__init__(parent)
+        self._scene = QGraphicsScene(self)
+        self.setScene(self._scene)
+        self.video_item = QGraphicsVideoItem()
+        self.video_item.setAspectRatioMode(Qt.AspectRatioMode.KeepAspectRatio)
+        self._scene.addItem(self.video_item)
+
+        self.setFrameShape(QFrame.Shape.NoFrame)
+        self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setBackgroundBrush(QColor("#05070c"))
+        self.setStyleSheet("background-color: #05070c; border-radius: 6px;")
+        self.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+        self.setViewportUpdateMode(QGraphicsView.ViewportUpdateMode.FullViewportUpdate)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+
+        self.video_item.nativeSizeChanged.connect(lambda _sz: self._sync_video_item_geometry())
+        self._sync_video_item_geometry()
+
+    def _sync_video_item_geometry(self) -> None:
+        vp = self.viewport().size()
+        w = float(max(1, vp.width()))
+        h = float(max(1, vp.height()))
+        self._scene.setSceneRect(0.0, 0.0, w, h)
+        self.video_item.setPos(0.0, 0.0)
+        self.video_item.setSize(QSizeF(w, h))
+
+    def resizeEvent(self, event: Any) -> None:
+        super().resizeEvent(event)
+        self._sync_video_item_geometry()
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        # 滾輪事件交還父視窗處理（確保 Ctrl+滾輪縮放與 Alt+滾輪平移不受影響）
+        event.ignore()
+
+    def force_repaint(self) -> None:
+        self._sync_video_item_geometry()
+        self.video_item.update()
+        self.viewport().update()
+
+
+class _QtImeWrapper:
+    """讓 trim_shortcuts.WinImeGuard 可直接操作 Qt 視窗的 HWND"""
+
+    def __init__(self, win: QWidget) -> None:
         self._win = win
 
     def winfo_id(self) -> int:
         return int(self._win.winId())
+
+
+_DEFAULT_QT_SHORTCUT_LABELS: Dict[str, str] = {
+    "custom_shortcuts_btn": "⌨️ 自訂快捷鍵...",
+    "shortcut_dialog_title": "自訂剪輯快捷鍵",
+    "shortcut_load_preset": "快速載入基底預設：",
+    "shortcut_guide": "點擊任一「設定按鍵」按鈕，再直接按下鍵盤按鍵（不受中文輸入法影響；按 Esc 取消錄製）",
+    "shortcut_set_btn": "設定按鍵",
+    "shortcut_press_key": "請按按鍵...",
+    "shortcut_waiting": "正在等待按鍵...（支援單鍵或 Ctrl/Shift/Alt 組合鍵；按 Esc 取消）",
+    "shortcut_cancelled": "已取消本次錄製。",
+    "shortcut_loaded_preset": "已載入「{preset}」基底設定，可繼續微調後按「儲存並套用」。",
+    "shortcut_assigned": "已設定為 [{combo}]",
+    "shortcut_assigned_conflict": "已設定為 [{combo}]（原重複項目「{conflict}」已清空，請視需要重設）",
+    "shortcut_reset_btn": "還原預設",
+    "shortcut_save_btn": "✓ 儲存並套用（切換為自訂）",
+    "shortcut_cancel_btn": "取消",
+}
+
+
+class QtShortcutConfigDialog(QDialog):
+    """PySide6 自訂剪裁快捷鍵設定視窗（與輸入法無關、支援衝突檢查、基底預設與一鍵還原）"""
+
+    def __init__(
+        self,
+        parent: Optional[QWidget],
+        current_keymap: Dict[str, str],
+        ui_labels: Optional[Dict[str, str]] = None,
+    ) -> None:
+        super().__init__(parent)
+        self._labels: Dict[str, str] = dict(_DEFAULT_QT_SHORTCUT_LABELS)
+        if isinstance(ui_labels, dict):
+            for k, v in ui_labels.items():
+                if isinstance(v, str) and v.strip():
+                    self._labels[k] = v
+
+        self._keymap: Dict[str, str] = dict(current_keymap)
+        self._initial_keymap: Dict[str, str] = dict(current_keymap)
+        self.result_keymap: Optional[Dict[str, str]] = None
+        self._recording_action: Optional[str] = None
+        self._key_labels: Dict[str, QLabel] = {}
+        self._row_btns: Dict[str, QPushButton] = {}
+        self._ime_guard = WinImeGuard()
+        self._ime_target = _QtImeWrapper(self)
+
+        self.setWindowTitle(self._labels["shortcut_dialog_title"])
+        self.resize(580, 560)
+        self.setMinimumSize(500, 460)
+        self.setModal(True)
+
+        self._build_ui()
+        self._update_dirty_state()
+        self._ime_guard.disable_ime(self._ime_target)
+        self.setFocus()
+
+    def _lbl(self, key: str, **kwargs: Any) -> str:
+        tmpl = self._labels.get(key) or _DEFAULT_QT_SHORTCUT_LABELS.get(key) or key
+        if kwargs:
+            try:
+                return tmpl.format(**kwargs)
+            except Exception:
+                return tmpl
+        return tmpl
+
+    def _build_ui(self) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 10, 12, 10)
+        root.setSpacing(8)
+
+        # 頂部快速載入基底預設列
+        top_row = QHBoxLayout()
+        top_row.setSpacing(6)
+        top_row.addWidget(QLabel(self._lbl("shortcut_load_preset")))
+        for preset_name in SHORTCUT_PRESETS:
+            short_lbl = preset_name.split("（")[0]
+            btn = QPushButton(short_lbl)
+            btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn.clicked.connect(lambda _c=False, p=preset_name: self._load_base_preset(p))
+            top_row.addWidget(btn)
+        top_row.addStretch(1)
+        root.addLayout(top_row)
+
+        # 操作引導／狀態提示
+        self.status_lbl = QLabel(self._lbl("shortcut_guide"))
+        self.status_lbl.setWordWrap(True)
+        self.status_lbl.setStyleSheet("color: #38bdf8; font-size: 12px;")
+        root.addWidget(self.status_lbl)
+
+        # 可捲動動作鍵位清單
+        scroll = QScrollArea(self)
+        scroll.setWidgetResizable(True)
+        scroll.setStyleSheet("QScrollArea { border: 1px solid #334155; border-radius: 5px; }")
+        inner = QWidget()
+        grid = QGridLayout(inner)
+        grid.setContentsMargins(10, 8, 10, 8)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(6)
+
+        for row_idx, (act_id, action_label, _boost) in enumerate(TRIM_ACTIONS):
+            lbl_act = QLabel(action_label)
+            grid.addWidget(lbl_act, row_idx, 0)
+
+            key_lbl = QLabel(self._keymap.get(act_id, ""))
+            key_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            key_lbl.setMinimumWidth(110)
+            key_lbl.setStyleSheet(
+                "background-color: #1e2430; border: 1px solid #475569; "
+                "border-radius: 4px; padding: 4px 8px; font-family: Consolas; font-weight: bold; color: #f8fafc;"
+            )
+            grid.addWidget(key_lbl, row_idx, 1)
+            self._key_labels[act_id] = key_lbl
+
+            btn_set = QPushButton(self._lbl("shortcut_set_btn"))
+            btn_set.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            btn_set.setMinimumWidth(92)
+            btn_set.clicked.connect(lambda _c=False, a=act_id: self._start_record(a))
+            grid.addWidget(btn_set, row_idx, 2)
+            self._row_btns[act_id] = btn_set
+
+        grid.setColumnStretch(0, 1)
+        scroll.setWidget(inner)
+        root.addWidget(scroll, 1)
+
+        # 底部固定動作列
+        bottom_row = QHBoxLayout()
+        bottom_row.setSpacing(8)
+        self.save_btn = QPushButton(self._lbl("shortcut_save_btn"))
+        self.save_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.save_btn.setProperty("role", "accent")
+        self.save_btn.clicked.connect(self._save_and_accept)
+        bottom_row.addWidget(self.save_btn)
+
+        self.reset_btn = QPushButton(self._lbl("shortcut_reset_btn"))
+        self.reset_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.reset_btn.clicked.connect(self._reset_default)
+        bottom_row.addWidget(self.reset_btn)
+
+        bottom_row.addStretch(1)
+        self.cancel_btn = QPushButton(self._lbl("shortcut_cancel_btn"))
+        self.cancel_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.cancel_btn.clicked.connect(self.reject)
+        bottom_row.addWidget(self.cancel_btn)
+        root.addLayout(bottom_row)
+
+    def _sync_labels(self) -> None:
+        for act_id, lbl in self._key_labels.items():
+            lbl.setText(self._keymap.get(act_id, ""))
+
+    def _is_dirty(self) -> bool:
+        return dict(self._keymap) != dict(self._initial_keymap)
+
+    def _update_dirty_state(self) -> None:
+        if hasattr(self, "save_btn"):
+            self.save_btn.setEnabled(self._is_dirty())
+
+    def _load_base_preset(self, preset_name: str) -> None:
+        self._cancel_record()
+        self._keymap = dict(SHORTCUT_PRESETS.get(preset_name, SHORTCUT_PRESETS[PRESET_DAVINCI]))
+        self._sync_labels()
+        self._update_dirty_state()
+        self.status_lbl.setText(self._lbl("shortcut_loaded_preset", preset=preset_name))
+
+    def _reset_default(self) -> None:
+        self._load_base_preset(PRESET_DAVINCI)
+
+    def _start_record(self, act_id: str) -> None:
+        self._cancel_record()
+        self._recording_action = act_id
+        if act_id in self._row_btns:
+            self._row_btns[act_id].setText(self._lbl("shortcut_press_key"))
+        self.status_lbl.setText(self._lbl("shortcut_waiting"))
+        self._ime_guard.disable_ime(self._ime_target)
+        self.setFocus()
+
+    def _cancel_record(self) -> None:
+        if self._recording_action and self._recording_action in self._row_btns:
+            self._row_btns[self._recording_action].setText(self._lbl("shortcut_set_btn"))
+        self._recording_action = None
+
+    def assign_combo_for_action(self, act_id: str, combo: str) -> Optional[str]:
+        """設定指定動作的快捷鍵並自動解決衝突；回傳被清空的衝突動作 ID（若無則 None）。"""
+        conflict_act: Optional[str] = None
+        for other_id, val in list(self._keymap.items()):
+            if other_id != act_id and val.strip().lower() == combo.lower():
+                self._keymap[other_id] = ""
+                if other_id in self._key_labels:
+                    self._key_labels[other_id].setText("")
+                conflict_act = other_id
+        self._keymap[act_id] = combo
+        if act_id in self._key_labels:
+            self._key_labels[act_id].setText(combo)
+        self._update_dirty_state()
+        return conflict_act
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        if not self._recording_action:
+            if event.key() == Qt.Key.Key_Escape:
+                self.reject()
+                return
+            super().keyPressEvent(event)
+            return
+        combo = qt_key_event_to_combo(event)
+        if not combo:
+            event.accept()
+            return
+        if combo == "Esc":
+            self._cancel_record()
+            self.status_lbl.setText(self._lbl("shortcut_cancelled"))
+            event.accept()
+            return
+        act_id = self._recording_action
+        conflict_act = self.assign_combo_for_action(act_id, combo)
+        self._cancel_record()
+        if conflict_act:
+            c_lbl = next((lbl for a, lbl, _b in TRIM_ACTIONS if a == conflict_act), conflict_act)
+            self.status_lbl.setText(self._lbl("shortcut_assigned_conflict", combo=combo, conflict=c_lbl))
+        else:
+            self.status_lbl.setText(self._lbl("shortcut_assigned", combo=combo))
+        event.accept()
+
+    def _save_and_accept(self) -> None:
+        self._cancel_record()
+        self.result_keymap = dict(self._keymap)
+        self.accept()
 
 
 class QtTrimWindow(QMainWindow):
@@ -535,7 +813,7 @@ class QtTrimWindow(QMainWindow):
         self._build_ui()
         self._apply_dark_theme()
 
-        self.player.setVideoOutput(self.video_widget)
+        self.player.setVideoOutput(self.video_widget.video_item)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
 
@@ -585,10 +863,9 @@ class QtTrimWindow(QMainWindow):
             warning_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: bold;")
             root.addWidget(warning_lbl)
 
-        # 2. 60fps 硬體加速影片預覽區
-        self.video_widget = QVideoWidget(self)
+        # 2. 60fps 硬體加速影片預覽區（使用 QGraphicsVideoItem 避免 Windows Modal 彈窗黑屏）
+        self.video_widget = VideoPreviewView(self)
         self.video_widget.setMinimumHeight(340)
-        self.video_widget.setStyleSheet("background-color: #05070c; border-radius: 6px;")
         root.addWidget(self.video_widget, 1)
 
         # 3. 互動音訊波形時間軸
@@ -694,6 +971,13 @@ class QtTrimWindow(QMainWindow):
         self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
         bottom_row.addWidget(self.preset_combo)
 
+        ui_labels = self.job.get("ui_labels") if isinstance(self.job.get("ui_labels"), dict) else {}
+        custom_btn_txt = str(
+            ui_labels.get("custom_shortcuts_btn") or _DEFAULT_QT_SHORTCUT_LABELS["custom_shortcuts_btn"]
+        )
+        self.btn_custom_shortcuts = self._mk_btn(custom_btn_txt, self._open_custom_shortcuts_dialog)
+        bottom_row.addWidget(self.btn_custom_shortcuts)
+
         bottom_row.addStretch(1)
         bottom_row.addWidget(self._mk_btn("取消", self.close))
         bottom_row.addWidget(self._mk_btn("套用回清單", self._apply_only))
@@ -701,19 +985,22 @@ class QtTrimWindow(QMainWindow):
         bottom_row.addWidget(btn_export)
         root.addLayout(bottom_row)
 
-        cut_mode_tip = (
+        self._cut_mode_tip = (
             " ｜ ✅ 已啟用精準影格切片（硬體加速）"
             if bool(self.job.get("accurate_cut"))
             else " ｜ ⚠️ 無損模式實際起點可能受關鍵影格影響差 1~4 秒（需精準請勾選主頁「精準影格切片」）"
         )
-        self.hint_lbl = QLabel(
-            format_shortcut_hint(self._keymap)
-            + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做 ｜ Ctrl+滾輪 縮放 ｜ Alt+滾輪 平移"
-            + cut_mode_tip
-        )
+        self.hint_lbl = QLabel(self._format_bottom_hint_text())
         self.hint_lbl.setWordWrap(True)
         self.hint_lbl.setStyleSheet("color: #64748b; font-size: 11px;")
         root.addWidget(self.hint_lbl)
+
+    def _format_bottom_hint_text(self) -> str:
+        return (
+            format_shortcut_hint(self._keymap)
+            + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做 ｜ Ctrl+滾輪 縮放 ｜ Alt+滾輪 平移"
+            + getattr(self, "_cut_mode_tip", "")
+        )
 
     def _mk_btn(
         self,
@@ -904,13 +1191,94 @@ class QtTrimWindow(QMainWindow):
         elif action == "apply":
             self._apply_only()
 
+    def _sync_shortcut_ui(self) -> None:
+        self._keymap = get_effective_keymap(self.shortcut_preset, self.custom_shortcuts)
+        if hasattr(self, "btn_mark_in"):
+            self.btn_mark_in.setText(f"設目前點為起點 ({self._keymap.get('mark_in', 'I')})")
+        if hasattr(self, "btn_mark_out"):
+            self.btn_mark_out.setText(f"設目前點為終點 ({self._keymap.get('mark_out', 'O')})")
+        if hasattr(self, "hint_lbl"):
+            self.hint_lbl.setText(self._format_bottom_hint_text())
+
+    def apply_custom_shortcuts(self, new_map: Dict[str, str]) -> None:
+        """套用新的自訂快捷鍵表並立即切換為 PRESET_CUSTOM，同步更新提示字與按鍵對照表。"""
+        cleaned: Dict[str, str] = {}
+        for act, _lbl, _boost in TRIM_ACTIONS:
+            val = str(new_map.get(act, "")).strip()
+            if val:
+                cleaned[act] = val
+        self.custom_shortcuts = cleaned
+        self.shortcut_preset = PRESET_CUSTOM
+        if hasattr(self, "preset_combo"):
+            self.preset_combo.blockSignals(True)
+            try:
+                if PRESET_CUSTOM in ALL_PRESET_NAMES:
+                    self.preset_combo.setCurrentText(PRESET_CUSTOM)
+            finally:
+                self.preset_combo.blockSignals(False)
+        self._sync_shortcut_ui()
+
+    def _refresh_video_preview(
+        self,
+        pos_ms: Optional[int] = None,
+        *,
+        resume_playing: bool = False,
+    ) -> None:
+        """彈窗關閉或重繪後強制刷新影片預覽影格，並依先前狀態恢復播放。"""
+        target_ms = (
+            max(0, int(pos_ms))
+            if pos_ms is not None
+            else max(0, int(self.player.position() or round(self.playhead_sec * 1000)))
+        )
+        if hasattr(self, "video_widget") and hasattr(self.video_widget, "force_repaint"):
+            self.video_widget.force_repaint()
+
+        def _do_refresh() -> None:
+            try:
+                if self.player.source().isValid():
+                    if resume_playing:
+                        self.player.setPosition(target_ms)
+                        self.player.play()
+                    else:
+                        if target_ms > 0:
+                            self.player.setPosition(max(0, target_ms - 1))
+                        self.player.setPosition(target_ms)
+                if hasattr(self, "video_widget") and hasattr(self.video_widget, "force_repaint"):
+                    self.video_widget.force_repaint()
+            except Exception:
+                pass
+
+        def _do_repaint_only() -> None:
+            try:
+                if hasattr(self, "video_widget") and hasattr(self.video_widget, "force_repaint"):
+                    self.video_widget.force_repaint()
+            except Exception:
+                pass
+
+        QTimer.singleShot(0, _do_refresh)
+        QTimer.singleShot(60, _do_repaint_only)
+
+    def _open_custom_shortcuts_dialog(self) -> None:
+        was_playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        cur_pos_ms = max(0, int(self.player.position() or round(self.playhead_sec * 1000)))
+        if was_playing:
+            self.player.pause()
+        if hasattr(self, "video_widget") and hasattr(self.video_widget, "force_repaint"):
+            self.video_widget.force_repaint()
+
+        ui_labels = self.job.get("ui_labels") if isinstance(self.job.get("ui_labels"), dict) else {}
+        dlg = QtShortcutConfigDialog(self, self._keymap, ui_labels=ui_labels)
+        try:
+            if dlg.exec() == QDialog.DialogCode.Accepted and isinstance(dlg.result_keymap, dict):
+                self.apply_custom_shortcuts(dlg.result_keymap)
+        finally:
+            self._ime_guard.disable_ime(self._ime_target)
+            self.setFocus()
+            self._refresh_video_preview(cur_pos_ms, resume_playing=was_playing)
+
     def _on_preset_changed(self, preset_name: str) -> None:
         self.shortcut_preset = preset_name
-        self._keymap = get_effective_keymap(self.shortcut_preset, self.custom_shortcuts)
-        self.hint_lbl.setText(
-            format_shortcut_hint(self._keymap)
-            + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做 ｜ Ctrl+滾輪 縮放 ｜ Alt+滾輪 平移"
-        )
+        self._sync_shortcut_ui()
 
     def _on_rate_changed(self) -> None:
         rate = float(self.rate_combo.currentData() or 1.0)
@@ -1187,14 +1555,18 @@ class QtTrimWindow(QMainWindow):
         self.status_lbl.setText(f"平移時間軸：{_fmt_ts(self.view_start)} ~ {_fmt_ts(self.view_end)}")
         self._wave_debounce_timer.start()
 
-    def _save_result(self, action: str) -> None:
-        self.result_payload = {
+    def build_result_payload(self, action: str) -> Dict[str, Any]:
+        return {
             "action": action,
             "start_sec": round(self.start_sec, 2),
             "end_sec": round(self.end_sec, 2),
             "title": self.title_edit.text().strip(),
             "shortcut_preset": self.shortcut_preset,
+            "custom_shortcuts": dict(self.custom_shortcuts),
         }
+
+    def _save_result(self, action: str) -> None:
+        self.result_payload = self.build_result_payload(action)
         if self.result_path is not None:
             tmp_path = self.result_path.with_name(f"{self.result_path.name}.{os.getpid()}.tmp")
             try:

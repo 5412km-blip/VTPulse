@@ -2620,3 +2620,277 @@ def grab_video_frame_ppm(video_path: Path, sec: float, width: int = 520, height:
     except Exception:
         pass
     return None
+
+
+_LIB_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
+_LIB_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|;,)\]]+")
+_LIB_UNIX_HOME_RE = re.compile(r"(?i)(/(?:Users|home)/[^\s\"'<>|;,)\]]+)")
+_LIB_RANGE_NAME_RE = re.compile(r"(?:\[\d{1,2}-\d{2}-\d{2}|_range_)", re.IGNORECASE)
+
+
+def _clean_library_text(value: Any, max_len: int) -> str:
+    """移除控制字元、遮罩任何意外夾帶的本機實體路徑，並截斷長度。"""
+    if value is None:
+        return ""
+    s = "".join(ch for ch in str(value) if ord(ch) >= 32 and ord(ch) != 127)
+    s = _LIB_WIN_PATH_RE.sub("", s)
+    s = _LIB_UNC_PATH_RE.sub("", s)
+    s = _LIB_UNIX_HOME_RE.sub("", s)
+    return s.strip()[:max_len]
+
+
+def _clean_library_public_url(value: Any, max_len: int = 300) -> str:
+    """僅保留合法公開 http/https 網址（移除控制字元與截斷），非 HTTP 網址回傳空字串。"""
+    s = "".join(ch for ch in str(value or "") if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not s:
+        return ""
+    low = s.lower()
+    if not (low.startswith("http://") or low.startswith("https://")):
+        return ""
+    return s[:max_len]
+
+
+def _format_library_date(mtime: float) -> str:
+    try:
+        ts = float(mtime)
+    except (TypeError, ValueError):
+        return ""
+    if not math.isfinite(ts) or ts <= 0.0:
+        return ""
+    try:
+        return datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+    except (OSError, OverflowError, ValueError):
+        return ""
+
+
+def _infer_entry_kind(entry: LocalVodEntry) -> str:
+    segs = entry.segments if isinstance(entry.segments, list) else []
+    has_live = False
+    has_range = False
+    for seg in segs:
+        if not isinstance(seg, Mapping):
+            continue
+        k = str(seg.get("kind") or "").strip().lower()
+        if k == "live_record":
+            has_live = True
+        elif k == "range_clip":
+            has_range = True
+        sp = str(seg.get("path") or "").lower()
+        if "_live_" in sp:
+            has_live = True
+    if not has_live and entry.video_path is not None:
+        if "_live_" in entry.video_path.name.lower():
+            has_live = True
+        elif _LIB_RANGE_NAME_RE.search(entry.video_path.name):
+            has_range = True
+    if has_live:
+        return "live_recording"
+    if has_range:
+        return "range"
+    if entry.is_external:
+        return "external"
+    return "vod"
+
+
+def collect_library_summary(
+    downloads_dir: Path,
+    clips_base_dir: Path,
+    *,
+    external_records: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    entry_overrides: Optional[Mapping[str, Mapping[str, Any]]] = None,
+    download_history_path: Optional[Path] = None,
+    query: str = "",
+    limit: int = 50,
+) -> dict[str, Any]:
+    """
+    唯讀彙整本機直播庫索引與 cache/download_history.json 的已下載／已側錄場次：
+    - 依 stream_key／來源網址／檔案路徑去重，並依最新時間由新到舊排序。
+    - 嚴格只回傳白名單摘要欄位，絕不回傳任何本機實體硬碟路徑。
+    """
+    try:
+        eff_limit = int(limit)
+    except (TypeError, ValueError):
+        eff_limit = 50
+    eff_limit = max(1, min(eff_limit, 200))
+
+    clean_query = _clean_library_text(query, 200).casefold()
+    entries = scan_local_vod_library(
+        Path(downloads_dir),
+        Path(clips_base_dir),
+        external_records=external_records,
+        entry_overrides=entry_overrides,
+    )
+
+    records: List[tuple[float, dict[str, Any]]] = []
+    seen_stream_keys: set[str] = set()
+    seen_urls: set[str] = set()
+    seen_paths: set[str] = set()
+
+    def _norm_path_internal(raw_p: Any) -> str:
+        s = str(raw_p or "").strip()
+        if not s:
+            return ""
+        try:
+            return os.path.normcase(str(Path(s).resolve()))
+        except OSError:
+            return os.path.normcase(s)
+
+    for ent in entries:
+        src_url = _clean_library_public_url(ent.source_url, 300)
+        skey = _clean_library_text(ent.stream_key, 200)
+        if not skey and src_url:
+            skey = _clean_library_text(compute_stream_key(src_url), 200)
+        title_raw = ent.title or ent.folder_name
+        title_clean = _clean_library_text(title_raw, 200)
+        streamer_clean = _clean_library_text(ent.uploader, 100)
+        kind = _infer_entry_kind(ent)
+        segs = ent.segments if isinstance(ent.segments, list) else []
+        seg_count = len(segs) if segs else (1 if ent.video_path is not None else 0)
+        clip_count = len(ent.clip_files) if isinstance(ent.clip_files, list) else 0
+        mtime = float(ent.mtime or 0.0)
+
+        if skey:
+            seen_stream_keys.add(skey.casefold())
+        if src_url:
+            seen_urls.add(src_url.casefold())
+        if ent.video_path is not None:
+            np = _norm_path_internal(ent.video_path)
+            if np:
+                seen_paths.add(np)
+        for seg in segs:
+            if isinstance(seg, Mapping) and seg.get("path"):
+                np = _norm_path_internal(seg.get("path"))
+                if np:
+                    seen_paths.add(np)
+
+        records.append(
+            (
+                mtime,
+                {
+                    "stream_key": skey,
+                    "title": title_clean,
+                    "streamer": streamer_clean,
+                    "source_url": src_url,
+                    "date": _format_library_date(mtime),
+                    "kind": kind,
+                    "segment_count": max(0, int(seg_count)),
+                    "clip_count": max(0, int(clip_count)),
+                },
+            )
+        )
+
+    hist_path = (
+        Path(download_history_path)
+        if download_history_path is not None
+        else (Path(downloads_dir).resolve().parent / "cache" / "download_history.json")
+    )
+    if hist_path.is_file():
+        try:
+            raw_hist = json.loads(hist_path.read_text(encoding="utf-8", errors="ignore"))
+        except Exception:
+            raw_hist = None
+        if isinstance(raw_hist, dict):
+            generic_list = raw_hist.get("generic")
+            if isinstance(generic_list, list):
+                for item in reversed(generic_list):
+                    if not isinstance(item, Mapping):
+                        continue
+                    if str(item.get("status") or "").strip() == "_deleted":
+                        continue
+                    raw_file = str(item.get("file") or "").strip()
+                    src_url = _clean_library_public_url(item.get("url"), 300)
+                    if not raw_file and not src_url:
+                        continue
+                    np = _norm_path_internal(raw_file)
+                    if np and np in seen_paths:
+                        continue
+                    skey = _clean_library_text(compute_stream_key(src_url) if src_url else "", 200)
+                    if skey and skey.casefold() in seen_stream_keys:
+                        continue
+                    if src_url and src_url.casefold() in seen_urls:
+                        continue
+
+                    file_name = ""
+                    title_from_file = ""
+                    mtime = 0.0
+                    if raw_file:
+                        try:
+                            p_obj = Path(raw_file)
+                            file_name = p_obj.name
+                            title_from_file = p_obj.stem or p_obj.name
+                            if p_obj.exists():
+                                mtime = float(p_obj.stat().st_mtime)
+                        except OSError:
+                            file_name = os.path.basename(raw_file.replace("\\", "/"))
+                            title_from_file = os.path.splitext(file_name)[0] or file_name
+
+                    title_clean = _clean_library_text(
+                        title_from_file or (extract_video_id(src_url) if src_url else ""),
+                        200,
+                    )
+                    if not title_clean and not skey and not src_url:
+                        continue
+
+                    fn_low = file_name.lower()
+                    if "_live_" in fn_low:
+                        kind = "live_recording"
+                    elif _LIB_RANGE_NAME_RE.search(file_name):
+                        kind = "range"
+                    else:
+                        kind = "vod"
+
+                    if skey:
+                        seen_stream_keys.add(skey.casefold())
+                    if src_url:
+                        seen_urls.add(src_url.casefold())
+                    if np:
+                        seen_paths.add(np)
+
+                    records.append(
+                        (
+                            mtime,
+                            {
+                                "stream_key": skey,
+                                "title": title_clean,
+                                "streamer": "",
+                                "source_url": src_url,
+                                "date": _format_library_date(mtime),
+                                "kind": kind,
+                                "segment_count": 1 if raw_file else 0,
+                                "clip_count": 0,
+                            },
+                        )
+                    )
+
+    records.sort(key=lambda pair: pair[0], reverse=True)
+    all_items = [item for _mt, item in records]
+    if clean_query:
+        filtered: List[dict[str, Any]] = []
+        for it in all_items:
+            vid_id = ""
+            if it["source_url"]:
+                try:
+                    vid_id = str(extract_video_id(it["source_url"]) or "")
+                except Exception:
+                    vid_id = ""
+            haystack = " ".join(
+                (
+                    it["title"],
+                    it["streamer"],
+                    it["stream_key"],
+                    it["source_url"],
+                    vid_id,
+                )
+            ).casefold()
+            if clean_query in haystack:
+                filtered.append(it)
+    else:
+        filtered = all_items
+
+    sliced = filtered[:eff_limit]
+    return {
+        "ok": True,
+        "count": len(sliced),
+        "total": len(filtered),
+        "items": sliced,
+    }
