@@ -29,6 +29,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMainWindow,
+    QMessageBox,
     QPushButton,
     QScrollArea,
     QSlider,
@@ -552,6 +553,8 @@ _DEFAULT_QT_SHORTCUT_LABELS: Dict[str, str] = {
     "shortcut_reset_btn": "還原預設",
     "shortcut_save_btn": "✓ 儲存並套用（切換為自訂）",
     "shortcut_cancel_btn": "取消",
+    "shortcut_unsaved_title": "未儲存的變更",
+    "shortcut_unsaved_msg": "尚有未儲存的快捷鍵變更，要儲存並套用、放棄變更，或取消留在視窗嗎？",
 }
 
 
@@ -759,6 +762,25 @@ class QtShortcutConfigDialog(QDialog):
         self._cancel_record()
         self.result_keymap = dict(self._keymap)
         self.accept()
+
+    def reject(self) -> None:
+        self._cancel_record()
+        if self._is_dirty():
+            btn = QMessageBox.question(
+                self,
+                self._lbl("shortcut_unsaved_title"),
+                self._lbl("shortcut_unsaved_msg"),
+                QMessageBox.StandardButton.Save
+                | QMessageBox.StandardButton.Discard
+                | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if btn == QMessageBox.StandardButton.Save:
+                self._save_and_accept()
+                return
+            if btn != QMessageBox.StandardButton.Discard:
+                return
+        super().reject()
 
 
 class QtTrimWindow(QMainWindow):

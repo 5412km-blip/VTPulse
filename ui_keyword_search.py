@@ -969,11 +969,6 @@ class KeywordSearchWindow(tk.Toplevel):
 
             return
 
-        first = hits[0]
-
-        if first.matched_clip_path and first.matched_clip_path.is_file():
-            self.app._open_local_file(first.matched_clip_path)
-            return
         self._jump_to_trim()
 
 

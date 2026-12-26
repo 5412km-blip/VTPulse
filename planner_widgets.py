@@ -134,6 +134,10 @@ class PlannerRelayDrag:
 
     def press(self, event):
         self.cancel()
+        if int(getattr(event, "state", 0)) & (0x1 | 0x4):
+            return
+        if self.tree.identify_column(event.x) != "#1":
+            return
         row = self.tree.identify_row(event.y)
         if row and self.tree.identify_region(event.x, event.y) in ("cell", "tree"):
             self.state = dict(row=row, x=event.x_root, y=event.y_root, active=False, target=row)

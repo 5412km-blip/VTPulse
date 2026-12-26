@@ -862,9 +862,9 @@ def run_gui_smoke() -> int:
                     st_dlg.show_confirm_var.set(not orig_confirm)
                     app.update_idletasks()
                     dirty_enabled = str(st_dlg.save_btn.cget("state")) == "normal" and st_dlg._is_dirty()
-                    # 有未儲存變更時按取消／X／Esc：拒絕放棄則留在視窗
+                    # 有未儲存變更時按取消／X／Esc：三鍵防呆選「取消」(None) 則留在視窗
                     ask_calls: list[str] = []
-                    with mock.patch("ui_dialogs.messagebox.askyesno", side_effect=lambda title, msg, **kw: (ask_calls.append(title), False)[1]):
+                    with mock.patch("tkinter.messagebox.askyesnocancel", side_effect=lambda title, msg, **kw: (ask_calls.append(title), None)[1]):
                         st_dlg._request_close()
                     stayed_open = st_dlg.winfo_exists() and len(ask_calls) == 1
                     # 改回原值後自動重新鎖定儲存按鈕，且直接關閉不再詢問
@@ -909,7 +909,7 @@ def run_gui_smoke() -> int:
                         and st_dlg.cancel_btn.winfo_rooty() + st_dlg.cancel_btn.winfo_height() <= st_dlg.winfo_rooty() + st_dlg.winfo_height()
                     )
 
-                    with mock.patch("ui_dialogs.messagebox.askyesno", side_effect=AssertionError("無變更不應彈出確認視窗")):
+                    with mock.patch("tkinter.messagebox.askyesnocancel", side_effect=AssertionError("無變更不應彈出確認視窗")):
                         st_dlg._request_close()
                     closed_cleanly = not st_dlg.winfo_exists()
                     _check(

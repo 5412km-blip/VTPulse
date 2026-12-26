@@ -312,6 +312,8 @@ class BatchQueueWindow(tk.Toplevel):
 
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
+
         self.tree.bind("<Control-a>", lambda _e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
 
         self.tree.bind("<Control-A>", lambda _e: (self.tree.selection_set(self.tree.get_children()), "break")[1])
@@ -441,6 +443,22 @@ class BatchQueueWindow(tk.Toplevel):
             self.edit_preset_var.set(self.app.batch_jobs[idx].preset)
 
             self.edit_song_mode_var.set(getattr(self.app.batch_jobs[idx], "song_mode", BATCH_PRESET_CURRENT) or BATCH_PRESET_CURRENT)
+
+    def _on_tree_right_click(self, event: tk.Event) -> None:
+        row = self.tree.identify_row(event.y)
+        if row and row not in self.tree.selection():
+            self.tree.selection_set(row)
+            self._on_select()
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=tr_text("套用到選取項目"), command=self._apply_preset_to_selected)
+        menu.add_command(label=tr_text("重設為待處理"), command=self._reset_jobs)
+        menu.add_separator()
+        menu.add_command(label=tr_text("移除選取"), command=self._remove_selected)
+        menu.add_command(label=tr_text("🧹 清除剩餘進度"), command=self._clear_remaining_jobs)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
 
 
@@ -1055,6 +1073,22 @@ class StreamerMemoryDialog(tk.Toplevel):
             return
 
         name = str(self.streamer_lb.get(sel[0]))
+        if name == self._current_streamer:
+            return
+        if self._is_notes_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                names = list(self.streamer_lb.get(0, "end"))
+                if self._current_streamer in names:
+                    old_idx = names.index(self._current_streamer)
+                    self.streamer_lb.selection_clear(0, "end")
+                    self.streamer_lb.selection_set(old_idx)
+                    self.streamer_lb.see(old_idx)
+                return
+            if ans is True:
+                self._save_notes()
 
         self._current_streamer = name
 
@@ -1311,12 +1345,13 @@ class StreamerMemoryDialog(tk.Toplevel):
 
     def _request_close(self, _event: object = None) -> None:
         if self._is_notes_dirty():
-            if not messagebox.askyesno(
-                t("dialog.unsaved_title"),
-                t("dialog.unsaved_discard_msg"),
-                parent=self,
-            ):
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
                 return
+            if ans is True:
+                self._save_notes()
         self._on_close()
 
     def _on_close(self) -> None:
@@ -2116,11 +2151,13 @@ class AppSettingsDialog(tk.Toplevel):
 
     def _request_close(self, _event: object = None) -> None:
         if self._is_dirty():
-            if not messagebox.askyesno(
-                t("dialog.unsaved_title"),
-                t("dialog.unsaved_discard_msg"),
-                parent=self,
-            ):
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                return
+            if ans is True:
+                self._save_and_close()
                 return
         self._on_close()
 
@@ -2195,19 +2232,12 @@ class AppSettingsDialog(tk.Toplevel):
 
             return
 
-        self.app.auto_group_enabled_var.set(True)
-
-        self.app.auto_group_create_streamer_var.set(bool(self.auto_group_create_streamer_var.get()))
-
-        self.app.auto_group_streamer_root_var.set(self.auto_group_streamer_root_var.get().strip() or "主播")
-
-        self.app.auto_group_priority_var.set(
-
-            AUTO_GROUP_PRIORITY_LABEL_TO_KEY.get(self.auto_group_priority_lbl_var.get(), "uploader_first")
-
+        total, matched = self.app.reclassify_all_vod_groups(
+            auto_group_enabled_override=True,
+            create_streamer_override=bool(self.auto_group_create_streamer_var.get()),
+            streamer_root_override=self.auto_group_streamer_root_var.get().strip() or "主播",
+            priority_override=AUTO_GROUP_PRIORITY_LABEL_TO_KEY.get(self.auto_group_priority_lbl_var.get(), "uploader_first"),
         )
-
-        total, matched = self.app.reclassify_all_vod_groups()
         msg = tr_log(f"✓ 已重新分類完成：共掃描 {total} 場本機直播，成功歸類 {matched} 場。")
         if hasattr(self, "reclassify_status_var"):
             self.reclassify_status_var.set(msg)
@@ -3228,8 +3258,17 @@ class AdvancedMcpDialog(tk.Toplevel):
             sec_a,
             text=t("mcp_adv.allow_stop_checkbox"),
             variable=self.allow_stop_var,
-            command=self._refresh_config_preview,
-        ).pack(anchor="w", padx=10, pady=(4, 4))
+            command=self._on_allow_stop_toggled,
+        ).pack(anchor="w", padx=10, pady=(4, 2))
+        self.allow_stop_notice_var = tk.StringVar(value="")
+        ttk.Label(
+            sec_a,
+            textvariable=self.allow_stop_notice_var,
+            foreground="#b45309",
+            wraplength=580,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8, "bold"),
+        ).pack(anchor="w", padx=10, pady=(0, 4))
 
         # 主要操作列（獨立兩列避免英／日文在 800x600 下按鈕壓縮裁切）
         batch_install_row = ttk.Frame(sec_a)
@@ -3448,6 +3487,8 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if res["ok"]:
+            if hasattr(self, "allow_stop_notice_var"):
+                self.allow_stop_notice_var.set("")
             messagebox.showinfo(t("mcp_adv.install_ok_title"), res["message"], parent=self)
         else:
             messagebox.showwarning(t("mcp_adv.install_fail_title"), res["message"], parent=self)
@@ -3490,6 +3531,8 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if ok:
+            if hasattr(self, "allow_stop_notice_var"):
+                self.allow_stop_notice_var.set("")
             messagebox.showinfo(t("mcp_adv.install_ok_title"), msg, parent=self)
         else:
             messagebox.showwarning(t("mcp_adv.install_fail_title"), msg, parent=self)
@@ -3516,6 +3559,15 @@ class AdvancedMcpDialog(tk.Toplevel):
         if self._current_target_id() == MCP_TARGET_CODEX:
             return build_codex_mcp_toml_block(allow_stop=allow_stop)
         return build_claude_desktop_mcp_config(allow_stop=allow_stop)
+
+    def _on_allow_stop_toggled(self) -> None:
+        self._refresh_config_preview()
+        if hasattr(self, "allow_stop_notice_var"):
+            has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
+            if has_registered:
+                self.allow_stop_notice_var.set(t("mcp_adv.allow_stop_reapply_hint"))
+            else:
+                self.allow_stop_notice_var.set("")
 
     def _refresh_config_preview(self) -> None:
         cfg_text = self._build_current_target_preview_text()
@@ -3624,12 +3676,13 @@ class AdvancedMcpDialog(tk.Toplevel):
 
     def _request_close(self, _event: object = None) -> None:
         if self._is_dirty():
-            if not messagebox.askyesno(
-                t("dialog.unsaved_title"),
-                t("dialog.unsaved_discard_msg"),
-                parent=self,
-            ):
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
                 return
+            if ans is True:
+                self._save_client_settings()
         self._on_close()
 
     def _on_close(self) -> None:

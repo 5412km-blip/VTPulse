@@ -931,7 +931,7 @@
   "mcp_adv.batch_uninstall_done_line": "✅ 已乾淨移除：{names}",
   "mcp_adv.install_corrupt_toml": "❌ 目標設定檔非有效的 UTF-8 TOML 文字檔，已中止寫入以避免覆蓋您原有的設定：\n{path}",
   "mcp_adv.install_ok_codex": "✅ 已將 VTPulse MCP 寫入 Codex 設定檔：\n{path}\n\n請重新啟動 ChatGPT Desktop / Codex，之後即可直接對話操作 VTPulse！",
-  "ai.gem_frame_title": "Gemini API Key（貼上後自動安全保存於本機，不需手動設定）",
+  "ai.gem_frame_title": "Gemini API Key（儲存後安全寫入本機環境變數，不留專案明文檔）",
   "ai.oai_frame_title": "OpenAI 相容 / Ollama 設定（本機模型可留空，金鑰自動安全保存）",
   "ai.get_gemini_key_btn": "🔑 免費申請 Key",
   "ai.get_key_local_only_title": "🔒 僅本機模式已攔截外網開啟",
@@ -1303,5 +1303,14 @@
   "casr.clear_new_icon": "＋ 清空新增",
   "range.add_icon": "＋ 加入區間",
   "ai.progress_batch": "Step 1: AI 分批分析中（第 {cur}/{total} 批）...",
-  "ai.progress_batch_done": "Step 1: AI 已完成第 {cur}/{total} 批分析"
+  "ai.progress_batch_done": "Step 1: AI 已完成第 {cur}/{total} 批分析",
+  "dialog.unsaved_three_way_msg": "您有尚未儲存的變更。\n\n選擇「是」儲存並關閉、「否」放棄變更並關閉，或「取消」留在視窗。",
+  "mcp_adv.allow_stop_reapply_hint": "⚠️ 變更此選項後，請點擊「⚡ 一鍵自動寫入設定」更新外部 AI 設定檔才會生效",
+  "trim.mark_in_btn": "設起點 ({key})",
+  "trim.mark_out_btn": "設終點 ({key})",
+  "menu.copy_source_url": "📋 複製原網址",
+  "batch.apply_selected": "套用到選取項目",
+  "batch.reset_pending": "重設為待處理",
+  "tags.edit_hint_two_mode": "提示：點擊左側 ☐/☑ 或雙擊勾選套用（按「✓ 儲存變更」生效）；「改名」與「刪除已選」（Delete）會立即更新全域標籤庫。",
+  "vocal_sep.play_output_file": "▶ 播放產出檔案"
 }

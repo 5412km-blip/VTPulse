@@ -101,6 +101,7 @@ class CollabPlannerMixin:
         self._range_tree.pack(fill="x")
         enable_drag_multi_select(self._range_tree)
         bind_tree_standard_shortcuts(self._range_tree, on_delete=self._collab_remove_range)
+        self._range_tree.bind("<Button-3>", self._collab_range_menu)
         row = ttk.Frame(ranges)
         row.pack(fill="x")
         for key, action in (("import",self._collab_import),("add",self._collab_add_range),("remove",self._collab_remove_range)):
@@ -125,6 +126,22 @@ class CollabPlannerMixin:
         for key, action in actions:
             menu.add_command(label=t("collab."+key), command=action)
         menu.tk_popup(event.x_root, event.y_root)
+
+    def _collab_range_menu(self, event):
+        row = self._range_tree.identify_row(event.y)
+        if row and row not in self._range_tree.selection():
+            self._range_tree.selection_set(row)
+        menu = tk.Menu(self, tearoff=False)
+        for key, action in (
+            ("import", self._collab_import),
+            ("add", self._collab_add_range),
+            ("remove", self._collab_remove_range),
+        ):
+            menu.add_command(label=t("collab." + key), command=action)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def _collab_project(self):
         return self.app.live_scheduler.get_project(self._collab_id) if self._collab_id else None

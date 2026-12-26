@@ -1709,26 +1709,36 @@ class ClipperApp(tk.Tk):
         self.llm_base_url_var = tk.StringVar(value=DEFAULT_OPENAI_BASE_URL)
 
         ttk.Label(param_frame, text="突波倍數(動態基線)：").grid(row=0, column=0, sticky="e", **pad)
-        ttk.Entry(param_frame, textvariable=self.multiplier_var, width=8).grid(row=0, column=1, sticky="w", **pad)
+        _e_mult = ttk.Entry(param_frame, textvariable=self.multiplier_var, width=8)
+        _e_mult.grid(row=0, column=1, sticky="w", **pad)
 
         ttk.Label(param_frame, text="Top-K 上限：").grid(row=0, column=2, sticky="e", **pad)
-        ttk.Entry(param_frame, textvariable=self.top_k_var, width=8).grid(row=0, column=3, sticky="w", **pad)
+        _e_topk = ttk.Entry(param_frame, textvariable=self.top_k_var, width=8)
+        _e_topk.grid(row=0, column=3, sticky="w", **pad)
 
         ttk.Label(param_frame, text="熱點合併間隔(秒)：").grid(row=0, column=4, sticky="e", **pad)
-        ttk.Entry(param_frame, textvariable=self.merge_gap_var, width=8).grid(row=0, column=5, sticky="w", **pad)
+        _e_mgap = ttk.Entry(param_frame, textvariable=self.merge_gap_var, width=8)
+        _e_mgap.grid(row=0, column=5, sticky="w", **pad)
 
         ttk.Label(param_frame, text="總共微調(秒)：").grid(row=1, column=0, sticky="e", **pad)
-        ttk.Entry(param_frame, textvariable=self.offset_var, width=8).grid(row=1, column=1, sticky="w", **pad)
+        _e_off = ttk.Entry(param_frame, textvariable=self.offset_var, width=8)
+        _e_off.grid(row=1, column=1, sticky="w", **pad)
 
         ttk.Label(param_frame, text="疊算秒數：").grid(row=1, column=2, sticky="e", **pad)
-        ttk.Entry(param_frame, textvariable=self.padding_var, width=8).grid(row=1, column=3, sticky="w", **pad)
+        _e_pad = ttk.Entry(param_frame, textvariable=self.padding_var, width=8)
+        _e_pad.grid(row=1, column=3, sticky="w", **pad)
 
         ttk.Label(param_frame, text="前抓 / 後抓(秒)：").grid(row=1, column=4, sticky="e", **pad)
         win_box = ttk.Frame(param_frame)
         win_box.grid(row=1, column=5, sticky="w", **pad)
-        ttk.Entry(win_box, textvariable=self.before_sec_var, width=5).pack(side="left")
+        _e_bef = ttk.Entry(win_box, textvariable=self.before_sec_var, width=5)
+        _e_bef.pack(side="left")
         ttk.Label(win_box, text="/").pack(side="left", padx=2)
-        ttk.Entry(win_box, textvariable=self.after_sec_var, width=5).pack(side="left")
+        _e_aft = ttk.Entry(win_box, textvariable=self.after_sec_var, width=5)
+        _e_aft.pack(side="left")
+        for _num_ent in (_e_mult, _e_topk, _e_mgap, _e_off, _e_pad, _e_bef, _e_aft):
+            _num_ent.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
+            _num_ent.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
 
         ttk.Label(param_frame, text="AI 模型：").grid(row=2, column=0, sticky="e", **pad)
         model_box = ttk.Frame(param_frame)
@@ -1740,6 +1750,9 @@ class ClipperApp(tk.Tk):
             width=25,
         )
         self.model_cb.pack(side="left")
+        self.model_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_save_config(), add="+")
+        self.model_cb.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
+        self.model_cb.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
         ttk.Button(model_box, text="🤖 AI 設定", command=self.open_api_key_dialog).pack(side="left", padx=(6, 0))
         ttk.Button(model_box, text="📖 專名詞庫", command=self.open_whisper_glossary_dialog).pack(side="left", padx=(4, 0))
         ttk.Button(model_box, text="🧠 主播記憶", command=self.open_streamer_memory_dialog).pack(side="left", padx=(4, 0))
@@ -2017,13 +2030,15 @@ class ClipperApp(tk.Tk):
         ttk.Label(opt_frame, text="畫質 / 格式：").grid(row=2, column=0, sticky="e", padx=6, pady=3)
         q_row = ttk.Frame(opt_frame)
         q_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=3)
-        ttk.Combobox(
+        _gq_cb = ttk.Combobox(
             q_row,
             textvariable=self.generic_quality_var,
             values=list(GENERIC_QUALITY_MAP.keys()),
             state="readonly",
             width=24,
-        ).pack(side="left", padx=(0, 10))
+        )
+        _gq_cb.pack(side="left", padx=(0, 10))
+        _gq_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_save_config(), add="+")
         ttk.Label(q_row, text="（純影片／純音訊不含彈幕；加入佇列前先確認檔名，排隊後自動連下不打斷）", foreground="#555").pack(side="left")
 
         # Row 3: 儲存位置
@@ -2059,6 +2074,7 @@ class ClipperApp(tk.Tk):
         self.generic_queue_tree.bind("<ButtonPress-1>", self._on_generic_queue_press)
         self.generic_queue_tree.bind("<B1-Motion>", self._on_generic_queue_drag)
         self.generic_queue_tree.bind("<ButtonRelease-1>", self._on_generic_queue_release)
+        self.generic_queue_tree.bind("<Button-3>", self._on_generic_queue_right_click)
         bind_tree_standard_shortcuts(
             self.generic_queue_tree,
             on_delete=self._remove_selected_generic_task,
@@ -3866,6 +3882,43 @@ class ClipperApp(tk.Tk):
             return
         self._preempt_to_task(sel[0])
 
+    def _copy_selected_generic_task_url(self) -> None:
+        sel = self.generic_queue_tree.selection()
+        if not sel:
+            return
+        sel_ids = set(sel)
+        urls: List[str] = []
+        with self._generic_queue_lock:
+            for task in self._generic_tasks:
+                if task.task_id in sel_ids and getattr(task, "url", ""):
+                    urls.append(str(task.url))
+        if not urls:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append("\n".join(urls))
+            self.update_idletasks()
+        except Exception:
+            pass
+        msg = tr_log(f"✓ 已複製 {len(urls)} 筆原網址至剪貼簿。")
+        self.log_generic(msg)
+        if hasattr(self, "generic_status_var"):
+            self.generic_status_var.set(msg)
+
+    def _on_generic_queue_right_click(self, event: tk.Event) -> None:
+        row = self.generic_queue_tree.identify_row(event.y)
+        if row and row not in self.generic_queue_tree.selection():
+            self.generic_queue_tree.selection_set(row)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=tr_text("⚡ 立即改下此項（先停目前）"), command=self._prioritize_selected_generic_task)
+        menu.add_command(label=tr_text("📋 複製原網址"), command=self._copy_selected_generic_task_url)
+        menu.add_separator()
+        menu.add_command(label=tr_text("移除選取"), command=self._remove_selected_generic_task)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
     def _retry_failed_generic_tasks(self) -> None:
         changed = 0
         pending = 0
@@ -5079,13 +5132,15 @@ class ClipperApp(tk.Tk):
         opt_row = ttk.Frame(img_frame)
         opt_row.pack(fill="x", padx=8, pady=(2, 4))
         ttk.Label(opt_row, text="WebP 下載格式：").pack(side="left")
-        ttk.Combobox(
+        _mw_cb = ttk.Combobox(
             opt_row,
             textvariable=self.media_webp_auto_var,
             values=["自動轉為 PNG", "自動轉為 JPEG", "保留原格式 (.webp)"],
             state="readonly",
             width=18,
-        ).pack(side="left", padx=(4, 12))
+        )
+        _mw_cb.pack(side="left", padx=(4, 12))
+        _mw_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_save_config(), add="+")
         self.media_dl_btn = ttk.Button(opt_row, text="★ 開始下載圖片 / GIF", command=self.run_media_download, style="Primary.TButton")
         self.media_dl_btn.pack(side="left", padx=(0, 6))
         self.media_stop_btn = ttk.Button(opt_row, text="⏹ 停止下載", command=self.stop_media_download, state="disabled", style="Danger.TButton")
@@ -5473,7 +5528,10 @@ class ClipperApp(tk.Tk):
         cmd: Callable[[], None],
     ) -> None:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e", padx=6, pady=3)
-        ttk.Entry(parent, textvariable=var, width=72).grid(row=row, column=1, sticky="ew", padx=4, pady=3)
+        ent = ttk.Entry(parent, textvariable=var, width=72)
+        ent.grid(row=row, column=1, sticky="ew", padx=4, pady=3)
+        ent.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
+        ent.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
         ttk.Button(parent, text="瀏覽...", command=cmd).grid(row=row, column=2, padx=6, pady=3)
         parent.columnconfigure(1, weight=1)
 
@@ -5570,6 +5628,7 @@ class ClipperApp(tk.Tk):
         self.srt_tree.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
         self.srt_tree.bind("<Double-1>", lambda _e: self._srt_preview_selected())
+        self.srt_tree.bind("<Button-3>", self._on_srt_tree_right_click)
         bind_tree_standard_shortcuts(self.srt_tree, on_delete=self._srt_remove_selected)
 
         # 3. 引擎與模型設定（適配 NVIDIA / AMD / Intel / CPU）
@@ -5619,7 +5678,7 @@ class ClipperApp(tk.Tk):
                 r1b,
                 text=lbl,
                 variable=self.srt_out_lang_vars[code],
-                command=self._srt_refresh_tree,
+                command=lambda: (self._srt_refresh_tree(), self._schedule_save_config()),
             ).pack(side="left", padx=(0, 6))
         ttk.Button(r1b, text="📖 專名詞庫（含翻譯對照）", command=self.open_whisper_glossary_dialog).pack(side="right")
 
@@ -5668,18 +5727,20 @@ class ClipperApp(tk.Tk):
         self._refresh_srt_glossary_choices()
         r3 = ttk.Frame(cfg_frame)
         r3.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Checkbutton(r3, text="AI 自動修正原文錯字", variable=self.srt_ai_proofread_var).pack(side="left", padx=(0, 12))
+        ttk.Checkbutton(r3, text="AI 自動修正原文錯字", variable=self.srt_ai_proofread_var, command=self._schedule_save_config).pack(side="left", padx=(0, 12))
         ttk.Checkbutton(
             r3,
             text="輸出到影片同一資料夾",
             variable=self.srt_same_dir_var,
-            command=self._srt_toggle_out_dir_state,
+            command=lambda: self._srt_toggle_out_dir_state(save=True),
         ).pack(side="left", padx=(0, 8))
         self.srt_out_dir_entry = ttk.Entry(r3, textvariable=self.srt_out_dir_var, width=22)
         self.srt_out_dir_entry.pack(side="left", fill="x", expand=True, padx=(4, 4))
+        self.srt_out_dir_entry.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
+        self.srt_out_dir_entry.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
         self.srt_out_dir_btn = ttk.Button(r3, text="瀏覽...", command=self._srt_pick_out_dir)
         self.srt_out_dir_btn.pack(side="left")
-        self._srt_toggle_out_dir_state()
+        self._srt_toggle_out_dir_state(save=False)
         self._sync_srt_engine_ui_states()
 
         # 4. 操作列＋進度條＋獨立日誌
@@ -6189,12 +6250,14 @@ class ClipperApp(tk.Tk):
 
         self._run_in_thread(_worker)
 
-    def _srt_toggle_out_dir_state(self) -> None:
+    def _srt_toggle_out_dir_state(self, *, save: bool = False) -> None:
         st = "disabled" if bool(self.srt_same_dir_var.get()) else "normal"
         if hasattr(self, "srt_out_dir_entry"):
             self.srt_out_dir_entry.configure(state=st)
         if hasattr(self, "srt_out_dir_btn"):
             self.srt_out_dir_btn.configure(state=st)
+        if save:
+            self._schedule_save_config()
 
     def _srt_pick_ggml_model(self) -> None:
         p = filedialog.askopenfilename(
@@ -7260,6 +7323,20 @@ class ClipperApp(tk.Tk):
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
         self._fit_dialog_to_content(dlg, min_w=520, max_w=900, min_h=340, max_h=760)
 
+    def _on_srt_tree_right_click(self, event: tk.Event) -> None:
+        row = self.srt_tree.identify_row(event.y)
+        if row and row not in self.srt_tree.selection():
+            self.srt_tree.selection_set(row)
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=tr_text("預覽選中 SRT"), command=self._srt_preview_selected)
+        menu.add_command(label=t("tab1.open_out_dir_icon"), command=self._srt_open_out_dir)
+        menu.add_separator()
+        menu.add_command(label=tr_text("移除選取"), command=self._srt_remove_selected)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
     def _srt_open_out_dir(self) -> None:
         sel = self.srt_tree.selection()
         if sel and sel[0].isdigit() and 0 <= int(sel[0]) < len(self._srt_items):
@@ -7691,7 +7768,52 @@ class ClipperApp(tk.Tk):
             self.log(tr_log(f"[警告] 設定檔部分欄位格式異常已略過（保留預設值）：{', '.join(bad_fields)}"))
         self.log(tr_log(f"[設定] 已自動載入上次儲存的參數（{CONFIG_PATH.name}）。"))
 
+    def _schedule_save_config(self, delay_ms: int = 300) -> None:
+        """防抖自動持久化：合併快速連續變動為單次寫入，並於關閉或啟動任務前立即 flush。"""
+        if getattr(self, "_shutdown_started", False):
+            return
+        pending = getattr(self, "_save_config_job", None)
+        if pending is not None:
+            try:
+                self.after_cancel(pending)
+            except Exception:
+                pass
+            self._save_config_job = None
+        try:
+            self._save_config_job = self.after(max(1, int(delay_ms)), self._flush_scheduled_save_config)
+        except Exception:
+            self._save_config_job = None
+
+    def _flush_scheduled_save_config(self) -> None:
+        self._save_config_job = None
+        if getattr(self, "_shutdown_started", False):
+            return
+        try:
+            if hasattr(self, "winfo_exists") and not self.winfo_exists():
+                return
+        except Exception:
+            return
+        self._save_config()
+
+    def _cancel_scheduled_save_config(self, *, flush: bool = False) -> None:
+        pending = getattr(self, "_save_config_job", None)
+        self._save_config_job = None
+        if pending is not None:
+            try:
+                self.after_cancel(pending)
+            except Exception:
+                pass
+            if flush:
+                self._save_config()
+
     def _save_config(self) -> None:
+        pending = getattr(self, "_save_config_job", None)
+        if pending is not None:
+            self._save_config_job = None
+            try:
+                self.after_cancel(pending)
+            except Exception:
+                pass
         if hasattr(self, "srt_glossary_cb"):
             self._refresh_srt_glossary_choices()
         try:
@@ -10141,6 +10263,8 @@ class ClipperApp(tk.Tk):
                 "shortcut_reset_btn": t("trim.shortcut_reset_btn"),
                 "shortcut_save_btn": t("trim.shortcut_save_btn"),
                 "shortcut_cancel_btn": t("trim.shortcut_cancel_btn"),
+                "shortcut_unsaved_title": t("dialog.unsaved_title"),
+                "shortcut_unsaved_msg": t("dialog.unsaved_three_way_msg"),
             },
             "accurate_cut": bool(self.accurate_cut_var.get()) if hasattr(self, "accurate_cut_var") else False,
             "ready_file": str(ready_path),
@@ -11507,12 +11631,101 @@ class ClipperApp(tk.Tk):
         self._bridge_settings_window = win
         win.title(tr_text("瀏覽器插件橋接設定"))
         win.transient(self)
-        enabled_var = tk.BooleanVar(value=self.bridge_enabled_var.get())
-        port_var = tk.StringVar(value=self.bridge_port_var.get())
+
+        bg_run_var = tk.BooleanVar(value=bool(self.background_run_var.get()))
+        stream_mode_var = tk.StringVar(
+            value=BRIDGE_STREAM_MODE_LABELS.get(
+                self.bridge_stream_mode_var.get(),
+                BRIDGE_STREAM_MODE_LABELS["full_analyze"],
+            )
+        )
+        video_quality_var = tk.StringVar(
+            value=self.bridge_video_quality_var.get().strip() or "最高畫質 MP4（預設）"
+        )
+        enabled_var = tk.BooleanVar(value=bool(self.bridge_enabled_var.get()))
+        port_var = tk.StringVar(value=str(self.bridge_port_var.get() or DEFAULT_BRIDGE_PORT))
         status_var = tk.StringVar()
+
+        def _capture_snapshot() -> tuple[Any, ...]:
+            return (
+                bool(bg_run_var.get()),
+                to_canonical_zh(stream_mode_var.get().strip()),
+                to_canonical_zh(video_quality_var.get().strip()),
+                bool(enabled_var.get()),
+                port_var.get().strip(),
+            )
+
+        initial_snapshot = [_capture_snapshot()]
+
+        def _is_dirty() -> bool:
+            return _capture_snapshot() != initial_snapshot[0]
+
+        def _close() -> None:
+            self._bridge_settings_window = None
+            if win.winfo_exists():
+                win.destroy()
+
+        def _save_and_close() -> bool:
+            port_txt = port_var.get().strip()
+            try:
+                port_num = int(port_txt)
+            except (TypeError, ValueError):
+                port_num = -1
+            if not 1024 <= port_num <= 65535:
+                status_var.set(tr_log("設定失敗：請確認埠號為 1024 至 65535，且沒有被其他程式占用。"))
+                return False
+
+            reverse_mode = {to_canonical_zh(lbl): key for key, lbl in BRIDGE_STREAM_MODE_LABELS.items()}
+            new_mode_key = reverse_mode.get(to_canonical_zh(stream_mode_var.get().strip()))
+            if new_mode_key:
+                self.bridge_stream_mode_var.set(new_mode_key)
+            self.bridge_video_quality_var.set(to_canonical_zh(video_quality_var.get().strip()) or "最高畫質 MP4（預設）")
+            self.background_run_var.set(bool(bg_run_var.get()))
+
+            need_bridge_apply = (
+                bool(enabled_var.get()) != bool(self.bridge_enabled_var.get())
+                or str(port_num) != str(self.bridge_port_var.get()).strip()
+            )
+            if need_bridge_apply:
+                if not self._apply_bridge_settings(bool(enabled_var.get()), str(port_num)):
+                    status_var.set(tr_log("設定失敗：請確認埠號為 1024 至 65535，且沒有被其他程式占用。"))
+                    return False
+            else:
+                self._save_config()
+            initial_snapshot[0] = _capture_snapshot()
+            _update_dirty_state()
+            status_var.set(self._bridge_status_text())
+            _close()
+            return True
+
+        def _request_close(_event: object = None) -> None:
+            if not _is_dirty():
+                _close()
+                return
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(win)
+            if ans is True:
+                _save_and_close()
+            elif ans is False:
+                _close()
+
         footer = ttk.Frame(win)
         footer.pack(side="bottom", fill="x", padx=14, pady=(4, 10))
-        ttk.Button(footer, text="關閉", command=win.destroy).pack(side="right")
+        cancel_btn = ttk.Button(footer, text=tr_text("取消"), command=_request_close)
+        cancel_btn.pack(side="right")
+        save_btn = ttk.Button(
+            footer,
+            text=t("ai.settings_save_apply_btn"),
+            command=_save_and_close,
+            style="Primary.TButton",
+            state="disabled",
+        )
+        save_btn.pack(side="right", padx=(0, 6))
+
+        def _update_dirty_state(*_args: object) -> None:
+            if save_btn.winfo_exists():
+                save_btn.configure(state="normal" if _is_dirty() else "disabled")
 
         scroll_outer, scroll_inner, bridge_canvas, _bridge_sb = create_scrollable_frame(win)
         scroll_outer.pack(side="top", fill="both", expand=True)
@@ -11537,8 +11750,7 @@ class ClipperApp(tk.Tk):
         ttk.Checkbutton(
             box,
             text="關閉主視窗時改為背景運行（不中斷下載與插件連線）",
-            variable=self.background_run_var,
-            command=self._save_config,
+            variable=bg_run_var,
         ).pack(anchor="w", pady=(0, 8))
         download_defaults = ttk.LabelFrame(box, text="插件背景下載預設", padding=8)
         download_defaults.pack(fill="x", pady=(0, 8))
@@ -11547,7 +11759,7 @@ class ClipperApp(tk.Tk):
         ttk.Label(mode_row, text="直播一條龍：").pack(side="left")
         mode_choice = ttk.Combobox(
             mode_row,
-            textvariable=self._bridge_stream_mode_display_var(),
+            textvariable=stream_mode_var,
             values=list(BRIDGE_STREAM_MODE_LABELS.values()),
             state="readonly",
         )
@@ -11557,14 +11769,10 @@ class ClipperApp(tk.Tk):
         ttk.Label(quality_row, text="影片下載畫質：").pack(side="left")
         ttk.Combobox(
             quality_row,
-            textvariable=self.bridge_video_quality_var,
+            textvariable=video_quality_var,
             values=list(GENERIC_QUALITY_MAP.keys()),
             state="readonly",
         ).pack(side="left", fill="x", expand=True)
-        mode_choice.bind("<<ComboboxSelected>>", lambda _event: self._save_bridge_plugin_defaults())
-        for widget in quality_row.winfo_children():
-            if isinstance(widget, ttk.Combobox):
-                widget.bind("<<ComboboxSelected>>", lambda _event: self._save_bridge_plugin_defaults())
 
         advanced_toggle = ttk.Button(box, text="進階設定 ▸")
         advanced_toggle.pack(anchor="w", pady=(0, 4))
@@ -11579,16 +11787,10 @@ class ClipperApp(tk.Tk):
         ttk.Label(token_row, text="本機 Token：").pack(side="left")
         ttk.Entry(token_row, textvariable=self.bridge_token_var, width=44).pack(side="left", fill="x", expand=True, padx=(3, 4))
         ttk.Button(token_row, text="複製 Token", command=lambda: self._copy_bridge_token(status_var)).pack(side="left")
-        def _apply() -> None:
-            if not self._apply_bridge_settings(enabled_var.get(), port_var.get()):
-                status_var.set(tr_log("設定失敗：請確認埠號為 1024 至 65535，且沒有被其他程式占用。"))
-                return
-            status_var.set(self._bridge_status_text())
-
         ttk.Button(advanced, text="重新產生 Token…", command=lambda: self._confirm_regenerate_bridge_token(status_var)).pack(anchor="w", pady=(5, 6))
-        buttons = ttk.Frame(advanced)
-        buttons.pack(fill="x")
-        ttk.Button(buttons, text="✓ 套用進階設定", command=_apply).pack(side="right")
+
+        for _v in (bg_run_var, stream_mode_var, video_quality_var, enabled_var, port_var):
+            _v.trace_add("write", _update_dirty_state)
 
         def _sync_bridge_canvas() -> None:
             win.update_idletasks()
@@ -11608,13 +11810,28 @@ class ClipperApp(tk.Tk):
             self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=600)
 
         advanced_toggle.configure(command=_toggle_advanced)
-        win.protocol("WM_DELETE_WINDOW", win.destroy)
+        win.protocol("WM_DELETE_WINDOW", _request_close)
+        win.bind("<Escape>", _request_close)
+        win._bridge_dialog_refs = {
+            "bg_run_var": bg_run_var,
+            "stream_mode_var": stream_mode_var,
+            "video_quality_var": video_quality_var,
+            "enabled_var": enabled_var,
+            "port_var": port_var,
+            "save_btn": save_btn,
+            "cancel_btn": cancel_btn,
+            "is_dirty": _is_dirty,
+            "save_and_close": _save_and_close,
+            "request_close": _request_close,
+        }
         _sync_bridge_canvas()
         self._fit_dialog_to_content(win, min_w=500, max_w=700, min_h=200, max_h=600)
         try:
             win.grab_set()
         except tk.TclError:
             pass
+        initial_snapshot[0] = _capture_snapshot()
+        _update_dirty_state()
         status_var.set(self._bridge_status_text())
 
         def _update_status() -> None:
@@ -12672,6 +12889,8 @@ class ClipperApp(tk.Tk):
     def _on_close(self) -> None:
         if self._shutdown_started:
             return
+        if hasattr(self, "_cancel_scheduled_save_config"):
+            self._cancel_scheduled_save_config(flush=True)
         try:
             self._save_clips_draft()
         except Exception as exc:
@@ -12796,6 +13015,8 @@ class ClipperApp(tk.Tk):
     def _shutdown_and_exit(self) -> None:
         if self._shutdown_started:
             return
+        if hasattr(self, "_cancel_scheduled_save_config"):
+            self._cancel_scheduled_save_config(flush=True)
         self._shutdown_started = True
         try:
             self._save_clips_draft()
@@ -13304,25 +13525,58 @@ class ClipperApp(tk.Tk):
         else:
             self._update_auto_group_badge("")
 
-    def reclassify_all_vod_groups(self) -> tuple[int, int]:
-        """依最新自動分類優先級與分類資料夾順序，重新計算所有本機直播的歸類"""
-        downloads_dir = Path(__file__).resolve().parent / "downloads"
-        clips_base = Path(self.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
-        entries = scan_local_vod_library(
-            downloads_dir,
-            clips_base,
-            external_records=self.external_vod_records,
-            entry_overrides=self.vod_library_overrides,
+    def reclassify_all_vod_groups(
+        self,
+        *,
+        auto_group_enabled_override: Optional[bool] = None,
+        create_streamer_override: Optional[bool] = None,
+        streamer_root_override: Optional[str] = None,
+        priority_override: Optional[str] = None,
+    ) -> tuple[int, int]:
+        """依最新自動分類優先級與分類資料夾順序，重新計算所有本機直播的歸類（支援隔離預覽設定不提前覆寫主設定）"""
+        saved_vars = (
+            bool(self.auto_group_enabled_var.get()),
+            bool(self.auto_group_create_streamer_var.get()),
+            self.auto_group_streamer_root_var.get(),
+            self.auto_group_priority_var.get(),
         )
-        priority_mode = self.auto_group_priority_var.get().strip() or "uploader_first"
-        matched_count = 0
-        for e in entries:
-            matched = self._match_vod_group_with_autocreate(e.title, e.uploader)
-            if matched:
-                self.vod_group_map[e.folder_name] = matched
-                matched_count += 1
-            elif e.folder_name in self.vod_group_map:
-                del self.vod_group_map[e.folder_name]
+        has_override = any(
+            v is not None
+            for v in (auto_group_enabled_override, create_streamer_override, streamer_root_override, priority_override)
+        )
+        if has_override:
+            if auto_group_enabled_override is not None:
+                self.auto_group_enabled_var.set(bool(auto_group_enabled_override))
+            if create_streamer_override is not None:
+                self.auto_group_create_streamer_var.set(bool(create_streamer_override))
+            if streamer_root_override is not None:
+                self.auto_group_streamer_root_var.set(str(streamer_root_override).strip() or "主播")
+            if priority_override is not None:
+                self.auto_group_priority_var.set(str(priority_override).strip() or "uploader_first")
+        try:
+            downloads_dir = Path(__file__).resolve().parent / "downloads"
+            clips_base = Path(self.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
+            entries = scan_local_vod_library(
+                downloads_dir,
+                clips_base,
+                external_records=self.external_vod_records,
+                entry_overrides=self.vod_library_overrides,
+            )
+            priority_mode = self.auto_group_priority_var.get().strip() or "uploader_first"
+            matched_count = 0
+            for e in entries:
+                matched = self._match_vod_group_with_autocreate(e.title, e.uploader)
+                if matched:
+                    self.vod_group_map[e.folder_name] = matched
+                    matched_count += 1
+                elif e.folder_name in self.vod_group_map:
+                    del self.vod_group_map[e.folder_name]
+        finally:
+            if has_override:
+                self.auto_group_enabled_var.set(saved_vars[0])
+                self.auto_group_create_streamer_var.set(saved_vars[1])
+                self.auto_group_streamer_root_var.set(saved_vars[2])
+                self.auto_group_priority_var.set(saved_vars[3])
         self._save_config()
         cur_grp = self.vod_group_map.get(self._current_vod_folder, "") if self._current_vod_folder else ""
         self._update_auto_group_badge(cur_grp)
@@ -14053,10 +14307,14 @@ class ClipperApp(tk.Tk):
             LLM_PROVIDER_OPENAI: list(self._discovered_openai_models),
         }
 
+        save_btn_ref: List[Any] = []
+
         def _mark_dirty(*_args: Any) -> None:
             dirty[0] = original[0] is not None and (
                 prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get()
             ) != original[0]
+            if save_btn_ref and save_btn_ref[0].winfo_exists():
+                save_btn_ref[0].configure(state="normal" if dirty[0] else "disabled")
 
         def _models_for(provider: str) -> List[str]:
             if provider == LLM_PROVIDER_OPENAI:
@@ -14515,17 +14773,20 @@ class ClipperApp(tk.Tk):
             if not dirty[0]:
                 _close()
                 return
-            answer = messagebox.askyesnocancel(
-                t("ai.settings_unsaved_title"),
-                t("ai.settings_unsaved_message"),
-                parent=win,
+            from ui_theme import ask_unsaved_changes_three_way
+
+            answer = ask_unsaved_changes_three_way(
+                win,
+                title=t("ai.settings_unsaved_title"),
+                message=t("ai.settings_unsaved_message"),
             )
             if answer is True:
                 _save()
             elif answer is False:
                 _close()
 
-        save_btn = ttk.Button(btn_row, text=t("ai.settings_save_apply_btn"), command=_save)
+        save_btn = ttk.Button(btn_row, text=t("ai.settings_save_apply_btn"), command=_save, style="Primary.TButton", state="disabled")
+        save_btn_ref.append(save_btn)
         save_btn.pack(side="right", padx=(6, 0))
         ttk.Button(btn_row, text="取消", command=_request_close).pack(side="right")
         scroll_outer.pack(fill="both", expand=True)

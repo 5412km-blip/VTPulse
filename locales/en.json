@@ -931,7 +931,7 @@
   "mcp_adv.batch_uninstall_done_line": "✅ Removed from: {names}",
   "mcp_adv.install_corrupt_toml": "❌ Target config is not a valid UTF-8 TOML text file. Aborted without overwriting your file:\n{path}",
   "mcp_adv.install_ok_codex": "✅ VTPulse MCP written to Codex config:\n{path}\n\nRestart ChatGPT Desktop / Codex to start controlling VTPulse via chat!",
-  "ai.gem_frame_title": "Gemini API Key (saved securely on this PC automatically)",
+  "ai.gem_frame_title": "Gemini API Key (saved securely to local environment variable, no plaintext file in project)",
   "ai.oai_frame_title": "OpenAI-Compatible / Ollama Settings (optional for local models)",
   "ai.get_gemini_key_btn": "🔑 Get Free Key",
   "ai.get_key_local_only_title": "🔒 Local-Only Mode Blocked External Link",
@@ -1303,5 +1303,14 @@
   "casr.clear_new_icon": "+ Clear & New",
   "range.add_icon": "+ Add Range",
   "ai.progress_batch": "Step 1: AI batch analysis (Batch {cur}/{total})...",
-  "ai.progress_batch_done": "Step 1: AI completed Batch {cur}/{total}"
+  "ai.progress_batch_done": "Step 1: AI completed Batch {cur}/{total}",
+  "dialog.unsaved_three_way_msg": "You have unsaved changes.\n\nChoose Yes to save and close, No to discard and close, or Cancel to stay.",
+  "mcp_adv.allow_stop_reapply_hint": "⚠️ After changing this option, click '⚡ Auto-Write Config' to update external AI configs for it to take effect.",
+  "trim.mark_in_btn": "Set In ({key})",
+  "trim.mark_out_btn": "Set Out ({key})",
+  "menu.copy_source_url": "📋 Copy Source URL",
+  "batch.apply_selected": "Apply to Selected",
+  "batch.reset_pending": "Reset to Pending",
+  "tags.edit_hint_two_mode": "Tip: Click ☐/☑ or double-click to toggle tags (click '✓ Save Changes' to apply); Rename and Delete Selected (Delete) update the global tag library immediately.",
+  "vocal_sep.play_output_file": "▶ Play Output File"
 }

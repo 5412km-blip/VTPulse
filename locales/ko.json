@@ -931,7 +931,7 @@
   "mcp_adv.batch_uninstall_done_line": "✅ 제거 완료: {names}",
   "mcp_adv.install_corrupt_toml": "❌ 대상 파일이 유효한 UTF-8 TOML 텍스트가 아니므로 기존 설정 보호를 위해 쓰기를 중단했습니다:\n{path}",
   "mcp_adv.install_ok_codex": "✅ VTPulse MCP를 Codex 설정 파일에 기록했습니다:\n{path}\n\nChatGPT Desktop / Codex를 다시 시작하면 채팅으로 VTPulse를 제어할 수 있습니다!",
-  "ai.gem_frame_title": "Gemini API Key (붙여넣으면 로컬에 자동으로 안전하게 저장)",
+  "ai.gem_frame_title": "Gemini API Key (저장 후 로컬 환경 변수에 안전하게 기록되며 프로젝트에 평문 파일을 남기지 않습니다)",
   "ai.oai_frame_title": "OpenAI 호환 / Ollama 설정 (로컬 모델은 비워도 되며 자동 저장)",
   "ai.get_gemini_key_btn": "🔑 무료 Key 발급",
   "ai.get_key_local_only_title": "🔒 로컬 전용 모드로 외부 링크 차단됨",
@@ -1303,5 +1303,14 @@
   "casr.clear_new_icon": "+ 비우고 새로 추가",
   "range.add_icon": "+ 구간 추가",
   "ai.progress_batch": "Step 1: AI 배치 분석 중 ({cur}/{total} 배치)...",
-  "ai.progress_batch_done": "Step 1: AI {cur}/{total} 배치 분석 완료"
+  "ai.progress_batch_done": "Step 1: AI {cur}/{total} 배치 분석 완료",
+  "dialog.unsaved_three_way_msg": "저장되지 않은 변경 사항이 있습니다.\n\n'예'는 저장 후 닫기, '아니요'는 변경 사항을 버리고 닫기, '취소'는 현재 창에 머무르기입니다.",
+  "mcp_adv.allow_stop_reapply_hint": "⚠️ 이 옵션을 변경한 후 '⚡ 설정 자동 기록'을 클릭해 외부 AI 설정 파일을 업데이트해야 적용됩니다.",
+  "trim.mark_in_btn": "시작점 ({key})",
+  "trim.mark_out_btn": "종료점 ({key})",
+  "menu.copy_source_url": "📋 원본 URL 복사",
+  "batch.apply_selected": "선택 항목에 적용",
+  "batch.reset_pending": "대기 상태로 재설정",
+  "tags.edit_hint_two_mode": "팁: 왼쪽 ☐/☑ 클릭 또는 더블클릭으로 적용 태그를 선택하고('✓ 변경 사항 저장'으로 반영), 이름 변경 및 선택 삭제(Delete)는 전체 태그 라이브러리에 즉시 반영됩니다.",
+  "vocal_sep.play_output_file": "▶ 출력 파일 재생"
 }

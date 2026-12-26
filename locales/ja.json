@@ -931,7 +931,7 @@
   "mcp_adv.batch_uninstall_done_line": "✅ 解除完了：{names}",
   "mcp_adv.install_corrupt_toml": "❌ 対象ファイルが有効な UTF-8 TOML ではないため、上書きを中止しました：\n{path}",
   "mcp_adv.install_ok_codex": "✅ VTPulse MCP を Codex 設定ファイルに書き込みました：\n{path}\n\nChatGPT Desktop / Codex を再起動すると、チャットから VTPulse を操作できます！",
-  "ai.gem_frame_title": "Gemini API Key（貼り付けると自動で安全に保存されます）",
+  "ai.gem_frame_title": "Gemini API Key（保存後にローカル環境変数へ安全に書き込み、プロジェクト内に平文ファイルは残しません）",
   "ai.oai_frame_title": "OpenAI 互換 / Ollama 設定（ローカルモデル時は空欄可・自動保存）",
   "ai.get_gemini_key_btn": "🔑 無料で Key 取得",
   "ai.get_key_local_only_title": "🔒 ローカル専用モードにより外部リンクをブロック",
@@ -1303,5 +1303,14 @@
   "casr.clear_new_icon": "＋ 新規作成",
   "range.add_icon": "＋ 区間を追加",
   "ai.progress_batch": "Step 1: AI バッチ解析中（第 {cur}/{total} バッチ）...",
-  "ai.progress_batch_done": "Step 1: AI 第 {cur}/{total} バッチ解析完了"
+  "ai.progress_batch_done": "Step 1: AI 第 {cur}/{total} バッチ解析完了",
+  "dialog.unsaved_three_way_msg": "未保存の変更があります。\n\n「はい」で保存して閉じる、「いいえ」で変更を破棄して閉じる、「キャンセル」でこのまま残ります。",
+  "mcp_adv.allow_stop_reapply_hint": "⚠️ この設定を変更した後は、「⚡ 設定を自動書き込み」をクリックして外部 AI 設定ファイルを更新すると反映されます。",
+  "trim.mark_in_btn": "開始点 ({key})",
+  "trim.mark_out_btn": "終了点 ({key})",
+  "menu.copy_source_url": "📋 元 URL をコピー",
+  "batch.apply_selected": "選択項目に適用",
+  "batch.reset_pending": "待機中にリセット",
+  "tags.edit_hint_two_mode": "ヒント：左側の ☐/☑ をクリックまたはダブルクリックで適用を選択（「✓ 変更を保存」で反映）、「名前を変更」と「選択を削除」（Delete）は全体のタグ一覧へ即時反映されます。",
+  "vocal_sep.play_output_file": "▶ 出力ファイルを再生"
 }

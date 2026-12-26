@@ -1192,6 +1192,15 @@ class SheetBatchWindow(tk.Toplevel):
         note_box.insert("1.0", f"摘要：{r.summary or '（無）'}\n輸出檔案：{r.output_file or '（無）'}")
         note_box.configure(state="disabled")
 
+        init_title = str(r.title or "")
+        init_range = str(r.time_range or "")
+
+        def _is_row_dirty() -> bool:
+            return (
+                title_var.get().strip() != init_title.strip()
+                or rng_box.get("1.0", "end-1c").strip() != init_range.strip()
+            )
+
         def _apply_edit() -> None:
             new_title = title_var.get().strip()
             new_range = rng_box.get("1.0", "end-1c").strip()
@@ -1210,8 +1219,42 @@ class SheetBatchWindow(tk.Toplevel):
             )
             dlg.destroy()
 
-        ttk.Button(btn_row, text="✓ 套用修改並保存", command=_apply_edit).pack(side="left")
-        ttk.Button(btn_row, text="關閉", command=dlg.destroy).pack(side="right")
+        def _request_close(_event: object = None) -> None:
+            if _is_row_dirty():
+                from ui_theme import ask_unsaved_changes_three_way
+
+                ans = ask_unsaved_changes_three_way(dlg)
+                if ans is None:
+                    return
+                if ans is True:
+                    _apply_edit()
+                    return
+            dlg.destroy()
+
+        apply_btn = ttk.Button(
+            btn_row,
+            text="✓ 套用修改並保存",
+            command=_apply_edit,
+            style="Primary.TButton",
+            state="disabled",
+        )
+        apply_btn.pack(side="left")
+        ttk.Button(btn_row, text=tr_text("取消"), command=_request_close).pack(side="right")
+
+        def _sync_dirty(*_args: object) -> None:
+            try:
+                if rng_box.edit_modified():
+                    rng_box.edit_modified(False)
+            except Exception:
+                pass
+            if apply_btn.winfo_exists():
+                apply_btn.configure(state="normal" if _is_row_dirty() else "disabled")
+
+        title_var.trace_add("write", _sync_dirty)
+        rng_box.edit_modified(False)
+        rng_box.bind("<<Modified>>", _sync_dirty)
+        dlg.protocol("WM_DELETE_WINDOW", _request_close)
+        dlg.bind("<Escape>", _request_close)
         self.app._fit_dialog_to_content(dlg, min_w=500, max_w=760, min_h=320, max_h=680)
 
     def _save_urls_to_config(self) -> None:

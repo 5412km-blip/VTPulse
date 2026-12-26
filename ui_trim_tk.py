@@ -474,11 +474,13 @@ class ShortcutConfigDialog(tk.Toplevel):
 
     def _request_close(self, _event: object = None) -> None:
         if self._is_dirty():
-            if not messagebox.askyesno(
-                t("dialog.unsaved_title"),
-                t("dialog.unsaved_discard_msg"),
-                parent=self,
-            ):
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                return
+            if ans is True:
+                self._save_and_close()
                 return
         self.destroy()
 
@@ -767,11 +769,11 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        # 聲畫同步播放控制列
+        # 聲畫同步播放控制列（對齊 Qt 版拆成兩列，補上設起點／設終點按鈕並確保窄視窗不裁字）
 
         play_bar = ttk.Frame(self)
 
-        play_bar.pack(fill="x", padx=12, pady=(4, 4))
+        play_bar.pack(fill="x", padx=12, pady=(4, 2))
 
 
 
@@ -825,9 +827,43 @@ class ClipTrimDialog(tk.Toplevel):
 
         ).pack(side="left", padx=4)
 
-        self.btn_undo = ttk.Button(
+        self.btn_mark_in = ttk.Button(
 
             play_bar,
+
+            text=self._format_mark_btn_text("mark_in"),
+
+            takefocus=False,
+
+            command=self._on_mark_in,
+
+        )
+
+        self.btn_mark_in.pack(side="left", padx=(8, 2))
+
+        self.btn_mark_out = ttk.Button(
+
+            play_bar,
+
+            text=self._format_mark_btn_text("mark_out"),
+
+            takefocus=False,
+
+            command=self._on_mark_out,
+
+        )
+
+        self.btn_mark_out.pack(side="left", padx=2)
+
+
+
+        aux_bar = ttk.Frame(self)
+
+        aux_bar.pack(fill="x", padx=12, pady=(0, 4))
+
+        self.btn_undo = ttk.Button(
+
+            aux_bar,
 
             text="↶ 復原",
 
@@ -839,11 +875,11 @@ class ClipTrimDialog(tk.Toplevel):
 
         )
 
-        self.btn_undo.pack(side="left", padx=(10, 2))
+        self.btn_undo.pack(side="left", padx=(0, 2))
 
         self.btn_redo = ttk.Button(
 
-            play_bar,
+            aux_bar,
 
             text="↷ 重做",
 
@@ -861,7 +897,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.play_status_var = tk.StringVar(value="波形與畫面載入中...")
 
-        ttk.Label(play_bar, textvariable=self.play_status_var, foreground="#555").pack(side="right")
+        ttk.Label(aux_bar, textvariable=self.play_status_var, foreground="#555").pack(side="right")
 
 
 
@@ -897,19 +933,13 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        # 底部動作列（左：套用／輸出；右：快捷鍵方案切換與自訂）
+        # 底部動作列（對齊 Qt 主力版：左＝快捷鍵方案與自訂；右＝取消、套用回清單、★ 套用並立即輸出這支 Clip）
 
         act = ttk.Frame(self)
 
         act.pack(fill="x", padx=12, pady=(4, 10))
 
-        ttk.Button(act, text="套用回清單", takefocus=False, command=self._apply_only).pack(side="left", padx=(0, 8))
-
-        ttk.Button(act, text="★ 套用並立即輸出這支 Clip", takefocus=False, command=self._apply_and_export).pack(side="left")
-
-
-
-        ttk.Button(act, text="⌨ 自訂", takefocus=False, command=self._open_shortcut_config).pack(side="right")
+        ttk.Label(act, text="快捷鍵：").pack(side="left")
 
         self.preset_cb = ttk.Combobox(
 
@@ -921,23 +951,94 @@ class ClipTrimDialog(tk.Toplevel):
 
             state="readonly",
 
-            width=22,
+            width=18,
 
             takefocus=False,
 
         )
 
-        self.preset_cb.pack(side="right", padx=(2, 4))
+        self.preset_cb.pack(side="left", padx=(2, 4))
 
         self.preset_cb.bind("<<ComboboxSelected>>", self._on_shortcut_preset_changed)
 
-        ttk.Label(act, text="快捷鍵：").pack(side="right")
+        self.btn_custom_shortcuts = ttk.Button(
+
+            act,
+
+            text=t("trim.custom_shortcuts_btn"),
+
+            takefocus=False,
+
+            command=self._open_shortcut_config,
+
+        )
+
+        self.btn_custom_shortcuts.pack(side="left", padx=(0, 6))
+
+
+
+        self.btn_apply_export = ttk.Button(
+
+            act,
+
+            text="★ 套用並立即輸出這支 Clip",
+
+            style="Primary.TButton",
+
+            takefocus=False,
+
+            command=self._apply_and_export,
+
+        )
+
+        self.btn_apply_export.pack(side="right")
+
+        self.btn_apply_only = ttk.Button(
+
+            act,
+
+            text="套用回清單",
+
+            takefocus=False,
+
+            command=self._apply_only,
+
+        )
+
+        self.btn_apply_only.pack(side="right", padx=(0, 6))
+
+        self.btn_cancel = ttk.Button(
+
+            act,
+
+            text=t("common.cancel"),
+
+            takefocus=False,
+
+            command=self._on_close,
+
+        )
+
+        self.btn_cancel.pack(side="right", padx=(0, 6))
 
 
 
         self._update_time_labels()
 
 
+
+    def _format_mark_btn_text(self, action_key: str) -> str:
+        if action_key == "mark_in":
+            key_lbl = self._keymap.get("mark_in", "I")
+            return t("trim.mark_in_btn", key=key_lbl)
+        key_lbl = self._keymap.get("mark_out", "O")
+        return t("trim.mark_out_btn", key=key_lbl)
+
+    def _sync_mark_button_labels(self) -> None:
+        if hasattr(self, "btn_mark_in"):
+            self.btn_mark_in.configure(text=self._format_mark_btn_text("mark_in"))
+        if hasattr(self, "btn_mark_out"):
+            self.btn_mark_out.configure(text=self._format_mark_btn_text("mark_out"))
 
     def _format_shortcut_hint_text(self) -> str:
 
@@ -969,6 +1070,8 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.shortcut_hint_var.set(tr_log(self._format_shortcut_hint_text()))
 
+        self._sync_mark_button_labels()
+
         self.app._save_config()
 
         self.play_status_var.set(tr_log(f"已切換快捷鍵方案：{preset}"))
@@ -994,6 +1097,8 @@ class ClipTrimDialog(tk.Toplevel):
             self._keymap = get_effective_keymap(PRESET_CUSTOM, self.app.trim_custom_shortcuts)
 
             self.shortcut_hint_var.set(tr_log(self._format_shortcut_hint_text()))
+
+            self._sync_mark_button_labels()
 
             self.app._save_config()
 

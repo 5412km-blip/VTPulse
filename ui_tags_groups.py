@@ -648,6 +648,10 @@ class VodGroupManagerDialog(tk.Toplevel):
         self._selected_idx: Optional[int] = None
         self._tree_iid_to_key: Dict[str, str] = {}
         self._drag_helper: Optional[_FolderTreeDragHelper] = None
+        self._undo_stack: List[tuple[List[dict[str, Any]], Dict[str, str]]] = []
+        self._loading_form: bool = False
+        self._restoring_sel: bool = False
+        self._form_snapshot: Optional[tuple[str, str, str, str]] = None
 
         self.name_var = tk.StringVar()
         self.parent_var = tk.StringVar(value=self._TOP_LEVEL_LABEL)
@@ -657,7 +661,14 @@ class VodGroupManagerDialog(tk.Toplevel):
         self.drag_hint_var = tk.StringVar(value=self._default_drag_hint)
         self._default_bg = self.cget("bg")
         self._build_ui()
+        for _v in (self.name_var, self.parent_var, self.keywords_var, self.color_var):
+            _v.trace_add("write", self._update_apply_btn_state)
+        self._reset_form_snapshot()
         self._refresh_list()
+        self.bind("<Control-z>", self._undo_groups)
+        self.bind("<Control-Z>", self._undo_groups)
+        self.bind("<Escape>", self._request_close)
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
         self.app._fit_dialog_to_content(self, min_w=600, max_w=920, min_h=420, max_h=760)
 
     def _build_ui(self) -> None:
@@ -768,7 +779,8 @@ class VodGroupManagerDialog(tk.Toplevel):
         btn_row = ttk.Frame(edit_frame)
         btn_row.pack(fill="x", padx=8, pady=(0, 8))
         ttk.Button(btn_row, text="＋ 新增資料夾", command=self._add_group).pack(side="left", padx=(0, 6))
-        ttk.Button(btn_row, text="✓ 套用修改至選中資料夾", command=self._update_selected).pack(side="left", padx=(0, 6))
+        self.apply_btn = ttk.Button(btn_row, text="✓ 套用修改至選中資料夾", command=self._update_selected, state="disabled")
+        self.apply_btn.pack(side="left", padx=(0, 6))
         ttk.Button(btn_row, text="刪除選中資料夾", command=self._delete_selected).pack(side="right")
 
         close_bar = ttk.Frame(self)
@@ -785,7 +797,7 @@ class VodGroupManagerDialog(tk.Toplevel):
             foreground="#15803d",
             font=("Microsoft JhengHei UI", 8),
         ).pack(side="left", padx=(8, 0))
-        ttk.Button(close_bar, text="完成並關閉", command=self.destroy).pack(side="right")
+        ttk.Button(close_bar, text="完成並關閉", command=self._request_close).pack(side="right")
         self._set_color("")
 
     def _set_color(self, hex_c: str) -> None:
@@ -931,24 +943,131 @@ class VodGroupManagerDialog(tk.Toplevel):
             self.tree.see(selected_iids[0])
             self._selected_idx = int(selected_iids[0])
 
+    def _capture_form_snapshot(self) -> tuple[str, str, str, str]:
+        return (
+            self.name_var.get().strip(),
+            self._get_selected_parent_value(),
+            self.keywords_var.get().strip(),
+            self.color_var.get().strip(),
+        )
+
+    def _reset_form_snapshot(self) -> None:
+        self._form_snapshot = self._capture_form_snapshot()
+        self._update_apply_btn_state()
+
+    def _is_form_dirty(self) -> bool:
+        if self._loading_form or self._form_snapshot is None:
+            return False
+        if self._selected_idx is None:
+            # 尚未選取現有節點時，僅當使用者已輸入名稱或關鍵字才算有未套用草稿
+            nm, _p, kw, col = self._capture_form_snapshot()
+            return bool(nm or kw or col)
+        return self._capture_form_snapshot() != self._form_snapshot
+
+    def _update_apply_btn_state(self, *_args: object) -> None:
+        if self._loading_form:
+            return
+        if hasattr(self, "apply_btn") and self.apply_btn.winfo_exists():
+            can_apply = (self._selected_idx is not None) and (self._form_snapshot is not None) and (self._capture_form_snapshot() != self._form_snapshot)
+            self.apply_btn.configure(state="normal" if can_apply else "disabled")
+
+    def _push_undo(self) -> None:
+        import copy as _copy
+
+        self._undo_stack.append((_copy.deepcopy(self.app.vod_groups), _copy.deepcopy(self.app.vod_group_map)))
+        if len(self._undo_stack) > 20:
+            self._undo_stack = self._undo_stack[-20:]
+
+    def _undo_groups(self, _event: Optional[tk.Event] = None) -> Optional[str]:
+        focused = self.focus_get()
+        if focused is not None and focused.winfo_class() in ("Entry", "TEntry", "Text", "TCombobox"):
+            return None
+        if not self._undo_stack:
+            return None
+        prev_groups, prev_map = self._undo_stack.pop()
+        self.app.vod_groups = prev_groups
+        self.app.vod_group_map = prev_map
+        self._selected_idx = None
+        self._loading_form = True
+        try:
+            self.name_var.set("")
+            self.parent_var.set(self._TOP_LEVEL_LABEL)
+            self.keywords_var.set("")
+            self._set_color("")
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
+        self._sync_parent()
+        if hasattr(self, "reclassify_status_var"):
+            self.reclassify_status_var.set(tr_log(f"↩ 已復原上一步資料夾操作（剩餘 {len(self._undo_stack)} 步）"))
+        return "break"
+
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_form_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                return
+            if ans is True:
+                ok = self._update_selected() if self._selected_idx is not None else self._add_group()
+                if not ok:
+                    return
+        self.destroy()
+
     def _on_select(self, _event: object = None) -> None:
+        if self._restoring_sel:
+            return
         sel = self.tree.selection()
-        if not sel or not sel[0].isdigit():
+        target_idx = int(sel[0]) if (sel and sel[0].isdigit()) else None
+        if target_idx == self._selected_idx:
+            return
+        if self._selected_idx is not None and self._is_form_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                self._restoring_sel = True
+                try:
+                    old_iid = str(self._selected_idx)
+                    if self.tree.exists(old_iid):
+                        self.tree.selection_set(old_iid)
+                        self.tree.focus(old_iid)
+                finally:
+                    self._restoring_sel = False
+                return
+            if ans is True:
+                if not self._update_selected():
+                    self._restoring_sel = True
+                    try:
+                        old_iid = str(self._selected_idx)
+                        if self.tree.exists(old_iid):
+                            self.tree.selection_set(old_iid)
+                            self.tree.focus(old_iid)
+                    finally:
+                        self._restoring_sel = False
+                    return
+        if target_idx is None:
             self._selected_idx = None
             self._refresh_parent_choices()
+            self._reset_form_snapshot()
             return
-        idx = int(sel[0])
-        if 0 <= idx < len(self.app.vod_groups):
-            self._selected_idx = idx
-            g = self.app.vod_groups[idx]
+        if 0 <= target_idx < len(self.app.vod_groups):
+            self._selected_idx = target_idx
+            g = self.app.vod_groups[target_idx]
             g_name = str(g.get("name", "")).strip()
             g_parent = str(g.get("parent", "")).strip()
             g_key = format_vod_group_key(g)
-            self._refresh_parent_choices(exclude_path=g_key)
-            self.name_var.set(g_name)
-            self.parent_var.set(g_parent if g_parent else self._TOP_LEVEL_LABEL)
-            self.keywords_var.set(g.get("keywords", ""))
-            self._set_color(str(g.get("color", "")).strip())
+            self._loading_form = True
+            try:
+                self._refresh_parent_choices(exclude_path=g_key)
+                self.name_var.set(g_name)
+                self.parent_var.set(g_parent if g_parent else self._TOP_LEVEL_LABEL)
+                self.keywords_var.set(g.get("keywords", ""))
+                self._set_color(str(g.get("color", "")).strip())
+            finally:
+                self._loading_form = False
+            self._reset_form_snapshot()
 
     def _sync_parent(
         self,
@@ -1191,6 +1310,7 @@ class VodGroupManagerDialog(tk.Toplevel):
             (f"{dest_parent}{VOD_GROUP_SEP}{groups[i].get('name', '')}" if dest_parent else str(groups[i].get("name", "")).strip())
             for i in roots
         ]
+        self._push_undo()
         ok, new_pos, err = move_group_subtrees(
             self.app.vod_groups,
             src_indices,
@@ -1276,15 +1396,15 @@ class VodGroupManagerDialog(tk.Toplevel):
             self.reclassify_status_var.set(msg)
         self.app.log(tr_log(f"[自動分類] {msg}"))
 
-    def _add_group(self) -> None:
+    def _add_group(self) -> bool:
         name = self.name_var.get().strip()
         parent = self._get_selected_parent_value()
         if not name:
             messagebox.showwarning(tr_log("提示"), tr_log("請輸入資料夾名稱（例如：主播、冰霧、快打旋風6、日語歌回）。"), parent=self)
-            return
+            return False
         if VOD_GROUP_SEP.strip() in name:
             messagebox.showwarning(tr_log("提示"), tr_log("名稱請勿包含「/」符號，多層結構請使用「母資料夾」下拉選單或直接滑鼠拖曳。"), parent=self)
-            return
+            return False
         new_entry: dict[str, Any] = {
             "name": name,
             "parent": parent,
@@ -1294,7 +1414,8 @@ class VodGroupManagerDialog(tk.Toplevel):
         new_key = format_vod_group_key(new_entry)
         if any(format_vod_group_key(g) == new_key for g in self.app.vod_groups):
             messagebox.showwarning(tr_log("提示"), tr_log(f"已存在同名資料夾「{new_key}」，請改用其他名稱或點選修改。"), parent=self)
-            return
+            return False
+        self._push_undo()
         insert_idx = len(self.app.vod_groups)
         if parent:
             last_family = -1
@@ -1304,29 +1425,35 @@ class VodGroupManagerDialog(tk.Toplevel):
             if last_family >= 0:
                 insert_idx = last_family + 1
         self.app.vod_groups.insert(insert_idx, new_entry)
-        self.name_var.set("")
-        self.keywords_var.set("")
-        self._set_color("")  # 新建下一個時恢復預設透明
+        self._loading_form = True
+        try:
+            self.name_var.set("")
+            self.keywords_var.set("")
+            self._set_color("")  # 新建下一個時恢復預設透明
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
         self._sync_parent(select_idx=insert_idx)
+        return True
 
-    def _update_selected(self) -> None:
+    def _update_selected(self) -> bool:
         if self._selected_idx is None or not (0 <= self._selected_idx < len(self.app.vod_groups)):
             messagebox.showinfo(tr_log("提示"), tr_log("請先在上方樹狀清單點選一個要修改的資料夾。"), parent=self)
-            return
+            return False
         new_name = self.name_var.get().strip()
         new_parent = self._get_selected_parent_value()
         if not new_name:
             messagebox.showwarning(tr_log("提示"), tr_log("資料夾名稱不可空白。"), parent=self)
-            return
+            return False
         if VOD_GROUP_SEP.strip() in new_name:
             messagebox.showwarning(tr_log("提示"), tr_log("名稱請勿包含「/」符號。"), parent=self)
-            return
+            return False
         old_g = self.app.vod_groups[self._selected_idx]
         old_name = str(old_g.get("name", "")).strip()
         old_key = format_vod_group_key(old_g)
         if new_parent and self._is_descendant_or_self(new_parent, old_key):
             messagebox.showwarning(tr_log("提示"), tr_log("不能將資料夾放入自己或自己的子資料夾底下。"), parent=self)
-            return
+            return False
 
         updated: dict[str, Any] = {
             "name": new_name,
@@ -1340,14 +1467,17 @@ class VodGroupManagerDialog(tk.Toplevel):
             for i, g in enumerate(self.app.vod_groups)
         ):
             messagebox.showwarning(tr_log("提示"), tr_log(f"已有其他資料夾使用「{new_key}」。"), parent=self)
-            return
+            return False
 
+        self._push_undo()
         self.app.vod_groups[self._selected_idx] = updated
         if new_key != old_key:
             self._remap_subtree_paths(old_key, new_key)
         if new_name != old_name:
             self.app.rename_vod_label_everywhere(old_name, new_name)
+        self._reset_form_snapshot()
         self._sync_parent(select_idx=self._selected_idx)
+        return True
 
     def _delete_selected(self) -> None:
         indices = group_tree_indices_from_selection(
@@ -1367,13 +1497,19 @@ class VodGroupManagerDialog(tk.Toplevel):
             t("groups.confirm_delete_message", count=len(names), folders=preview),
         ):
             return
+        self._push_undo()
         current_indices = [i for i, group in enumerate(self.app.vod_groups) if id(group) in selected_ids]
         delete_group_indices(self.app.vod_groups, current_indices, self.app.vod_group_map)
         self._selected_idx = None
-        self.name_var.set("")
-        self.parent_var.set(self._TOP_LEVEL_LABEL)
-        self.keywords_var.set("")
-        self._set_color("")
+        self._loading_form = True
+        try:
+            self.name_var.set("")
+            self.parent_var.set(self._TOP_LEVEL_LABEL)
+            self.keywords_var.set("")
+            self._set_color("")
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
         self._sync_parent()
 
 class VodTagsEditDialog(tk.Toplevel):
@@ -1452,7 +1588,7 @@ class VodTagsEditDialog(tk.Toplevel):
 
         ttk.Label(
             self,
-            text=tr_text("提示：點擊左側 ☐/☑ 或雙擊可勾選套用；按住拖曳／Ctrl／Shift 可多選，點「改名」或「刪除已選」（Delete 鍵）批次管理。"),
+            text=tr_text("提示：點擊左側 ☐/☑ 或雙擊勾選套用（按「✓ 儲存變更」生效）；「改名」與「刪除已選」（Delete）會立即更新全域標籤庫。"),
             foreground="#666",
             font=("Microsoft JhengHei UI", 8),
             wraplength=680,
@@ -1596,6 +1732,8 @@ class VodTagsEditDialog(tk.Toplevel):
                 tv.delete(old_n)
                 tv.insert("", idx_pos, iid=new_n, values=("☑" if var.get() else "☐", new_n))
                 tv.selection_set(new_n)
+                self._remap_initial_snapshot_label(col_idx, old_n, new_n)
+                self._update_dirty_state()
 
             def _delete_selected(_ev: object = None) -> None:
                 sel = list(tv.selection())
@@ -1614,6 +1752,8 @@ class VodTagsEditDialog(tk.Toplevel):
                     vars_map.pop(name, None)
                     if tv.exists(name):
                         tv.delete(name)
+                    self._remap_initial_snapshot_label(col_idx, name, None)
+                self._update_dirty_state()
 
             tv.bind("<Delete>", _delete_selected)
 
@@ -1704,6 +1844,22 @@ class VodTagsEditDialog(tk.Toplevel):
         if hasattr(self.app, "_fit_dialog_to_content"):
             self.app._fit_dialog_to_content(self, min_w=740, max_w=920, min_h=520, max_h=680)
 
+    def _remap_initial_snapshot_label(self, col_idx: int, old_name: str, new_name: Optional[str]) -> None:
+        if not hasattr(self, "_initial_snapshot"):
+            return
+        init_s, init_t, ex_s, ex_t, scope = self._initial_snapshot
+        if col_idx == 0:
+            items = [x for x in init_s if x != old_name]
+            if new_name and old_name in init_s and new_name not in items:
+                items.append(new_name)
+            init_s = tuple(sorted(items))
+        else:
+            items = [x for x in init_t if x != old_name]
+            if new_name and old_name in init_t and new_name not in items:
+                items.append(new_name)
+            init_t = tuple(sorted(items))
+        self._initial_snapshot = (init_s, init_t, ex_s, ex_t, scope)
+
     def _capture_snapshot(self) -> tuple[Any, ...]:
         streamers = tuple(sorted(k for k, v in self.streamer_vars.items() if bool(v.get())))
         tags = tuple(sorted(k for k, v in self.tag_vars.items() if bool(v.get())))
@@ -1724,11 +1880,13 @@ class VodTagsEditDialog(tk.Toplevel):
 
     def _request_close(self, _event: object = None) -> None:
         if self._is_dirty():
-            if not messagebox.askyesno(
-                t("dialog.unsaved_title"),
-                t("dialog.unsaved_discard_msg"),
-                parent=self,
-            ):
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                return
+            if ans is True:
+                self._save()
                 return
         self.destroy()
 

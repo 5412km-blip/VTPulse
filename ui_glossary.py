@@ -150,12 +150,21 @@ class WhisperGlossaryDialog(tk.Toplevel):
         self.drag_hint_var = tk.StringVar(value=self._default_drag_hint)
 
         self._undo_stack: List[List[dict[str, Any]]] = []
+        self._loading_form: bool = False
+        self._restoring_sel: bool = False
+        self._form_snapshot: Optional[tuple[str, str, str, str, bool, str, str]] = None
 
         self._build_ui()
+        for _v in (self.name_var, self.parent_var, self.scope_lbl_var, self.match_hint_var, self.enabled_var, self.color_var):
+            _v.trace_add("write", self._update_apply_btn_state)
+        self.terms_text.edit_modified(False)
+        self.terms_text.bind("<<Modified>>", self._on_terms_modified)
+        self._reset_form_snapshot()
 
         self._refresh_list()
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.bind("<Escape>", self._request_close)
+        self.protocol("WM_DELETE_WINDOW", self._request_close)
 
 
 
@@ -506,7 +515,8 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         ttk.Button(btn_row, text="＋ 新增資料夾", command=self._add_group).pack(side="left", padx=(0, 6))
 
-        ttk.Button(btn_row, text="✓ 套用修改至選中資料夾", command=self._update_selected).pack(side="left", padx=(0, 6))
+        self.apply_btn = ttk.Button(btn_row, text="✓ 套用修改至選中資料夾", command=self._update_selected, state="disabled")
+        self.apply_btn.pack(side="left", padx=(0, 6))
 
         ttk.Button(btn_row, text="刪除選中資料夾", command=self._delete_selected).pack(side="right")
 
@@ -524,7 +534,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         )
 
-        ttk.Button(close_bar, text="完成並關閉", command=self._on_close).pack(side="right")
+        ttk.Button(close_bar, text="完成並關閉", command=self._request_close).pack(side="right")
 
         self._set_color("")
 
@@ -818,49 +828,125 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
 
 
+    def _capture_form_snapshot(self) -> tuple[str, str, str, str, bool, str, str]:
+        return (
+            self.name_var.get().strip(),
+            self._get_selected_parent_value(),
+            self.scope_lbl_var.get().strip(),
+            self.match_hint_var.get().strip(),
+            bool(self.enabled_var.get()),
+            self.color_var.get().strip(),
+            self.terms_text.get("1.0", "end-1c").strip(),
+        )
+
+    def _reset_form_snapshot(self) -> None:
+        self._form_snapshot = self._capture_form_snapshot()
+        try:
+            self.terms_text.edit_modified(False)
+        except Exception:
+            pass
+        self._update_apply_btn_state()
+
+    def _is_form_dirty(self) -> bool:
+        if self._loading_form or self._form_snapshot is None:
+            return False
+        if self._selected_idx is None:
+            nm, _p, _sc, mh, _en, _col, trm = self._capture_form_snapshot()
+            return bool(nm or mh or trm)
+        return self._capture_form_snapshot() != self._form_snapshot
+
+    def _on_terms_modified(self, _event: object = None) -> None:
+        try:
+            if self.terms_text.edit_modified():
+                self.terms_text.edit_modified(False)
+        except Exception:
+            pass
+        self._update_apply_btn_state()
+
+    def _update_apply_btn_state(self, *_args: object) -> None:
+        if self._loading_form:
+            return
+        if hasattr(self, "apply_btn") and self.apply_btn.winfo_exists():
+            can_apply = (self._selected_idx is not None) and (self._form_snapshot is not None) and (self._capture_form_snapshot() != self._form_snapshot)
+            self.apply_btn.configure(state="normal" if can_apply else "disabled")
+
     def _on_select(self, _event: object = None) -> None:
+        if self._restoring_sel:
+            return
 
         sel = self.tree.selection()
+        target_idx = int(sel[0]) if (sel and sel[0].isdigit()) else None
+        if target_idx == self._selected_idx:
+            return
+        if self._selected_idx is not None and self._is_form_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
 
-        if not sel or not sel[0].isdigit():
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                self._restoring_sel = True
+                try:
+                    old_iid = str(self._selected_idx)
+                    if self.tree.exists(old_iid):
+                        self.tree.selection_set(old_iid)
+                        self.tree.focus(old_iid)
+                finally:
+                    self._restoring_sel = False
+                return
+            if ans is True:
+                if not self._update_selected():
+                    self._restoring_sel = True
+                    try:
+                        old_iid = str(self._selected_idx)
+                        if self.tree.exists(old_iid):
+                            self.tree.selection_set(old_iid)
+                            self.tree.focus(old_iid)
+                    finally:
+                        self._restoring_sel = False
+                    return
+
+        if target_idx is None:
 
             self._selected_idx = None
 
             self._refresh_parent_choices()
+            self._reset_form_snapshot()
 
             return
 
-        idx = int(sel[0])
+        if 0 <= target_idx < len(self.app.whisper_glossary_groups):
 
-        if 0 <= idx < len(self.app.whisper_glossary_groups):
+            self._selected_idx = target_idx
 
-            self._selected_idx = idx
-
-            g = self.app.whisper_glossary_groups[idx]
+            g = self.app.whisper_glossary_groups[target_idx]
 
             g_name = str(g.get("name", "")).strip()
 
             g_parent = str(g.get("parent", "")).strip()
 
-            self._refresh_parent_choices(exclude_path=format_vod_group_key(g))
+            self._loading_form = True
+            try:
+                self._refresh_parent_choices(exclude_path=format_vod_group_key(g))
 
-            self.name_var.set(g_name)
+                self.name_var.set(g_name)
 
-            self.parent_var.set(g_parent if g_parent else self._TOP_LEVEL_LABEL)
+                self.parent_var.set(g_parent if g_parent else self._TOP_LEVEL_LABEL)
 
-            sc = resolve_glossary_scope(g, self.app.whisper_glossary_groups)
+                sc = resolve_glossary_scope(g, self.app.whisper_glossary_groups)
 
-            self.scope_lbl_var.set(GLOSSARY_SCOPE_KEY_TO_LABEL.get(sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY]))
+                self.scope_lbl_var.set(GLOSSARY_SCOPE_KEY_TO_LABEL.get(sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY]))
 
-            self.match_hint_var.set(str(g.get("match_hint", "")).strip())
+                self.match_hint_var.set(str(g.get("match_hint", "")).strip())
 
-            self.enabled_var.set(bool(g.get("enabled", True)))
+                self.enabled_var.set(bool(g.get("enabled", True)))
 
-            self._set_color(str(g.get("color", "")).strip())
+                self._set_color(str(g.get("color", "")).strip())
 
-            self.terms_text.delete("1.0", "end")
+                self.terms_text.delete("1.0", "end")
 
-            self.terms_text.insert("1.0", str(g.get("terms", "")))
+                self.terms_text.insert("1.0", str(g.get("terms", "")))
+            finally:
+                self._loading_form = False
+            self._reset_form_snapshot()
 
 
 
@@ -1478,7 +1564,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
 
 
-    def _add_group(self) -> None:
+    def _add_group(self) -> bool:
 
         name = self.name_var.get().strip()
 
@@ -1488,13 +1574,13 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             messagebox.showwarning(tr_log("提示"), tr_log("請輸入詞庫資料夾名稱（例如：特別企劃、日語歌回、暗影詩章、HOMO）。"), parent=self)
 
-            return
+            return False
 
         if VOD_GROUP_SEP.strip() in name:
 
             messagebox.showwarning(tr_log("提示"), tr_log("名稱請勿包含「/」符號，多層結構請使用「母資料夾」下拉選單或滑鼠拖曳。"), parent=self)
 
-            return
+            return False
 
         terms = self.terms_text.get("1.0", "end-1c").strip()
 
@@ -1522,7 +1608,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             messagebox.showwarning(tr_log("提示"), tr_log(f"已存在同名資料夾「{new_key}」，請點選修改或換個名稱。"), parent=self)
 
-            return
+            return False
 
         self._push_undo()
 
@@ -1546,25 +1632,31 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         self.app._save_config()
 
-        self.name_var.set("")
+        self._loading_form = True
+        try:
+            self.name_var.set("")
 
-        self.match_hint_var.set("")
+            self.match_hint_var.set("")
 
-        self.terms_text.delete("1.0", "end")
+            self.terms_text.delete("1.0", "end")
 
-        self._set_color("")
+            self._set_color("")
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
 
         self._refresh_list(select_idx=ins_idx)
+        return True
 
 
 
-    def _update_selected(self) -> None:
+    def _update_selected(self) -> bool:
 
         if self._selected_idx is None or not (0 <= self._selected_idx < len(self.app.whisper_glossary_groups)):
 
             messagebox.showinfo(tr_log("提示"), tr_log("請先在上方樹狀清單點選一個要修改的詞庫資料夾。"), parent=self)
 
-            return
+            return False
 
         name = self.name_var.get().strip()
 
@@ -1574,13 +1666,13 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             messagebox.showwarning(tr_log("提示"), tr_log("資料夾名稱不可空白。"), parent=self)
 
-            return
+            return False
 
         if VOD_GROUP_SEP.strip() in name:
 
             messagebox.showwarning(tr_log("提示"), tr_log("名稱請勿包含「/」符號。"), parent=self)
 
-            return
+            return False
 
         old_g = self.app.whisper_glossary_groups[self._selected_idx]
 
@@ -1590,7 +1682,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             messagebox.showwarning(tr_log("提示"), tr_log("不能將資料夾放入自己或自己的子資料夾底下。"), parent=self)
 
-            return
+            return False
 
         terms = self.terms_text.get("1.0", "end-1c").strip()
 
@@ -1624,7 +1716,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             messagebox.showwarning(tr_log("提示"), tr_log(f"已有其他資料夾使用「{new_key}」。"), parent=self)
 
-            return
+            return False
 
         self._push_undo()
 
@@ -1635,8 +1727,10 @@ class WhisperGlossaryDialog(tk.Toplevel):
             remap_group_subtree_paths(self.app.whisper_glossary_groups, old_key, new_key, group_map=None)
 
         self.app._save_config()
+        self._reset_form_snapshot()
 
         self._refresh_list(select_idx=self._selected_idx)
+        return True
 
 
 
@@ -1719,19 +1813,37 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         self._selected_idx = None
 
-        self.name_var.set("")
+        self._loading_form = True
+        try:
+            self.name_var.set("")
 
-        self.parent_var.set(self._TOP_LEVEL_LABEL)
+            self.parent_var.set(self._TOP_LEVEL_LABEL)
 
-        self.terms_text.delete("1.0", "end")
+            self.terms_text.delete("1.0", "end")
 
-        self._set_color("")
+            self._set_color("")
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
 
         self.app._save_config()
 
         self._refresh_list()
 
 
+
+    def _request_close(self, _event: object = None) -> None:
+        if self._is_form_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                return
+            if ans is True:
+                ok = self._update_selected() if self._selected_idx is not None else self._add_group()
+                if not ok:
+                    return
+        self._on_close()
 
     def _on_close(self) -> None:
 

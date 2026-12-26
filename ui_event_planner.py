@@ -681,6 +681,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         menu.add_command(label=t("planner.btn_toggle_pause"), command=self._toggle_selected_pause)
         menu.add_separator()
         menu.add_command(label=t("planner.btn_remove"), command=self._remove_selected)
+        menu.add_command(label=t("planner.btn_clear_done"), command=self._clear_finished)
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
@@ -865,6 +866,10 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         tree_wrap.columnconfigure(0,weight=1)
         tree_wrap.rowconfigure(0,weight=1)
         self._relay_tip = PlannerTreeTooltip(self.relay_tree, lambda row: self._row_details(self._relay_item_ids_by_row.get(row)))
+        enable_drag_multi_select(
+            self.relay_tree,
+            exclude_drag=lambda ev: self.relay_tree.identify_column(ev.x) == "#1",
+        )
         self._relay_drag = PlannerRelayDrag(self.relay_tree,
             lambda: [self._relay_item_ids_by_row[r] for r in self.relay_tree.get_children()],
             self._commit_relay_drag)
@@ -1074,6 +1079,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         if row and row not in self.relay_tree.selection():
             self.relay_tree.selection_set(row)
         menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label=t("relay.btn_bulk_import"), command=self._open_relay_bulk_import)
         menu.add_command(label=t("relay.btn_sort_by_time"), command=self._sort_relay_legs_by_time)
         menu.add_separator()
         menu.add_command(label=t("planner.btn_check_now"), command=self._check_selected_relay_now)

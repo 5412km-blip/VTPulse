@@ -7,7 +7,7 @@ from i18n import tr_text
 from i18n import tr_log
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from typing import Callable, List, Optional
+from typing import Any, Callable, List, Optional
 
 from custom_asr import (
     BACKEND_EXTERNAL_CMD,
@@ -56,10 +56,26 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self.custom_cmd_var = tk.StringVar()
         self.notes_var = tk.StringVar()
         self.trust_remote_code_var = tk.BooleanVar(value=False)
+        self._loading_form: bool = False
+        self._restoring_sel: bool = False
+        self._form_snapshot: Optional[tuple[Any, ...]] = None
 
         self._build_ui()
+        for _v in (
+            self.name_var,
+            self.backend_lbl_var,
+            self.source_var,
+            self.token_var,
+            self.extra_pip_var,
+            self.custom_cmd_var,
+            self.notes_var,
+            self.trust_remote_code_var,
+        ):
+            _v.trace_add("write", self._update_dirty_state)
         self._reload_list()
         self._sync_form_field_states()
+        self._reset_form_snapshot()
+        self.bind("<Escape>", self._on_close)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         fit_owner = parent if hasattr(parent, "_fit_dialog_to_content") else getattr(parent, "app", None)
         if fit_owner is not None and hasattr(fit_owner, "_fit_dialog_to_content"):
@@ -100,6 +116,8 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self.tree.column("status", width=155, anchor="w")
         self.tree.pack(fill="x", padx=8, pady=(6, 6))
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
+        from ui_theme import bind_tree_standard_shortcuts
+        bind_tree_standard_shortcuts(self.tree, on_delete=self._delete_selected)
 
         # 2. 快速範例列
         tpl_row = ttk.Frame(content)
@@ -195,7 +213,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         # 4. 操作按鈕列
         btn_row = ttk.Frame(self)
         btn_row.pack(side="bottom", fill="x", padx=12, pady=(0, 6))
-        self.btn_save = ttk.Button(btn_row, text="✓ 僅儲存設定", command=self._save_only)
+        self.btn_save = ttk.Button(btn_row, text="✓ 僅儲存設定", command=self._save_only, state="disabled")
         self.btn_save.pack(side="left", padx=(0, 6))
         self.btn_install = ttk.Button(btn_row, text="⬇️ 下載並安裝模型（獨立隔離環境）", command=self._start_install)
         self.btn_install.pack(side="left", padx=(0, 6))
@@ -266,37 +284,106 @@ class CustomAsrManagerDialog(tk.Toplevel):
             except Exception:
                 pass
 
+    def _capture_form_snapshot(self) -> tuple[Any, ...]:
+        return (
+            self.name_var.get().strip(),
+            self.backend_lbl_var.get().strip(),
+            self.source_var.get().strip(),
+            self.token_var.get().strip(),
+            self.extra_pip_var.get().strip(),
+            self.custom_cmd_var.get().strip(),
+            self.notes_var.get().strip(),
+            bool(self.trust_remote_code_var.get()),
+        )
+
+    def _reset_form_snapshot(self) -> None:
+        self._form_snapshot = self._capture_form_snapshot()
+        self._update_dirty_state()
+
+    def _is_dirty(self) -> bool:
+        if self._loading_form or self._form_snapshot is None:
+            return False
+        return self._capture_form_snapshot() != self._form_snapshot
+
+    def _update_dirty_state(self, *_args: object) -> None:
+        if self._loading_form:
+            return
+        if hasattr(self, "btn_save") and self.btn_save.winfo_exists():
+            if self._installing:
+                self.btn_save.configure(state="disabled")
+            else:
+                self.btn_save.configure(state="normal" if self._is_dirty() else "disabled")
+
     def _on_tree_select(self, _event: object = None) -> None:
+        if self._restoring_sel:
+            return
         sel = self.tree.selection()
         if not sel:
             return
         mid = sel[0]
+        if mid == self._editing_id:
+            return
+        if self._is_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                self._restoring_sel = True
+                try:
+                    if self._editing_id and self.tree.exists(self._editing_id):
+                        self.tree.selection_set(self._editing_id)
+                    else:
+                        self.tree.selection_remove(self.tree.selection())
+                finally:
+                    self._restoring_sel = False
+                return
+            if ans is True:
+                if not self._save_only():
+                    self._restoring_sel = True
+                    try:
+                        if self._editing_id and self.tree.exists(self._editing_id):
+                            self.tree.selection_set(self._editing_id)
+                        else:
+                            self.tree.selection_remove(self.tree.selection())
+                    finally:
+                        self._restoring_sel = False
+                    return
         target = next((m for m in self._models if m.model_id == mid), None)
         if target is None:
             return
-        self._editing_id = target.model_id
-        self.name_var.set(target.name)
-        self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL.get(target.backend, BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS]))
-        self.source_var.set(target.source)
-        self.token_var.set(target.hf_token)
-        self.extra_pip_var.set(target.extra_pip)
-        self.custom_cmd_var.set(target.custom_cmd)
-        self.notes_var.set(target.notes)
-        self.trust_remote_code_var.set(bool(getattr(target, "trust_remote_code", False)))
-        self._sync_form_field_states()
+        self._loading_form = True
+        try:
+            self._editing_id = target.model_id
+            self.name_var.set(target.name)
+            self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL.get(target.backend, BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS]))
+            self.source_var.set(target.source)
+            self.token_var.set(target.hf_token)
+            self.extra_pip_var.set(target.extra_pip)
+            self.custom_cmd_var.set(target.custom_cmd)
+            self.notes_var.set(target.notes)
+            self.trust_remote_code_var.set(bool(getattr(target, "trust_remote_code", False)))
+            self._sync_form_field_states()
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
 
     def _clear_form(self) -> None:
-        self._editing_id = None
-        self.tree.selection_remove(self.tree.selection())
-        self.name_var.set("")
-        self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS])
-        self.source_var.set("")
-        self.token_var.set("")
-        self.extra_pip_var.set("")
-        self.custom_cmd_var.set("")
-        self.notes_var.set("")
-        self.trust_remote_code_var.set(False)
-        self._sync_form_field_states()
+        self._loading_form = True
+        try:
+            self._editing_id = None
+            self.tree.selection_remove(self.tree.selection())
+            self.name_var.set("")
+            self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS])
+            self.source_var.set("")
+            self.token_var.set("")
+            self.extra_pip_var.set("")
+            self.custom_cmd_var.set("")
+            self.notes_var.set("")
+            self.trust_remote_code_var.set(False)
+            self._sync_form_field_states()
+        finally:
+            self._loading_form = False
+        self._reset_form_snapshot()
 
     def _fill_example_nemo(self) -> None:
         self._clear_form()
@@ -413,17 +500,19 @@ class CustomAsrManagerDialog(tk.Toplevel):
             )
         return True
 
-    def _save_only(self) -> None:
+    def _save_only(self) -> bool:
         model = self._collect_model_from_form()
         if model is None:
-            return
+            return False
         if not self._confirm_security_if_needed(model):
-            return
+            return False
         upsert_custom_asr_model(model)
         self._editing_id = model.model_id
         self._reload_list(select_id=model.model_id)
         self._notify_parent()
+        self._reset_form_snapshot()
         self._append_log(tr_log(f"[已儲存] 「{model.name}」已加入全專案轉錄引擎下拉選單（顯示為 {model.engine_label}）。"))
+        return True
 
     def _start_install(self) -> None:
         if self._installing:
@@ -547,9 +636,17 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self._notify_parent()
         self._append_log(tr_log(f"[已移除] 已刪除「{target.name}」{'（含隔離資料夾）' if rm_files else ''}。"))
 
-    def _on_close(self) -> None:
+    def _on_close(self, _event: object = None) -> None:
         if self._installing:
             if not messagebox.askyesno(tr_log("安裝進行中"), tr_log("模型仍在下載／安裝中，確定要中止並關閉視窗嗎？"), parent=self):
                 return
             self._cancel_event.set()
+        elif self._is_dirty():
+            from ui_theme import ask_unsaved_changes_three_way
+
+            ans = ask_unsaved_changes_three_way(self)
+            if ans is None:
+                return
+            if ans is True and not self._save_only():
+                return
         self.destroy()

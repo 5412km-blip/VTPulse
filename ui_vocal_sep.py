@@ -188,10 +188,13 @@ class VocalSeparatorTab(ttk.Frame):
             width=52,
         )
         preset_combo.pack(side="left", padx=(4, 10))
-        preset_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_preset_changed())
+        preset_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_preset_changed(save=True))
 
         ttk.Label(row0, text="自訂模型檔名(選填)：").pack(side="left")
-        ttk.Entry(row0, textvariable=self.custom_model_var, width=26).pack(side="left", fill="x", expand=True, padx=(4, 0))
+        _cm_ent = ttk.Entry(row0, textvariable=self.custom_model_var, width=26)
+        _cm_ent.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        _cm_ent.bind("<FocusOut>", lambda _e: self._schedule_app_save(), add="+")
+        _cm_ent.bind("<Return>", lambda _e: self._schedule_app_save(), add="+")
 
         ttk.Label(cfg_frame, textvariable=self.preset_hint_var, foreground="#445566").pack(
             fill="x", padx=8, pady=(0, 4)
@@ -205,26 +208,30 @@ class VocalSeparatorTab(ttk.Frame):
             text=t("tab2.stem_both"),
             variable=self.stem_mode_var,
             value="both",
+            command=self._schedule_app_save,
         )
         self.stem_both_rb._vtp_i18n_key = "tab2.stem_both"
         self.stem_both_rb.pack(side="left", padx=(2, 8))
-        ttk.Radiobutton(row1, text="僅人聲", variable=self.stem_mode_var, value="vocals").pack(side="left", padx=(0, 8))
-        ttk.Radiobutton(row1, text="僅背景／伴奏", variable=self.stem_mode_var, value="instrumental").pack(side="left", padx=(0, 14))
+        ttk.Radiobutton(row1, text="僅人聲", variable=self.stem_mode_var, value="vocals", command=self._schedule_app_save).pack(side="left", padx=(0, 8))
+        ttk.Radiobutton(row1, text="僅背景／伴奏", variable=self.stem_mode_var, value="instrumental", command=self._schedule_app_save).pack(side="left", padx=(0, 14))
 
         ttk.Label(row1, text="格式：").pack(side="left")
-        ttk.Combobox(
+        _fmt_cb = ttk.Combobox(
             row1,
             textvariable=self.output_format_var,
             values=["WAV", "FLAC", "MP3"],
             state="readonly",
             width=7,
-        ).pack(side="left", padx=(2, 12))
+        )
+        _fmt_cb.pack(side="left", padx=(2, 12))
+        _fmt_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_app_save(), add="+")
 
-        ttk.Checkbutton(row1, text="GPU FP16 加速", variable=self.use_autocast_var).pack(side="left", padx=(0, 10))
+        ttk.Checkbutton(row1, text="GPU FP16 加速", variable=self.use_autocast_var, command=self._schedule_app_save).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(
             row1,
             text="二階段串接去混響 (De-Reverb)",
             variable=self.chain_deverb_var,
+            command=self._schedule_app_save,
         ).pack(side="left")
 
         # VTuber 剪輯專用輸出成品（新手極簡 5 選 1 ＋ 按需展開）
@@ -248,17 +255,25 @@ class VocalSeparatorTab(ttk.Frame):
         self.remix_v_lbl = ttk.Label(self.remix_db_row, text=t("vsep.remix_vocals_db"))
         self.remix_v_lbl._vtp_i18n_key = "vsep.remix_vocals_db"
         self.remix_v_lbl.pack(side="left", padx=(0, 2))
-        ttk.Spinbox(
+        _sb_v = ttk.Spinbox(
             self.remix_db_row, from_=-24.0, to=12.0, increment=1.0,
             textvariable=self.remix_vocals_db_var, width=5,
-        ).pack(side="left")
+            command=self._schedule_app_save,
+        )
+        _sb_v.pack(side="left")
+        _sb_v.bind("<FocusOut>", lambda _e: self._schedule_app_save(), add="+")
+        _sb_v.bind("<Return>", lambda _e: self._schedule_app_save(), add="+")
         self.remix_i_lbl = ttk.Label(self.remix_db_row, text=t("vsep.remix_inst_db"))
         self.remix_i_lbl._vtp_i18n_key = "vsep.remix_inst_db"
         self.remix_i_lbl.pack(side="left", padx=(8, 2))
-        ttk.Spinbox(
+        _sb_i = ttk.Spinbox(
             self.remix_db_row, from_=-36.0, to=6.0, increment=1.0,
             textvariable=self.remix_inst_db_var, width=5,
-        ).pack(side="left")
+            command=self._schedule_app_save,
+        )
+        _sb_i.pack(side="left")
+        _sb_i.bind("<FocusOut>", lambda _e: self._schedule_app_save(), add="+")
+        _sb_i.bind("<Return>", lambda _e: self._schedule_app_save(), add="+")
         self.remix_db_hint_lbl = ttk.Label(self.remix_db_row, text=t("vsep.remix_db_hint"), foreground="#445566")
         self.remix_db_hint_lbl._vtp_i18n_key = "vsep.remix_db_hint"
         self.remix_db_hint_lbl.pack(side="left", padx=(10, 0))
@@ -269,21 +284,25 @@ class VocalSeparatorTab(ttk.Frame):
             self.custom_flags_row,
             text="🎬 影片回封純人聲 MP4",
             variable=self.remux_vocals_var,
+            command=self._schedule_app_save,
         ).pack(side="left", padx=(0, 10))
         ttk.Checkbutton(
             self.custom_flags_row,
             text="🎬 影片回封純伴奏 MP4",
             variable=self.remux_inst_var,
+            command=self._schedule_app_save,
         ).pack(side="left", padx=(0, 14))
         ttk.Checkbutton(
             self.custom_flags_row,
             text="🎚️ 輸出自訂混音：",
             variable=self.export_remix_var,
+            command=self._schedule_app_save,
         ).pack(side="left", padx=(0, 8))
         ttk.Checkbutton(
             self.custom_flags_row,
             text="混音也回封 MP4",
             variable=self.remix_remux_var,
+            command=self._schedule_app_save,
         ).pack(side="left")
 
         self.audio_only_note_lbl = ttk.Label(cfg_frame, text=t("vsep.audio_only_note"), foreground="#445566")
@@ -297,13 +316,15 @@ class VocalSeparatorTab(ttk.Frame):
             row3,
             text=t("vsep.same_dir"),
             variable=self.same_dir_var,
-            command=self._sync_same_dir_ui,
+            command=lambda: self._sync_same_dir_ui(save=True),
         )
         self.same_dir_cb._vtp_i18n_key = "vsep.same_dir"
         self.same_dir_cb.pack(side="left", padx=(0, 10))
         ttk.Label(row3, text="輸出資料夾：").pack(side="left")
         self.out_dir_entry = ttk.Entry(row3, textvariable=self.out_dir_var)
         self.out_dir_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.out_dir_entry.bind("<FocusOut>", lambda _e: self._schedule_app_save(), add="+")
+        self.out_dir_entry.bind("<Return>", lambda _e: self._schedule_app_save(), add="+")
         self.out_dir_browse_btn = ttk.Button(row3, text="瀏覽...", command=self._choose_out_dir)
         self.out_dir_browse_btn.pack(side="left", padx=(0, 4))
         ttk.Button(row3, text="📂 開啟輸出資料夾", command=self._open_out_dir).pack(side="left")
@@ -511,13 +532,21 @@ class VocalSeparatorTab(ttk.Frame):
         except Exception:
             pass
 
-    def _on_preset_changed(self) -> None:
+    def _schedule_app_save(self) -> None:
+        if hasattr(self.app, "_schedule_save_config"):
+            self.app._schedule_save_config()
+        elif hasattr(self.app, "_save_config"):
+            self.app._save_config()
+
+    def _on_preset_changed(self, *, save: bool = False) -> None:
         preset = PRESET_BY_LABEL.get(to_canonical_zh(self.preset_label_var.get()), MODEL_PRESETS[0])
         hint_key = f"vsep.preset_hint_{preset.key}"
         hint_txt = t(hint_key)
         if hint_txt == hint_key:
             hint_txt = tr_text(f"架構：{preset.arch} ｜ {preset.stems_desc} ｜ 說明：{preset.usage_hint}")
         self.preset_hint_var.set(hint_txt)
+        if save:
+            self._schedule_app_save()
 
     def _on_output_mode_selected(self) -> None:
         cur_label = self.output_mode_var.get().strip()
@@ -527,6 +556,7 @@ class VocalSeparatorTab(ttk.Frame):
                 matched_key = mode_k
                 break
         self.set_output_mode(matched_key)
+        self._schedule_app_save()
 
     def set_output_mode(self, mode_key: str) -> None:
         """切換輸出成品模式並同步底層 4 個布林旗標與按需展開列（保留 dB 數值）。"""
@@ -572,13 +602,15 @@ class VocalSeparatorTab(ttk.Frame):
         except tk.TclError:
             pass
 
-    def _sync_same_dir_ui(self) -> None:
+    def _sync_same_dir_ui(self, *, save: bool = False) -> None:
         state = "disabled" if bool(self.same_dir_var.get()) else "normal"
         try:
             self.out_dir_entry.configure(state=state)
             self.out_dir_browse_btn.configure(state=state)
         except tk.TclError:
             pass
+        if save:
+            self._schedule_app_save()
 
     def refresh_i18n(self) -> None:
         """語系切換時刷新下拉選單項目與即時白話說明。"""
@@ -701,6 +733,7 @@ class VocalSeparatorTab(ttk.Frame):
         d = filedialog.askdirectory(initialdir=self.out_dir_var.get() or str(PROJECT_ROOT), title="選擇分離輸出資料夾")
         if d:
             self.out_dir_var.set(d)
+            self._schedule_app_save()
 
     def _open_out_dir(self) -> None:
         target_dir: Optional[Path] = None
@@ -1006,7 +1039,19 @@ class VocalSeparatorTab(ttk.Frame):
                 values=(it.path.name, kind, it.status, it.output_summary),
             )
 
-    def _on_tree_double_click(self, _event: Any) -> None:
+    def _on_tree_double_click(self, _event: Any = None) -> None:
+        sel = self.tree.selection()
+        if not sel or not sel[0].isdigit():
+            return
+        idx = int(sel[0])
+        if 0 <= idx < len(self._items):
+            it = self._items[idx]
+            if it.outputs and it.outputs[0].is_file():
+                _open_path_in_os(it.outputs[0])
+            elif it.path.is_file():
+                _open_path_in_os(it.path)
+
+    def _open_selected_output_dir(self) -> None:
         sel = self.tree.selection()
         if not sel or not sel[0].isdigit():
             return
@@ -1023,7 +1068,8 @@ class VocalSeparatorTab(ttk.Frame):
         if row and row not in self.tree.selection():
             self.tree.selection_set(row)
         menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label=t("lib.open_folder"), command=self._on_tree_double_click)
+        menu.add_command(label=tr_text("▶ 播放產出檔案"), command=self._on_tree_double_click)
+        menu.add_command(label=t("tab1.open_out_dir_icon"), command=self._open_selected_output_dir)
         menu.add_command(label=tr_text("📝 送純人聲至 SRT 頁"), command=self._send_vocals_to_srt_tab)
         menu.add_separator()
         menu.add_command(label=tr_text("移除選取"), command=self._remove_selected)

@@ -7752,6 +7752,11 @@ class TestAISettingsDialog(unittest.TestCase):
                 root.update()
                 dlg = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()][-1]
                 save_btn = next(b for b in _buttons(dlg) if str(b.cget("text")) == i18n.t("ai.settings_save_apply_btn"))
+                # 未變更前儲存按鈕為 disabled，修改欄位後立即啟用並完成儲存
+                self.assertEqual(str(save_btn.cget("state")), "disabled")
+                dlg._ai_dialog_refs["gem_key_var"].set("test-key-updated")
+                root.update()
+                self.assertEqual(str(save_btn.cget("state")), "normal")
                 save_btn.invoke()
                 root.update()
                 self.assertEqual(len(saves), 1)
@@ -16439,6 +16444,338 @@ class TestBatch2ProgressAndLogFilter(unittest.TestCase):
         busy_val[0] = 2.0
         ui_sheet_batch.SheetBatchWindow._tick_heartbeat(dummy_win)
         self.assertGreaterEqual(prog_updates[-1], 17.5)
+
+
+class TestBatch3PersistenceAndInteractions(unittest.TestCase):
+    """第三批 UI／UX 一致化：防抖自動存檔、三鍵未儲存防呆、Dirty State 與清單互動回歸測試。"""
+
+    def test_debounced_schedule_save_config_coalesces_and_flushes(self) -> None:
+        import types as _types
+
+        scheduled: list[tuple[int, object, str]] = []
+        cancelled: list[str] = []
+        saved_count = [0]
+        seq = [0]
+
+        def _fake_after(ms: int, fn: object) -> str:
+            seq[0] += 1
+            jid = f"job_{seq[0]}"
+            scheduled.append((ms, fn, jid))
+            return jid
+
+        def _fake_cancel(jid: str) -> None:
+            cancelled.append(jid)
+
+        def _fake_save() -> None:
+            saved_count[0] += 1
+
+        dummy = _types.SimpleNamespace(
+            _save_config_job=None,
+            _shutdown_started=False,
+            winfo_exists=lambda: True,
+            after=_fake_after,
+            after_cancel=_fake_cancel,
+            _save_config=_fake_save,
+        )
+        dummy._flush_scheduled_save_config = lambda: converter.ClipperApp._flush_scheduled_save_config(dummy)
+
+        # 連續三次快速異動應只保留最後一次排程（前兩次皆被取消）
+        converter.ClipperApp._schedule_save_config(dummy, delay_ms=300)
+        converter.ClipperApp._schedule_save_config(dummy, delay_ms=300)
+        converter.ClipperApp._schedule_save_config(dummy, delay_ms=300)
+        self.assertEqual(len(scheduled), 3)
+        self.assertEqual(cancelled, ["job_1", "job_2"])
+        self.assertEqual(dummy._save_config_job, "job_3")
+        self.assertEqual(saved_count[0], 0)
+
+        # flush=True 應立即寫入並取消待存排程
+        converter.ClipperApp._cancel_scheduled_save_config(dummy, flush=True)
+        self.assertEqual(saved_count[0], 1)
+        self.assertIsNone(dummy._save_config_job)
+        self.assertIn("job_3", cancelled)
+
+        # 再排一次但以 flush=False 取消，不應觸發 _save_config
+        converter.ClipperApp._schedule_save_config(dummy, delay_ms=300)
+        converter.ClipperApp._cancel_scheduled_save_config(dummy, flush=False)
+        self.assertEqual(saved_count[0], 1)
+        self.assertIsNone(dummy._save_config_job)
+
+    def test_three_way_unsaved_guard_bridge_dialog_and_qt_shortcut_reject(self) -> None:
+        import importlib.util
+        import tkinter as tk
+        import ui_theme
+
+        # 1. 共用三鍵未儲存防呆契約：True=儲存關閉、False=放棄關閉、None=留在視窗
+        for ret in (True, False, None):
+            with mock.patch("tkinter.messagebox.askyesnocancel", return_value=ret) as mocked:
+                got = ui_theme.ask_unsaved_changes_three_way(None)
+                self.assertIs(got, ret)
+                mocked.assert_called_once()
+
+        # 2. 瀏覽器橋接設定單一交易：未改 disabled → 變更 enabled → 三鍵防呆三分支全測
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            saves: list[int] = []
+            restarts: list[int] = []
+            root.background_run_var = tk.BooleanVar(value=True)
+            root.bridge_stream_mode_var = tk.StringVar(value="full_analyze")
+            root.bridge_video_quality_var = tk.StringVar(value="最高畫質 MP4（預設）")
+            root.bridge_enabled_var = tk.BooleanVar(value=True)
+            root.bridge_port_var = tk.IntVar(value=18765)
+            root.bridge_token_var = tk.StringVar(value="tok_test")
+            root.bridge_status_var = tk.StringVar(value="ok")
+            root._bridge_server = None
+            root._bridge_settings_window = None
+            root._bridge_token = "tok_test"
+            root._bridge_status_text = lambda: "ok"
+            root._make_bridge_link = lambda parent, text, *_a, **_kw: tk.Label(parent, text=text).pack(side="left")
+            root._open_browser_extension_folder = lambda: None
+            root._copy_bridge_token = lambda *_a, **_kw: None
+            root._confirm_regenerate_bridge_token = lambda *_a, **_kw: None
+            root._fit_dialog_to_content = lambda *_a, **_kw: None
+            root._save_config = lambda: saves.append(1)
+            root.log = lambda *_a, **_kw: None
+            root.status_var = tk.StringVar(value="")
+            root._apply_bridge_settings = lambda en, pt: (
+                root.bridge_enabled_var.set(bool(en)),
+                root.bridge_port_var.set(int(pt)),
+                restarts.append((bool(en), str(pt))),
+                root._save_config(),
+                True,
+            )[-1]
+
+            converter.ClipperApp.open_browser_bridge_dialog(root)
+            root.update()
+            dlg = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()][-1]
+            refs = dlg._bridge_dialog_refs
+            self.assertEqual(str(refs["save_btn"].cget("state")), "disabled")
+            refs["bg_run_var"].set(False)
+            root.update()
+            self.assertEqual(str(refs["save_btn"].cget("state")), "normal")
+
+            # Cancel (None) -> 留在視窗且未存檔
+            with mock.patch("tkinter.messagebox.askyesnocancel", return_value=None):
+                refs["request_close"]()
+            self.assertTrue(dlg.winfo_exists())
+            self.assertEqual(saves, [])
+
+            # Discard (False) -> 放棄並關閉，原狀態不變且不存檔
+            with mock.patch("tkinter.messagebox.askyesnocancel", return_value=False):
+                refs["request_close"]()
+            self.assertFalse(dlg.winfo_exists())
+            self.assertTrue(bool(root.background_run_var.get()))
+            self.assertEqual(saves, [])
+
+            # Save & Close (True) -> 寫入設定並關閉（若改 port 同步觸發伺服器重啟）
+            converter.ClipperApp.open_browser_bridge_dialog(root)
+            root.update()
+            dlg2 = [w for w in root.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()][-1]
+            refs2 = dlg2._bridge_dialog_refs
+            refs2["bg_run_var"].set(False)
+            refs2["port_var"].set("18766")
+            root.update()
+            with mock.patch("tkinter.messagebox.askyesnocancel", return_value=True):
+                refs2["request_close"]()
+            self.assertFalse(dlg2.winfo_exists())
+            self.assertFalse(bool(root.background_run_var.get()))
+            self.assertEqual(int(root.bridge_port_var.get()), 18766)
+            self.assertEqual(len(saves), 1)
+            self.assertEqual(len(restarts), 1)
+        finally:
+            root.destroy()
+
+        # 3. QtShortcutConfigDialog.reject() 未儲存三鍵攔截
+        if importlib.util.find_spec("PySide6") is not None:
+            import trim_qt
+            import trim_shortcuts
+            from PySide6.QtWidgets import QApplication, QMessageBox
+
+            _qapp = QApplication.instance() or QApplication([])
+            base_map = dict(trim_shortcuts.SHORTCUT_PRESETS[trim_shortcuts.PRESET_DAVINCI])
+            dlg = trim_qt.QtShortcutConfigDialog(None, base_map)
+            try:
+                dlg.assign_combo_for_action("mark_in", "Q")
+                # Cancel -> 阻止關閉
+                with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Cancel):
+                    dlg.reject()
+                self.assertIsNone(dlg.result_keymap)
+                self.assertEqual(dlg.result(), 0)
+                # Save -> 觸發 _save_and_accept 並寫入 result_keymap
+                with mock.patch.object(QMessageBox, "question", return_value=QMessageBox.StandardButton.Save):
+                    dlg.reject()
+                self.assertIsNotNone(dlg.result_keymap)
+                self.assertEqual(dlg.result_keymap["mark_in"], "Q")
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+
+    def test_glossary_custom_asr_dirty_state_and_group_manager_undo(self) -> None:
+        import tkinter as tk
+        import custom_asr_dialog
+        import ui_glossary
+        import ui_tags_groups
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            # 1. WhisperGlossaryDialog 表單 Dirty State
+            root.whisper_glossary_groups = [
+                {"name": "雜談", "enabled": True, "terms": ["草", "待機"]},
+                {"name": "歌回", "enabled": True, "terms": ["安可"]},
+            ]
+            root.glossary_ai_select_var = tk.BooleanVar(value=True)
+            root.whisper_glossary_var = tk.StringVar(value="")
+            root._sync_whisper_glossary_legacy_text = lambda: None
+            root._save_config = lambda: None
+            root.log = lambda *_a, **_kw: None
+            root._fit_dialog_to_content = lambda *_a, **_kw: None
+
+            gdlg = ui_glossary.WhisperGlossaryDialog(root)
+            root.update()
+            gdlg.tree.selection_set(gdlg.tree.get_children()[0])
+            gdlg._on_select()
+            root.update()
+            self.assertEqual(str(gdlg.apply_btn.cget("state")), "disabled")
+            gdlg.name_var.set("雜談（已編輯）")
+            root.update()
+            self.assertEqual(str(gdlg.apply_btn.cget("state")), "normal")
+            with mock.patch("tkinter.messagebox.askyesnocancel", return_value=None):
+                gdlg._request_close()
+            self.assertTrue(gdlg.winfo_exists())
+            with mock.patch("tkinter.messagebox.askyesnocancel", return_value=False):
+                gdlg._request_close()
+            self.assertFalse(gdlg.winfo_exists())
+
+            # 2. VodGroupManagerDialog 表單 Dirty State + Ctrl+Z 復原
+            root.vod_groups = [
+                {"name": "歌回", "parent": "", "color": "#2563eb", "keywords": ["歌枠"]},
+            ]
+            root.vod_group_map = {"vod_a": "歌回"}
+            root._current_vod_folder = ""
+            root._library_window = None
+            root.status_var = tk.StringVar(value="")
+            root.rename_vod_label_everywhere = lambda *_a, **_kw: None
+            root._update_auto_group_badge = lambda *_a, **_kw: None
+
+            vg_dlg = ui_tags_groups.VodGroupManagerDialog(root, root)
+            root.update()
+            vg_dlg.tree.selection_set(vg_dlg.tree.get_children()[0])
+            vg_dlg._on_select()
+            root.update()
+            self.assertEqual(str(vg_dlg.apply_btn.cget("state")), "disabled")
+            vg_dlg.name_var.set("歌回精選")
+            root.update()
+            self.assertEqual(str(vg_dlg.apply_btn.cget("state")), "normal")
+            vg_dlg._update_selected()
+            self.assertEqual(root.vod_groups[0]["name"], "歌回精選")
+            self.assertEqual(root.vod_group_map["vod_a"], "歌回精選")
+            self.assertEqual(str(vg_dlg.apply_btn.cget("state")), "disabled")
+            # 按 Ctrl+Z 復原上一步
+            vg_dlg._undo_groups()
+            self.assertEqual(root.vod_groups[0]["name"], "歌回")
+            self.assertEqual(root.vod_group_map["vod_a"], "歌回")
+            vg_dlg.destroy()
+
+            # 3. CustomAsrManagerDialog 表單 Dirty State
+            sample_item = custom_asr_dialog.CustomAsrModel(
+                model_id="custom:asr_test_1",
+                name="TestASR",
+                backend=custom_asr_dialog.BACKEND_HF_TRANSFORMERS,
+                source="org/model",
+            )
+            with mock.patch.object(custom_asr_dialog, "load_custom_asr_models", return_value=[sample_item]), \
+                 mock.patch.object(custom_asr_dialog, "upsert_custom_asr_model"):
+                adlg = custom_asr_dialog.CustomAsrManagerDialog(root, on_changed=lambda: None)
+                root.update()
+                if adlg.tree.get_children():
+                    adlg.tree.selection_set(adlg.tree.get_children()[0])
+                    adlg._on_tree_select()
+                    root.update()
+                self.assertEqual(str(adlg.btn_save.cget("state")), "disabled")
+                adlg.name_var.set("TestASR-Modified")
+                root.update()
+                self.assertEqual(str(adlg.btn_save.cget("state")), "normal")
+                with mock.patch("tkinter.messagebox.askyesnocancel", return_value=None):
+                    adlg._on_close()
+                self.assertTrue(adlg.winfo_exists())
+                with mock.patch("tkinter.messagebox.askyesnocancel", return_value=False):
+                    adlg._on_close()
+                self.assertFalse(adlg.winfo_exists())
+        finally:
+            root.destroy()
+
+    def test_context_menus_double_click_and_relay_column_drag(self) -> None:
+        import tempfile
+        import types as _types
+        from pathlib import Path
+        import collab_ui
+        import planner_widgets
+        import ui_dialogs
+        import ui_keyword_search
+        import ui_vocal_sep
+
+        # 1. 分頁 2 VocalSeparatorTab：雙擊開產出檔、右鍵開資料夾開父層
+        with tempfile.TemporaryDirectory() as td:
+            src = Path(td) / "song.wav"
+            out_file = Path(td) / "out" / "song_vocals.wav"
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            src.write_bytes(b"RIFF")
+            out_file.write_bytes(b"RIFF")
+            opened: list[Path] = []
+            dummy_tab = _types.SimpleNamespace(
+                tree=_types.SimpleNamespace(selection=lambda: ("0",)),
+                _items=[ui_vocal_sep.SepQueueItem(path=src, status="完成", outputs=[out_file])],
+            )
+            with mock.patch.object(ui_vocal_sep, "_open_path_in_os", side_effect=lambda p: opened.append(Path(p))):
+                ui_vocal_sep.VocalSeparatorTab._on_tree_double_click(dummy_tab)
+                ui_vocal_sep.VocalSeparatorTab._open_selected_output_dir(dummy_tab)
+            self.assertEqual(opened[0], out_file)
+            self.assertEqual(opened[1], out_file.parent)
+
+            # 2. 關鍵字搜尋雙擊：即使已有對應切片也統一開啟內建剪裁預覽定位
+            clip_p = Path(td) / "clip_01.mp4"
+            clip_p.write_bytes(b"mp4")
+            jumped = [0]
+            opened_local: list[Path] = []
+            hit = _types.SimpleNamespace(matched_clip_path=clip_p)
+            dummy_kw = _types.SimpleNamespace(
+                _get_selected_hits=lambda: [hit],
+                _jump_to_trim=lambda: jumped.__setitem__(0, jumped[0] + 1),
+                app=_types.SimpleNamespace(_open_local_file=lambda p: opened_local.append(p)),
+            )
+            ui_keyword_search.KeywordSearchWindow._on_double_click(dummy_kw)
+            self.assertEqual(jumped[0], 1)
+            self.assertEqual(opened_local, [])
+
+        # 3. PlannerRelayDrag 僅限 #1 欄且非 Ctrl/Shift 啟動拖曳排序
+        class _FakeTree:
+            def tag_configure(self, *_a, **_kw): pass
+            def bind(self, *_a, **_kw): pass
+            def identify_column(self, x): return "#1" if x < 50 else "#3"
+            def identify_row(self, _y): return "row1"
+            def identify_region(self, _x, _y): return "cell"
+            def get_children(self): return ("row1",)
+            def item(self, *_a, **_kw): return ()
+            def configure(self, **_kw): pass
+
+        drag = planner_widgets.PlannerRelayDrag(_FakeTree(), lambda: ["a"], lambda _ids: None)
+        # 點 #3 欄不應啟動排序狀態（讓給多選連選）
+        drag.press(_types.SimpleNamespace(x=120, y=20, x_root=120, y_root=20, state=0))
+        self.assertIsNone(drag.state)
+        # 點 #1 欄但按住 Ctrl (0x4) 不應啟動排序
+        drag.press(_types.SimpleNamespace(x=20, y=20, x_root=20, y_root=20, state=0x4))
+        self.assertIsNone(drag.state)
+        # 點 #1 欄正常按下才啟動排序
+        drag.press(_types.SimpleNamespace(x=20, y=20, x_root=20, y_root=20, state=0))
+        self.assertIsNotNone(drag.state)
+        self.assertEqual(drag.state["row"], "row1")
+
+        # 4. 核實補齊的右鍵選單處理函式皆存在
+        self.assertTrue(callable(getattr(converter.ClipperApp, "_on_srt_tree_right_click", None)))
+        self.assertTrue(callable(getattr(converter.ClipperApp, "_on_generic_queue_right_click", None)))
+        self.assertTrue(callable(getattr(ui_dialogs.BatchQueueWindow, "_on_tree_right_click", None)))
+        self.assertTrue(callable(getattr(collab_ui.CollabPlannerMixin, "_collab_range_menu", None)))
 
 
 if __name__ == "__main__":

@@ -1558,3 +1558,23 @@ def bind_tree_standard_shortcuts(
 
         tree.bind("<Delete>", _delete_sel)
         tree.bind("<BackSpace>", _delete_sel)
+
+
+def ask_unsaved_changes_three_way(
+    parent: tk.Misc,
+    *,
+    title: Optional[str] = None,
+    message: Optional[str] = None,
+) -> Optional[bool]:
+    """
+    全站統一三鍵未儲存關閉防呆（messagebox.askyesnocancel）：
+    - True ：儲存／套用變更並繼續關閉／切換
+    - False：放棄變更並關閉／切換
+    - None ：取消，留在目前視窗
+    """
+    from tkinter import messagebox as _mb
+    from i18n import t as _t
+
+    eff_title = title if title is not None else _t("dialog.unsaved_title")
+    eff_msg = message if message is not None else _t("dialog.unsaved_three_way_msg")
+    return _mb.askyesnocancel(eff_title, eff_msg, parent=parent)
