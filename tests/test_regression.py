@@ -16778,5 +16778,151 @@ class TestBatch3PersistenceAndInteractions(unittest.TestCase):
         self.assertTrue(callable(getattr(collab_ui.CollabPlannerMixin, "_collab_range_menu", None)))
 
 
+class TestLauncherFourLayerDefense(unittest.TestCase):
+    def test_three_os_launchers_four_layer_contract(self) -> None:
+        """三平台啟動腳本四層防線靜態契約檢查（編碼、換行、版本上下限、uv --seed、原生備援與防呆）"""
+        win_bat = PROJECT_ROOT / "00_Windows Launch Tool.bat"
+        mac_cmd = PROJECT_ROOT / "00_macOS Launch Tool.command"
+        lin_sh = PROJECT_ROOT / "00_Linux Launch Tool.sh"
+
+        w_raw = win_bat.read_bytes()
+        m_raw = mac_cmd.read_bytes()
+        l_raw = lin_sh.read_bytes()
+
+        # 1. Windows .bat 編碼、CRLF、無 enabledelayedexpansion、UTF-8 環境變數與四層防線契約
+        self.assertFalse(any(b > 127 for b in w_raw), "00_Windows Launch Tool.bat 必須為純 ASCII")
+        self.assertIn(b"\r\n", w_raw, "00_Windows Launch Tool.bat 必須使用 CRLF 換行")
+        self.assertNotIn(b"\n", w_raw.replace(b"\r\n", b""), "00_Windows Launch Tool.bat 不可含單獨 LF")
+        w_txt = w_raw.decode("ascii")
+        self.assertNotIn("enabledelayedexpansion", w_txt.lower())
+        self.assertIn("PYTHONUTF8=1", w_txt)
+        self.assertIn("PYTHONIOENCODING=utf-8", w_txt)
+        self.assertIn("(3, 9) <= sys.version_info[:2] <= (3, 12)", w_txt)
+        self.assertIn("--python 3.11 --seed", w_txt)
+        self.assertIn(r"bin\uv.exe", w_txt)
+        self.assertIn("py install 3.11", w_txt)
+        self.assertIn("winget install -e --id Python.Python.3.11 --scope user", w_txt)
+        self.assertIn(":verify_venv_python", w_txt)
+        self.assertIn('if not exist "%VENV_PY%"', w_txt)
+        self.assertIn("VTPulse.exe", w_txt)
+        self.assertIn("PySide6>=6.6.0,<7.0.0", w_txt)
+
+        # 2. macOS 與 Linux 腳本 LF、版本上下限、venv+tkinter、uv --seed、失敗清理與啟動前防呆
+        self.assertNotIn(b"\r", m_raw, "00_macOS Launch Tool.command 必須使用 LF 換行")
+        self.assertNotIn(b"\r", l_raw, "00_Linux Launch Tool.sh 必須使用 LF 換行")
+        m_txt = m_raw.decode("utf-8")
+        l_txt = l_raw.decode("utf-8")
+        for name, txt in (("macOS", m_txt), ("Linux", l_txt)):
+            self.assertTrue(txt.startswith("#!/usr/bin/env bash\n"), name)
+            self.assertIn("set -u", txt, name)
+            self.assertIn("(3, 9) <= sys.version_info[:2] <= (3, 12)", txt, name)
+            self.assertIn("import sys, venv, tkinter", txt, name)
+            self.assertIn("--python 3.11 --seed", txt, name)
+            self.assertIn("$SCRIPT_DIR/bin/uv", txt, name)
+            self.assertIn('rm -rf "$VENV_DIR"', txt, name)
+            self.assertIn('if [ ! -x "$VENV_PY" ]', txt, name)
+            self.assertIn("PySide6>=6.6.0,<7.0.0", txt, name)
+
+        # macOS 保留互動式 Homebrew 確認；Linux 保留 wget 備援與三發行版安裝提示
+        self.assertIn("confirm_brew_install python@3.11 python-tk@3.11", m_txt)
+        self.assertIn("read -r -p", m_txt)
+        self.assertIn("wget -qO-", l_txt)
+        self.assertIn("Debian/Ubuntu:", l_txt)
+        self.assertIn("Fedora:", l_txt)
+        self.assertIn("Arch:", l_txt)
+
+    def test_windows_launcher_sandbox_auto_heal_and_fail_fast(self) -> None:
+        """Windows .bat 隔離沙盒實測：殘缺 .venv 與不合規假環境自動清理、不連環報錯且乾淨中止"""
+        if os.name != "nt":
+            self.skipTest("Windows-only launcher sandbox test")
+
+        import shutil as _shutil
+        import subprocess as _subprocess
+
+        win_bat = PROJECT_ROOT / "00_Windows Launch Tool.bat"
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        system32 = Path(system_root) / "System32"
+        where_exe = system32 / "where.exe"
+        self.assertTrue(where_exe.is_file(), "System32/where.exe must exist on Windows")
+        no_win = getattr(_subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bat_copy = root / "00_Windows Launch Tool.bat"
+            _shutil.copy2(win_bat, bat_copy)
+
+            mock_bin = root / "mock_bin"
+            mock_bin.mkdir()
+            fake_local = root / "fake_local"
+            fake_prog = root / "fake_prog"
+            fake_home = root / "fake_home"
+            fake_local.mkdir()
+            fake_prog.mkdir()
+            fake_home.mkdir()
+
+            base_env = {
+                "SystemRoot": system_root,
+                "COMSPEC": str(system32 / "cmd.exe"),
+                "PATH": f"{mock_bin};{system32}",
+                "LocalAppData": str(fake_local),
+                "ProgramFiles": str(fake_prog),
+                "USERPROFILE": str(fake_home),
+                "TEMP": str(root),
+                "TMP": str(root),
+                "VTPULSE_NO_PAUSE": "1",
+            }
+
+            # 情境 A：殘缺 .venv（空殼資料夾、缺少 Scripts\python.exe）
+            broken_venv = root / ".venv"
+            broken_venv.mkdir()
+            (broken_venv / "leftover.txt").write_text("broken", encoding="utf-8")
+
+            res_a = _subprocess.run(
+                [str(system32 / "cmd.exe"), "/d", "/c", str(bat_copy)],
+                cwd=str(root),
+                env=base_env,
+                stdin=_subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=no_win,
+            )
+            self.assertNotEqual(res_a.returncode, 0, res_a.stdout + res_a.stderr)
+            self.assertFalse(broken_venv.exists(), "殘缺 .venv 應被自動清除")
+            self.assertIn("[WARN] Incomplete .venv directory detected", res_a.stdout)
+            self.assertIn("[ERROR] Could not provision a compatible Python", res_a.stdout)
+            self.assertNotIn("[2/3]", res_a.stdout)
+
+            # 情境 B：既有 .venv 執行檔版本不合（以 where.exe 模擬執行期回傳非 0）＋ 系統僅有不支援版本假 python
+            bad_venv_scripts = broken_venv / "Scripts"
+            bad_venv_scripts.mkdir(parents=True)
+            _shutil.copy2(where_exe, bad_venv_scripts / "python.exe")
+            (mock_bin / "python.cmd").write_text(
+                "@echo off\r\n"
+                "echo %* | findstr /C:\"sys.version_info\" >nul\r\n"
+                "if not errorlevel 1 exit /b 1\r\n"
+                "exit /b 0\r\n",
+                encoding="ascii",
+            )
+
+            res_b = _subprocess.run(
+                [str(system32 / "cmd.exe"), "/d", "/c", str(bat_copy)],
+                cwd=str(root),
+                env=base_env,
+                stdin=_subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                creationflags=no_win,
+            )
+            self.assertNotEqual(res_b.returncode, 0, res_b.stdout + res_b.stderr)
+            self.assertFalse(broken_venv.exists(), "版本不合之 .venv 應被自動清除")
+            self.assertIn("Existing .venv is broken or uses an unsupported Python version", res_b.stdout)
+            self.assertIn("Detected system Python outside the supported 3.9 - 3.12 range", res_b.stdout)
+            self.assertIn("will NOT be removed or modified", res_b.stdout)
+            self.assertIn("[ERROR] Could not provision a compatible Python", res_b.stdout)
+            self.assertNotIn("[2/3]", res_b.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
