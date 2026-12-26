@@ -1301,5 +1301,7 @@
   "ggml.installed_use_icon": "✓ 已安裝（立即啟用）",
   "lyrics.start_align_icon": "★ 開始自動對齊並輸出 SRT",
   "casr.clear_new_icon": "＋ 清空新增",
-  "range.add_icon": "＋ 加入區間"
+  "range.add_icon": "＋ 加入區間",
+  "ai.progress_batch": "Step 1: AI 分批分析中（第 {cur}/{total} 批）...",
+  "ai.progress_batch_done": "Step 1: AI 已完成第 {cur}/{total} 批分析"
 }

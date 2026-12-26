@@ -480,6 +480,8 @@ def detect_songs_from_audio(
     pad_after_sec: float = 2.5,
     log: Optional[Callable[[str], None]] = None,
     ui_language: Optional[str] = None,
+    video_duration: Optional[float] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[DetectedSongSegment]:
     """
     透過 FFmpeg 8kHz 單聲道串流＋NumPy 多特徵融合，自動偵測歌回影片／音訊中的所有歌曲區間。
@@ -530,6 +532,17 @@ def detect_songs_from_audio(
     mid_sl = slice(260, 3601)
 
     proc: Optional[subprocess.Popen[bytes]] = None
+    total_dur = float(video_duration or 0.0)
+    if total_dur <= 0.0 and progress_cb is not None:
+        try:
+            from media_ops import get_video_duration
+
+            total_dur = float(get_video_duration(media_path) or 0.0)
+        except Exception:
+            total_dur = 0.0
+    read_secs = 0
+    if progress_cb:
+        progress_cb(0.0, tr_log("掃描歌回音軌中..."))
     try:
         proc = subprocess.Popen(
             cmd,
@@ -550,6 +563,7 @@ def detect_songs_from_audio(
                 continue
             use_len = full_secs * bytes_per_sec
             leftover = buf[use_len:]
+            read_secs += full_secs
 
             samples = np.frombuffer(buf[:use_len], dtype=np.int16).astype(np.float32) / 32768.0
             # reshape -> (full_secs, 8000)
@@ -572,7 +586,13 @@ def detect_songs_from_audio(
             sec_bass_list.append(bass_e)
             sec_mid_list.append(mid_e)
 
+            if progress_cb and total_dur > 0.0:
+                pct = min(98.0, (read_secs / total_dur) * 100.0)
+                progress_cb(pct, tr_log(f"掃描歌回音軌中 ({read_secs}s / {int(total_dur)}s)..."))
+
         proc.wait(timeout=30)
+        if progress_cb and sec_rms_list:
+            progress_cb(100.0, tr_log("歌回音軌掃描完成"))
     except Exception as exc:
         if proc is not None:
             try:
@@ -759,6 +779,7 @@ def detect_song_segments(
     ffmpeg_bin: Optional[str] = None,
     log: Optional[Callable[[str], None]] = None,
     ui_language: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[DetectedSongSegment]:
     """
     歌回歌曲區間統一入口：
@@ -772,6 +793,8 @@ def detect_song_segments(
         ui_language=ui_language,
     )
     if songs:
+        if progress_cb:
+            progress_cb(100.0, tr_log("已讀取歌單時間軸"))
         return songs
     if media_path is not None and media_path.is_file():
         return detect_songs_from_audio(
@@ -779,6 +802,8 @@ def detect_song_segments(
             ffmpeg_bin=ffmpeg_bin,
             log=log,
             ui_language=ui_language,
+            video_duration=video_duration,
+            progress_cb=progress_cb,
         )
     return []
 

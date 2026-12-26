@@ -320,11 +320,21 @@ class KeywordSearchWindow(tk.Toplevel):
 
         self.url_entry.bind("<Return>", lambda _e: self.run_search())
 
-        # 狀態列
+        # 狀態列＋輕量語音建索引進度條（僅在建立語音索引時顯示，不佔閒置空間）
 
-        self.status_lbl = ttk.Label(self, textvariable=self.status_var, foreground="#1a5fb4")
-
-        self.status_lbl.pack(anchor="w", padx=12, pady=(2, 4))
+        status_row = ttk.Frame(self)
+        status_row.pack(fill="x", padx=12, pady=(2, 4))
+        self.status_lbl = ttk.Label(status_row, textvariable=self.status_var, foreground="#1a5fb4")
+        self.status_lbl.pack(side="left", anchor="w", fill="x", expand=True)
+        self.index_prog_var = tk.DoubleVar(value=0.0)
+        self._index_prog_indet = False
+        self.index_prog_bar = ttk.Progressbar(
+            status_row,
+            variable=self.index_prog_var,
+            maximum=100.0,
+            length=160,
+            mode="determinate",
+        )
 
         self._toggle_url_row()
 
@@ -1638,6 +1648,12 @@ class KeywordSearchWindow(tk.Toplevel):
         self.index_voice_btn.configure(text=tr_text("⏹ 停止建立索引"))
 
         self.status_var.set(tr_log(f"🎙️ 正在為「{video_p.stem[:30]}」建立完整語音索引（準備中）..."))
+        if hasattr(self, "index_prog_bar"):
+            self.index_prog_var.set(0.0)
+            self._index_prog_indet = False
+            self.index_prog_bar.configure(mode="determinate")
+            if not self.index_prog_bar.winfo_manager():
+                self.index_prog_bar.pack(side="right", padx=(8, 0))
 
 
 
@@ -1685,9 +1701,24 @@ class KeywordSearchWindow(tk.Toplevel):
 
                     def _upd() -> None:
 
-                        if self.winfo_exists():
-
-                            self.status_var.set(tr_log(f"🎙️ 建立完整語音索引（{p_val:.0f}%）：{st_msg}"))
+                        if not self.winfo_exists():
+                            return
+                        bar = getattr(self, "index_prog_bar", None)
+                        if p_val < 0.0:
+                            if bar is not None and not getattr(self, "_index_prog_indet", False):
+                                bar.configure(mode="indeterminate")
+                                bar.start(12)
+                                self._index_prog_indet = True
+                            self.status_var.set(tr_log(f"🎙️ 建立完整語音索引：{st_msg}"))
+                        else:
+                            v = max(0.0, min(100.0, float(p_val)))
+                            if bar is not None and getattr(self, "_index_prog_indet", False):
+                                bar.stop()
+                                bar.configure(mode="determinate")
+                                self._index_prog_indet = False
+                            if hasattr(self, "index_prog_var"):
+                                self.index_prog_var.set(v)
+                            self.status_var.set(tr_log(f"🎙️ 建立完整語音索引（{v:.0f}%）：{st_msg}"))
 
                     self.after(0, _upd)
 
@@ -1743,6 +1774,14 @@ class KeywordSearchWindow(tk.Toplevel):
 
                     return
 
+                bar = getattr(self, "index_prog_bar", None)
+                if bar is not None:
+                    if getattr(self, "_index_prog_indet", False):
+                        bar.stop()
+                        self._index_prog_indet = False
+                    bar.configure(mode="determinate")
+                    self.index_prog_var.set(0.0)
+                    bar.pack_forget()
                 self.index_voice_btn.configure(text=tr_text("🎙️ 為本場建立完整語音索引"))
 
                 if self._index_stop_evt.is_set():

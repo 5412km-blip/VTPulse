@@ -1361,7 +1361,16 @@ class EnvCheckDialog(tk.Toplevel):
 
         # 中段可捲動內容區（沿用 ui_theme.create_scrollable_frame，含 Enter/Leave/Destroy 滾輪綁定）
         scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(self)
+        self._scroll_outer = scroll_outer
         self._content = content
+        self.action_prog_var = tk.DoubleVar(value=0.0)
+        self._action_prog_indet = False
+        self.action_prog_bar = ttk.Progressbar(
+            self,
+            variable=self.action_prog_var,
+            maximum=100.0,
+            mode="determinate",
+        )
         scroll_outer.pack(fill="both", expand=True, padx=10, pady=(4, 4))
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -1463,6 +1472,36 @@ class EnvCheckDialog(tk.Toplevel):
             "sheet_has_webhook": sheet_has_wh,
         }
 
+    def _set_action_progress(self, pct: float) -> None:
+        if not self.winfo_exists() or not hasattr(self, "action_prog_bar"):
+            return
+        bar = self.action_prog_bar
+        if not bar.winfo_manager() and hasattr(self, "_scroll_outer"):
+            bar.pack(before=self._scroll_outer, fill="x", padx=14, pady=(0, 4))
+        if pct < 0.0:
+            if not getattr(self, "_action_prog_indet", False):
+                bar.configure(mode="indeterminate")
+                bar.start(12)
+                self._action_prog_indet = True
+        else:
+            if getattr(self, "_action_prog_indet", False):
+                bar.stop()
+                bar.configure(mode="determinate")
+                self._action_prog_indet = False
+            self.action_prog_var.set(max(0.0, min(100.0, float(pct))))
+
+    def _stop_action_progress(self) -> None:
+        if not self.winfo_exists() or not hasattr(self, "action_prog_bar"):
+            return
+        bar = self.action_prog_bar
+        if getattr(self, "_action_prog_indet", False):
+            bar.stop()
+            self._action_prog_indet = False
+        bar.configure(mode="determinate")
+        self.action_prog_var.set(0.0)
+        if bar.winfo_manager():
+            bar.pack_forget()
+
     def _start_scan(self, *, post_notice: str = "") -> None:
         if self._scanning:
             return
@@ -1470,6 +1509,7 @@ class EnvCheckDialog(tk.Toplevel):
         self._pending_post_notice = str(post_notice or "").strip()
         self.header_status_var.set(t("env_check.scanning"))
         self.rescan_btn.configure(state="disabled")
+        self._set_action_progress(-1.0)
         snap = self._snapshot_app_inputs()
 
         def _worker() -> None:
@@ -1484,6 +1524,7 @@ class EnvCheckDialog(tk.Toplevel):
                 def _on_err() -> None:
                     self._scanning = False
                     if self.winfo_exists():
+                        self._stop_action_progress()
                         self.rescan_btn.configure(state="normal")
                         self.header_status_var.set(t("env_check.scan_failed", error=err_txt))
 
@@ -1497,6 +1538,7 @@ class EnvCheckDialog(tk.Toplevel):
                 self._scanning = False
                 if not self.winfo_exists():
                     return
+                self._stop_action_progress()
                 self.rescan_btn.configure(state="normal")
                 self._render_report(report)
 
@@ -1598,11 +1640,16 @@ class EnvCheckDialog(tk.Toplevel):
             local_only_now = bool(getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get())
             self.rescan_btn.configure(state="disabled")
             self.header_status_var.set(t("env_check.ytdlp_dl_downloading"))
+            self._set_action_progress(-1.0)
 
             def _progress(msg: str) -> None:
+                from progress_utils import extract_progress_percent
+                pct = extract_progress_percent(msg)
+
                 def _ui_prog() -> None:
                     if self.winfo_exists():
                         self.header_status_var.set(msg)
+                        self._set_action_progress(pct if pct is not None else -1.0)
 
                 try:
                     self.after(0, _ui_prog)
@@ -1623,6 +1670,7 @@ class EnvCheckDialog(tk.Toplevel):
                     self._downloading_ytdlp = False
                     if not self.winfo_exists():
                         return
+                    self._stop_action_progress()
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
@@ -1653,11 +1701,16 @@ class EnvCheckDialog(tk.Toplevel):
             local_only_now = bool(getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get())
             self.rescan_btn.configure(state="disabled")
             self.header_status_var.set(t("env_check.streamlink_dl_fetching_meta"))
+            self._set_action_progress(-1.0)
 
             def _sl_progress(msg: str) -> None:
+                from progress_utils import extract_progress_percent
+                pct = extract_progress_percent(msg)
+
                 def _ui_prog() -> None:
                     if self.winfo_exists():
                         self.header_status_var.set(msg)
+                        self._set_action_progress(pct if pct is not None else -1.0)
 
                 try:
                     self.after(0, _ui_prog)
@@ -1678,6 +1731,7 @@ class EnvCheckDialog(tk.Toplevel):
                     self._downloading_streamlink = False
                     if not self.winfo_exists():
                         return
+                    self._stop_action_progress()
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
@@ -1731,6 +1785,7 @@ class EnvCheckDialog(tk.Toplevel):
             self._installing_winget = True
             self.header_status_var.set(t("env_check.winget_running", pkg=pkg_id))
             self.rescan_btn.configure(state="disabled")
+            self._set_action_progress(-1.0)
 
             def _run_winget() -> None:
                 c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
@@ -1766,6 +1821,7 @@ class EnvCheckDialog(tk.Toplevel):
                     self._installing_winget = False
                     if not self.winfo_exists():
                         return
+                    self._stop_action_progress()
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()

@@ -410,7 +410,10 @@ def _run_streamed_cmd(
     cwd: Optional[Path] = None,
     cancel_event: Optional[threading.Event] = None,
     log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> int:
+    from progress_utils import extract_progress_percent, is_transient_progress_line
+
     env = _sanitized_subprocess_env(env)
     proc = subprocess.Popen(
         cmd,
@@ -430,7 +433,14 @@ def _run_streamed_cmd(
                 _terminate_process_tree(proc)
                 raise RuntimeError(tr_log("使用者已中止安裝。"))
             s = line.rstrip()
-            if s and log:
+            if not s:
+                continue
+            if is_transient_progress_line(s):
+                if progress_cb:
+                    pct = extract_progress_percent(s)
+                    progress_cb(pct if pct is not None else -1.0, s.strip()[:100])
+                continue
+            if log:
                 log(s)
         try:
             return proc.wait(timeout=3600)
@@ -632,6 +642,7 @@ def install_custom_asr_model(
     *,
     cancel_event: Optional[threading.Event] = None,
     log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> CustomAsrModel:
     """下載並安裝指定自訂模型的隔離環境與權重（完全不更動主 .venv）"""
     CUSTOM_ASR_BASE_DIR.mkdir(parents=True, exist_ok=True)
@@ -677,9 +688,14 @@ def install_custom_asr_model(
                         break
                     fp.write(buf)
                     done += len(buf)
-                    if total > 0 and log:
+                    if total > 0:
                         pct = int(done * 100 / total)
-                        if pct >= last_pct + 10:
+                        if progress_cb:
+                            progress_cb(
+                                float(done) * 100.0 / float(total),
+                                tr_log(f"下載 {fname}：{pct}% ({done // (1024*1024)} / {total // (1024*1024)} MB)"),
+                            )
+                        if log and pct >= last_pct + 25:
                             last_pct = pct
                             log(tr_log(f"[自訂 GGML] 下載進度：{pct}% ({done // (1024*1024)} / {total // (1024*1024)} MB)"))
             model.local_path = str(dst)
@@ -730,7 +746,7 @@ def install_custom_asr_model(
             venv_dir = shared_dir / ".venv"
             if log:
                 log(tr_log("[自訂 HF 模型] 正在建立獨立 Python 3.11 隔離環境（不影響主 .venv）..."))
-            rc = _run_streamed_cmd([str(uv_exe), "venv", str(venv_dir), "--python", "3.11"], env=env, cancel_event=cancel_event, log=log)
+            rc = _run_streamed_cmd([str(uv_exe), "venv", str(venv_dir), "--python", "3.11"], env=env, cancel_event=cancel_event, log=log, progress_cb=progress_cb)
             if rc != 0:
                 raise RuntimeError(tr_log(f"建立隔離環境失敗（代碼 {rc}）。"))
             py = venv_dir / "Scripts" / "python.exe"
@@ -741,7 +757,7 @@ def install_custom_asr_model(
             if has_nv_gpu:
                 pkgs.extend(["--extra-index-url", "https://download.pytorch.org/whl/cu124"])
             pkgs.extend(["torch", "transformers", "accelerate", "soundfile", "sentencepiece", "huggingface_hub"])
-            rc = _run_streamed_cmd(pkgs, env=env, cancel_event=cancel_event, log=log)
+            rc = _run_streamed_cmd(pkgs, env=env, cancel_event=cancel_event, log=log, progress_cb=progress_cb)
             if rc != 0:
                 raise RuntimeError(tr_log(f"安裝 PyTorch / transformers 失敗（代碼 {rc}）。"))
         if model.extra_pip.strip():
@@ -753,6 +769,7 @@ def install_custom_asr_model(
                 env=env,
                 cancel_event=cancel_event,
                 log=log,
+                progress_cb=progress_cb,
             )
             if rc != 0:
                 raise RuntimeError(tr_log(f"安裝額外套件失敗（代碼 {rc}）。"))
@@ -776,7 +793,7 @@ def install_custom_asr_model(
                 if log:
                     log(line)
 
-            rc = _run_streamed_cmd([str(py), "-c", dl_code, src], env=env, cancel_event=cancel_event, log=_cap)
+            rc = _run_streamed_cmd([str(py), "-c", dl_code, src], env=env, cancel_event=cancel_event, log=_cap, progress_cb=progress_cb)
             if rc != 0:
                 raise RuntimeError(
                     tr_log(f"下載模型權重失敗（代碼 {rc}）。若為需授權模型，請先至 Hugging Face 頁面點選同意授權並填入 HF Token。")
@@ -801,7 +818,7 @@ def install_custom_asr_model(
         if not py.is_file():
             if log:
                 log(tr_log(f"[自訂 NeMo] 正在為「{model.name}」建立專屬 Python 3.11 隔離環境..."))
-            rc = _run_streamed_cmd([str(uv_exe), "venv", str(venv_dir), "--python", "3.11"], env=env, cancel_event=cancel_event, log=log)
+            rc = _run_streamed_cmd([str(uv_exe), "venv", str(venv_dir), "--python", "3.11"], env=env, cancel_event=cancel_event, log=log, progress_cb=progress_cb)
             if rc != 0:
                 raise RuntimeError(tr_log(f"建立 NeMo 隔離環境失敗（代碼 {rc}）。"))
         has_nv_gpu = _has_visible_nvidia_hardware()
@@ -813,7 +830,7 @@ def install_custom_asr_model(
         base_pkgs.extend(["torch", "soundfile", "nemo_toolkit[asr]", "huggingface_hub"])
         if model.extra_pip.strip():
             base_pkgs.extend(p for p in model.extra_pip.strip().split() if p)
-        rc = _run_streamed_cmd(base_pkgs, env=env, cancel_event=cancel_event, log=log)
+        rc = _run_streamed_cmd(base_pkgs, env=env, cancel_event=cancel_event, log=log, progress_cb=progress_cb)
         if rc != 0:
             raise RuntimeError(tr_log(f"安裝 NeMo 套件失敗（代碼 {rc}）。"))
 
@@ -829,7 +846,7 @@ def install_custom_asr_model(
                 "p = snapshot_download(repo_id=sys.argv[1], token=os.environ.get('HF_TOKEN') or None); "
                 "print('DOWNLOADED_PATH=' + p, flush=True)"
             )
-            rc = _run_streamed_cmd([str(py), "-c", dl_code, src], env=env, cancel_event=cancel_event, log=log)
+            rc = _run_streamed_cmd([str(py), "-c", dl_code, src], env=env, cancel_event=cancel_event, log=log, progress_cb=progress_cb)
             if rc != 0:
                 raise RuntimeError(
                     tr_log(f"下載 NeMo 模型權重失敗（代碼 {rc}）。若為需授權模型（例如 BlackBear-ASR），請確認已於 Hugging Face 同意授權並填入 HF Token。")
@@ -1025,12 +1042,15 @@ def transcribe_wav_with_custom_model(
             )
             assert proc.stdout is not None
             try:
+                from progress_utils import is_transient_progress_line
+
                 for line in proc.stdout:
                     if cancel_event is not None and cancel_event.is_set():
                         _terminate_process_tree(proc)
                         raise RuntimeError(tr_log("使用者已中止轉錄。"))
-                    if line.strip() and log:
-                        log(line.rstrip())
+                    s = line.rstrip()
+                    if s and log and not is_transient_progress_line(s):
+                        log(s)
                 try:
                     rc = proc.wait(timeout=3600)
                 except subprocess.TimeoutExpired as exc:

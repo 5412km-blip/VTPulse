@@ -109,8 +109,13 @@ class CollabPlannerMixin:
         row.pack(fill="x", pady=4)
         for key, action in (("download",self._collab_download),("cancel",self._collab_cancel),("export",self._collab_export)):
             ttk.Button(row, text=t("collab."+key), command=action).pack(side="left", padx=2)
+        status_row = ttk.Frame(ranges)
+        status_row.pack(fill="x", pady=(2, 0))
         self._collab_status = tk.StringVar()
-        ttk.Label(ranges, textvariable=self._collab_status, wraplength=620).pack(anchor="w")
+        ttk.Label(status_row, textvariable=self._collab_status, wraplength=540).pack(side="left", anchor="w", fill="x", expand=True)
+        self._collab_prog_var = tk.DoubleVar(value=0.0)
+        self._collab_prog_indet = False
+        self._collab_prog = ttk.Progressbar(status_row, variable=self._collab_prog_var, maximum=100.0, length=110, mode="determinate")
 
     def _collab_menu(self, event, actions):
         row = self._collab_tree.identify_row(event.y)
@@ -268,6 +273,7 @@ class CollabPlannerMixin:
             self._collab_refresh()
             return
         self._collab_status.set(t("collab.working"))
+        self._collab_start_prog(-1.0)
         def worker():
             rows = probe_relay_urls_batch(urls, local_only=False)
             for r in rows:
@@ -275,6 +281,7 @@ class CollabPlannerMixin:
                     r["actual_start_utc"] = r.get("release_timestamp") or 0
             def done():
                 mgr.add_collab_members(p.id,rows)
+                self._collab_stop_prog()
                 self._collab_status.set("")
                 self._collab_refresh()
             try:
@@ -407,6 +414,36 @@ class CollabPlannerMixin:
             self.app.live_scheduler.update_collab_project(p.id,highlight_ranges=[r for i,r in enumerate(p.highlight_ranges) if i not in ids])
             self._collab_refresh()
 
+    def _collab_start_prog(self, pct: float = -1.0) -> None:
+        if not self.winfo_exists() or not hasattr(self, "_collab_prog"):
+            return
+        bar = self._collab_prog
+        if not bar.winfo_manager():
+            bar.pack(side="right", padx=(6, 0))
+        if pct < 0.0:
+            if not getattr(self, "_collab_prog_indet", False):
+                bar.configure(mode="indeterminate")
+                bar.start(12)
+                self._collab_prog_indet = True
+        else:
+            if getattr(self, "_collab_prog_indet", False):
+                bar.stop()
+                bar.configure(mode="determinate")
+                self._collab_prog_indet = False
+            self._collab_prog_var.set(max(0.0, min(100.0, float(pct))))
+
+    def _collab_stop_prog(self) -> None:
+        if not self.winfo_exists() or not hasattr(self, "_collab_prog"):
+            return
+        bar = self._collab_prog
+        if getattr(self, "_collab_prog_indet", False):
+            bar.stop()
+            self._collab_prog_indet = False
+        bar.configure(mode="determinate")
+        self._collab_prog_var.set(0.0)
+        if bar.winfo_manager():
+            bar.pack_forget()
+
     def _collab_download(self):
         from bot import DownloadCancelToken
         from collab_workflow import download_collab_ranges
@@ -421,7 +458,9 @@ class CollabPlannerMixin:
         token = self._collab_token
         browser = self.app._get_selected_browser()
         local_only = self._collab_local_only()
+        total_members = max(1, len(self.app.live_scheduler.list_project_items(p.id)))
         self._collab_status.set(t("collab.working"))
+        self._collab_start_prog(-1.0)
         def worker():
             try:
                 results = download_collab_ranges(
@@ -431,7 +470,7 @@ class CollabPlannerMixin:
                     cancel_token=token,
                     browser=browser,
                     local_only=local_only,
-                    progress=lambda mid,n: self.after(0,lambda: self._collab_status.set(t("collab.working")+" "+str(n))),
+                    progress=lambda mid,n: self.after(0,lambda c=n: (self._collab_status.set(t("collab.working")+" "+str(c)), self._collab_start_prog(min(99.0, (float(c) / float(total_members)) * 100.0)))),
                 )
                 message = t("collab.done")+" "+str(len(results))
                 if any(status=="still_live" for _,status in results):
@@ -444,6 +483,7 @@ class CollabPlannerMixin:
             def done():
                 self._collab_busy=False
                 self._collab_token=None
+                self._collab_stop_prog()
                 self._collab_status.set(message)
                 self._collab_refresh()
             try:

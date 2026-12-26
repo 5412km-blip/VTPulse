@@ -7383,5 +7383,110 @@
     "Marker time was automatically aligned using the segment recording start time.",
     "マーカー時刻を録画区間の開始時刻に基づいて自動補正しました。",
     "마커 시간을 녹화 구간의 시작 시각을 기준으로 자동 보정했습니다."
+  ],
+  "音軌突波掃描中": [
+    "Scanning audio spikes",
+    "音声スパイクをスキャン中",
+    "오디오 피크 스캔 중"
+  ],
+  "音軌突波掃描完成": [
+    "Audio spike scan complete",
+    "音声スパイクのスキャン完了",
+    "오디오 피크 스캔 완료"
+  ],
+  "掃描歌回音軌中": [
+    "Scanning singing stream audio",
+    "歌枠の音声をスキャン中",
+    "노래방 오디오 스캔 중"
+  ],
+  "歌回音軌掃描完成": [
+    "Singing stream audio scan complete",
+    "歌枠の音声スキャン完了",
+    "노래방 오디오 스캔 완료"
+  ],
+  "已讀取歌單時間軸": [
+    "Loaded setlist timestamps",
+    "セトリタイムスタンプを読み込みました",
+    "세트리스트 타임스탬프를 불러왔습니다"
+  ],
+  "精準重編碼中...": [
+    "Accurate re-encoding...",
+    "フレーム精密再エンコード中...",
+    "정밀 재인코딩 중..."
+  ],
+  "精準重編碼封裝中...": [
+    "Finalizing accurate re-encode...",
+    "フレーム精密出力を確定中...",
+    "정밀 재인코딩 마무리 중..."
+  ],
+  "步驟 3/4：安裝隔離 PyTorch 套件": [
+    "Step 3/4: Installing isolated PyTorch packages",
+    "手順 3/4：隔離 PyTorch パッケージをインストール中",
+    "3/4단계: 격리 PyTorch 패키지 설치 중"
+  ],
+  "步驟 3/4：安裝隔離推論套件": [
+    "Step 3/4: Installing isolated inference packages",
+    "手順 3/4：隔離推論パッケージをインストール中",
+    "3/4단계: 격리 추론 패키지 설치 중"
+  ],
+  "步驟 4/4：下載": [
+    "Step 4/4: Downloading",
+    "手順 4/4：ダウンロード中",
+    "4/4단계: 다운로드 중"
+  ],
+  "權重": [
+    "weights",
+    "モデル重み",
+    "가중치"
+  ],
+  "正在安裝：": [
+    "Installing: ",
+    "インストール中：",
+    "설치 중: "
+  ],
+  "✓ 已完成安裝：": [
+    "✓ Installed: ",
+    "✓ インストール完了：",
+    "✓ 설치 완료: "
+  ],
+  "安裝未完成": [
+    "Installation incomplete",
+    "インストール未完了",
+    "설치 미완료"
+  ],
+  "準備下載": [
+    "Preparing to download",
+    "ダウンロード準備中",
+    "다운로드 준비 중"
+  ],
+  "個網址...": [
+    " URL(s)...",
+    " 件の URL...",
+    "개 URL..."
+  ],
+  "正在下載圖片 / GIF": [
+    "Downloading image / GIF",
+    "画像・GIF をダウンロード中",
+    "이미지 / GIF 다운로드 중"
+  ],
+  "已完成": [
+    "Completed",
+    "完了",
+    "완료됨"
+  ],
+  "已停止下載": [
+    "Download stopped",
+    "ダウンロードを停止しました",
+    "다운로드 중지됨"
+  ],
+  "下載完成：共儲存": [
+    "Download complete: saved",
+    "ダウンロード完了：保存数",
+    "다운로드 완료: 저장됨"
+  ],
+  "建立完整語音索引：": [
+    "Building full voice index: ",
+    "フル音声インデックス作成中：",
+    "전체 음성 인덱스 생성 중: "
   ]
 }

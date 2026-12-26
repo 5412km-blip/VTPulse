@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import concurrent.futures
-from i18n import get_language, t, tr_log
+from i18n import get_language, t, t_for_lang, tr_log
 import json
 import logging
 import os
@@ -1131,6 +1131,7 @@ def analyze_batch_with_gemini(
     streamer_memory_prompt: str = "",
     glossary_prompt: str = "",
     ui_language: Optional[str] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> List[HighlightClip]:
     """
     將熱點逐字稿（含直播標題與彈幕抽樣）依每批最多 chunk_size 個送交 LLM 分析：
@@ -1235,7 +1236,11 @@ def analyze_batch_with_gemini(
             )
         )
 
+    total_chunks = max(1, len(chunks))
     for chunk_no, chunk_items in enumerate(chunks, start=1):
+        if progress_cb:
+            start_pct = 80.0 + ((chunk_no - 1) / float(total_chunks)) * 18.0
+            progress_cb(start_pct, t_for_lang("ai.progress_batch", eff_lang, cur=chunk_no, total=total_chunks))
         sections: List[str] = []
         cluster_by_idx: dict[int, HotspotCluster] = {}
         for idx, cluster, transcript in chunk_items:
@@ -1462,6 +1467,9 @@ def analyze_batch_with_gemini(
                     selected=is_hl,
                 )
             )
+        if progress_cb:
+            done_pct = min(98.0, 80.0 + (chunk_no / float(total_chunks)) * 18.0)
+            progress_cb(done_pct, t_for_lang("ai.progress_batch_done", eff_lang, cur=chunk_no, total=total_chunks))
     return all_results
 
 _FALLBACK_GREETING_KW = (

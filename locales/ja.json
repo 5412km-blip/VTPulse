@@ -1301,5 +1301,7 @@
   "ggml.installed_use_icon": "✓ 導入済み（すぐ使用）",
   "lyrics.start_align_icon": "★ 自動同期して SRT を出力",
   "casr.clear_new_icon": "＋ 新規作成",
-  "range.add_icon": "＋ 区間を追加"
+  "range.add_icon": "＋ 区間を追加",
+  "ai.progress_batch": "Step 1: AI バッチ解析中（第 {cur}/{total} バッチ）...",
+  "ai.progress_batch_done": "Step 1: AI 第 {cur}/{total} バッチ解析完了"
 }

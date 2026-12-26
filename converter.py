@@ -5072,7 +5072,7 @@ class ClipperApp(tk.Tk):
         )
         img_frame.pack(fill="x", padx=8, pady=(8, 4))
 
-        self.media_url_text = scrolledtext.ScrolledText(img_frame, height=4, font=("Consolas", 10))
+        self.media_url_text = scrolledtext.ScrolledText(img_frame, height=3, font=("Consolas", 10))
         self.media_url_text.pack(fill="x", padx=8, pady=(6, 4))
         self._bind_auto_extract_urls(self.media_url_text, log_fn=self.log_media)
 
@@ -5091,6 +5091,19 @@ class ClipperApp(tk.Tk):
         self.media_stop_btn = ttk.Button(opt_row, text="⏹ 停止下載", command=self.stop_media_download, state="disabled", style="Danger.TButton")
         self.media_stop_btn.pack(side="left", padx=(0, 8))
         ttk.Button(opt_row, text="清空網址", command=lambda: self.media_url_text.delete("1.0", "end")).pack(side="left")
+
+        self.media_status_var = tk.StringVar(value="待命")
+        self.media_progress_var = tk.DoubleVar(value=0.0)
+        media_prog_row = ttk.Frame(img_frame)
+        media_prog_row.pack(fill="x", padx=8, pady=(0, 3))
+        ttk.Label(media_prog_row, textvariable=self.media_status_var, width=32, anchor="w").pack(side="left", padx=(0, 6))
+        self.media_progress_bar = ttk.Progressbar(
+            media_prog_row,
+            variable=self.media_progress_var,
+            maximum=100.0,
+            mode="determinate",
+        )
+        self.media_progress_bar.pack(side="left", fill="x", expand=True)
 
         path_row = ttk.Frame(img_frame)
         path_row.pack(fill="x", padx=8, pady=(2, 6))
@@ -5276,6 +5289,22 @@ class ClipperApp(tk.Tk):
             self._save_config()
             self._sync_folder_history("media", force=True)
 
+    def _set_media_progress(self, pct: float, status: str) -> None:
+        v = max(0.0, min(100.0, float(pct)))
+
+        def _upd() -> None:
+            if not self.winfo_exists():
+                return
+            if hasattr(self, "media_progress_var"):
+                self.media_progress_var.set(v)
+            if hasattr(self, "media_status_var"):
+                self.media_status_var.set(f"{status} ({v:.0f}%)" if 0.0 < v < 100.0 else status)
+
+        try:
+            self.after(0, _upd)
+        except (tk.TclError, RuntimeError):
+            pass
+
     def run_media_download(self) -> None:
         """執行分頁 3 圖片／GIF 下載（開始下載後自動清空網址欄位）"""
         if self._media_dl_running:
@@ -5356,17 +5385,23 @@ class ClipperApp(tk.Tk):
         self._media_dl_running = True
         self.media_dl_btn.configure(state="disabled", text=tr_text("下載中..."))
         self.media_stop_btn.configure(state="normal")
+        self._set_media_progress(0.0, tr_log(f"準備下載 {len(download_plan)} 個網址..."))
 
         def _work() -> None:
             total_saved = 0
             was_cancelled = False
             succeeded_media_urls: set[str] = set(opened_or_skipped)
+            total_plan = max(1, len(download_plan))
             try:
                 self.log_media(tr_log(f"=== 開始下載 {len(download_plan)} 個網址的圖片 / GIF（WebP 處理：{webp_action}，存至 {out_dir}）==="))
                 for i, (u, item_custom_name) in enumerate(download_plan, start=1):
                     if token.is_cancelled():
                         was_cancelled = True
                         break
+                    self._set_media_progress(
+                        ((i - 1) / float(total_plan)) * 100.0,
+                        tr_log(f"正在下載圖片 / GIF [{i}/{total_plan}]..."),
+                    )
                     self.log_media(tr_log(f"[{i}/{len(download_plan)}] 處理：{u}"))
                     try:
                         files = download_image_or_gif(
@@ -5383,6 +5418,10 @@ class ClipperApp(tk.Tk):
                         for f in files:
                             self._append_media_history("完成", u, f)
                             self.log_media(tr_log(f"  -> 已儲存：{f}"))
+                        self._set_media_progress(
+                            (i / float(total_plan)) * 100.0,
+                            tr_log(f"已完成 [{i}/{total_plan}]（共 {total_saved} 檔）"),
+                        )
                     except DownloadPausedForLiveError:
                         was_cancelled = True
                         self.log_media(tr_log("[已暫停] 禮讓進行中直播側錄，暫停圖片／GIF 批次下載。"))
@@ -5405,8 +5444,10 @@ class ClipperApp(tk.Tk):
                     self.after(0, _upd_media_urls)
 
                 if was_cancelled:
+                    self._set_media_progress(0.0, tr_log("已停止下載"))
                     self.log_media(tr_log("=== 圖片 / GIF 下載已中途停止並恢復至下載前狀態 ==="))
                 else:
+                    self._set_media_progress(100.0, tr_log(f"下載完成：共儲存 {total_saved} 個檔案"))
                     self.log_media(tr_log(f"=== 圖片 / GIF 下載完成：共儲存 {total_saved} 個檔案 ==="))
             finally:
                 self._media_dl_running = False
@@ -5656,10 +5697,12 @@ class ClipperApp(tk.Tk):
 
         self.srt_status_var = tk.StringVar(value="待命（請先選擇一支或多支影片）")
         self.srt_prog_var = tk.DoubleVar(value=0.0)
+        self._srt_prog_indet = False
         prog_row = ttk.Frame(parent)
         prog_row.pack(fill="x", padx=10, pady=(0, 4))
         ttk.Label(prog_row, textvariable=self.srt_status_var, width=42, anchor="w").pack(side="left", padx=(0, 8))
-        ttk.Progressbar(prog_row, variable=self.srt_prog_var, maximum=100.0).pack(side="left", fill="x", expand=True)
+        self.srt_prog_bar = ttk.Progressbar(prog_row, variable=self.srt_prog_var, maximum=100.0, mode="determinate")
+        self.srt_prog_bar.pack(side="left", fill="x", expand=True)
 
         log_box_f = ttk.LabelFrame(parent, text="執行日誌（影片轉 SRT 字幕）")
         log_box_f.pack(fill="both", expand=True, padx=10, pady=(0, 8))
@@ -6822,13 +6865,26 @@ class ClipperApp(tk.Tk):
         self.after(0, _append)
 
     def _srt_set_progress(self, pct: float, status: str) -> None:
-        v = max(0.0, min(100.0, float(pct)))
+        raw_v = float(pct)
 
         def _upd() -> None:
             if not self.winfo_exists():
                 return
-            self.srt_prog_var.set(v)
-            self.srt_status_var.set(f"{status} ({v:.0f}%)")
+            bar = getattr(self, "srt_prog_bar", None)
+            if raw_v < 0.0:
+                if bar is not None and not getattr(self, "_srt_prog_indet", False):
+                    bar.configure(mode="indeterminate")
+                    bar.start(12)
+                    self._srt_prog_indet = True
+                self.srt_status_var.set(status)
+            else:
+                v = max(0.0, min(100.0, raw_v))
+                if bar is not None and getattr(self, "_srt_prog_indet", False):
+                    bar.stop()
+                    bar.configure(mode="determinate")
+                    self._srt_prog_indet = False
+                self.srt_prog_var.set(v)
+                self.srt_status_var.set(f"{status} ({v:.0f}%)")
 
         self.after(0, _upd)
 
@@ -7002,6 +7058,9 @@ class ClipperApp(tk.Tk):
 
                         if not is_existing_srt:
                             def _pcb(p_val: float, st_msg: str, _pos: int = pos, _ht: bool = has_trans) -> None:
+                                if p_val < 0.0:
+                                    self._srt_set_progress(-1.0, f"[{_pos}/{total}] {st_msg}")
+                                    return
                                 scaled = p_val * 0.45 if _ht else p_val
                                 overall = ((_pos - 1) + scaled / 100.0) / max(1, total) * 100.0
                                 self._srt_set_progress(overall, f"[{_pos}/{total}] {st_msg}")
@@ -7038,6 +7097,18 @@ class ClipperApp(tk.Tk):
                                 else:
                                     proof_lang = "zh-TW"
                                     pair_lang = "zh-TW"
+                                def _proof_cb(
+                                    p_val: float,
+                                    st_msg: str,
+                                    _pos: int = pos,
+                                    _has_extra: bool = bool(trans_targets),
+                                ) -> None:
+                                    lo = 0.45
+                                    span = 0.15 if _has_extra else 0.50
+                                    frac = lo + span * (max(0.0, min(100.0, float(p_val))) / 100.0)
+                                    overall = ((_pos - 1) + frac) / max(1, total) * 100.0
+                                    self._srt_set_progress(overall, f"[{_pos}/{total}] {st_msg}")
+
                                 orig_segs = translate_srt_segments(
                                     base_segs,
                                     proof_lang,
@@ -7053,6 +7124,7 @@ class ClipperApp(tk.Tk):
                                     local_only=srt_local_only,
                                     cancel_event=self._srt_stop_evt,
                                     log=self._srt_log,
+                                    progress_cb=_proof_cb,
                                 )
                             if not is_existing_srt or ai_proofread:
                                 if use_glossary:
@@ -7085,8 +7157,10 @@ class ClipperApp(tk.Tk):
                             item["status"] = f"翻譯中 {t_i}/{len(trans_targets)} ({t_lang})..."
                             self.after(0, self._srt_refresh_tree)
 
-                            def _tcb(p_val: float, st_msg: str, _pos: int = pos, _ti: int = t_i, _tn: int = len(trans_targets)) -> None:
-                                frac = 0.45 + 0.55 * (((_ti - 1) + (p_val / 100.0)) / max(1, _tn))
+                            def _tcb(p_val: float, st_msg: str, _pos: int = pos, _ti: int = t_i, _tn: int = len(trans_targets), _ap: bool = (ai_proofread and TARGET_LANG_NONE in selected_langs)) -> None:
+                                base_lo = 0.60 if _ap else 0.45
+                                base_span = 1.0 - base_lo
+                                frac = base_lo + base_span * (((_ti - 1) + (p_val / 100.0)) / max(1, _tn))
                                 overall = ((_pos - 1) + frac) / max(1, total) * 100.0
                                 self._srt_set_progress(overall, f"[{_pos}/{total}] ({t_lang}) {st_msg}")
 
@@ -7142,6 +7216,11 @@ class ClipperApp(tk.Tk):
                     self._srt_running = False
                     if not self.winfo_exists():
                         return
+                    bar = getattr(self, "srt_prog_bar", None)
+                    if bar is not None and getattr(self, "_srt_prog_indet", False):
+                        bar.stop()
+                        bar.configure(mode="determinate")
+                        self._srt_prog_indet = False
                     self.srt_start_btn.configure(state="normal")
                     if hasattr(self, "srt_resume_btn"):
                         self.srt_resume_btn.configure(state="normal")
@@ -13919,16 +13998,29 @@ class ClipperApp(tk.Tk):
         if getattr(self, "_shutdown_started", False):
             return
         try:
-            pct = max(0.0, min(100.0, float(percent)))
+            raw_pct = float(percent)
         except (TypeError, ValueError):
-            pct = 0.0
+            raw_pct = 0.0
 
         def _update() -> None:
             try:
                 if getattr(self, "_shutdown_started", False) or not self.winfo_exists():
                     return
-                self.progress_var.set(pct)
-                self.status_var.set(f"{status} ({pct:.0f}%)")
+                bar = getattr(self, "progress_bar", None)
+                if raw_pct < 0.0:
+                    if bar is not None and not getattr(self, "_prog_indet", False):
+                        bar.configure(mode="indeterminate")
+                        bar.start(12)
+                        self._prog_indet = True
+                    self.status_var.set(status)
+                else:
+                    pct = max(0.0, min(100.0, raw_pct))
+                    if bar is not None and getattr(self, "_prog_indet", False):
+                        bar.stop()
+                        bar.configure(mode="determinate")
+                        self._prog_indet = False
+                    self.progress_var.set(pct)
+                    self.status_var.set(f"{status} ({pct:.0f}%)")
             except (tk.TclError, RuntimeError):
                 pass
 
@@ -15098,8 +15190,10 @@ class ClipperApp(tk.Tk):
         live_from_start_override: Optional[bool] = None,
         prefer_streamlink_twitch_override: Optional[bool] = None,
         youtube_sponsorblock_override: Optional[bool] = None,
+        progress_cb_override: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
         """下載前先檢查是否已有同網址檔案（缺檔會先檢查空間再自動補齊）；新網址則確認檔名與磁碟空間後再下載"""
+        eff_prog_cb = progress_cb_override if progress_cb_override is not None else (self.set_progress if use_progress else None)
         base_dir = download_dir or (Path(__file__).resolve().parent / "downloads")
         prefix_msg = f"[{tag}] " if tag else ""
         browser = browser_override if browser_override is not None else self._get_selected_browser()
@@ -15155,7 +15249,7 @@ class ClipperApp(tk.Tk):
                     existing=patch_target,
                     cookies_from_browser=browser or None,
                     log=self.log,
-                    progress_cb=self.set_progress if use_progress else None,
+                    progress_cb=eff_prog_cb,
                 )
 
             if not is_cloud_cut and existing.get("video"):
@@ -15274,7 +15368,7 @@ class ClipperApp(tk.Tk):
             ),
             cancel_token=self._vod_cancel_token if not self._batch_running else None,
             log=self.log,
-            progress_cb=self.set_progress if use_progress else None,
+            progress_cb=eff_prog_cb,
         )
         # 若為免載整片模式，且「無 CC 字幕（Whisper 需要音訊）」或「無彈幕又無熱力圖」，自動補抓輕量純音訊
         if is_cloud_cut and not res.get("video"):
@@ -15293,7 +15387,7 @@ class ClipperApp(tk.Tk):
                     end_sec=end_sec,
                     cancel_token=self._vod_cancel_token if not self._batch_running else None,
                     log=self.log,
-                    progress_cb=self.set_progress if use_progress else None,
+                    progress_cb=eff_prog_cb,
                 )
                 if aud_file is not None:
                     res["video"] = aud_file
@@ -16221,9 +16315,10 @@ class ClipperApp(tk.Tk):
     def _do_rust_scan(self, params_override: Optional[dict[str, Any]] = None) -> bool:
         try:
             p = params_override or {}
+            prog_cb = p.get("_progress_cb") or self.set_progress
             whisper_device_state = {"device": str(p.get("whisper_device", "auto") or "auto")}
             self.after(0, self._save_config)
-            self.set_progress(10.0, tr_log("Step 1: 分析彈幕與音軌熱點中..."))
+            prog_cb(10.0, tr_log("Step 1: 分析彈幕與音軌熱點中..."))
             chat_str = str(p["chat_path"] if "chat_path" in p else self.chat_var.get()).strip()
             chat_path = Path(chat_str) if chat_str else Path()
             has_chat = chat_path.is_file()
@@ -16294,6 +16389,7 @@ class ClipperApp(tk.Tk):
                         ffmpeg_bin=get_ffmpeg_bin(),
                         log=self.log,
                         ui_language=eff_ui_lang_scan,
+                        progress_cb=lambda pct, msg: prog_cb(16.0 + max(0.0, min(100.0, pct)) * 0.24, msg),
                     )
                 except Exception as exc:
                     detected_songs = []
@@ -16422,8 +16518,14 @@ class ClipperApp(tk.Tk):
                     else f"彈幕稀少（有效行數 < 80 或僅 {len(self.clusters)} 個熱點）"
                 )
                 self.log(tr_log(f"[自動備援] {reason_msg}，啟動全片 FFmpeg 音軌音量突波掃描..."))
-                self.set_progress(80.0, tr_log("Step 1: 全片音軌突波備援掃描中..."))
-                audio_raw = scan_audio_hotspots(video_path, bucket_sec=5, top_k=max(30, top_k * 4), log=self.log)
+                prog_cb(80.0, tr_log("Step 1: 全片音軌突波備援掃描中..."))
+                audio_raw = scan_audio_hotspots(
+                    video_path,
+                    bucket_sec=5,
+                    top_k=max(30, top_k * 4),
+                    log=self.log,
+                    progress_cb=lambda pct, msg: prog_cb(80.0 + max(0.0, min(100.0, pct)) * 0.18, msg),
+                )
                 audio_clusters = merge_hotspots(audio_raw, merge_gap_sec=merge_gap, top_k=top_k)
                 if self._song_exclude_intervals and audio_clusters:
                     audio_clusters, _ = filter_new_hotspots(audio_clusters, self._song_exclude_intervals, margin_sec=8)
@@ -16439,7 +16541,7 @@ class ClipperApp(tk.Tk):
 
             self.after(0, self._redraw_overview_timeline)
             song_suffix = f" ＋ {len(self._detected_song_clips)} 首歌曲" if self._detected_song_clips else ""
-            self.set_progress(100.0, tr_log(f"Step 1 熱點預篩完成（Top-{len(self.clusters)} 熱點{song_suffix}）"))
+            prog_cb(100.0, tr_log(f"Step 1 熱點預篩完成（Top-{len(self.clusters)} 熱點{song_suffix}）"))
             self.log(tr_log(f"=== Step 1 熱點預篩完成（倍數 {mult}x）：彈幕原始 {len(raw)} 區間 -> 精選 Top-{len(self.clusters)} 雜談熱點{song_suffix} ==="))
             for i, c in enumerate(self.clusters, start=1):
                 vol_info = (
@@ -16756,7 +16858,8 @@ class ClipperApp(tk.Tk):
                 self.log(tr_log("=== Step 1 局部轉錄與 AI 分析已由使用者停止 ==="))
                 return False
             try:
-                self.set_progress(((idx - 1) / total) * 70.0, tr_log(f"Step 1: 取得逐字稿 {idx}/{total}"))
+                _gem_prog_cb = p.get("_progress_cb") or self.set_progress
+                _gem_prog_cb(((idx - 1) / total) * 70.0, tr_log(f"Step 1: 取得逐字稿 {idx}/{total}"))
                 win_start = max(0, cluster.start_sec - before_sec)
                 win_end = cluster.end_sec + after_sec
                 _step_b_engine = _resolve_asr_engine_key(p["asr_engine_label"] if "asr_engine_label" in p else self.tab1_asr_engine_lbl_var.get())
@@ -16950,7 +17053,8 @@ class ClipperApp(tk.Tk):
             if _g_lines:
                 step2_glossary_prompt = "\n".join(_g_lines)
 
-            self.set_progress(80.0, tr_log("Step 1: 送交 AI 模型分批分析中..."))
+            _gem_prog_cb = p.get("_progress_cb") or self.set_progress
+            _gem_prog_cb(80.0, tr_log("Step 1: 送交 AI 模型分批分析中..."))
             analyzed = analyze_batch_with_gemini(
                 batch_items,
                 model_name=model_name,
@@ -16966,6 +17070,7 @@ class ClipperApp(tk.Tk):
                 streamer_memory_prompt=mem_prompt,
                 glossary_prompt=step2_glossary_prompt,
                 ui_language=eff_ui_lang,
+                progress_cb=_gem_prog_cb,
             )
             trim_cal = (
                 self.streamer_memory.get_trim_calibration(streamer_name)
@@ -17390,8 +17495,9 @@ class ClipperApp(tk.Tk):
             show_dialog=not background,
         ):
             return False
+        prog_cb = p.get("_progress_cb") or self.set_progress
         mode_lbl = "⚡ 雲端直切" if use_cloud_cut else ("FFmpeg 音訊切段" if has_local_audio else "FFmpeg 無損切片")
-        self.set_progress(0.0, tr_log(f"Step 2: 準備{mode_lbl} 0/{total}"))
+        prog_cb(0.0, tr_log(f"Step 2: 準備{mode_lbl} 0/{total}"))
         self.log(
             tr_log(f"=== 開始 {mode_lbl}（共 {total} 支已勾選，微調: {offset}s，疊算: {padding}s，輸出至 {out_dir}）===")
         )
@@ -17400,8 +17506,19 @@ class ClipperApp(tk.Tk):
         done_cnt = 0
         workers = min(3, max(1, total))
         batch_encoder_state: dict[str, Any] = {}
+        prog_lock = threading.Lock()
+        clip_prog_map: dict[int, float] = {pos_i: 0.0 for pos_i in range(1, total + 1)}
 
-        def _cut_one(pos: int, clip: HighlightClip) -> tuple[int, Optional[Path], Optional[str]]:
+        def _update_clip_sub_prog(pos_i: int, sub_pct: float, detail_msg: str) -> None:
+            if sub_pct < 0.0:
+                return
+            with prog_lock:
+                clip_prog_map[pos_i] = max(clip_prog_map.get(pos_i, 0.0), max(0.0, min(100.0, float(sub_pct))))
+                overall = sum(clip_prog_map.values()) / float(max(1, total))
+                cur_done = done_cnt
+            prog_cb(overall, tr_log(f"Step 2: {detail_msg} ({cur_done}/{total})"))
+
+        def _cut_one(pos: int, clip: HighlightClip) -> tuple[int, int, Optional[Path], HighlightClip, Optional[str]]:
             file_idx = start_idx + pos - 1
             clip_out_target = (
                 clip.source_clip_path.parent
@@ -17412,6 +17529,7 @@ class ClipperApp(tk.Tk):
             eff_offset = 0.0 if (clip.manual_trimmed or is_song) else offset
             eff_padding = 0.0 if (clip.manual_trimmed or is_song) else padding
             eff_snap = (not clip.manual_trimmed) and (not is_song)
+            sub_cb = lambda sp, sm, _p=pos: _update_clip_sub_prog(_p, sp, sm)
             try:
                 if use_cloud_cut:
                     s_b, e_b = compute_clip_bounds(
@@ -17431,6 +17549,7 @@ class ClipperApp(tk.Tk):
                         video_duration_sec=int(video_dur) if video_dur > 0 else None,
                         cancel_token=self._vod_cancel_token,
                         log=self.log,
+                        progress_cb=sub_cb,
                     )
                 elif has_local_audio:
                     out_file = cut_audio_clip_lossless(
@@ -17457,24 +17576,28 @@ class ClipperApp(tk.Tk):
                         segment_tag=segment_tag,
                         log=self.log,
                         encoder_state=batch_encoder_state,
+                        progress_cb=sub_cb if accurate_cut else None,
                     )
-                return file_idx, out_file, clip, None
+                return pos, file_idx, out_file, clip, None
             except Exception as exc:
-                return file_idx, None, clip, str(exc)
+                return pos, file_idx, None, clip, str(exc)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
             futs = [ex.submit(_cut_one, pos, clip) for pos, clip in enumerate(selected_clips, start=1)]
             for fut in concurrent.futures.as_completed(futs):
-                file_idx, out_file, cut_clip, err_msg = fut.result()
-                done_cnt += 1
+                pos_done, file_idx, out_file, cut_clip, err_msg = fut.result()
+                with prog_lock:
+                    clip_prog_map[pos_done] = 100.0
+                    done_cnt += 1
+                    overall_now = sum(clip_prog_map.values()) / float(max(1, total))
                 if out_file is not None:
                     cut_ok += 1
                     self.log(tr_log(f"  [{file_idx:02d}] 已輸出：{out_file}"))
                 else:
                     self.log(tr_log(f"  [{file_idx:02d}] 切片失敗：{err_msg}"))
-                self.set_progress((done_cnt / total) * 100.0, tr_log(f"Step 2: 已完成 {done_cnt}/{total}"))
+                prog_cb(overall_now, tr_log(f"Step 2: 已完成 {done_cnt}/{total}"))
         self._last_cut_count = cut_ok
-        self.set_progress(100.0, tr_log(f"Step 2 完成（輸出 {cut_ok}/{total} 支）"))
+        prog_cb(100.0, tr_log(f"Step 2 完成（輸出 {cut_ok}/{total} 支）"))
         self.log(tr_log(f"=== 全部{mode_lbl}完成（輸出 {cut_ok}/{total} 支）！ ==="))
         return cut_ok > 0
 

@@ -821,6 +821,7 @@ class VodLibraryWindow(tk.Toplevel):
         self.seg_info_var = tk.StringVar(value="（選取同場直播後可檢視所有側錄分段與 IN / OUT 區間；雙擊分段即可載入主畫面）")
 
         ttk.Label(seg_ctrl, textvariable=self.seg_info_var, style="Muted.TLabel").pack(side="left")
+        self.seg_merge_prog = ttk.Progressbar(seg_ctrl, mode="indeterminate", length=110)
 
 
 
@@ -3902,6 +3903,10 @@ class VodLibraryWindow(tk.Toplevel):
         self._sync_library_buttons()
 
         self.seg_info_var.set(tr_log(f"⏳ 正在以 FFmpeg (-c copy) 無損合併 {len(seg_paths)} 個分段..."))
+        if hasattr(self, "seg_merge_prog"):
+            if not self.seg_merge_prog.winfo_manager():
+                self.seg_merge_prog.pack(side="right", padx=(6, 0))
+            self.seg_merge_prog.start(12)
 
 
 
@@ -3945,6 +3950,9 @@ class VodLibraryWindow(tk.Toplevel):
 
                     if self.winfo_exists():
 
+                        if hasattr(self, "seg_merge_prog"):
+                            self.seg_merge_prog.stop()
+                            self.seg_merge_prog.pack_forget()
                         self.seg_info_var.set(tr_log(f"✓ 無損合併完成（共 {len(seg_paths)} 段）：{merged.name}"))
 
                         self.refresh_library()
@@ -3968,6 +3976,9 @@ class VodLibraryWindow(tk.Toplevel):
 
                     if self.winfo_exists():
 
+                        if hasattr(self, "seg_merge_prog"):
+                            self.seg_merge_prog.stop()
+                            self.seg_merge_prog.pack_forget()
                         self.seg_info_var.set(tr_log(f"❌ 合併失敗：{err_msg[:60]}"))
 
                         messagebox.showerror(tr_log("無損合併失敗"), err_msg, parent=self)

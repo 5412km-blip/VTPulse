@@ -2196,7 +2196,7 @@ def record_twitch_live_with_streamlink(
             cancel_token.register_proc(ff_proc)
 
         if progress_cb:
-            progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
+            progress_cb(-1.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
 
         assert sl_proc.stderr is not None
         for raw_bytes in sl_proc.stderr:
@@ -2221,14 +2221,14 @@ def record_twitch_live_with_streamlink(
                     log(_t("log.twitch_ad_filtering"))
                 if progress_cb:
                     from i18n import t as _t
-                    progress_cb(50.0, _t("log.twitch_ad_filtering_short"))
+                    progress_cb(-1.0, _t("log.twitch_ad_filtering_short"))
             elif "resuming stream output" in low_line:
                 ad_tracker.on_ad_resume(now_mono)
                 if log:
                     from i18n import t as _t
                     log(_t("log.twitch_ad_resumed"))
                 if progress_cb:
-                    progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
+                    progress_cb(-1.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
 
         # 先停止 Streamlink 供流，讓 FFmpeg 收到 pipe EOF 自然寫完 MKV 檔尾
         if sl_proc.poll() is None:
@@ -4018,7 +4018,7 @@ def download_vod_assets(
                     output_lines.append(line)
                     if progress_cb:
                         if live_record_mode:
-                            progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
+                            progress_cb(-1.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
                         else:
                             m = _YTDLP_PCT_RE.search(line)
                             if m:
@@ -4175,8 +4175,11 @@ def download_vod_assets(
                 returncode, combined_output = _run_yt_dlp(use_auth=False, use_live_from_start=False)
 
     if log and combined_output.strip():
-        tail = "\n".join(combined_output.strip().splitlines()[-10:])
-        log(f"[yt-dlp]\n{tail}")
+        from progress_utils import filter_ytdlp_tail_lines
+
+        tail = filter_ytdlp_tail_lines(combined_output, returncode=returncode, max_lines=10)
+        if tail:
+            log(f"[yt-dlp]\n{tail}")
 
     # 嚴格排除 yt-dlp 未合併分軌檔（如 .f299.mp4、.temp.mp4），支援 .mp4 / .mkv / .ts（直播抗損毀錄製容器）
     vid_candidates = [
@@ -4952,7 +4955,7 @@ def download_generic_video(
                     lines.append(line)
                     if progress_cb:
                         if live_record_mode:
-                            progress_cb(50.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
+                            progress_cb(-1.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
                         else:
                             progress = _parse_generic_download_progress(line)
                             if progress is not None:
@@ -5186,8 +5189,11 @@ def download_generic_video(
             return {"file": fb_file, "files": [fb_file], "folder": fb_file.parent, "title": fb_file.stem, "is_live": False}
 
     if log and out_txt.strip():
-        tail = "\n".join(out_txt.strip().splitlines()[-8:])
-        log(tr_log(f"[全平台下載]\n{tail}"))
+        from progress_utils import filter_ytdlp_tail_lines
+
+        tail = filter_ytdlp_tail_lines(out_txt, returncode=rc, max_lines=8)
+        if tail:
+            log(tr_log(f"[全平台下載]\n{tail}"))
 
     if (rc != 0 and not saved_list) or saved_file is None:
         raise RuntimeError(format_generic_download_error(out_txt))
@@ -6465,6 +6471,8 @@ def scan_audio_hotspots(
     min_spike_db: float = 3.0,
     edge_skip_sec: int = 15,
     log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+    video_duration: Optional[float] = None,
 ) -> List[Tuple[int, int, List[str]]]:
     """
     全片音軌音量突波掃描（無彈幕或冷門小台自動備援）：
@@ -6478,7 +6486,17 @@ def scan_audio_hotspots(
 
     sample_rate = 4000
     bytes_per_sample = 2
-    chunk_size = sample_rate * bytes_per_sample * max(1, int(bucket_sec))
+    eff_bucket = max(1, int(bucket_sec))
+    chunk_size = sample_rate * bytes_per_sample * eff_bucket
+
+    total_dur = float(video_duration or 0.0)
+    if total_dur <= 0.0 and progress_cb is not None:
+        try:
+            from media_ops import get_video_duration
+
+            total_dur = float(get_video_duration(vp) or 0.0)
+        except Exception:
+            total_dur = 0.0
 
     cmd = [
         get_ffmpeg_bin(),
@@ -6494,6 +6512,8 @@ def scan_audio_hotspots(
 
     if log:
         log(tr_log("[音軌突波備援] 正在以 FFmpeg 快速掃描整場音軌音量突波..."))
+    if progress_cb:
+        progress_cb(0.0, tr_log("音軌突波掃描中..."))
 
     proc = subprocess.Popen(
         cmd,
@@ -6508,6 +6528,7 @@ def scan_audio_hotspots(
 
     bucket_dbs: List[float] = []
     aborted = False
+    last_reported_pct = -5.0
     try:
         while True:
             chunk = proc.stdout.read(chunk_size)
@@ -6522,6 +6543,12 @@ def scan_audio_hotspots(
             rms = compute_pcm16_rms(chunk)
             db = 20.0 * math.log10(rms / 32768.0) if rms > 0 else -96.0
             bucket_dbs.append(db)
+            if progress_cb and total_dur > 0.0:
+                read_sec = len(bucket_dbs) * eff_bucket
+                pct = min(98.0, (read_sec / total_dur) * 100.0)
+                if pct - last_reported_pct >= 2.0:
+                    last_reported_pct = pct
+                    progress_cb(pct, tr_log(f"音軌突波掃描中 ({int(read_sec)}s / {int(total_dur)}s)..."))
     except Exception:
         aborted = True
         raise
@@ -6529,6 +6556,8 @@ def scan_audio_hotspots(
         if aborted and proc.poll() is None:
             DownloadCancelToken._kill_proc(proc, graceful=False)
         _finish_proc_safely(proc, wait_timeout=10.0)
+    if progress_cb and bucket_dbs:
+        progress_cb(100.0, tr_log("音軌突波掃描完成"))
 
     if not bucket_dbs:
         return []

@@ -1301,5 +1301,7 @@
   "ggml.installed_use_icon": "✓ Installed (Use Now)",
   "lyrics.start_align_icon": "★ Start Auto-Align & Export SRT",
   "casr.clear_new_icon": "+ Clear & New",
-  "range.add_icon": "+ Add Range"
+  "range.add_icon": "+ Add Range",
+  "ai.progress_batch": "Step 1: AI batch analysis (Batch {cur}/{total})...",
+  "ai.progress_batch_done": "Step 1: AI completed Batch {cur}/{total}"
 }

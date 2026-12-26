@@ -1301,5 +1301,7 @@
   "ggml.installed_use_icon": "✓ 설치됨 (바로 사용)",
   "lyrics.start_align_icon": "★ 자동 정렬 및 SRT 내보내기 시작",
   "casr.clear_new_icon": "+ 비우고 새로 추가",
-  "range.add_icon": "+ 구간 추가"
+  "range.add_icon": "+ 구간 추가",
+  "ai.progress_batch": "Step 1: AI 배치 분석 중 ({cur}/{total} 배치)...",
+  "ai.progress_batch_done": "Step 1: AI {cur}/{total} 배치 분석 완료"
 }

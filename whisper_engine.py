@@ -586,17 +586,23 @@ def install_cuda_runtime(
             bufsize=1, creationflags=creationflags,
         )
         last_line = ""
+        last_pct = 0.0
+        from progress_utils import extract_progress_percent, is_transient_progress_line
         if proc.stdout is not None:
             for raw_line in proc.stdout:
                 line = raw_line.rstrip()
                 if line:
                     last_line = line
-                    if log_cb:
+                    is_prog = is_transient_progress_line(line)
+                    if log_cb and not is_prog:
                         log_cb(line)
                     if progress_cb:
-                        match = re.search(r"(\d{1,3})%", line)
-                        fraction = float(match.group(1)) if match else 0.0
-                        progress_cb(min(95.0, fraction), line)
+                        pct = extract_progress_percent(line)
+                        if pct is not None:
+                            last_pct = max(last_pct, min(95.0, pct))
+                            progress_cb(last_pct, line)
+                        elif not is_prog:
+                            progress_cb(last_pct, line)
         try:
             return_code = proc.wait(timeout=600)
         except TypeError:
@@ -1747,7 +1753,16 @@ def install_cohere_isolated_backend(
         if progress_cb:
             progress_cb(pct, msg)
 
-    def _run_step(cmd: List[str], cwd: Path, step_name: str) -> None:
+    def _run_step(
+        cmd: List[str],
+        cwd: Path,
+        step_name: str,
+        *,
+        pct_range: Optional[Tuple[float, float]] = None,
+        status_prefix: str = "",
+    ) -> None:
+        from progress_utils import extract_progress_percent, is_transient_progress_line
+
         c_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
         proc = subprocess.Popen(
             cmd,
@@ -1761,6 +1776,7 @@ def install_cohere_isolated_backend(
             creationflags=c_flags,
         )
         tail: List[str] = []
+        best_pct = pct_range[0] if pct_range is not None else -1.0
         try:
             assert proc.stdout is not None
             for ln in proc.stdout:
@@ -1772,7 +1788,18 @@ def install_cohere_isolated_backend(
                     tail.append(s)
                     if len(tail) > 20:
                         tail = tail[-20:]
-                    _log(f"  {s[:140]}")
+                    is_prog = is_transient_progress_line(s)
+                    if pct_range is not None:
+                        raw_p = extract_progress_percent(s)
+                        if raw_p is not None:
+                            lo, hi = pct_range
+                            mapped = lo + (hi - lo) * (max(0.0, min(100.0, raw_p)) / 100.0)
+                            if mapped >= best_pct:
+                                best_pct = mapped
+                                label = f"{status_prefix} ({raw_p:.0f}%)" if status_prefix else s[:90]
+                                _prog(min(hi, best_pct), label)
+                    if not is_prog:
+                        _log(f"  {s[:140]}")
             proc.wait(timeout=1800)
         finally:
             try:
@@ -1859,7 +1886,13 @@ def install_cohere_isolated_backend(
             "--python", str(iso_py),
             *torch_args,
         ]
-        _run_step(torch_cmd, cli_dir, "安裝隔離 PyTorch / torchaudio")
+        _run_step(
+            torch_cmd,
+            cli_dir,
+            "安裝隔離 PyTorch / torchaudio",
+            pct_range=(40.0, 58.0),
+            status_prefix=tr_log("步驟 3/4：安裝隔離 PyTorch 套件"),
+        )
         hf_cmd = [
             str(uv_exe), "pip", "install",
             "--python", str(iso_py),
@@ -1870,7 +1903,13 @@ def install_cohere_isolated_backend(
             "sentencepiece",
             "protobuf",
         ]
-        _run_step(hf_cmd, cli_dir, "安裝隔離推論套件")
+        _run_step(
+            hf_cmd,
+            cli_dir,
+            "安裝隔離推論套件",
+            pct_range=(58.0, 70.0),
+            status_prefix=tr_log("步驟 3/4：安裝隔離推論套件"),
+        )
 
     # 4. 寫入獨立子進程腳本並下載模型權重
     worker_py.write_text(_COHERE_WORKER_PY, encoding="utf-8")
@@ -1880,7 +1919,13 @@ def install_cohere_isolated_backend(
         "from huggingface_hub import snapshot_download; "
         f"snapshot_download(repo_id={repo_id!r}, local_dir={str(model_dir)!r})"
     )
-    _run_step([str(iso_py), "-c", dl_code], cli_dir, f"下載模型權重 {repo_id}")
+    _run_step(
+        [str(iso_py), "-c", dl_code],
+        cli_dir,
+        f"下載模型權重 {repo_id}",
+        pct_range=(75.0, 99.0),
+        status_prefix=tr_log(f"步驟 4/4：下載 {repo_id} 權重"),
+    )
 
     _prog(100.0, f"✅ Cohere Transcribe 2 ({'Nano 450M' if is_nano else '2B'}) 安裝完成！")
     _log(tr_log(f"[完成] Cohere Transcribe 2 獨立隔離後端已就緒：{worker_py}"))
@@ -2465,7 +2510,7 @@ def transcribe_media_to_segments(
             if cancel_event is not None and cancel_event.is_set():
                 raise RuntimeError(tr_log("使用者已中止轉錄。"))
             if progress_cb:
-                progress_cb(20.0, tr_log(f"使用自訂模型「{cm.name}」轉錄中..."))
+                progress_cb(-1.0, tr_log(f"使用自訂模型「{cm.name}」轉錄中..."))
             release_cached_whisper_models(log=log)
             raw_list = transcribe_wav_with_custom_model(
                 cm,
@@ -2548,7 +2593,7 @@ def transcribe_media_to_segments(
             try:
                 if progress_cb:
                     lbl_v = "Nano (450M)" if cohere_variant == "nano" else "(2B)"
-                    progress_cb(20.0, tr_log(f"使用 Cohere Transcribe 2 {lbl_v} 轉錄中..."))
+                    progress_cb(-1.0, tr_log(f"使用 Cohere Transcribe 2 {lbl_v} 轉錄中..."))
                 segs = _transcribe_via_cohere_cli(
                     wav_path,
                     cohere_cli,
@@ -2571,7 +2616,7 @@ def transcribe_media_to_segments(
 
         if chosen == ENGINE_WHISPER_CPP and cli_p is not None and mdl_p is not None:
             if progress_cb:
-                progress_cb(20.0, tr_log(f"使用 GGML ({mdl_p.name}) 轉錄中..."))
+                progress_cb(-1.0, tr_log(f"使用 GGML ({mdl_p.name}) 轉錄中..."))
             segs = _transcribe_via_whisper_cpp(
                 wav_path,
                 cli_p,
@@ -2654,7 +2699,7 @@ def transcribe_media_to_segments(
 
         if caps["has_openai_whisper"]:
             if progress_cb:
-                progress_cb(20.0, tr_log(f"使用 openai-whisper ({model_size}) 轉錄中..."))
+                progress_cb(-1.0, tr_log(f"使用 openai-whisper ({model_size}) 轉錄中..."))
             import whisper  # type: ignore
 
             with _MODEL_LOCK:

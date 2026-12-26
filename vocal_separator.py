@@ -438,7 +438,10 @@ def _run_streamed_cmd(
     cancel_event: Optional[threading.Event] = None,
     env: Optional[Dict[str, str]] = None,
     cwd: Optional[Path] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> int:
+    from progress_utils import extract_progress_percent, is_transient_progress_line
+
     env = _sanitized_subprocess_env(env)
     proc = subprocess.Popen(
         cmd,
@@ -458,7 +461,14 @@ def _run_streamed_cmd(
                 _terminate_process_tree(proc, wait_sec=3.0)
                 raise RuntimeError(tr_log("使用者已取消執行。"))
             line = raw_line.rstrip()
-            if line and log_cb:
+            if not line:
+                continue
+            if is_transient_progress_line(line):
+                if progress_cb:
+                    pct = extract_progress_percent(line)
+                    progress_cb(pct if pct is not None else -1.0, line.strip()[:100])
+                continue
+            if log_cb:
                 log_cb(line)
         try:
             return proc.wait(timeout=3600)

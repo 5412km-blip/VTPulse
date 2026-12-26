@@ -16291,5 +16291,155 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
         self.assertNotIn('dlg.geometry("680x500")', (proj_root / "converter.py").read_text(encoding="utf-8"))
 
 
+class TestBatch2ProgressAndLogFilter(unittest.TestCase):
+    """第二批離線回歸：共用進度行過濾器、AI 分批進度推進、yt-dlp 尾段去洗版與表格批次子進度折算。"""
+
+    def test_transient_progress_line_filter_and_percent_extractor(self) -> None:
+        import progress_utils
+
+        spam_lines = [
+            "42%|████      | 12.3M/29.1M [00:05<00:07, 2.34MB/s]",
+            "   ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 18.2/40.0 MB 6.4 MB/s eta 0:00:03",
+            "Downloading torch-2.5.1.whl 68%",
+            "[download]  98.4% of 1.20GiB at 12.3MiB/s ETA 00:02",
+            "frame=  240 fps= 60 q=23.0 size=    2048kB time=00:00:04.00 bitrate=4194.3kbits/s",
+            "whisper_full: progress =  55%",
+        ]
+        for line in spam_lines:
+            self.assertTrue(progress_utils.is_transient_progress_line(line), f"應攔截進度洗版行：{line!r}")
+
+        keep_lines = [
+            "Successfully installed torch-2.5.1 transformers-4.49.0",
+            "Resolved 42 packages in 1.23s",
+            "[download] Destination: D:\\vtuber_clipper\\downloads\\demo.mp4",
+            "[Merger] Merging formats into \"D:\\vtuber_clipper\\downloads\\demo.mp4\"",
+            "ERROR: HTTP Error 403: Forbidden",
+            "WARNING: Unable to extract video metadata",
+            "DOWNLOADED_PATH=C:\\cache\\model",
+        ]
+        for line in keep_lines:
+            self.assertFalse(progress_utils.is_transient_progress_line(line), f"應放行里程碑或錯誤行：{line!r}")
+
+        self.assertAlmostEqual(progress_utils.extract_progress_percent("42%|████| 12/29"), 42.0, places=2)
+        self.assertAlmostEqual(progress_utils.extract_progress_percent("[download]  98.4% of 1.2GiB"), 98.4, places=2)
+        self.assertAlmostEqual(progress_utils.extract_progress_percent("20.0/40.0 MB 5.0 MB/s eta 0:00:04"), 50.0, places=2)
+
+    def test_filter_ytdlp_tail_lines_strips_spam_on_success_and_keeps_on_error(self) -> None:
+        import progress_utils
+
+        raw_out = "\n".join([
+            "[youtube] Extracting URL: https://youtu.be/abc",
+            "[download] Destination: vod.f299.mp4",
+            "[download]  12.5% of 100.00MiB at 10.00MiB/s ETA 00:08",
+            "[download]  54.2% of 100.00MiB at 10.00MiB/s ETA 00:04",
+            "[download]  98.4% of 100.00MiB at 10.00MiB/s ETA 00:00",
+            "[Merger] Merging formats into \"vod.mp4\"",
+            "ERROR: simulated failure detail",
+        ])
+        ok_tail = progress_utils.filter_ytdlp_tail_lines(raw_out, returncode=0, max_lines=10)
+        self.assertNotIn("98.4%", ok_tail)
+        self.assertNotIn("54.2%", ok_tail)
+        self.assertIn("[download] Destination: vod.f299.mp4", ok_tail)
+        self.assertIn("[Merger] Merging formats", ok_tail)
+
+        err_tail = progress_utils.filter_ytdlp_tail_lines(raw_out, returncode=1, max_lines=10)
+        self.assertIn("98.4%", err_tail)
+        self.assertIn("ERROR: simulated failure detail", err_tail)
+
+    def test_analyze_batch_with_gemini_progress_cb_monotonic_and_localized(self) -> None:
+        import json as _json
+        import bot
+        import i18n
+        import llm_client
+
+        clusters = [
+            (1, bot.HotspotCluster(start_sec=10, end_sec=30, peak_sec=20, peak_count=50, total_count=80), "hello 1"),
+            (2, bot.HotspotCluster(start_sec=100, end_sec=120, peak_sec=110, peak_count=60, total_count=90), "hello 2"),
+            (3, bot.HotspotCluster(start_sec=200, end_sec=220, peak_sec=210, peak_count=70, total_count=100), "hello 3"),
+        ]
+
+        def _fake_chat(**kwargs):
+            return _json.dumps([
+                {
+                    "hotspot_index": 1,
+                    "is_highlight": True,
+                    "start_sec": 10,
+                    "end_sec": 30,
+                    "title": "Clip",
+                    "setup": "setup",
+                    "punchline": "punch",
+                    "reason": "funny",
+                }
+            ])
+
+        for lang_code, expected_token in (("zh-TW", "1/2"), ("en", "Batch 1/2")):
+            events: list[tuple[float, str]] = []
+            with mock.patch.object(llm_client, "_call_openai_compat_chat", side_effect=_fake_chat), \
+                 mock.patch.object(llm_client, "get_openai_api_key", return_value="test-key"), \
+                 mock.patch.object(llm_client, "assert_local_only_allowed", return_value=None):
+                res = llm_client.analyze_batch_with_gemini(
+                    clusters,
+                    model_name="qwen2.5:7b",
+                    chunk_size=2,
+                    provider=llm_client.LLM_PROVIDER_OPENAI,
+                    base_url="http://127.0.0.1:11434/v1",
+                    ui_language=lang_code,
+                    progress_cb=lambda p, m: events.append((p, m)),
+                )
+            self.assertTrue(len(res) >= 2)
+            self.assertEqual(len(events), 4)
+            pcts = [p for p, _ in events]
+            self.assertEqual(pcts, sorted(pcts))
+            self.assertAlmostEqual(pcts[0], 80.0, places=2)
+            self.assertAlmostEqual(pcts[-1], 98.0, places=2)
+            self.assertIn(expected_token, events[0][1])
+
+    def test_sheet_batch_weighted_sub_progress_and_heartbeat_no_regress(self) -> None:
+        import time as _time
+        import types as _types
+        import ui_sheet_batch
+
+        # 單場 4 階段權重折算驗證（總共 2 場，第 1 場進行中）
+        self.assertAlmostEqual(ui_sheet_batch.compute_sheet_batch_progress(0, 2, 0.0), 0.0, places=2)
+        self.assertAlmostEqual(ui_sheet_batch.compute_sheet_batch_progress(0, 2, 35.0), 17.5, places=2)
+        self.assertAlmostEqual(ui_sheet_batch.compute_sheet_batch_progress(0, 2, 70.0), 35.0, places=2)
+        self.assertAlmostEqual(ui_sheet_batch.compute_sheet_batch_progress(0, 2, 88.0), 44.0, places=2)
+        self.assertAlmostEqual(ui_sheet_batch.compute_sheet_batch_progress(1, 2, 50.0), 75.0, places=2)
+
+        # 驗證 _report_row_sub_progress 與 _tick_heartbeat 絕不退回 2% 倒蓋主視窗細粒度進度
+        prog_updates: list[float] = []
+        busy_val = [0.0]
+        status_val = [""]
+        dummy_app = _types.SimpleNamespace(
+            winfo_exists=lambda: True,
+            after=lambda ms, fn: fn() if ms == 0 else "job_1",
+            _update_sheet_btn_label=lambda *_a, **_kw: None,
+            set_progress=lambda p, _s: prog_updates.append(float(p)),
+        )
+        dummy_win = _types.SimpleNamespace(
+            app=dummy_app,
+            _running=True,
+            _batch_start_ts=_time.monotonic() - 5.0,
+            _batch_total=2,
+            _batch_done=0,
+            _row_sub_pct=0.0,
+            _overall_pct=0.0,
+            _heartbeat_stage="下載中",
+            _heartbeat_job=None,
+            winfo_exists=lambda: True,
+            busy_progress_var=_types.SimpleNamespace(get=lambda: busy_val[0], set=lambda v: busy_val.__setitem__(0, float(v))),
+            status_var=_types.SimpleNamespace(set=lambda v: status_val.__setitem__(0, str(v))),
+            _tick_heartbeat=lambda: None,
+        )
+        ui_sheet_batch.SheetBatchWindow._report_row_sub_progress(dummy_win, 35.0, "下載完成")
+        self.assertAlmostEqual(busy_val[0], 17.5, places=2)
+        self.assertAlmostEqual(prog_updates[-1], 17.5, places=2)
+
+        # 模擬心跳觸發：即使 UI 變數暫時落後，仍必須維持細粒度 17.5% 不退回 2%
+        busy_val[0] = 2.0
+        ui_sheet_batch.SheetBatchWindow._tick_heartbeat(dummy_win)
+        self.assertGreaterEqual(prog_updates[-1], 17.5)
+
+
 if __name__ == "__main__":
     unittest.main()

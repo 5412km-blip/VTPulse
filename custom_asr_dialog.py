@@ -205,12 +205,25 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self.btn_delete.pack(side="left", padx=(12, 0))
         ttk.Button(btn_row, text="關閉", command=self._on_close).pack(side="right")
 
-        # 5. 即時安裝與下載日誌
+        # 5. 即時安裝與下載日誌（頂部附輕量進度條）
         log_frame = ttk.LabelFrame(content, text="3. 安裝／下載即時日誌")
         log_frame.pack(fill="both", expand=True, padx=12, pady=(0, 10))
+        self.install_status_var = tk.StringVar(value="")
+        self.install_prog_var = tk.DoubleVar(value=0.0)
+        self._install_prog_indet = False
+        prog_row = ttk.Frame(log_frame)
+        prog_row.pack(fill="x", padx=6, pady=(4, 0))
+        ttk.Label(prog_row, textvariable=self.install_status_var, foreground="#0369a1", font=("Microsoft JhengHei UI", 8)).pack(side="left", padx=(0, 6))
+        self.install_prog_bar = ttk.Progressbar(
+            prog_row,
+            variable=self.install_prog_var,
+            maximum=100.0,
+            mode="determinate",
+        )
+        self.install_prog_bar.pack(side="left", fill="x", expand=True)
         self.log_box = scrolledtext.ScrolledText(
             log_frame,
-            height=9,
+            height=8,
             font=("Consolas", 9),
             bg="#0f172a",
             fg="#e2e8f0",
@@ -431,6 +444,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self.btn_save.configure(state="disabled")
         self.btn_delete.configure(state="disabled")
         self.btn_stop.configure(state="normal")
+        self._set_install_progress(-1.0, tr_log(f"正在安裝：{model.name}..."))
         self._append_log(tr_log(f"=== 開始安裝自訂模型：{model.name} ({model.backend}) ==="))
 
         def _worker() -> None:
@@ -439,12 +453,14 @@ class CustomAsrManagerDialog(tk.Toplevel):
                     model,
                     cancel_event=self._cancel_event,
                     log=self._append_log,
+                    progress_cb=lambda p, m: self.after(0, lambda pv=p, mv=m: self._set_install_progress(pv, mv)),
                 )
 
                 def _ok() -> None:
                     self._installing = False
                     if not self.winfo_exists():
                         return
+                    self._set_install_progress(100.0, tr_log(f"✓ 已完成安裝：{installed.name}"))
                     self.btn_install.configure(state="normal")
                     self.btn_save.configure(state="normal")
                     self.btn_delete.configure(state="normal")
@@ -466,6 +482,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
                     self._installing = False
                     if not self.winfo_exists():
                         return
+                    self._set_install_progress(0.0, tr_log("安裝未完成"))
                     self.btn_install.configure(state="normal")
                     self.btn_save.configure(state="normal")
                     self.btn_delete.configure(state="normal")
@@ -477,6 +494,25 @@ class CustomAsrManagerDialog(tk.Toplevel):
                 self.after(0, _err)
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _set_install_progress(self, pct: float, status: str) -> None:
+        if not self.winfo_exists():
+            return
+        bar = getattr(self, "install_prog_bar", None)
+        if pct < 0.0:
+            if bar is not None and not getattr(self, "_install_prog_indet", False):
+                bar.configure(mode="indeterminate")
+                bar.start(12)
+                self._install_prog_indet = True
+            self.install_status_var.set(status)
+        else:
+            v = max(0.0, min(100.0, float(pct)))
+            if bar is not None and getattr(self, "_install_prog_indet", False):
+                bar.stop()
+                bar.configure(mode="determinate")
+                self._install_prog_indet = False
+            self.install_prog_var.set(v)
+            self.install_status_var.set(f"{status} ({v:.0f}%)" if 0.0 < v < 100.0 else status)
 
     def _stop_install(self) -> None:
         if self._installing:

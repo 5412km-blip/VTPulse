@@ -2149,6 +2149,7 @@ def cut_clip_lossless(
     segment_tag: str = "",
     log: Optional[Callable[[str], None]] = None,
     encoder_state: Optional[dict[str, Any]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
 ) -> Path:
     """
     使用 FFmpeg `-c copy` 進行無損切片（內建時間碼防呆檢查、句尾氣口對齊與 MP4 註解寫入）。
@@ -2242,18 +2243,82 @@ def cut_clip_lossless(
     else:
         cmd = _build_cut_cmd(False, [])
 
-    proc = subprocess.run(
-        cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=180,
-        **_no_win_popen_kwargs(),
-    )
-    if proc.returncode != 0:
+    def _run_ffmpeg_cut(target_cmd: List[str]) -> tuple[int, str, str]:
+        if not (accurate_reencode and progress_cb is not None):
+            p_res = subprocess.run(
+                target_cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=180,
+                **_no_win_popen_kwargs(),
+            )
+            return p_res.returncode, p_res.stdout or "", p_res.stderr or ""
+        prog_cmd = list(target_cmd[:-1]) + ["-nostats", "-progress", "pipe:1", target_cmd[-1]]
+        ff_proc = subprocess.Popen(
+            prog_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            **_no_win_popen_kwargs(),
+        )
+        stderr_chunks: List[str] = []
+
+        def _drain_stderr() -> None:
+            if ff_proc.stderr is None:
+                return
+            try:
+                for sln in ff_proc.stderr:
+                    stderr_chunks.append(sln)
+            except Exception:
+                pass
+
+        t_err = threading.Thread(target=_drain_stderr, daemon=True)
+        t_err.start()
+        stdout_lines: List[str] = []
+        last_pct = -2.0
+        try:
+            assert ff_proc.stdout is not None
+            for raw_ln in ff_proc.stdout:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                stdout_lines.append(ln)
+                if ln.startswith(("out_time_ms=", "out_time_us=")):
+                    val_s = ln.split("=", 1)[1].strip()
+                    if val_s.lstrip("-").isdigit():
+                        out_sec = max(0.0, int(val_s) / 1_000_000.0)
+                        pct = min(99.0, (out_sec / duration) * 100.0)
+                        if pct - last_pct >= 2.0:
+                            last_pct = pct
+                            progress_cb(pct, tr_log(f"精準重編碼中... {pct:.0f}%"))
+                elif ln == "progress=end":
+                    progress_cb(99.0, tr_log("精準重編碼封裝中..."))
+            rc_code = ff_proc.wait(timeout=180)
+        except Exception:
+            try:
+                ff_proc.kill()
+            except Exception:
+                pass
+            raise
+        finally:
+            t_err.join(timeout=3.0)
+            for strm in (ff_proc.stdout, ff_proc.stderr):
+                if strm is not None:
+                    try:
+                        strm.close()
+                    except Exception:
+                        pass
+        return rc_code, "\n".join(stdout_lines), "".join(stderr_chunks)
+
+    rc_main, out_main, err_main = _run_ffmpeg_cut(cmd)
+    if rc_main != 0:
         if accurate_reencode and enc_name != "libx264":
-            err_tail = _extract_ffmpeg_error_line(proc.stderr or "")
+            err_tail = _extract_ffmpeg_error_line(err_main)
             if encoder_state is not None:
                 encoder_state["force_cpu"] = True
             warn_msg = t("log.ffmpeg_hw_encode_fallback", encoder=enc_name, err=err_tail)
@@ -2268,29 +2333,23 @@ def cut_clip_lossless(
             except OSError:
                 pass
             retry_cmd = _build_cut_cmd(True, cpu_x264_args)
-            retry_proc = subprocess.run(
-                retry_cmd,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=180,
-                **_no_win_popen_kwargs(),
-            )
-            if retry_proc.returncode != 0:
+            rc_retry, out_retry, err_retry = _run_ffmpeg_cut(retry_cmd)
+            if rc_retry != 0:
                 raise subprocess.CalledProcessError(
-                    retry_proc.returncode,
+                    rc_retry,
                     retry_cmd,
-                    output=retry_proc.stdout,
-                    stderr=retry_proc.stderr,
+                    output=out_retry,
+                    stderr=err_retry,
                 )
         else:
             raise subprocess.CalledProcessError(
-                proc.returncode,
+                rc_main,
                 cmd,
-                output=proc.stdout,
-                stderr=proc.stderr,
+                output=out_main,
+                stderr=err_main,
             )
+    if progress_cb:
+        progress_cb(100.0, tr_log("切片完成"))
 
     # 若為「修改既有 Clip 並覆蓋」且新檔名（起訖時間或標題）與舊檔不同，自動移除舊檔避免重複殘留（嚴禁誤刪來源原片）
     old_path = clip.source_clip_path

@@ -299,15 +299,18 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         )
         self.add_btn.pack(side="right")
 
+        probe_hint_row = ttk.Frame(form_lf)
+        probe_hint_row.pack(fill="x", pady=(4, 0))
         self.probe_hint_var = tk.StringVar(value="")
         self.probe_hint_lbl = ttk.Label(
-            form_lf,
+            probe_hint_row,
             textvariable=self.probe_hint_var,
             style="Muted.TLabel",
             justify="left",
-            wraplength=720,
+            wraplength=640,
         )
-        self.probe_hint_lbl.pack(fill="x", pady=(4, 0))
+        self.probe_hint_lbl.pack(side="left", fill="x", expand=True)
+        self.probe_prog_bar = ttk.Progressbar(probe_hint_row, mode="indeterminate", length=90)
 
         self._on_mode_changed()
 
@@ -430,6 +433,18 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         else:
             self.probe_hint_var.set(t("planner.hint_upcoming_loaded"))
 
+    def _start_probe_prog(self) -> None:
+        if hasattr(self, "probe_prog_bar") and self.winfo_exists():
+            if not self.probe_prog_bar.winfo_manager():
+                self.probe_prog_bar.pack(side="right", padx=(6, 0))
+            self.probe_prog_bar.start(12)
+
+    def _stop_probe_prog(self) -> None:
+        if hasattr(self, "probe_prog_bar") and self.winfo_exists():
+            self.probe_prog_bar.stop()
+            if self.probe_prog_bar.winfo_manager():
+                self.probe_prog_bar.pack_forget()
+
     def _probe_url_async(self) -> None:
         if self._probing or self._auto_adding:
             return
@@ -446,6 +461,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
         self._probing = True
         self.probe_btn.configure(state="disabled")
         self.probe_hint_var.set(t("planner.hint_probing"))
+        self._start_probe_prog()
 
         def _worker() -> None:
             res = probe_live_schedule_url(url, local_only=local_only)
@@ -454,6 +470,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
                 self._probing = False
                 if not self.winfo_exists():
                     return
+                self._stop_probe_prog()
                 self.probe_btn.configure(state="normal")
                 if not res.get("ok"):
                     self.probe_hint_var.set("")
@@ -538,6 +555,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
             self.add_btn.configure(state="disabled")
             self.probe_btn.configure(state="disabled")
             self.probe_hint_var.set(t("planner.hint_probing"))
+            self._start_probe_prog()
 
             def _auto_worker() -> None:
                 res = probe_live_schedule_url(url, local_only=local_only)
@@ -546,6 +564,7 @@ class EventPlannerWindow(CollabPlannerMixin, tk.Toplevel):
                     self._auto_adding = False
                     if not self.winfo_exists():
                         return
+                    self._stop_probe_prog()
                     self.add_btn.configure(state="normal")
                     self.probe_btn.configure(state="normal")
                     if not res.get("ok"):
@@ -1279,8 +1298,18 @@ class RelayBulkImportDialog(tk.Toplevel):
         self.text_box.pack(side="left", fill="both", expand=True)
         sb.pack(side="right", fill="y")
 
+        bulk_prog_row = ttk.Frame(body)
+        bulk_prog_row.pack(fill="x", pady=(6, 0))
         self.status_var = tk.StringVar(value="")
-        ttk.Label(body, textvariable=self.status_var, style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+        ttk.Label(bulk_prog_row, textvariable=self.status_var, style="Muted.TLabel").pack(side="left", anchor="w", fill="x", expand=True)
+        self.bulk_prog_var = tk.DoubleVar(value=0.0)
+        self.bulk_prog_bar = ttk.Progressbar(
+            bulk_prog_row,
+            variable=self.bulk_prog_var,
+            maximum=100.0,
+            length=140,
+            mode="determinate",
+        )
 
     def _extract_urls(self) -> List[str]:
         raw = self.text_box.get("1.0", "end")
@@ -1318,10 +1347,22 @@ class RelayBulkImportDialog(tk.Toplevel):
         self.probe_add_btn.configure(state="disabled")
         self.direct_add_btn.configure(state="disabled")
         self.status_var.set(t("relay.bulk_probing", cur=0, total=len(urls)))
+        if hasattr(self, "bulk_prog_bar"):
+            self.bulk_prog_var.set(0.0)
+            if not self.bulk_prog_bar.winfo_manager():
+                self.bulk_prog_bar.pack(side="right", padx=(8, 0))
 
         def _on_prog(cur: int, total: int, _u: str) -> None:
+            pct = min(100.0, (float(cur) / float(max(1, total))) * 100.0)
+            def _upd(c: int = cur, tot: int = total, pv: float = pct) -> None:
+                if not self.winfo_exists():
+                    return
+                self.status_var.set(t("relay.bulk_probing", cur=c, total=tot))
+                if hasattr(self, "bulk_prog_var"):
+                    self.bulk_prog_var.set(pv)
+
             try:
-                self.after(0, lambda c=cur, tot=total: self.status_var.set(t("relay.bulk_probing", cur=c, total=tot)))
+                self.after(0, _upd)
             except (tk.TclError, RuntimeError):
                 pass
 
@@ -1337,6 +1378,10 @@ class RelayBulkImportDialog(tk.Toplevel):
                 self._running = False
                 if not self.winfo_exists():
                     return
+                if hasattr(self, "bulk_prog_bar"):
+                    self.bulk_prog_var.set(100.0 if not self._cancel_evt.is_set() else 0.0)
+                    if self.bulk_prog_bar.winfo_manager():
+                        self.bulk_prog_bar.pack_forget()
                 self.probe_add_btn.configure(state="normal")
                 self.direct_add_btn.configure(state="normal")
                 if self._cancel_evt.is_set():

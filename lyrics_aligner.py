@@ -389,8 +389,6 @@ class LyricsAlignDialog(tk.Toplevel):
 
         def _ui_log(msg: str) -> None:
             def _apply() -> None:
-                if self.winfo_exists():
-                    self.status_var.set(msg)
                 if hasattr(self.app, "_srt_log"):
                     self.app._srt_log(msg)
             self.app.after(0, _apply)

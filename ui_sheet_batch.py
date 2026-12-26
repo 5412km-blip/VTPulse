@@ -162,6 +162,14 @@ def translate_sheet_mode(raw_mode: str) -> str:
     return tr_text(s)
 
 
+def compute_sheet_batch_progress(batch_done: int, batch_total: int, row_sub_pct: float = 0.0) -> float:
+    """將單場內部階段子進度（0~100%）折算至整體批次進度百分比（0~100%）。"""
+    total = max(1, int(batch_total))
+    done = max(0, int(batch_done))
+    sub = max(0.0, min(100.0, float(row_sub_pct)))
+    return min(100.0, max(0.0, ((done + sub / 100.0) / float(total)) * 100.0))
+
+
 class SheetBatchWindow(tk.Toplevel):
     """本機 Excel/CSV 與 Google 試算表批次下載＋自動登記時間軸視窗"""
 
@@ -196,6 +204,8 @@ class SheetBatchWindow(tk.Toplevel):
         self._heartbeat_job: Optional[str] = None
         self._batch_total: int = 0
         self._batch_done: int = 0
+        self._row_sub_pct: float = 0.0
+        self._overall_pct: float = 0.0
         self._active_row_idx: Optional[int] = None
         self._undo_stack: List[List[Dict[str, Any]]] = []
 
@@ -1754,6 +1764,45 @@ class SheetBatchWindow(tk.Toplevel):
         self.live_log_text.see("end")
         self.live_log_text.configure(state="disabled")
 
+    def _report_row_sub_progress(self, row_sub_pct: float, stage_hint: str = "") -> None:
+        """將目前執行中單場的子階段百分比折算進整體進度條並同步至主視窗。"""
+        sub = max(0.0, min(100.0, float(row_sub_pct)))
+        if sub > getattr(self, "_row_sub_pct", 0.0):
+            self._row_sub_pct = sub
+        else:
+            sub = getattr(self, "_row_sub_pct", 0.0)
+        overall = compute_sheet_batch_progress(self._batch_done, self._batch_total, sub)
+        if overall > getattr(self, "_overall_pct", 0.0):
+            self._overall_pct = overall
+        else:
+            overall = getattr(self, "_overall_pct", 0.0)
+        if stage_hint:
+            self._heartbeat_stage = stage_hint
+
+        def _apply_prog(pct: float = overall) -> None:
+            if self.winfo_exists():
+                self.busy_progress_var.set(pct)
+
+        try:
+            self.app.after(0, _apply_prog)
+        except (tk.TclError, RuntimeError):
+            pass
+        elapsed = int(max(0.0, time.monotonic() - self._batch_start_ts))
+        mm, ss = divmod(elapsed, 60)
+        stage = self._heartbeat_stage or t("sheet.stage_processing")
+        prog_prefix = f"[{min(self._batch_done + 1, max(1, self._batch_total))}/{max(1, self._batch_total)}] " if self._batch_total > 0 else ""
+        self.app.set_progress(overall, f"[{t('toolbar.sheet_batch_plain')}] ⏱ {mm:02d}:{ss:02d}｜{prog_prefix}{stage}")
+
+    def _make_stage_prog_cb(self, lo: float, hi: float) -> Callable[[float, str], None]:
+        def _cb(pct: float, msg: str = "") -> None:
+            if pct < 0.0:
+                self._report_row_sub_progress(lo, msg)
+                return
+            mapped = lo + (hi - lo) * (max(0.0, min(100.0, float(pct))) / 100.0)
+            self._report_row_sub_progress(mapped, msg)
+
+        return _cb
+
     def _tick_heartbeat(self) -> None:
         self._heartbeat_job = None
         if not self._running or not self.app.winfo_exists():
@@ -1766,10 +1815,16 @@ class SheetBatchWindow(tk.Toplevel):
             self.status_var.set(f"⏱ {mm:02d}:{ss:02d}｜{prog_prefix}{stage}")
         btn_detail = f"{min(self._batch_done + 1, max(1, self._batch_total))}/{max(1, self._batch_total)}" if self._batch_total > 0 else ""
         self.app._update_sheet_btn_label(True, btn_detail)
-        # 同步進度到主畫面進度條，避免視窗隱藏至背景時主畫面顯示「待命」
-        cur_pct = float(self.busy_progress_var.get() or 0.0) if self.winfo_exists() else 0.0
-        if cur_pct <= 0.0 and self._batch_total > 0:
-            cur_pct = min(95.0, max(5.0, (self._batch_done / float(self._batch_total)) * 100.0))
+        # 同步細粒度整體進度到主畫面進度條，絕不以粗粒度 2% 倒蓋已推進的細粒度進度
+        ui_pct = float(self.busy_progress_var.get() or 0.0) if self.winfo_exists() else 0.0
+        tracked_pct = float(getattr(self, "_overall_pct", 0.0) or 0.0)
+        base_pct = compute_sheet_batch_progress(
+            self._batch_done,
+            self._batch_total,
+            float(getattr(self, "_row_sub_pct", 0.0) or 0.0),
+        )
+        cur_pct = max(ui_pct, tracked_pct, base_pct)
+        self._overall_pct = cur_pct
         self.app.set_progress(cur_pct, f"[{t('toolbar.sheet_batch_plain')}] ⏱ {mm:02d}:{ss:02d}｜{prog_prefix}{stage}")
         self._heartbeat_job = self.app.after(1000, self._tick_heartbeat)
 
@@ -1858,8 +1913,10 @@ class SheetBatchWindow(tk.Toplevel):
         self._batch_start_ts = time.monotonic()
         self._batch_total = len(target_rows)
         self._batch_done = 0
+        self._row_sub_pct = 0.0
+        self._overall_pct = 0.0
         self._active_row_idx = None
-        self.busy_progress_var.set(2.0)
+        self.busy_progress_var.set(0.0)
         self._heartbeat_stage = t("sheet.stage_preparing", n=len(target_rows))
         self.start_sel_btn.configure(state="disabled")
         self.start_all_btn.configure(state="disabled")
@@ -1972,13 +2029,16 @@ class SheetBatchWindow(tk.Toplevel):
                 "下載素材中...",
                 t("sheet.stage_dl_cloud" if use_cloud_cut else "sheet.stage_dl_full", title=short_title),
             )
+            self._report_row_sub_progress(1.0)
             assets = self.app._download_assets_for_url(
                 row.url, use_progress=False, tag="表格批次", background=True,
                 browser_override=browser, cloud_cut_mode_override=use_cloud_cut,
                 live_from_start_override=live_from_start,
                 prefer_streamlink_twitch_override=prefer_streamlink_twitch,
                 youtube_sponsorblock_override=youtube_sponsorblock,
+                progress_cb_override=self._make_stage_prog_cb(0.0, 35.0),
             )
+            self._report_row_sub_progress(35.0)
             if assets.get("_cancelled"):
                 row.status = "已取消"
                 return False, [], ""
@@ -2026,8 +2086,11 @@ class SheetBatchWindow(tk.Toplevel):
                         "掃描熱點中...",
                         t("sheet.stage_scan", mode=translate_sheet_mode(eff_song_mode), title=short_title),
                     )
-                    if self.app._do_rust_scan(params_override=scan_params):
+                    scan_stage_params = dict(scan_params)
+                    scan_stage_params["_progress_cb"] = self._make_stage_prog_cb(35.0, 52.0)
+                    if self.app._do_rust_scan(params_override=scan_stage_params):
                         merged_clusters.extend(self.app.clusters)
+                    self._report_row_sub_progress(52.0)
                 if focus_points:
                     for pt in focus_points:
                         # 避免與全場熱點過近重複（±45 秒內視為已涵蓋）
@@ -2056,16 +2119,32 @@ class SheetBatchWindow(tk.Toplevel):
                     if _songs_cnt > 0
                     else t("sheet.stage_ai_found", clusters=len(self.app.clusters), title=short_title),
                 )
-                if not self.app._do_gemini_analysis(params_override=scan_params, clip_dir_override=clip_dir):
+                def _ai_stage_cb(p_val: float, msg: str = "") -> None:
+                    v = max(0.0, min(100.0, float(p_val)))
+                    if v <= 70.0:
+                        # 局部轉錄（0~70%）映射至單場權重 52%~70%
+                        mapped = 52.0 + (v / 70.0) * 18.0
+                    else:
+                        # AI 批次分析（70~100%）映射至單場權重 70%~88%
+                        mapped = 70.0 + ((v - 70.0) / 30.0) * 18.0
+                    self._report_row_sub_progress(mapped, msg)
+
+                ai_stage_params = dict(scan_params)
+                ai_stage_params["_progress_cb"] = _ai_stage_cb
+                if not self.app._do_gemini_analysis(params_override=ai_stage_params, clip_dir_override=clip_dir):
                     row.status = "無精華"
                     return False, [], ""
+                self._report_row_sub_progress(88.0)
                 if not timeline_only:
                     self._set_stage(
                         row,
                         "無損切片中...",
                         t("sheet.stage_cutting", n=len(self.app.clips), title=short_title),
                     )
-                    self.app._do_ffmpeg_cut(out_dir_override=clip_dir, params_override=scan_params, background=True)
+                    cut_stage_params = dict(scan_params)
+                    cut_stage_params["_progress_cb"] = self._make_stage_prog_cb(88.0, 100.0)
+                    self.app._do_ffmpeg_cut(out_dir_override=clip_dir, params_override=cut_stage_params, background=True)
+                self._report_row_sub_progress(100.0)
 
                 out_clip_dir = clip_dir
                 sel_clips = [c for c in self.app.clips if c.selected]
@@ -2123,6 +2202,7 @@ class SheetBatchWindow(tk.Toplevel):
 
                     cls = classify_sheet_timeline(row.time_range, parse_multi_time_ranges)
                     short_row_lbl = (row.title or row.url)[:24]
+                    self._row_sub_pct = 0.0
                     self._set_stage(
                         row,
                         "背景下載中..." if bg_download_only else "執行中...",
@@ -2156,6 +2236,7 @@ class SheetBatchWindow(tk.Toplevel):
                                         existing=patch_t,
                                         cookies_from_browser=browser or None,
                                         log=_bg_log,
+                                        progress_cb=self._make_stage_prog_cb(0.0, 100.0),
                                     )
                                 else:
                                     assets = existing
@@ -2172,6 +2253,7 @@ class SheetBatchWindow(tk.Toplevel):
                                     youtube_sponsorblock=youtube_sponsorblock,
                                     cancel_token=tok,
                                     log=_bg_log,
+                                    progress_cb=self._make_stage_prog_cb(0.0, 100.0),
                                 )
                             if row.group and assets.get("folder_name"):
                                 self.app.vod_group_map[str(assets["folder_name"])] = row.group
@@ -2187,6 +2269,8 @@ class SheetBatchWindow(tk.Toplevel):
                             row.mode = "指定時間軸+AI" if exact_policy == "specified_plus_ai" else "指定時間軸"
                             saved_files: List[str] = []
                             formatted_ranges: List[str] = []
+                            seg_total = max(1, len(cls.exact_segments))
+                            seg_span = 40.0 if exact_policy == "specified_plus_ai" else 100.0
                             for seg_idx, (s_sec, e_sec) in enumerate(cls.exact_segments, start=1):
                                 if self._stop_evt.is_set():
                                     raise DownloadCancelledError("使用者停止批次")
@@ -2195,6 +2279,8 @@ class SheetBatchWindow(tk.Toplevel):
                                     cname = f"{cname}_{seg_idx:02d}"
                                 tok = DownloadCancelToken()
                                 self._dl_cancel_token = tok
+                                s_lo = ((seg_idx - 1) / float(seg_total)) * seg_span
+                                s_hi = (seg_idx / float(seg_total)) * seg_span
                                 res = download_generic_video(
                                     url=row.url,
                                     output_dir=generic_out,
@@ -2205,6 +2291,7 @@ class SheetBatchWindow(tk.Toplevel):
                                     custom_filename=cname,
                                     cancel_token=tok,
                                     log=_bg_log,
+                                    progress_cb=self._make_stage_prog_cb(s_lo, s_hi),
                                 )
                                 fp = res.get("file")
                                 if fp:
@@ -2304,7 +2391,9 @@ class SheetBatchWindow(tk.Toplevel):
 
                     # 每完成一列即自動存檔本機狀態 JSON（重開程式不遺失；不自動於 clips/ 產生 CSV，改由手動按「匯出 CSV」）
                     self._batch_done += 1
-                    pct = min(100.0, (self._batch_done / max(1, self._batch_total)) * 100.0)
+                    self._row_sub_pct = 0.0
+                    pct = compute_sheet_batch_progress(self._batch_done, self._batch_total, 0.0)
+                    self._overall_pct = pct
                     self._save_persisted_state()
 
                     def _after_row(prog: float = pct) -> None:
