@@ -157,6 +157,9 @@ from whisper_engine import (
     TARGET_LANG_CODE_TO_LABEL,
     TARGET_LANG_LABEL_TO_CODE,
     TARGET_LANG_NONE,
+    _is_known_asr_engine_label,
+    _resolve_asr_engine_key,
+    _resolve_asr_lang_code,
     apply_text_replacements,
     detect_cohere_capabilities,
     detect_whisper_capabilities,
@@ -2110,10 +2113,11 @@ class ClipperApp(tk.Tk):
         resolved = target.resolve()
         try:
             if os.name == "nt":
+                c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 if resolved.is_file():
-                    subprocess.Popen(["explorer", "/select,", str(resolved)])
+                    subprocess.Popen(["explorer", "/select,", str(resolved)], creationflags=c_flags)
                 else:
-                    subprocess.Popen(["explorer", str(resolved)])
+                    subprocess.Popen(["explorer", str(resolved)], creationflags=c_flags)
             elif sys.platform == "darwin":
                 if resolved.is_file():
                     subprocess.Popen(["open", "-R", str(resolved)])
@@ -2657,7 +2661,10 @@ class ClipperApp(tk.Tk):
                     resolved = fpath.resolve()
                     if os.name == "nt":
                         if resolved.is_dir():
-                            subprocess.Popen(["explorer", str(resolved)])
+                            subprocess.Popen(
+                                ["explorer", str(resolved)],
+                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            )
                         else:
                             os.startfile(str(resolved))  # type: ignore[attr-defined]
                     else:
@@ -6097,23 +6104,6 @@ class ClipperApp(tk.Tk):
                 pass
 
         self._run_in_thread(_worker)
-        cli = self.srt_ggml_cli_var.get().strip()
-        mdl = self.srt_ggml_model_var.get().strip()
-
-        def _bg() -> None:
-            caps = detect_whisper_capabilities(custom_cli=cli, custom_ggml_model=mdl)
-            def _ui() -> None:
-                if not self.winfo_exists():
-                    return
-                self.srt_hw_info_var.set(caps["summary"])
-                if not self.srt_ggml_cli_var.get().strip() and caps.get("ggml_cli"):
-                    self.srt_ggml_cli_var.set(str(caps["ggml_cli"]))
-            try:
-                self.after(0, _ui)
-            except (tk.TclError, RuntimeError):
-                pass
-
-        self._run_in_thread(_bg)
 
     def _srt_toggle_out_dir_state(self) -> None:
         st = "disabled" if bool(self.srt_same_dir_var.get()) else "normal"
@@ -6135,12 +6125,12 @@ class ClipperApp(tk.Tk):
     def _refresh_all_asr_engine_combos(self) -> None:
         """重新同步自訂／跨世代語音模型並刷新全專案所有轉錄引擎下拉選單"""
         sync_custom_asr_engines()
-        vals = list(ENGINE_LABEL_TO_KEY.keys())
+        vals = [tr_text(k) for k in ENGINE_LABEL_TO_KEY.keys()]
         if hasattr(self, "srt_engine_cb") and self.srt_engine_cb.winfo_exists():
             self.srt_engine_cb.configure(values=vals)
         for v in (self.srt_engine_lbl_var, self.tab1_asr_engine_lbl_var, self.tab1_temp_asr_engine_lbl_var):
-            if v.get() not in ENGINE_LABEL_TO_KEY:
-                v.set(ENGINE_KEY_TO_LABEL[ENGINE_AUTO])
+            if not _is_known_asr_engine_label(v.get()):
+                v.set(tr_text(ENGINE_KEY_TO_LABEL[ENGINE_AUTO]))
         self._sync_srt_engine_ui_states()
 
     def open_custom_asr_manager_dialog(
@@ -6173,8 +6163,8 @@ class ClipperApp(tk.Tk):
 
     def _sync_srt_engine_ui_states(self) -> None:
         """依所選轉錄引擎與原語言，自動反灰鎖定無關欄位並提示不支援語系（如 Cohere + 粵語）"""
-        eng_key = ENGINE_LABEL_TO_KEY.get(self.srt_engine_lbl_var.get(), ENGINE_AUTO)
-        lang_code = LANGUAGE_LABEL_TO_CODE.get(self.srt_lang_lbl_var.get(), "")
+        eng_key = _resolve_asr_engine_key(self.srt_engine_lbl_var.get())
+        lang_code = _resolve_asr_lang_code(self.srt_lang_lbl_var.get())
         is_cohere = eng_key in COHERE_ENGINES
         is_ggml = eng_key == "whisper_cpp"
         use_whisper_model = eng_key in (ENGINE_AUTO, "faster_whisper", "openai_whisper")
@@ -6336,14 +6326,14 @@ class ClipperApp(tk.Tk):
         self._fit_dialog_to_content(dlg, min_w=760, max_w=900, min_h=330, max_h=560)
 
     def _on_srt_engine_selected(self, _event: object = None) -> None:
-        eng_key = ENGINE_LABEL_TO_KEY.get(self.srt_engine_lbl_var.get(), ENGINE_AUTO)
+        eng_key = _resolve_asr_engine_key(self.srt_engine_lbl_var.get())
         self._sync_srt_engine_ui_states()
         if eng_key in COHERE_ENGINES and not self._is_cohere_variant_ready(eng_key):
             self._open_cohere_install_dialog(
                 eng_key,
                 parent=self,
                 on_fallback_whisper=lambda: (
-                    self.srt_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[ENGINE_AUTO]),
+                    self.srt_engine_lbl_var.set(tr_text(ENGINE_KEY_TO_LABEL[ENGINE_AUTO])),
                     self._sync_srt_engine_ui_states(),
                 ),
             )
@@ -6853,11 +6843,11 @@ class ClipperApp(tk.Tk):
             self.srt_resume_btn.configure(state="disabled")
         self.srt_stop_btn.configure(state="normal")
 
-        engine_key = ENGINE_LABEL_TO_KEY.get(self.srt_engine_lbl_var.get(), ENGINE_AUTO)
+        engine_key = _resolve_asr_engine_key(self.srt_engine_lbl_var.get())
         model_size = self.srt_model_var.get().strip() or "large-v3-turbo"
         whisper_device = self.whisper_device_var.get()
         whisper_device_state = {"device": whisper_device}
-        lang_code = LANGUAGE_LABEL_TO_CODE.get(self.srt_lang_lbl_var.get(), "")
+        lang_code = _resolve_asr_lang_code(self.srt_lang_lbl_var.get())
         ai_proofread = bool(self.srt_ai_proofread_var.get())
         ggml_cli = self.srt_ggml_cli_var.get().strip()
         ggml_model = self.srt_ggml_model_var.get().strip()
@@ -7632,8 +7622,8 @@ class ClipperApp(tk.Tk):
                 "skipped_update_version": str(getattr(self, "skipped_update_version", "") or "").strip(),
                 "last_update_check_ts": float(getattr(self, "last_update_check_ts", 0.0) or 0.0),
                 "streamer_memory_enabled": bool(self.streamer_memory_enabled_var.get()),
-                "srt_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.srt_engine_lbl_var.get()), ENGINE_AUTO),
-                "tab1_asr_engine": ENGINE_LABEL_TO_KEY.get(to_canonical_zh(self.tab1_asr_engine_lbl_var.get()), ENGINE_AUTO),
+                "srt_engine": _resolve_asr_engine_key(self.srt_engine_lbl_var.get()),
+                "tab1_asr_engine": _resolve_asr_engine_key(self.tab1_asr_engine_lbl_var.get()),
                 "whisper_device": (
                     getattr(self, "whisper_device_var", None).get()
                     if getattr(self, "whisper_device_var", None) is not None
@@ -9609,12 +9599,14 @@ class ClipperApp(tk.Tk):
         raw_custom = payload.get("custom_shortcuts")
         if isinstance(raw_custom, dict):
             valid_actions = {act for act, _lbl, _boost in TRIM_ACTIONS}
-            merged_custom = dict(self.trim_custom_shortcuts)
-            for k, v in raw_custom.items():
-                if k in valid_actions:
-                    val = str(v or "").strip()
-                    if val:
-                        merged_custom[k] = val
+            if raw_custom or new_preset == PRESET_CUSTOM:
+                merged_custom = {
+                    k: str(v or "").strip()
+                    for k, v in raw_custom.items()
+                    if k in valid_actions and str(v or "").strip()
+                }
+            else:
+                merged_custom = dict(self.trim_custom_shortcuts)
             if merged_custom != self.trim_custom_shortcuts:
                 self.trim_custom_shortcuts = merged_custom
                 cfg_changed = True
@@ -10888,8 +10880,11 @@ class ClipperApp(tk.Tk):
         clips_snap = list(self.clips) if isinstance(getattr(self, "clips", None), list) else []
         highlights: List[dict[str, Any]] = []
         for idx, clip in enumerate(clips_snap, start=1):
-            start_sec = float(getattr(clip, "start_sec", 0.0) or 0.0)
-            end_sec = float(getattr(clip, "end_sec", 0.0) or 0.0)
+            start_sec = float(getattr(clip, "start_time", getattr(clip, "start_sec", 0.0)) or 0.0)
+            end_sec = float(getattr(clip, "end_time", getattr(clip, "end_sec", 0.0)) or 0.0)
+            summary_txt = str(format_clip_summary(clip) or "").strip() or str(
+                getattr(clip, "reason", "") or getattr(clip, "summary", "") or ""
+            )
             highlights.append(
                 {
                     "index": idx,
@@ -10898,7 +10893,7 @@ class ClipperApp(tk.Tk):
                     "start_time": format_seconds(int(max(0.0, start_sec))),
                     "end_time": format_seconds(int(max(0.0, end_sec))),
                     "title": str(getattr(clip, "title", "") or ""),
-                    "reason": str(getattr(clip, "reason", "") or getattr(clip, "summary", "") or ""),
+                    "reason": summary_txt,
                     "selected": bool(getattr(clip, "selected", True)),
                 }
             )
@@ -11504,7 +11499,10 @@ class ClipperApp(tk.Tk):
         found = find_chromium_executable(prefer)
         if found:
             try:
-                subprocess.Popen([found[1]], close_fds=True)
+                popen_kw: dict[str, Any] = {"close_fds": True}
+                if os.name == "nt":
+                    popen_kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen([found[1]], **popen_kw)
                 if copied:
                     status_var.set(
                         tr_log(f"已複製「{url}」並喚起 {found[0]}（瀏覽器安全限制無法直接導向內部頁，請於網址列按 Ctrl+V 並 Enter）。")
@@ -12191,6 +12189,7 @@ class ClipperApp(tk.Tk):
                 self.log(tr_log(f"[瀏覽器插件] 開始背景直播流程：{url}（{BRIDGE_STREAM_MODE_LABELS.get(mode, mode)}）"))
                 try:
                     cloud_cut = mode == "assets_analyze"
+                    task_snap = task.get("params") or {}
                     ok = self._do_download(
                         url_override=url,
                         allow_video_only_prompt=False,
@@ -12198,6 +12197,9 @@ class ClipperApp(tk.Tk):
                         background=True,
                         browser_override=task.get("browser"),
                         cloud_cut_mode_override=cloud_cut,
+                        live_from_start_override=task_snap.get("live_from_start"),
+                        prefer_streamlink_twitch_override=task_snap.get("prefer_streamlink_twitch"),
+                        youtube_sponsorblock_override=task_snap.get("youtube_sponsorblock"),
                         title_override=task_title,
                     )
                     if not ok:
@@ -14966,6 +14968,9 @@ class ClipperApp(tk.Tk):
             "song_split_mode": to_canonical_zh(self.song_split_mode_var.get().strip()) if hasattr(self, "song_split_mode_var") else "",
             "browser": self._get_selected_browser(),
             "cloud_cut_mode": bool(self.cloud_cut_mode_var.get()),
+            "live_from_start": bool(self.live_from_start_var.get()) if hasattr(self, "live_from_start_var") else False,
+            "prefer_streamlink_twitch": bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True,
+            "youtube_sponsorblock": bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False,
             "ui_language": get_language(),
         }
 
@@ -15025,6 +15030,9 @@ class ClipperApp(tk.Tk):
         background: bool = False,
         browser_override: Optional[str] = None,
         cloud_cut_mode_override: Optional[bool] = None,
+        live_from_start_override: Optional[bool] = None,
+        prefer_streamlink_twitch_override: Optional[bool] = None,
+        youtube_sponsorblock_override: Optional[bool] = None,
     ) -> dict[str, Any]:
         """下載前先檢查是否已有同網址檔案（缺檔會先檢查空間再自動補齊）；新網址則確認檔名與磁碟空間後再下載"""
         base_dir = download_dir or (Path(__file__).resolve().parent / "downloads")
@@ -15184,9 +15192,21 @@ class ClipperApp(tk.Tk):
             start_sec=start_sec,
             end_sec=end_sec,
             is_live_hint=probe_is_live,
-            live_from_start=bool(self.live_from_start_var.get()) if hasattr(self, "live_from_start_var") else False,
-            prefer_streamlink_twitch=bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True,
-            youtube_sponsorblock=bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False,
+            live_from_start=(
+                bool(live_from_start_override)
+                if live_from_start_override is not None
+                else (bool(self.live_from_start_var.get()) if hasattr(self, "live_from_start_var") else False)
+            ),
+            prefer_streamlink_twitch=(
+                bool(prefer_streamlink_twitch_override)
+                if prefer_streamlink_twitch_override is not None
+                else (bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True)
+            ),
+            youtube_sponsorblock=(
+                bool(youtube_sponsorblock_override)
+                if youtube_sponsorblock_override is not None
+                else (bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False)
+            ),
             cancel_token=self._vod_cancel_token if not self._batch_running else None,
             log=self.log,
             progress_cb=self.set_progress if use_progress else None,
@@ -15553,6 +15573,9 @@ class ClipperApp(tk.Tk):
         background: bool = False,
         browser_override: Optional[str] = None,
         cloud_cut_mode_override: Optional[bool] = None,
+        live_from_start_override: Optional[bool] = None,
+        prefer_streamlink_twitch_override: Optional[bool] = None,
+        youtube_sponsorblock_override: Optional[bool] = None,
         title_override: str = "",
     ) -> bool:
         self._last_download_video_only = False
@@ -15589,6 +15612,9 @@ class ClipperApp(tk.Tk):
                 background=background,
                 browser_override=browser_override,
                 cloud_cut_mode_override=cloud_cut_mode_override,
+                live_from_start_override=live_from_start_override,
+                prefer_streamlink_twitch_override=prefer_streamlink_twitch_override,
+                youtube_sponsorblock_override=youtube_sponsorblock_override,
             )
             if assets.get("_cancelled"):
                 self._last_download_cancelled = True
@@ -15681,6 +15707,9 @@ class ClipperApp(tk.Tk):
                     skip_filename_confirm=is_multi,
                     browser_override=base_params["browser"],
                     cloud_cut_mode_override=base_params["cloud_cut_mode"],
+                    live_from_start_override=base_params["live_from_start"],
+                    prefer_streamlink_twitch_override=base_params["prefer_streamlink_twitch"],
+                    youtube_sponsorblock_override=base_params["youtube_sponsorblock"],
                 ):
                     any_ok = True
                     cur_vid_str = str(getattr(self, "_last_downloaded_video_path", "") or "").strip()
@@ -15805,9 +15834,9 @@ class ClipperApp(tk.Tk):
             if we <= ws or not ((media_path and media_path.is_file()) or (sub_path and sub_path.is_file())):
                 return ""
             try:
-                eng_k = ENGINE_LABEL_TO_KEY.get(to_canonical_zh(asr_engine_lbl), ENGINE_AUTO)
+                eng_k = _resolve_asr_engine_key(asr_engine_lbl)
                 mdl_k = srt_model_val
-                lang_k = LANGUAGE_LABEL_TO_CODE.get(to_canonical_zh(srt_lang_lbl), "")
+                lang_k = _resolve_asr_lang_code(srt_lang_lbl)
                 ck = make_transcript_cache_key(
                     media_path or sub_path,
                     ws,
@@ -15830,6 +15859,8 @@ class ClipperApp(tk.Tk):
                     language=lang_k,
                     device=str(p.get("whisper_device", "auto") or "auto"),
                     device_state=device_state,
+                    ggml_cli_path=srt_ggml_cli,
+                    ggml_model_path=srt_ggml_model,
                 )
                 self.transcript_cache[ck] = [src, txt]
                 cache_dirty = True
@@ -15991,7 +16022,7 @@ class ClipperApp(tk.Tk):
                 + "，按需補轉中段 25 秒副歌歌詞進行二次確認...")
             )
             lyrics_reqs: List[dict[str, Any]] = []
-            lyrics_engine_key = ENGINE_LABEL_TO_KEY.get(to_canonical_zh(asr_engine_lbl), ENGINE_AUTO)
+            lyrics_engine_key = _resolve_asr_engine_key(asr_engine_lbl)
             for idx, clip in still_unnamed:
                 dur = max(10.0, float(clip.end_time) - float(clip.start_time))
                 l_start = int(float(clip.start_time) + dur * 0.32)
@@ -16663,9 +16694,11 @@ class ClipperApp(tk.Tk):
                 self.set_progress(((idx - 1) / total) * 70.0, tr_log(f"Step 1: 取得逐字稿 {idx}/{total}"))
                 win_start = max(0, cluster.start_sec - before_sec)
                 win_end = cluster.end_sec + after_sec
-                _step_b_engine = ENGINE_LABEL_TO_KEY.get(str(p["asr_engine_label"] if "asr_engine_label" in p else self.tab1_asr_engine_lbl_var.get()), ENGINE_AUTO)
+                _step_b_engine = _resolve_asr_engine_key(p["asr_engine_label"] if "asr_engine_label" in p else self.tab1_asr_engine_lbl_var.get())
                 _step_b_model = str(p["srt_model"] if "srt_model" in p else self.srt_model_var.get()).strip() or "large-v3-turbo"
-                _step_b_lang = LANGUAGE_LABEL_TO_CODE.get(str(p["srt_lang_label"] if "srt_lang_label" in p else self.srt_lang_lbl_var.get()), "")
+                _step_b_lang = _resolve_asr_lang_code(p["srt_lang_label"] if "srt_lang_label" in p else self.srt_lang_lbl_var.get())
+                _step_b_ggml_cli = str(p["srt_ggml_cli"] if "srt_ggml_cli" in p else self.srt_ggml_cli_var.get()).strip()
+                _step_b_ggml_model = str(p["srt_ggml_model"] if "srt_ggml_model" in p else self.srt_ggml_model_var.get()).strip()
                 _step_b_ai_sel = bool(p["glossary_ai_select"] if "glossary_ai_select" in p else self.glossary_ai_select_var.get())
                 _step_b_meta_st, _step_b_meta_gt = self.get_vod_meta_tags(
                     str(p["vod_folder"] if "vod_folder" in p else self._current_vod_folder),
@@ -16716,7 +16749,7 @@ class ClipperApp(tk.Tk):
                             title_override=str(p["vod_title"] or "") if "vod_title" in p else None,
                             uploader_override=str(p["vod_uploader"] if "vod_uploader" in p else self._current_vod_uploader),
                         )
-                    _step_b_engine = ENGINE_LABEL_TO_KEY.get(str(p["asr_engine_label"] if "asr_engine_label" in p else self.tab1_asr_engine_lbl_var.get()), ENGINE_AUTO)
+                    _step_b_engine = _resolve_asr_engine_key(p["asr_engine_label"] if "asr_engine_label" in p else self.tab1_asr_engine_lbl_var.get())
                     _step_b_pairs = self._get_glossary_translation_pairs(
                         target_lang=_step_b_lang if _step_b_lang in ("ja", "en", "ko", "yue", "id", "de", "fr", "zh-CN") else "zh-TW",
                         strict_lang_only=True,
@@ -16735,6 +16768,8 @@ class ClipperApp(tk.Tk):
                         glossary_pairs=_step_b_pairs,
                         device=str(p.get("whisper_device", "auto") or "auto"),
                         device_state=whisper_device_state,
+                        ggml_cli_path=_step_b_ggml_cli,
+                        ggml_model_path=_step_b_ggml_model,
                     )
                     self.transcript_cache[cache_key] = [source, transcript]
                     cache_dirty = True
@@ -17666,6 +17701,9 @@ class ClipperApp(tk.Tk):
                     video_only=video_only_mode,
                     browser_override=batch_base_params["browser"],
                     cloud_cut_mode_override=batch_base_params["cloud_cut_mode"],
+                    live_from_start_override=batch_base_params["live_from_start"],
+                    prefer_streamlink_twitch_override=batch_base_params["prefer_streamlink_twitch"],
+                    youtube_sponsorblock_override=batch_base_params["youtube_sponsorblock"],
                 )
 
             try:
@@ -17701,6 +17739,9 @@ class ClipperApp(tk.Tk):
                                 video_only=video_only_mode,
                                 browser_override=batch_base_params["browser"],
                                 cloud_cut_mode_override=batch_base_params["cloud_cut_mode"],
+                                live_from_start_override=batch_base_params["live_from_start"],
+                                prefer_streamlink_twitch_override=batch_base_params["prefer_streamlink_twitch"],
+                                youtube_sponsorblock_override=batch_base_params["youtube_sponsorblock"],
                             )
                             if not assets.get("_cancelled"):
                                 self._apply_downloaded_assets_to_ui(job.url, assets, update_url=True)

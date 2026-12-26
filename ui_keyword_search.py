@@ -92,6 +92,10 @@ from whisper_engine import (
 
     LANGUAGE_LABEL_TO_CODE,
 
+    _resolve_asr_engine_key,
+
+    _resolve_asr_lang_code,
+
     transcribe_media_to_segments,
 
     write_segments_to_srt,
@@ -1521,7 +1525,7 @@ class KeywordSearchWindow(tk.Toplevel):
 
         """依關鍵字秒搜選用的暫用引擎，自動反灰鎖定不適用的 Whisper 暫用模型欄"""
 
-        eng_key = ENGINE_LABEL_TO_KEY.get(self.app.tab1_temp_asr_engine_lbl_var.get(), ENGINE_AUTO)
+        eng_key = _resolve_asr_engine_key(self.app.tab1_temp_asr_engine_lbl_var.get())
 
         use_w_model = eng_key in (ENGINE_AUTO, "faster_whisper", "openai_whisper")
 
@@ -1533,7 +1537,7 @@ class KeywordSearchWindow(tk.Toplevel):
 
     def _on_index_engine_selected(self, _event: object = None) -> None:
 
-        eng_key = ENGINE_LABEL_TO_KEY.get(self.app.tab1_temp_asr_engine_lbl_var.get(), ENGINE_AUTO)
+        eng_key = _resolve_asr_engine_key(self.app.tab1_temp_asr_engine_lbl_var.get())
 
         self._sync_index_model_state()
 
@@ -1547,7 +1551,7 @@ class KeywordSearchWindow(tk.Toplevel):
 
                 on_fallback_whisper=lambda: (
 
-                    self.app.tab1_temp_asr_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[ENGINE_AUTO]),
+                    self.app.tab1_temp_asr_engine_lbl_var.set(tr_text(ENGINE_KEY_TO_LABEL[ENGINE_AUTO])),
 
                     self._sync_index_model_state(),
 
@@ -1615,11 +1619,11 @@ class KeywordSearchWindow(tk.Toplevel):
 
         engine_lbl = self.app.tab1_temp_asr_engine_lbl_var.get()
 
-        engine_key = ENGINE_LABEL_TO_KEY.get(engine_lbl, ENGINE_AUTO)
+        engine_key = _resolve_asr_engine_key(engine_lbl)
 
         model_size = self.app.tab1_temp_whisper_model_var.get().strip() or "small"
 
-        lang_code = LANGUAGE_LABEL_TO_CODE.get(self.app.srt_lang_lbl_var.get(), "")
+        lang_code = _resolve_asr_lang_code(self.app.srt_lang_lbl_var.get())
 
         ggml_cli = self.app.srt_ggml_cli_var.get().strip()
 

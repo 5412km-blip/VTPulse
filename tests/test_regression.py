@@ -15422,6 +15422,610 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
             finally:
                 bridge.stop()
 
+    def test_p0_1_real_highlight_clip_bridge_and_mcp_contract(self) -> None:
+        """P0-1：真實 HighlightClip 經 _get_bridge_highlights_snapshot → /api/highlights → MCP vtpulse_get_highlights 必保留正確起訖秒數與摘要。"""
+        import json
+        import socket
+        import urllib.request
+        from unittest import mock
+
+        import converter
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+        from models import HighlightClip
+
+        clip1 = HighlightClip(
+            is_highlight=True,
+            start_time=125.5,
+            end_time=189.25,
+            title="爆笑破防",
+            reason="",
+            peak_sec=150,
+            setup="挑戰高難度關卡",
+            punchline="一秒摔下懸崖",
+            selected=True,
+        )
+        clip2 = HighlightClip(
+            is_highlight=True,
+            start_time=600.0,
+            end_time=645.0,
+            title="神操作反殺",
+            reason="全場狂刷神操作",
+            peak_sec=620,
+            selected=False,
+        )
+        dummy_app = converter.ClipperApp.__new__(converter.ClipperApp)
+        dummy_app.clips = [clip1, clip2]
+        dummy_app._current_vod_url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+        dummy_app._bridge_snapshot = {"title": "測試實況"}
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        tok = "vtp_p01_real_clip_tok"
+        bridge = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+            on_focus=lambda: None,
+            on_open_settings=lambda: None,
+            get_highlights=lambda: converter.ClipperApp._get_bridge_highlights_snapshot(dummy_app),
+        )
+        bridge.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/highlights",
+                headers={"X-Clipper-Token": tok, "Host": f"127.0.0.1:{port}"},
+                method="GET",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                http_data = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(http_data["count"], 2)
+            h0 = http_data["highlights"][0]
+            self.assertEqual(h0["start_sec"], 125.5)
+            self.assertEqual(h0["end_sec"], 189.25)
+            self.assertEqual(h0["start_time"], "00:02:05")
+            self.assertEqual(h0["end_time"], "00:03:09")
+            self.assertIn("挑戰高難度關卡", h0["reason"])
+            self.assertIn("一秒摔下懸崖", h0["reason"])
+
+            with tempfile.TemporaryDirectory() as tmp_cfg:
+                cfg = Path(tmp_cfg) / "bridge_config.json"
+                cfg.write_text(json.dumps({"port": port, "token": tok}), encoding="utf-8")
+                srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=cfg, timeout_sec=5.0))
+                r_hi = srv.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "vtpulse_get_highlights", "arguments": {}},
+                })
+                self.assertFalse(r_hi["result"]["isError"])
+                mcp_data = json.loads(r_hi["result"]["content"][0]["text"])
+                self.assertEqual(mcp_data["highlights"][0]["start_sec"], 125.5)
+                self.assertEqual(mcp_data["highlights"][0]["end_sec"], 189.25)
+                self.assertEqual(mcp_data["highlights"][1]["start_sec"], 600.0)
+                self.assertEqual(mcp_data["highlights"][1]["end_sec"], 645.0)
+                self.assertTrue(mcp_data["highlights"][0]["reason"].strip())
+        finally:
+            bridge.stop()
+
+    def test_p0_2_four_locales_asr_engine_and_language_resolution_contract(self) -> None:
+        """P0-2：四語系（zh-TW/en/ja/ko）翻譯後的 ASR 引擎與語言下拉值必正確還原為標準鍵值。"""
+        from unittest import mock
+
+        import converter
+        import i18n
+        import whisper_engine as we
+
+        custom_lbl = "🧩 自訂：BlackBear-ASR"
+        custom_id = "custom:blackbear-asr"
+        orig_l2k = dict(we.ENGINE_LABEL_TO_KEY)
+        orig_k2l = dict(we.ENGINE_KEY_TO_LABEL)
+        try:
+            we.ENGINE_LABEL_TO_KEY[custom_lbl] = custom_id
+            we.ENGINE_KEY_TO_LABEL[custom_id] = custom_lbl
+
+            target_engines = [
+                we.ENGINE_COHERE_2B,
+                we.ENGINE_COHERE_NANO,
+                we.ENGINE_WHISPER_CPP,
+                we.ENGINE_OPENAI_WHISPER,
+                we.ENGINE_FASTER_WHISPER,
+                custom_id,
+            ]
+            target_langs = ["", "zh", "ja", "en", "ko", "yue"]
+
+            for lang in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(lang)
+                for eng_key in target_engines:
+                    zh_lbl = we.ENGINE_KEY_TO_LABEL[eng_key]
+                    disp_lbl = i18n.tr_text(zh_lbl)
+                    self.assertEqual(
+                        we._resolve_asr_engine_key(disp_lbl),
+                        eng_key,
+                        f"[{lang}] 引擎顯示文字 {disp_lbl!r} 未正確還原為 {eng_key!r}",
+                    )
+                    self.assertTrue(we._is_known_asr_engine_label(disp_lbl))
+
+                for lang_code in target_langs:
+                    zh_lang = we.LANGUAGE_CODE_TO_LABEL[lang_code]
+                    disp_lang = i18n.tr_text(zh_lang)
+                    self.assertEqual(
+                        we._resolve_asr_lang_code(disp_lang),
+                        lang_code,
+                        f"[{lang}] 語系顯示文字 {disp_lang!r} 未正確還原為 {lang_code!r}",
+                    )
+
+            # 驗證 _refresh_all_asr_engine_combos 在英文介面下不會把已翻譯引擎洗回繁中預設
+            i18n.set_language("en")
+
+            class _StrVar:
+                def __init__(self, val: str) -> None:
+                    self.val = val
+
+                def get(self) -> str:
+                    return self.val
+
+                def set(self, val: str) -> None:
+                    self.val = val
+
+            class _FakeCb:
+                def __init__(self) -> None:
+                    self.values: list[str] = []
+
+                def winfo_exists(self) -> bool:
+                    return True
+
+                def configure(self, **kw: Any) -> None:
+                    if "values" in kw:
+                        self.values = list(kw["values"])
+
+            dummy = converter.ClipperApp.__new__(converter.ClipperApp)
+            en_ggml = i18n.tr_text(we.ENGINE_KEY_TO_LABEL[we.ENGINE_WHISPER_CPP])
+            dummy.srt_engine_cb = _FakeCb()
+            dummy.srt_engine_lbl_var = _StrVar(en_ggml)
+            dummy.tab1_asr_engine_lbl_var = _StrVar(i18n.tr_text(custom_lbl))
+            dummy.tab1_temp_asr_engine_lbl_var = _StrVar("不存在的舊自訂模型")
+            dummy._sync_srt_engine_ui_states = lambda: None
+
+            with mock.patch.object(converter, "sync_custom_asr_engines", return_value=we.ENGINE_LABEL_TO_KEY):
+                converter.ClipperApp._refresh_all_asr_engine_combos(dummy)
+
+            self.assertEqual(dummy.srt_engine_lbl_var.get(), en_ggml)
+            self.assertEqual(dummy.tab1_asr_engine_lbl_var.get(), i18n.tr_text(custom_lbl))
+            self.assertEqual(
+                dummy.tab1_temp_asr_engine_lbl_var.get(),
+                i18n.tr_text(we.ENGINE_KEY_TO_LABEL[we.ENGINE_AUTO]),
+            )
+            self.assertIn(en_ggml, dummy.srt_engine_cb.values)
+        finally:
+            i18n.set_language("zh-TW")
+            we.ENGINE_LABEL_TO_KEY.clear()
+            we.ENGINE_LABEL_TO_KEY.update(orig_l2k)
+            we.ENGINE_KEY_TO_LABEL.clear()
+            we.ENGINE_KEY_TO_LABEL.update(orig_k2l)
+
+    def test_p0_3_media_ops_transcribe_with_whisper_delegation_and_local_only(self) -> None:
+        """P0-3：分頁 1 get_transcript_for_window／transcribe_with_whisper 統一委派 whisper_engine 並傳遞 custom:*、GGML 與僅本機 local_files_only。"""
+        import sys
+        import types
+        from unittest import mock
+
+        import media_ops
+        import whisper_engine as we
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_vid = Path(tmp) / "vod.mp4"
+            fake_vid.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+            captured: dict[str, Any] = {}
+
+            def _fake_transcribe(media_path: Path, **kwargs: Any):
+                captured["media_path"] = media_path
+                captured.update(kwargs)
+                return [we.SrtSegment(1.5, 4.0, "測試句")]
+
+            with mock.patch.object(we, "transcribe_media_to_segments", side_effect=_fake_transcribe):
+                src, txt = media_ops.get_transcript_for_window(
+                    video_path=fake_vid,
+                    subtitle_path=None,
+                    win_start=100.0,
+                    win_end=130.0,
+                    whisper_model="large-v3-turbo",
+                    engine="custom:blackbear-asr",
+                    language="ja",
+                    ggml_cli_path="C:/fake/whisper-cli.exe",
+                    ggml_model_path="C:/fake/ggml-medium.bin",
+                    device="cpu",
+                )
+
+            self.assertEqual(captured["media_path"], fake_vid)
+            self.assertEqual(captured["engine"], "custom:blackbear-asr")
+            self.assertEqual(captured["language"], "ja")
+            self.assertEqual(captured["ggml_cli_path"], "C:/fake/whisper-cli.exe")
+            self.assertEqual(captured["ggml_model_path"], "C:/fake/ggml-medium.bin")
+            self.assertEqual(captured["start_sec"], 100.0)
+            self.assertEqual(captured["duration_sec"], 30.0)
+            self.assertIn("[101.5s - 104.0s] 測試句", txt)
+            self.assertTrue(bool(src))
+
+            # 驗證 VTCLIP_LOCAL_ONLY_PRIVACY=1 時，media_ops._get_cached_faster_whisper 必傳 local_files_only=True
+            fw_calls: list[dict[str, Any]] = []
+
+            class _FakeWhisperModel:
+                def __init__(self, model_size: str, **kwargs: Any) -> None:
+                    fw_calls.append({"model_size": model_size, **kwargs})
+
+            fake_fw_mod = types.SimpleNamespace(WhisperModel=_FakeWhisperModel)
+            we.release_cached_whisper_models(log=None)
+            try:
+                with (
+                    mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}, clear=False),
+                    mock.patch.dict(sys.modules, {"faster_whisper": fake_fw_mod}),
+                    mock.patch.object(we, "_has_nvidia_cuda", return_value=False),
+                    mock.patch.object(we, "_register_cuda_dll_directories"),
+                ):
+                    media_ops._get_cached_faster_whisper("small", device="cpu")
+                self.assertEqual(len(fw_calls), 1)
+                self.assertTrue(fw_calls[0].get("local_files_only"), fw_calls[0])
+            finally:
+                we.release_cached_whisper_models(log=None)
+
+    def test_p0_4_bridge_dns_private_ip_ssrf_matrix(self) -> None:
+        """P0-4：所有橋接收受網址路由與 preflight（含 .mp4 直連、download_media 與 thumbnail_url）必攔截解析至內網／迴圈 IP 的網域。"""
+        import json
+        import socket
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+
+        import local_bridge
+
+        dns_map = {
+            "priv-loopback.example": "127.0.0.1",
+            "priv-rfc1918.example": "10.0.0.8",
+            "public-ok.example": "93.184.216.34",
+        }
+
+        orig_getaddrinfo = socket.getaddrinfo
+
+        def _fake_getaddrinfo(host: str, port: Any, *args: Any, **kwargs: Any):
+            h_low = str(host or "").lower().rstrip(".")
+            if h_low in dns_map:
+                return [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (dns_map[h_low], int(port or 0)))]
+            if h_low in ("127.0.0.1", "localhost", "::1"):
+                return orig_getaddrinfo(host, port, *args, **kwargs)
+            raise socket.gaierror(11001, "getaddrinfo failed")
+
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+        tok = "vtp_p04_ssrf_tok"
+        received: list[dict[str, Any]] = []
+        bridge = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True},
+            on_send_url=lambda payload: (received.append(dict(payload)) or "ok"),
+            on_add_marker=lambda _p: None,
+            on_focus=lambda: None,
+            on_open_settings=lambda: None,
+        )
+        bridge.start()
+        try:
+            with mock.patch.object(local_bridge.socket, "getaddrinfo", side_effect=_fake_getaddrinfo):
+                # 1. preflight_video_download_url：.mp4 副檔名不得繞過 DNS 檢查
+                ok_mp4, _err_mp4 = local_bridge.preflight_video_download_url(
+                    "http://priv-loopback.example/video.mp4"
+                )
+                self.assertFalse(ok_mp4)
+
+                def _post(path: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=json.dumps(body).encode("utf-8"),
+                        headers={
+                            "Content-Type": "application/json",
+                            "X-Clipper-Token": tok,
+                            "Host": f"127.0.0.1:{port}",
+                        },
+                        method="POST",
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=5.0) as resp:
+                            return resp.status, json.loads(resp.read().decode("utf-8"))
+                    except urllib.error.HTTPError as exc:
+                        return exc.code, json.loads(exc.read().decode("utf-8"))
+
+                # 2. /api/send_url（download_video .mp4 與 download_media）必 400
+                st1, _ = _post("/api/send_url", {"url": "http://priv-loopback.example/internal.mp4", "action": "download_video"})
+                self.assertEqual(st1, 400)
+                st2, _ = _post("/api/send_url", {"url": "http://priv-rfc1918.example/secret.png", "action": "download_media"})
+                self.assertEqual(st2, 400)
+
+                # 3. /api/send_range 必 400
+                st3, _ = _post("/api/send_range", {
+                    "url": "http://priv-rfc1918.example/live.m3u8",
+                    "action": "download_video",
+                    "start_sec": 10,
+                    "end_sec": 30,
+                })
+                self.assertEqual(st3, 400)
+
+                # 4. /api/send_urls_batch 全為內網解析網域必 400
+                st4, _ = _post("/api/send_urls_batch", {
+                    "urls": ["http://priv-loopback.example/a.mp4", "http://priv-rfc1918.example/b.png"],
+                    "action": "download_media",
+                })
+                self.assertEqual(st4, 400)
+                self.assertEqual(len(received), 0)
+
+                # 5. 公開網址搭配內網解析 thumbnail_url：thumbnail_url 必須被清除
+                st5, _ = _post("/api/send_url", {
+                    "url": "https://public-ok.example/video/123",
+                    "action": "download_thumbnail",
+                    "thumbnail_url": "http://priv-loopback.example/thumb.jpg",
+                })
+                self.assertEqual(st5, 202)
+                self.assertEqual(len(received), 1)
+                self.assertNotIn("thumbnail_url", received[0])
+        finally:
+            bridge.stop()
+
+    def test_p1_1_dual_trim_qt_and_tk_behavior_and_shortcut_persistence(self) -> None:
+        """P1-1：Qt jump_start 跳 start_sec、Esc 關閉、取消仍保留自訂快捷鍵；Tk 切鍵位保留 acc_tip 且具備還原預設按鈕。"""
+        import importlib.util
+        import json
+        from unittest import mock
+
+        import converter
+        import trim_shortcuts
+        import ui_trim_tk
+
+        # 1. Tk ClipTrimDialog：切換快捷鍵方案後必保留 _acc_tip
+        class _DummyVar:
+            def __init__(self, v: Any = "") -> None:
+                self.v = v
+
+            def get(self) -> Any:
+                return self.v
+
+            def set(self, v: Any) -> None:
+                self.v = v
+
+        dummy_tk = ui_trim_tk.ClipTrimDialog.__new__(ui_trim_tk.ClipTrimDialog)
+        dummy_tk._acc_tip = " ｜ ✅ 已啟用精準影格切片（硬體加速）"
+        dummy_tk._keymap = trim_shortcuts.get_effective_keymap(trim_shortcuts.PRESET_DAVINCI, {})
+        dummy_tk.shortcut_preset_var = _DummyVar(trim_shortcuts.PRESET_PREMIERE)
+        dummy_tk.shortcut_hint_var = _DummyVar("")
+        dummy_tk.play_status_var = _DummyVar("")
+        dummy_tk.app = mock.MagicMock()
+        dummy_tk.app.trim_custom_shortcuts = {}
+        dummy_tk._ime_guard = mock.MagicMock()
+        dummy_tk.focus_set = lambda: None
+
+        ui_trim_tk.ClipTrimDialog._on_shortcut_preset_changed(dummy_tk)
+        self.assertIn("精準影格切片", dummy_tk.shortcut_hint_var.get())
+
+        # 驗證 ShortcutConfigDialog 原始碼已移除寫死 geometry("560x560") 並接入 trim.shortcut_reset_btn
+        tk_src = (Path(__file__).resolve().parent.parent / "ui_trim_tk.py").read_text(encoding="utf-8")
+        self.assertNotIn('self.geometry("560x560")', tk_src)
+        self.assertIn('t("trim.shortcut_reset_btn")', tk_src)
+
+        # 2. Qt QtTrimWindow：jump_start / Esc / 取消保留快捷鍵寫出 result.json
+        if importlib.util.find_spec("PySide6") is not None:
+            import trim_qt
+            from PySide6.QtCore import QEvent, Qt
+            from PySide6.QtGui import QKeyEvent
+            from PySide6.QtWidgets import QApplication
+
+            os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+            qapp = QApplication.instance() or QApplication([])
+            with tempfile.TemporaryDirectory() as tmp:
+                res_path = Path(tmp) / "result.json"
+                job = {
+                    "clip_idx": 0,
+                    "video_path": str(Path(tmp) / "missing.mp4"),
+                    "video_dur": 200.0,
+                    "start_sec": 40.0,
+                    "end_sec": 80.0,
+                    "playhead_sec": 55.0,
+                    "title": "Test",
+                    "shortcut_preset": trim_shortcuts.PRESET_DAVINCI,
+                    "custom_shortcuts": {},
+                }
+                win = trim_qt.QtTrimWindow(job, result_path=res_path)
+                try:
+                    seek_targets: list[float] = []
+                    with mock.patch.object(win, "_seek_to", side_effect=lambda sec, auto_play=False: seek_targets.append(float(sec))):
+                        win._dispatch_shortcut_action("jump_start", 1.0)
+                    self.assertEqual(seek_targets, [40.0], "jump_start 必須跳至 start_sec，不可跳至 initial_playhead_sec")
+
+                    # 修改自訂快捷鍵後按 Esc 關閉，result.json 必含 action=cancel 與新 custom_shortcuts
+                    win.apply_custom_shortcuts({"play_pause": "K", "mark_in": "I", "mark_out": "O"})
+                    self.assertTrue(win._shortcuts_modified)
+                    esc_ev = QKeyEvent(QEvent.Type.KeyPress, Qt.Key.Key_Escape, Qt.KeyboardModifier.NoModifier)
+                    win.keyPressEvent(esc_ev)
+                    qapp.processEvents()
+                finally:
+                    try:
+                        win.close()
+                    except Exception:
+                        pass
+                self.assertTrue(res_path.is_file(), "取消／Esc 關閉後必須落盤 result.json 以保存自訂快捷鍵")
+                saved_payload = json.loads(res_path.read_text(encoding="utf-8"))
+                self.assertEqual(saved_payload["action"], "cancel")
+                self.assertEqual(saved_payload["shortcut_preset"], trim_shortcuts.PRESET_CUSTOM)
+                self.assertEqual(saved_payload["custom_shortcuts"].get("play_pause"), "K")
+
+                # 驗證 ClipperApp._apply_qt_trim_result 在 action=="cancel" 時仍寫回快捷鍵設定
+                dummy_app = converter.ClipperApp.__new__(converter.ClipperApp)
+                dummy_app.trim_shortcut_preset = trim_shortcuts.PRESET_DAVINCI
+                dummy_app.trim_custom_shortcuts = {}
+                saved_cfg = []
+                dummy_app._save_config = lambda: saved_cfg.append(True)
+                dummy_app.clips = []
+                converter.ClipperApp._apply_qt_trim_result(
+                    dummy_app, 0, Path(tmp) / "missing.mp4", 200.0, saved_payload
+                )
+                self.assertTrue(saved_cfg)
+                self.assertEqual(dummy_app.trim_shortcut_preset, trim_shortcuts.PRESET_CUSTOM)
+                self.assertEqual(dummy_app.trim_custom_shortcuts.get("play_pause"), "K")
+
+    def test_p0_5_p0_6_ast_create_no_window_and_env_check_local_only_contract(self) -> None:
+        """P0-5／P0-6／P1-4／P1-6／P2-3：AST 守門 Windows subprocess CREATE_NO_WINDOW、健檢 UI 僅本機攔截與發版排除目錄。"""
+        import ast
+        from unittest import mock
+
+        import bot
+        import converter
+        import env_check
+        from scripts import pre_release_check
+
+        root = Path(__file__).resolve().parent.parent
+
+        # 1. P2-3：pre_release_check.collect_python_source_files 必排除 bin / dist / cache
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            (troot / "app.py").write_text("x = 1\n", encoding="utf-8")
+            for sub in ("bin/streamlink", "dist/pkg", "cache/tmp"):
+                d = troot / sub
+                d.mkdir(parents=True, exist_ok=True)
+                (d / "ignored.py").write_text("undefined_var_should_not_be_scanned\n", encoding="utf-8")
+            collected = [p.relative_to(troot).as_posix() for p in pre_release_check.collect_python_source_files(troot)]
+            self.assertEqual(collected, ["app.py"])
+
+        # 2. P0-6：AST 掃描全專案正式 .py 不可出現 shell=True 或 Windows 分支漏加 CREATE_NO_WINDOW
+        violations: list[str] = []
+        for py_path in pre_release_check.collect_python_source_files(root):
+            rel = py_path.relative_to(root).as_posix()
+            if rel.startswith(("tests/", "scripts/")) or rel == "test.py":
+                continue
+            src = py_path.read_text(encoding="utf-8", errors="replace")
+            tree = ast.parse(src, filename=rel)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                if not isinstance(node.func, ast.Attribute):
+                    continue
+                if not (isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess"):
+                    continue
+                if node.func.attr not in ("Popen", "run", "call", "check_call", "check_output"):
+                    continue
+                for kw in node.keywords:
+                    if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                        violations.append(f"{rel}:{node.lineno} shell=True")
+                # 跳過明確呼叫 macOS/Linux open 或 xdg-open 的非 Windows 分支
+                first_cmd = ""
+                if node.args and isinstance(node.args[0], (ast.List, ast.Tuple)) and node.args[0].elts:
+                    elt0 = node.args[0].elts[0]
+                    if isinstance(elt0, ast.Constant) and isinstance(elt0.value, str):
+                        first_cmd = elt0.value
+                if first_cmd in ("open", "xdg-open"):
+                    continue
+                has_cf = any(kw.arg == "creationflags" for kw in node.keywords)
+                has_kw_unpack = any(kw.arg is None for kw in node.keywords)
+                if not (has_cf or has_kw_unpack):
+                    violations.append(f"{rel}:{node.lineno} missing creationflags")
+        self.assertEqual(violations, [], f"發現未符合 CREATE_NO_WINDOW／無 shell=True 規範之處：{violations}")
+
+        # 3. P0-5：EnvCheckDialog._run_item_action(winget_*) 與 _check_update 僅依 local_only_privacy_var 即必須攔截
+        class _BoolVar:
+            def __init__(self, val: bool) -> None:
+                self._val = val
+
+            def get(self) -> bool:
+                return self._val
+
+        class _StrVar:
+            def __init__(self) -> None:
+                self.val = ""
+
+            def set(self, v: str) -> None:
+                self.val = v
+
+        dlg = env_check.EnvCheckDialog.__new__(env_check.EnvCheckDialog)
+        dlg.app = mock.MagicMock()
+        dlg.app.local_only_privacy_var = _BoolVar(True)
+        # 故意移除不存在的舊誤拼屬性
+        del dlg.app.local_only_privacy
+        dlg._installing_winget = False
+        dlg._checking_update = False
+        dlg.header_status_var = _StrVar()
+
+        item = env_check.EnvCheckItem(
+            key="ffmpeg",
+            group=env_check.GROUP_REQUIRED,
+            title_key="env_check.item_ffmpeg",
+            status=env_check.STATUS_ERROR,
+            summary="missing",
+            action_kind="winget_ffmpeg",
+            action_target="Gyan.FFmpeg",
+        )
+        with (
+            mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False),
+            mock.patch.object(env_check.messagebox, "showwarning") as m_warn,
+            mock.patch.object(env_check.messagebox, "askyesno") as m_ask,
+            mock.patch.object(env_check.subprocess, "run") as m_sub,
+        ):
+            env_check.EnvCheckDialog._run_item_action(dlg, item)
+            m_warn.assert_called_once()
+            m_ask.assert_not_called()
+            m_sub.assert_not_called()
+
+        with (
+            mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False),
+            mock.patch.object(env_check.messagebox, "showinfo") as m_info,
+            mock.patch.object(env_check, "check_github_update") as m_upd,
+        ):
+            env_check.EnvCheckDialog._check_update(dlg)
+            m_info.assert_called_once()
+            m_upd.assert_not_called()
+
+        # 4. P1-4：download_vod_assets 直播錄製退回 yt-dlp 時必套用 live_quality
+        captured_cmds: list[list[str]] = []
+
+        class _LiveProc:
+            def __init__(self, fpath: Path) -> None:
+                self.pid = 88888
+                self.stdin = None
+                self.returncode = 0
+                fpath.write_bytes(b"\x00" * (600 * 1024))
+                self.stdout = iter([])
+
+            def poll(self):
+                return 0
+
+            def wait(self, timeout=None):
+                return 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp)
+            live_file = out_dir / "vod.mkv"
+
+            def _fake_popen(cmd, *a, **kw):
+                captured_cmds.append(list(cmd))
+                return _LiveProc(live_file)
+
+            with (
+                mock.patch.object(bot.subprocess, "Popen", side_effect=_fake_popen),
+                mock.patch.object(bot, "_get_yt_dlp_bin", return_value="yt-dlp.exe"),
+                mock.patch.object(bot, "_get_js_runtime_args", return_value=[]),
+            ):
+                bot.download_vod_assets(
+                    url="https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+                    output_dir=out_dir,
+                    prefix="vod",
+                    is_live_hint=True,
+                    prefer_streamlink_twitch=False,
+                    live_quality="720p",
+                )
+        self.assertTrue(captured_cmds)
+        cmd0 = captured_cmds[0]
+        f_idx = cmd0.index("-f")
+        self.assertEqual(cmd0[f_idx + 1], bot.get_ytdlp_live_format_spec("720p"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -794,6 +794,9 @@ class QtTrimWindow(QMainWindow):
 
         self.shortcut_preset = str(job.get("shortcut_preset") or PRESET_DAVINCI)
         self.custom_shortcuts: Dict[str, str] = dict(job.get("custom_shortcuts") or {})
+        self._initial_shortcut_preset = self.shortcut_preset
+        self._initial_custom_shortcuts: Dict[str, str] = dict(self.custom_shortcuts)
+        self._shortcuts_modified = False
         self._keymap = get_effective_keymap(self.shortcut_preset, self.custom_shortcuts)
         self._ime_guard = WinImeGuard()
         self._ime_target = _QtImeWrapper(self)
@@ -1132,6 +1135,14 @@ class QtTrimWindow(QMainWindow):
         if self.title_edit.hasFocus():
             super().keyPressEvent(event)
             return
+        if event.key() == Qt.Key.Key_Escape:
+            try:
+                self.player.stop()
+            except Exception:
+                pass
+            event.accept()
+            self.close()
+            return
         mods = event.modifiers()
         ctrl_on = bool(mods & Qt.KeyboardModifier.ControlModifier)
         alt_on = bool(mods & Qt.KeyboardModifier.AltModifier)
@@ -1185,7 +1196,7 @@ class QtTrimWindow(QMainWindow):
         elif action == "preview_tail":
             self._preview_tail()
         elif action == "jump_start":
-            self._seek_to(self.initial_playhead_sec, auto_play=False)
+            self._seek_to(self.start_sec, auto_play=False)
         elif action == "jump_end":
             self._seek_to(self.end_sec, auto_play=False)
         elif action == "apply":
@@ -1209,6 +1220,10 @@ class QtTrimWindow(QMainWindow):
                 cleaned[act] = val
         self.custom_shortcuts = cleaned
         self.shortcut_preset = PRESET_CUSTOM
+        self._shortcuts_modified = (
+            self.shortcut_preset != self._initial_shortcut_preset
+            or dict(self.custom_shortcuts) != self._initial_custom_shortcuts
+        )
         if hasattr(self, "preset_combo"):
             self.preset_combo.blockSignals(True)
             try:
@@ -1278,6 +1293,10 @@ class QtTrimWindow(QMainWindow):
 
     def _on_preset_changed(self, preset_name: str) -> None:
         self.shortcut_preset = preset_name
+        self._shortcuts_modified = (
+            self.shortcut_preset != self._initial_shortcut_preset
+            or dict(self.custom_shortcuts) != self._initial_custom_shortcuts
+        )
         self._sync_shortcut_ui()
 
     def _on_rate_changed(self) -> None:
@@ -1603,8 +1622,10 @@ class QtTrimWindow(QMainWindow):
             self.player.setSource(QUrl())
         except Exception:
             pass
-        if self.result_path is not None and not self.result_path.is_file():
-            self._save_result("cancel")
+        if self.result_payload.get("action") not in ("apply", "apply_and_export"):
+            self.result_payload = self.build_result_payload("cancel")
+            if self.result_path is not None and (not self.result_path.is_file() or self._shortcuts_modified):
+                self._save_result("cancel")
         super().closeEvent(event)
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import ctypes
 import importlib.metadata
-from i18n import t, tr_log
+from i18n import t, to_canonical_zh, tr_log, tr_text
 import os
 import random
 import re
@@ -132,6 +132,37 @@ def sync_custom_asr_engines() -> Dict[str, str]:
 
 sync_custom_asr_engines()
 
+
+def _resolve_asr_engine_key(label: Any) -> str:
+    """將介面轉錄引擎下拉選單顯示文字（含四語翻譯與自訂模型）還原為標準 ASR 引擎鍵值。"""
+    raw = str(label or "").strip()
+    if not raw:
+        return ENGINE_AUTO
+    if raw in ENGINE_LABEL_TO_KEY:
+        return ENGINE_LABEL_TO_KEY[raw]
+    if raw in ENGINE_KEY_TO_LABEL:
+        return raw
+    canon = to_canonical_zh(raw)
+    if canon in ENGINE_LABEL_TO_KEY:
+        return ENGINE_LABEL_TO_KEY[canon]
+    for k_lbl, k_id in ENGINE_LABEL_TO_KEY.items():
+        if tr_text(k_lbl) == raw:
+            return k_id
+    return ENGINE_AUTO
+
+
+def _is_known_asr_engine_label(label: Any) -> bool:
+    """判斷下拉選單顯示文字（含四語翻譯）是否仍對應目前註冊的有效轉錄引擎。"""
+    raw = str(label or "").strip()
+    if not raw:
+        return False
+    if raw in ENGINE_LABEL_TO_KEY or raw in ENGINE_KEY_TO_LABEL:
+        return True
+    if to_canonical_zh(raw) in ENGINE_LABEL_TO_KEY:
+        return True
+    return any(tr_text(k_lbl) == raw for k_lbl in ENGINE_LABEL_TO_KEY)
+
+
 FASTER_WHISPER_MODELS: List[str] = [
     "large-v3-turbo",
     "large-v2",
@@ -153,6 +184,25 @@ LANGUAGE_LABEL_TO_CODE: Dict[str, str] = {
     "法文 (fr)": "fr",
 }
 LANGUAGE_CODE_TO_LABEL: Dict[str, str] = {v: k for k, v in LANGUAGE_LABEL_TO_CODE.items()}
+
+
+def _resolve_asr_lang_code(label: Any) -> str:
+    """將介面原語言下拉選單顯示文字（含四語翻譯）還原為標準語系代碼。"""
+    raw = str(label or "").strip()
+    if not raw:
+        return ""
+    if raw in LANGUAGE_LABEL_TO_CODE:
+        return LANGUAGE_LABEL_TO_CODE[raw]
+    if raw in LANGUAGE_CODE_TO_LABEL:
+        return raw
+    canon = to_canonical_zh(raw)
+    if canon in LANGUAGE_LABEL_TO_CODE:
+        return LANGUAGE_LABEL_TO_CODE[canon]
+    for k_lbl, k_code in LANGUAGE_LABEL_TO_CODE.items():
+        if tr_text(k_lbl) == raw:
+            return k_code
+    return ""
+
 
 TARGET_LANG_NONE = "none"
 TARGET_LANG_LABEL_TO_CODE: Dict[str, str] = {

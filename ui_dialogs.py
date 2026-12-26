@@ -102,6 +102,10 @@ from whisper_engine import (
 
     ENGINE_LABEL_TO_KEY,
 
+    _is_known_asr_engine_label,
+
+    _resolve_asr_engine_key,
+
 )
 
 from ui_tags_groups import (
@@ -1843,13 +1847,13 @@ class AppSettingsDialog(tk.Toplevel):
 
             if self.winfo_exists() and hasattr(self, "tab1_asr_cb"):
 
-                vals = list(ENGINE_LABEL_TO_KEY.keys())
+                vals = [tr_text(k) for k in ENGINE_LABEL_TO_KEY.keys()]
 
                 self.tab1_asr_cb.configure(values=vals)
 
-                if self.tab1_asr_engine_lbl_var.get() not in ENGINE_LABEL_TO_KEY:
+                if not _is_known_asr_engine_label(self.tab1_asr_engine_lbl_var.get()):
 
-                    self.tab1_asr_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[ENGINE_AUTO])
+                    self.tab1_asr_engine_lbl_var.set(tr_text(ENGINE_KEY_TO_LABEL[ENGINE_AUTO]))
 
 
 
@@ -2125,7 +2129,7 @@ class AppSettingsDialog(tk.Toplevel):
 
     def _on_tab1_asr_engine_selected(self, _event: object = None) -> None:
 
-        eng_key = ENGINE_LABEL_TO_KEY.get(self.tab1_asr_engine_lbl_var.get(), ENGINE_AUTO)
+        eng_key = _resolve_asr_engine_key(self.tab1_asr_engine_lbl_var.get())
 
         if eng_key in COHERE_ENGINES and not self.app._is_cohere_variant_ready(eng_key):
 
@@ -2135,7 +2139,7 @@ class AppSettingsDialog(tk.Toplevel):
 
                 parent=self,
 
-                on_fallback_whisper=lambda: self.tab1_asr_engine_lbl_var.set(ENGINE_KEY_TO_LABEL[ENGINE_AUTO]),
+                on_fallback_whisper=lambda: self.tab1_asr_engine_lbl_var.set(tr_text(ENGINE_KEY_TO_LABEL[ENGINE_AUTO])),
 
             )
 

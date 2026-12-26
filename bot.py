@@ -3963,7 +3963,7 @@ def download_vod_assets(
                 if live_record_mode:
                     # 直播即時側錄：移除 --concurrent-fragments 採循序穩定串流，啟用 --hls-use-mpegts 與 MKV 抗損毀容器
                     cmd.extend([
-                        "-f", "bestvideo+bestaudio/best",
+                        "-f", get_ytdlp_live_format_spec(live_quality),
                         "--hls-use-mpegts",
                         "--merge-output-format", "mkv",
                         "--remux-video", "mkv",

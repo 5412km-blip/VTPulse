@@ -1433,7 +1433,7 @@ def preflight_video_download_url(
        明確回傳 image/*、text/css、application/javascript、font/* 等非影音且非 HTML 類型時直接拒絕。
     """
     u = str(url or "").strip()
-    if not _is_valid_bridge_url(u):
+    if not _is_valid_bridge_url_resolved(u):
         return False, _bt("invalid_public_url")
     parsed = urlsplit(u)
     path_low = (parsed.path or "").lower()
@@ -1453,8 +1453,6 @@ def preflight_video_download_url(
         return True, ""
     if is_major_video_platform_url(u) or ext in _VIDEO_MEDIA_EXTS:
         return True, ""
-    if not _is_valid_bridge_url_resolved(u):
-        return False, _bt("invalid_public_url")
 
     headers = {
         "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -2344,7 +2342,7 @@ class LocalBridgeServer:
                     seen_urls: set[str] = set()
                     for item in raw_urls:
                         u = str(item or "").strip()
-                        if _is_valid_bridge_url(u) and u not in seen_urls:
+                        if _is_valid_bridge_url_resolved(u) and u not in seen_urls:
                             seen_urls.add(u)
                             valid_urls.append(u)
                     if not valid_urls:
@@ -2410,7 +2408,7 @@ class LocalBridgeServer:
                     return
 
                 url = str(body.get("url") or "").strip()
-                if not _is_valid_bridge_url(url):
+                if not _is_valid_bridge_url_resolved(url):
                     self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
                     return
 
@@ -2436,7 +2434,7 @@ class LocalBridgeServer:
                     else:
                         body.pop("user_agent", None)
                     raw_thumb = str(body.get("thumbnail_url") or "").strip()
-                    if raw_thumb and _is_valid_bridge_url(raw_thumb):
+                    if raw_thumb and _is_valid_bridge_url_resolved(raw_thumb):
                         body["thumbnail_url"] = raw_thumb
                     else:
                         body.pop("thumbnail_url", None)

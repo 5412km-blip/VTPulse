@@ -300,9 +300,9 @@ def validate_undefined_names(files: Iterable[Path], root: Path = PROJECT_ROOT) -
 
 
 def collect_python_source_files(root: Path = PROJECT_ROOT) -> List[Path]:
-    """列出專案 Python 原始碼，排除虛擬環境、建置輸出與快取目錄。"""
+    """列出專案 Python 原始碼，排除虛擬環境、建置輸出、隔離元件與快取目錄。"""
     sources: List[Path] = []
-    excluded_dirs = {".git", ".venv", "venv", "build", "__pycache__"}
+    excluded_dirs = {".git", ".venv", "venv", "bin", "build", "dist", "cache", "__pycache__"}
     for dirpath, dirnames, filenames in os.walk(root):
         cur_dir = Path(dirpath)
         rel_dir = cur_dir.relative_to(root).as_posix()

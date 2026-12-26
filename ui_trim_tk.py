@@ -151,11 +151,9 @@ class ShortcutConfigDialog(tk.Toplevel):
 
         super().__init__(parent)
 
-        self.title(tr_text("自訂剪輯快捷鍵"))
+        self.withdraw()
 
-        self.geometry("560x560")
-
-        self.minsize(500, 480)
+        self.title(t("trim.shortcut_dialog_title"))
 
         self.transient(parent)
 
@@ -186,6 +184,22 @@ class ShortcutConfigDialog(tk.Toplevel):
         self.bind("<KeyPress>", self._on_record_keypress)
 
         self.update_idletasks()
+        if hasattr(self, "_list_canvas") and hasattr(self, "_list_inner"):
+            self._list_canvas.configure(
+                width=520,
+                height=min(360, max(240, self._list_inner.winfo_reqheight() + 8)),
+            )
+        fit_fn = getattr(parent, "_fit_dialog_to_content", None) or getattr(
+            getattr(parent, "app", None), "_fit_dialog_to_content", None
+        )
+        if callable(fit_fn):
+            fit_fn(self, min_w=520, max_w=680, min_h=420, max_h=680)
+        else:
+            w = max(520, min(680, self.winfo_reqwidth() + 24))
+            h = max(420, min(680, self.winfo_reqheight() + 24))
+            self.geometry(f"{w}x{h}")
+            self.minsize(500, 420)
+            self.deiconify()
 
         self._ime_guard.disable_ime(self)
 
@@ -242,6 +256,10 @@ class ShortcutConfigDialog(tk.Toplevel):
         sb = ttk.Scrollbar(list_wrap, orient="vertical", command=canvas.yview)
 
         inner = ttk.Frame(canvas)
+
+        self._list_canvas = canvas
+
+        self._list_inner = inner
 
         inner.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
 
@@ -322,10 +340,17 @@ class ShortcutConfigDialog(tk.Toplevel):
 
 
 
-        self.save_btn = ttk.Button(bottom, text="✓ 儲存並套用（切換為自訂）", command=self._save_and_close, state="disabled")
+        self.reset_btn = ttk.Button(
+            bottom,
+            text=t("trim.shortcut_reset_btn"),
+            command=lambda: self._load_base_preset(PRESET_DAVINCI),
+        )
+        self.reset_btn.pack(side="left", padx=(0, 8))
+
+        self.save_btn = ttk.Button(bottom, text=t("trim.shortcut_save_btn"), command=self._save_and_close, state="disabled")
         self.save_btn.pack(side="left")
 
-        self.cancel_btn = ttk.Button(bottom, text="取消", command=self._request_close)
+        self.cancel_btn = ttk.Button(bottom, text=t("trim.shortcut_cancel_btn"), command=self._request_close)
         self.cancel_btn.pack(side="right")
 
 
@@ -842,7 +867,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         # 快捷鍵提示列（依所選方案或自訂按鍵即時更新，並標註目前切片精度模式）
 
-        acc_tip = (
+        self._acc_tip = (
 
             " ｜ ✅ 已啟用精準影格切片（硬體加速）"
 
@@ -854,7 +879,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.shortcut_hint_var = tk.StringVar(
 
-            value=format_shortcut_hint(self._keymap) + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做" + acc_tip
+            value=tr_log(self._format_shortcut_hint_text())
 
         )
 
@@ -914,6 +939,20 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
+    def _format_shortcut_hint_text(self) -> str:
+
+        return (
+
+            format_shortcut_hint(self._keymap)
+
+            + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做"
+
+            + getattr(self, "_acc_tip", "")
+
+        )
+
+
+
     def _is_typing_title(self) -> bool:
 
         return self.focus_get() is self.title_entry
@@ -928,11 +967,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._keymap = get_effective_keymap(preset, self.app.trim_custom_shortcuts)
 
-        self.shortcut_hint_var.set(
-
-            tr_log(format_shortcut_hint(self._keymap) + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做")
-
-        )
+        self.shortcut_hint_var.set(tr_log(self._format_shortcut_hint_text()))
 
         self.app._save_config()
 
@@ -958,11 +993,7 @@ class ClipTrimDialog(tk.Toplevel):
 
             self._keymap = get_effective_keymap(PRESET_CUSTOM, self.app.trim_custom_shortcuts)
 
-            self.shortcut_hint_var.set(
-
-                tr_log(format_shortcut_hint(self._keymap) + " ｜ Ctrl+Z 復原 ｜ Ctrl+Y/Ctrl+Shift+Z 重做")
-
-            )
+            self.shortcut_hint_var.set(tr_log(self._format_shortcut_hint_text()))
 
             self.app._save_config()
 

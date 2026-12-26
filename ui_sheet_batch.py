@@ -1913,6 +1913,9 @@ class SheetBatchWindow(tk.Toplevel):
         browser = self.app._get_selected_browser()
         clips_base = Path(self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
         local_only = bool(self.app.local_only_privacy_var.get())
+        live_from_start = bool(self.app.live_from_start_var.get()) if hasattr(self.app, "live_from_start_var") else False
+        prefer_streamlink_twitch = bool(self.app.prefer_streamlink_twitch_var.get()) if hasattr(self.app, "prefer_streamlink_twitch_var") else True
+        youtube_sponsorblock = bool(self.app.youtube_sponsorblock_var.get()) if hasattr(self.app, "youtube_sponsorblock_var") else False
         song_mode_snapshot = (
             to_canonical_zh(self.song_split_mode_var.get().strip())
             if getattr(self, "_song_split_unlocked", False)
@@ -1991,6 +1994,9 @@ class SheetBatchWindow(tk.Toplevel):
             assets = self.app._download_assets_for_url(
                 row.url, use_progress=False, tag="表格批次", background=True,
                 browser_override=browser, cloud_cut_mode_override=use_cloud_cut,
+                live_from_start_override=live_from_start,
+                prefer_streamlink_twitch_override=prefer_streamlink_twitch,
+                youtube_sponsorblock_override=youtube_sponsorblock,
             )
             if assets.get("_cancelled"):
                 row.status = "已取消"
@@ -2180,6 +2186,9 @@ class SheetBatchWindow(tk.Toplevel):
                                     cookies_from_browser=browser or None,
                                     download_video=want_video,
                                     download_chat=True,
+                                    live_from_start=live_from_start,
+                                    prefer_streamlink_twitch=prefer_streamlink_twitch,
+                                    youtube_sponsorblock=youtube_sponsorblock,
                                     cancel_token=tok,
                                     log=_bg_log,
                                 )

@@ -27,6 +27,8 @@ from whisper_engine import (
     ENGINE_LABEL_TO_KEY,
     LANGUAGE_LABEL_TO_CODE,
     SrtSegment,
+    _resolve_asr_engine_key,
+    _resolve_asr_lang_code,
     transcribe_media_to_segments,
     write_segments_to_srt,
 )
@@ -371,10 +373,10 @@ class LyricsAlignDialog(tk.Toplevel):
 
         # 在主執行緒安全取出目前字幕分頁引擎設定
         engine_lbl = self.app.srt_engine_lbl_var.get() if hasattr(self.app, "srt_engine_lbl_var") else ""
-        engine_key = ENGINE_LABEL_TO_KEY.get(engine_lbl, ENGINE_AUTO)
+        engine_key = _resolve_asr_engine_key(engine_lbl)
         model_size = self.app.srt_model_var.get().strip() if hasattr(self.app, "srt_model_var") else "large-v3-turbo"
         lang_lbl = self.app.srt_lang_lbl_var.get() if hasattr(self.app, "srt_lang_lbl_var") else ""
-        lang_code = LANGUAGE_LABEL_TO_CODE.get(lang_lbl, "")
+        lang_code = _resolve_asr_lang_code(lang_lbl)
         ggml_cli = self.app.srt_ggml_cli_var.get().strip() if hasattr(self.app, "srt_ggml_cli_var") else ""
         ggml_model = self.app.srt_ggml_model_var.get().strip() if hasattr(self.app, "srt_ggml_model_var") else ""
 

@@ -98,78 +98,43 @@ _WHISPER_MODEL_CACHE: dict[tuple[str, str], Any] = {}
 
 _WHISPER_LOCK = threading.Lock()
 
+
 def _get_cached_faster_whisper(
     model_size: str,
     log: Optional[Callable[[str], None]] = None,
     device: str = "auto",
 ) -> Any:
-    """快取 faster-whisper 模型實例，避免每個熱點重複載入模型"""
+    """向後相容別名：委派至 whisper_engine 統一模型快取（含 PyAV 19 墊片與僅本機模式保護）。"""
     import whisper_engine as _we
 
-    requested_device = _we._normalize_whisper_device(device)
-    use_cuda = requested_device == "cuda" or (requested_device == "auto" and _we._has_nvidia_cuda())
-    selected_device = "cuda" if use_cuda else "cpu"
-    _we._register_cuda_dll_directories()
-    key = ("faster_whisper", model_size + ":" + selected_device)
-    with _WHISPER_LOCK:
-        model = _WHISPER_MODEL_CACHE.get(key)
-    if model is not None:
-        return model
-    try:
-        _we.release_cached_whisper_models(log=log)
-    except Exception:
-        clear_media_whisper_cache()
-    from faster_whisper import WhisperModel  # type: ignore
+    return _we._get_cached_faster_whisper(model_size, log=log, device=device)
 
-    with _WHISPER_LOCK:
-        model = _WHISPER_MODEL_CACHE.get(key)
-        if model is None:
-            if log:
-                log(tr_log(f"[Whisper] 首次載入 faster-whisper ({model_size}) 模型並駐留記憶體快取..."))
-            # 自動優先使用 NVIDIA CUDA (float16)，無獨顯則以多核心 CPU int8 執行（跨電腦相容）
-            _we._register_cuda_dll_directories()
-            if use_cuda:
-                model = WhisperModel(model_size, device="cuda", compute_type="float16")
-                if log:
-                    log(tr_log("[Whisper] 已啟用 CUDA GPU (float16) 硬體加速。"))
-            else:
-                threads = max(2, min(8, os.cpu_count() or 4))
-                model = WhisperModel(model_size, device="cpu", compute_type="int8", cpu_threads=threads)
-                if log:
-                    log(tr_log(f"[Whisper] 已啟用 CPU int8 多核心加速（{threads} 執行緒）。"))
-            _WHISPER_MODEL_CACHE[key] = model
-        return model
 
 def _get_cached_openai_whisper(
     model_size: str,
     log: Optional[Callable[[str], None]] = None,
 ) -> Any:
-    """快取 openai-whisper 模型實例，避免每個熱點重複載入模型"""
-    key = ("openai_whisper", model_size)
-    with _WHISPER_LOCK:
-        model = _WHISPER_MODEL_CACHE.get(key)
+    """向後相容別名：與 whisper_engine 共享單一模型駐留生命週期。"""
+    import whisper_engine as _we
+
+    with _we._MODEL_LOCK:
+        key = ("openai_whisper", model_size)
+        model = _we._MODEL_CACHE.get(key)
     if model is not None:
         return model
-    try:
-        import whisper_engine as _whisper_engine
-
-        _whisper_engine.release_cached_whisper_models(log=log)
-    except Exception:
-        clear_media_whisper_cache()
+    _we.release_cached_whisper_models(log=log)
     import whisper  # type: ignore
 
-    with _WHISPER_LOCK:
-        model = _WHISPER_MODEL_CACHE.get(key)
-        if model is None:
-            if log:
-                log(tr_log(f"[Whisper] 首次載入 openai-whisper ({model_size}) 模型並駐留記憶體快取..."))
-            model = whisper.load_model(model_size)
-            _WHISPER_MODEL_CACHE[key] = model
-        return model
+    if log:
+        log(tr_log(f"[Whisper] 首次載入 openai-whisper ({model_size}) 模型並駐留記憶體快取..."))
+    loaded_model = whisper.load_model(model_size)
+    with _we._MODEL_LOCK:
+        _we._MODEL_CACHE[key] = loaded_model
+    return loaded_model
 
 
 def clear_media_whisper_cache(log: Optional[Callable[[str], None]] = None) -> bool:
-    """清除 Step 1 局部轉錄使用的獨立模型快取，釋放可回收的 RAM／VRAM。"""
+    """向後相容清理入口：若仍有外部殘留於舊快取字典之模型則予以釋放。"""
     with _WHISPER_LOCK:
         had_models = bool(_WHISPER_MODEL_CACHE)
         _WHISPER_MODEL_CACHE.clear()
@@ -188,6 +153,7 @@ def clear_media_whisper_cache(log: Optional[Callable[[str], None]] = None) -> bo
             log(tr_log("[記憶體管理] 已清除 Step 1 局部 Whisper 模型快取。"))
     return had_models
 
+
 def transcribe_with_whisper(
     video_path: Path,
     window_start: float,
@@ -200,176 +166,51 @@ def transcribe_with_whisper(
     glossary_pairs: Optional[Sequence[tuple[str, str]]] = None,
     device: str = "auto",
     device_state: Optional[dict[str, str]] = None,
+    ggml_cli_path: str = "",
+    ggml_model_path: str = "",
 ) -> str:
     """
-    當沒有 CC 字幕時，先用 FFmpeg 擷取 [window_start, window_end] 的音訊，
-    依選用引擎（Cohere Transcribe 2 選配隔離子進程 → DirectCompute 全顯卡 GPU → faster-whisper → openai-whisper）
-    進行局部轉錄，並完整套用台灣繁體中文與本機 0ms 專名詞庫習慣換字。
+    當沒有 CC 字幕時，直接委派至 whisper_engine.transcribe_media_to_segments 統一管線，
+    完整支援自訂 ASR（custom:*）、Cohere Transcribe 2、GGML / whisper.cpp、faster-whisper、
+    openai-whisper、PyAV 19 相容墊片與「🔒 僅本機模式」離線保護，並套用專名詞庫習慣換字。
     """
     if not video_path or not video_path.is_file():
         raise FileNotFoundError(tr_log(f"無法執行 Whisper 轉錄，找不到影片檔案：{video_path}"))
 
-    duration = max(1.0, window_end - window_start)
+    import whisper_engine as _we
 
-    # 若選配 Cohere Transcribe 2（2B / 450M Nano），委派給 whisper_engine 統一管線（含 >=4s 短段處理與自動優雅降級）
-    if engine in COHERE_ENGINES:
-        try:
-            import whisper_engine as _we
+    duration = max(1.0, float(window_end) - float(window_start))
+    segs = _we.transcribe_media_to_segments(
+        media_path=video_path,
+        engine=engine,
+        model_size=model_size,
+        ggml_cli_path=ggml_cli_path,
+        ggml_model_path=ggml_model_path,
+        language=language,
+        initial_prompt=initial_prompt,
+        vad_filter=True,
+        start_sec=float(window_start),
+        duration_sec=duration,
+        log=log,
+        device=device,
+        device_state=device_state,
+    )
+    if glossary_pairs:
+        segs = _we.apply_text_replacements(segs, glossary_pairs)
+    lines: List[str] = []
+    for seg in segs:
+        txt = str(seg.text or "").strip()
+        if not txt:
+            continue
+        if engine in COHERE_ENGINES:
+            txt = _we._convert_chinese_script(txt, "zh-TW")
+            if not txt:
+                continue
+        abs_start = float(window_start) + float(seg.start_sec)
+        abs_end = float(window_start) + float(seg.end_sec)
+        lines.append(f"[{abs_start:.1f}s - {abs_end:.1f}s] {txt}")
+    return "\n".join(lines)
 
-            segs = _we.transcribe_media_to_segments(
-                media_path=video_path,
-                engine=engine,
-                model_size=model_size,
-                language=language,
-                initial_prompt=initial_prompt,
-                start_sec=window_start,
-                duration_sec=duration,
-                log=log,
-            )
-            if glossary_pairs:
-                segs = _we.apply_text_replacements(segs, glossary_pairs)
-            lines = []
-            for seg in segs:
-                txt = _we._convert_chinese_script(seg.text.strip(), "zh-TW")
-                if not txt:
-                    continue
-                abs_start = window_start + seg.start_sec
-                abs_end = window_start + seg.end_sec
-                lines.append(f"[{abs_start:.1f}s - {abs_end:.1f}s] {txt}")
-            if lines:
-                return "\n".join(lines)
-        except Exception as exc:
-            if log:
-                log(tr_log(f"[Cohere Transcribe 2] 局部轉錄失敗（{exc}），已自動無縫退回本機 Whisper 管線。"))
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        wav_path = Path(tmpdir) / "segment.wav"
-        ffmpeg_cmd = [
-            get_ffmpeg_bin(), "-y",
-            "-ss", f"{window_start:.2f}",
-            "-t", f"{duration:.2f}",
-            "-i", str(video_path),
-            "-vn", "-ac", "1", "-ar", "16000",
-            str(wav_path),
-        ]
-        subprocess.run(ffmpeg_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120, **_no_win_popen_kwargs())
-
-        eff_lang = (language or "").strip()
-
-        def _apply_pairs_to_text(raw_txt: str) -> str:
-            t = raw_txt.strip()
-            if not t or not glossary_pairs:
-                return t
-            try:
-                import whisper_engine as _we_rep
-
-                tmp_seg = _we_rep.apply_text_replacements([_we_rep.SrtSegment(0.0, 1.0, t)], glossary_pairs)
-                return tmp_seg[0].text.strip() if tmp_seg else t
-            except Exception:
-                return t
-
-        # 若本機無 NVIDIA CUDA，優先檢查內建 Const-me/Whisper DirectCompute（AMD / Intel 全顯卡 GPU 加速）
-        try:
-            import whisper_engine as _we
-            active_device = _we._normalize_whisper_device(device_state.get("device", device) if device_state is not None else device)
-            if active_device != "cpu" and not _we._has_nvidia_cuda():
-                cli_p = _we.find_default_ggml_cli("")
-                ggml_m = _we.find_default_ggml_model("")
-                if cli_p is not None and ggml_m is not None:
-                    if log:
-                        log(tr_log(f"使用本機全顯卡 GPU ({cli_p.name} / {ggml_m.name}) 轉錄 {window_start:.0f}s ~ {window_end:.0f}s..."))
-                    segs = _we._transcribe_via_whisper_cpp(
-                        wav_path=wav_path,
-                        cli_path=cli_p,
-                        ggml_model=ggml_m,
-                        language=eff_lang,
-                        initial_prompt=initial_prompt.strip(),
-                        log=None,
-                    )
-                    if segs:
-                        if glossary_pairs:
-                            segs = _we.apply_text_replacements(segs, glossary_pairs)
-                        lines = [
-                            f"[{window_start + s.start_sec:.1f}s - {window_start + s.end_sec:.1f}s] {s.text.strip()}"
-                            for s in segs
-                            if s.text.strip()
-                        ]
-                        if lines:
-                            return "\n".join(lines)
-        except Exception as gpu_exc:
-            if log:
-                log(t("log.transcript_gpu_fallback", err=gpu_exc))
-
-        # 優先嘗試 faster-whisper（啟用 VAD 濾除靜音／BGM＋beam_size=1，速度提升 2~3 倍）
-        def _run_faster_whisper(active_device: str) -> list[str]:
-            model = _get_cached_faster_whisper(model_size, log=log, device=active_device)
-            if log:
-                log(t("log.transcript_engine_running", engine=f"faster-whisper ({model_size} / VAD)", start=f"{window_start:.0f}", end=f"{window_end:.0f}"))
-            fw_base_kwargs: dict[str, Any] = {}
-            if eff_lang:
-                fw_base_kwargs["language"] = eff_lang
-            if initial_prompt.strip():
-                fw_base_kwargs["initial_prompt"] = initial_prompt.strip()
-            try:
-                fw_kwargs: dict[str, Any] = {
-                    "vad_filter": True,
-                    "vad_parameters": {"min_silence_duration_ms": 500},
-                    "beam_size": 1,
-                    **fw_base_kwargs,
-                }
-                segments, _ = model.transcribe(str(wav_path), **fw_kwargs)
-            except TypeError:
-                segments, _ = model.transcribe(str(wav_path), **fw_base_kwargs)
-            lines = []
-            for seg in segments:
-                abs_start = window_start + seg.start
-                abs_end = window_start + seg.end
-                seg_txt = _apply_pairs_to_text(str(seg.text or ""))
-                if seg_txt:
-                    lines.append(f"[{abs_start:.1f}s - {abs_end:.1f}s] {seg_txt}")
-            return lines
-
-        try:
-            import whisper_engine as _we
-            active_device = _we._normalize_whisper_device(device_state.get("device", device) if device_state is not None else device)
-            try:
-                return "\n".join(_run_faster_whisper(active_device))
-            except Exception as fw_exc:
-                if active_device == "cpu" or not _we.is_cuda_runtime_load_error(fw_exc):
-                    raise
-                clear_media_whisper_cache(log=None)
-                _we.release_cached_whisper_models(log=None)
-                if device_state is not None:
-                    device_state["device"] = "cpu"
-                if log:
-                    log(t("whisper.cuda_fallback_retry"))
-                return "\n".join(_run_faster_whisper("cpu"))
-        except ImportError:
-            pass
-
-        # 備援嘗試 openai-whisper
-        try:
-            model = _get_cached_openai_whisper(model_size, log=log)
-            if log:
-                log(t("log.transcript_engine_running", engine=f"openai-whisper ({model_size})", start=f"{window_start:.0f}", end=f"{window_end:.0f}"))
-            ow_kwargs: dict[str, Any] = {}
-            if eff_lang:
-                ow_kwargs["language"] = eff_lang
-            if initial_prompt.strip():
-                ow_kwargs["initial_prompt"] = initial_prompt.strip()
-            result = model.transcribe(str(wav_path), **ow_kwargs)
-            lines = []
-            for seg in result.get("segments", []):
-                abs_start = window_start + float(seg["start"])
-                abs_end = window_start + float(seg["end"])
-                seg_txt = _apply_pairs_to_text(str(seg.get("text") or ""))
-                if seg_txt:
-                    lines.append(f"[{abs_start:.1f}s - {abs_end:.1f}s] {seg_txt}")
-            return "\n".join(lines)
-        except ImportError as exc:
-            raise RuntimeError(
-                tr_log("未偵測到字幕檔，且尚未安裝 Whisper。請執行 `pip install faster-whisper` 或 `pip install openai-whisper`。")
-            ) from exc
 
 def get_transcript_for_window(
     video_path: Optional[Path],
@@ -384,6 +225,8 @@ def get_transcript_for_window(
     glossary_pairs: Optional[Sequence[tuple[str, str]]] = None,
     device: str = "auto",
     device_state: Optional[dict[str, str]] = None,
+    ggml_cli_path: str = "",
+    ggml_model_path: str = "",
 ) -> tuple[str, str]:
     """
     取得指定絕對時間區間 [win_start, win_end] 的逐字稿。
@@ -398,7 +241,11 @@ def get_transcript_for_window(
             return ("CC 字幕", sub_text)
 
     if log:
-        eng_lbl = ENGINE_KEY_TO_LABEL.get(engine, "Whisper") if engine in COHERE_ENGINES else "Whisper"
+        eng_lbl = (
+            ENGINE_KEY_TO_LABEL.get(engine, "Whisper")
+            if (engine in COHERE_ENGINES or str(engine or "").startswith("custom:"))
+            else "Whisper"
+        )
         log(
             t(
                 "log.transcript_no_cc_fallback",
@@ -419,8 +266,15 @@ def get_transcript_for_window(
         glossary_pairs=glossary_pairs,
         device=device,
         device_state=device_state,
+        ggml_cli_path=ggml_cli_path,
+        ggml_model_path=ggml_model_path,
     )
-    src_name = "Cohere" if engine in COHERE_ENGINES else "Whisper"
+    if engine in COHERE_ENGINES:
+        src_name = "Cohere"
+    elif str(engine or "").startswith("custom:"):
+        src_name = ENGINE_KEY_TO_LABEL.get(engine, engine)
+    else:
+        src_name = "Whisper"
     return (src_name, whisper_text)
 
 def make_transcript_cache_key(

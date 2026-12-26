@@ -1696,6 +1696,19 @@ class EnvCheckDialog(tk.Toplevel):
         if item.action_kind.startswith("winget_") and item.action_target:
             if getattr(self, "_installing_winget", False):
                 return
+            local_only_now = bool(
+                getattr(self.app, "local_only_privacy_var", None)
+                and self.app.local_only_privacy_var.get()
+            ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+            if local_only_now:
+                msg = t("ai.preset_local_only_msg")
+                self.header_status_var.set(msg.splitlines()[0])
+                messagebox.showwarning(
+                    t("env_check.winget_fail_title"),
+                    msg,
+                    parent=self,
+                )
+                return
             pkg_id = item.action_target
             cmd_preview = f"winget install --id {pkg_id} -e --accept-source-agreements --accept-package-agreements"
             if not messagebox.askyesno(
@@ -1788,7 +1801,10 @@ class EnvCheckDialog(tk.Toplevel):
     def _check_update(self) -> None:
         if self._checking_update:
             return
-        local_only_now = bool(getattr(self.app, "local_only_privacy", False)) or (
+        local_only_now = bool(
+            getattr(self.app, "local_only_privacy_var", None)
+            and self.app.local_only_privacy_var.get()
+        ) or (
             os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
         )
         if local_only_now:
