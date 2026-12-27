@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import ipaddress
 from collections import deque
@@ -2575,3 +2576,109 @@ class LocalBridgeServer:
                 self._send_json(202, {"ok": True, "queued": True})
 
         return Handler
+
+
+BROWSER_EXTENSION_CORE_FILES: tuple[str, ...] = (
+    "manifest.json",
+    "popup.js",
+    "content.js",
+    "background.js",
+    "popup.html",
+    "i18n.js",
+)
+
+
+def compute_browser_extension_fingerprint(ext_dir: Path) -> str:
+    """計算 browser_extension/ 核心檔案的純本機合併指紋（version:sha256前16碼），零網路請求。"""
+    ext_path = Path(ext_dir)
+    if not ext_path.is_dir():
+        return ""
+    version = ""
+    manifest_path = ext_path / "manifest.json"
+    if manifest_path.is_file():
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_data, dict):
+                version = str(manifest_data.get("version") or "").strip()
+        except Exception:
+            version = ""
+    hasher = hashlib.sha256()
+    found_any = False
+    for rel_name in BROWSER_EXTENSION_CORE_FILES:
+        file_path = ext_path / rel_name
+        if not file_path.is_file():
+            continue
+        try:
+            raw = file_path.read_bytes()
+        except OSError:
+            continue
+        found_any = True
+        hasher.update(rel_name.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(raw)
+        hasher.update(b"\x00")
+    if not found_any:
+        return ""
+    digest16 = hasher.hexdigest()[:16]
+    return f"{version}:{digest16}" if version else digest16
+
+
+def load_browser_extension_fingerprint(cache_path: Path) -> str:
+    """讀取上次紀錄的瀏覽器插件指紋；若檔案不存在或格式無效則回傳空字串。"""
+    p = Path(cache_path)
+    if not p.is_file():
+        return ""
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("fingerprint") or "").strip()
+    except Exception:
+        pass
+    return ""
+
+
+def save_browser_extension_fingerprint(cache_path: Path, fingerprint: str) -> bool:
+    """以原子寫入方式儲存瀏覽器插件基準指紋。"""
+    fp = str(fingerprint or "").strip()
+    if not fp:
+        return False
+    p = Path(cache_path)
+    tmp_path = p.with_suffix(p.suffix + ".tmp")
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"fingerprint": fp, "updated_at": round(time.time(), 3)}
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_path, p)
+        return True
+    except OSError:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        return False
+
+
+def check_browser_extension_fingerprint_change(
+    ext_dir: Path,
+    cache_path: Path,
+    *,
+    auto_save_baseline: bool = True,
+) -> tuple[bool, str, str]:
+    """
+    比對瀏覽器插件目前磁碟指紋與上次紀錄基準：
+    - 首次無基準紀錄：若 auto_save_baseline=True 則靜默寫入基準，回傳 (False, "", current_fp)。
+    - 指紋未變動：回傳 (False, prev_fp, current_fp)。
+    - 指紋已變動：回傳 (True, prev_fp, current_fp)（不主動覆寫，待提醒確認後再更新基準）。
+    """
+    current_fp = compute_browser_extension_fingerprint(ext_dir)
+    if not current_fp:
+        return False, "", ""
+    prev_fp = load_browser_extension_fingerprint(cache_path)
+    if not prev_fp:
+        if auto_save_baseline:
+            save_browser_extension_fingerprint(cache_path, current_fp)
+        return False, "", current_fp
+    if prev_fp == current_fp:
+        return False, prev_fp, current_fp
+    return True, prev_fp, current_fp

@@ -185,6 +185,7 @@ from trim_shortcuts import (
     SHORTCUT_PRESETS,
     TRIM_ACTIONS,
     WinImeGuard,
+    format_hms_clock,
     format_shortcut_hint,
     get_effective_keymap,
     match_shortcut_action,
@@ -571,7 +572,140 @@ from local_bridge import (
     acquire_single_instance_mutex,
     release_single_instance_mutex,
     wake_existing_instance,
+    check_browser_extension_fingerprint_change,
+    compute_browser_extension_fingerprint,
+    save_browser_extension_fingerprint,
 )
+
+EXTENSION_FINGERPRINT_CACHE_PATH = TRANSCRIPT_CACHE_PATH.parent / "extension_fingerprint.json"
+_SHORT_SEGMENT_VIDEO_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".ts", ".flv", ".avi", ".mpg", ".mpeg", ".m2ts",
+}
+
+
+def find_longer_vod_sibling(
+    video_path: Path,
+    current_dur: Optional[float] = None,
+    external_vod_records: Optional[Mapping[str, Any]] = None,
+    downloads_dir: Optional[Path] = None,
+) -> Optional[tuple[Path, float, float, bool]]:
+    """
+    檢查目前載入的影片是否為較短的分段／側錄檔，且同直播庫索引或同資料夾另有顯著較長的完整檔。
+    若無同場候選檔，直接 O(1) 回傳 None（不額外呼叫 ffprobe）。
+    回傳：(longer_path, current_dur_sec, longer_dur_sec, is_live_segment) 或 None。
+    """
+    vp = Path(video_path)
+    if not vp.is_file():
+        return None
+    try:
+        cur_norm = os.path.normcase(str(vp.resolve())).casefold()
+    except OSError:
+        cur_norm = os.path.normcase(str(vp)).casefold()
+
+    is_live_segment = "_live_" in vp.stem.lower()
+    candidates: dict[str, tuple[Path, Optional[float]]] = {}
+
+    def _add_candidate(cand_path: Path, cached_dur: Optional[float] = None) -> None:
+        if not cand_path.is_file() or cand_path.suffix.lower() not in _SHORT_SEGMENT_VIDEO_EXTS:
+            return
+        try:
+            norm = os.path.normcase(str(cand_path.resolve())).casefold()
+        except OSError:
+            norm = os.path.normcase(str(cand_path)).casefold()
+        if norm == cur_norm:
+            return
+        prev = candidates.get(norm)
+        if prev is None or (prev[1] is None and cached_dur is not None):
+            candidates[norm] = (cand_path, cached_dur)
+
+    if isinstance(external_vod_records, Mapping):
+        for rec in external_vod_records.values():
+            if not isinstance(rec, Mapping):
+                continue
+            matched = False
+            rec_vp_str = str(rec.get("video_path") or "").strip()
+            if rec_vp_str:
+                try:
+                    if os.path.normcase(str(Path(rec_vp_str).resolve())).casefold() == cur_norm:
+                        matched = True
+                except OSError:
+                    pass
+            segs = rec.get("segments") if isinstance(rec.get("segments"), list) else []
+            for seg in segs:
+                if not isinstance(seg, Mapping):
+                    continue
+                seg_p_str = str(seg.get("path") or "").strip()
+                if not seg_p_str:
+                    continue
+                try:
+                    if os.path.normcase(str(Path(seg_p_str).resolve())).casefold() == cur_norm:
+                        matched = True
+                        if str(seg.get("kind") or "").strip() == "live_record":
+                            is_live_segment = True
+                except OSError:
+                    pass
+            if not matched:
+                continue
+            if rec_vp_str:
+                _add_candidate(Path(rec_vp_str), None)
+            for seg in segs:
+                if not isinstance(seg, Mapping):
+                    continue
+                seg_p_str = str(seg.get("path") or "").strip()
+                if not seg_p_str:
+                    continue
+                seg_dur: Optional[float] = None
+                try:
+                    raw_d = float(seg.get("duration_sec") or 0.0)
+                    if math.isfinite(raw_d) and raw_d > 0.0:
+                        seg_dur = raw_d
+                except (TypeError, ValueError):
+                    seg_dur = None
+                _add_candidate(Path(seg_p_str), seg_dur)
+
+    try:
+        parent_dir = vp.parent
+        if parent_dir.is_dir():
+            for child in parent_dir.iterdir():
+                if child.is_file() and child.suffix.lower() in _SHORT_SEGMENT_VIDEO_EXTS:
+                    _add_candidate(child, None)
+    except OSError:
+        pass
+
+    if not candidates:
+        return None
+
+    cur_d = 0.0
+    if current_dur is not None:
+        try:
+            cand_cur = float(current_dur)
+            if math.isfinite(cand_cur) and cand_cur > 0.0:
+                cur_d = cand_cur
+        except (TypeError, ValueError):
+            cur_d = 0.0
+    if cur_d <= 0.0:
+        probed_cur = get_video_duration(vp)
+        if probed_cur is not None and math.isfinite(float(probed_cur)) and float(probed_cur) > 0.0:
+            cur_d = float(probed_cur)
+    if cur_d <= 0.0:
+        return None
+
+    best_path: Optional[Path] = None
+    best_dur = 0.0
+    min_longer_dur = max(cur_d * 1.5, cur_d + 60.0)
+    for cand_path, cached_dur in candidates.values():
+        sib_dur = cached_dur
+        if sib_dur is None or sib_dur <= 0.0:
+            probed_sib = get_video_duration(cand_path)
+            if probed_sib is not None and math.isfinite(float(probed_sib)) and float(probed_sib) > 0.0:
+                sib_dur = float(probed_sib)
+        if sib_dur is not None and sib_dur >= min_longer_dur and sib_dur > best_dur:
+            best_dur = sib_dur
+            best_path = cand_path
+
+    if best_path is None:
+        return None
+    return best_path, cur_d, best_dur, is_live_segment
 from windows_tray import WindowsTrayIcon
 from i18n import (
     DEFAULT_LANGUAGE,
@@ -1360,6 +1494,7 @@ class ClipperApp(tk.Tk):
         self.after_idle(self._schedule_cuda_runtime_startup_prompt)
         self.after_idle(self._schedule_env_check_startup_prompt)
         self.after(2500, self._schedule_startup_update_check)
+        self.after(600, self._schedule_browser_extension_update_check)
         self.after(800, self._start_live_scheduler_if_allowed)
         self._last_clip_prune_ts: float = 0.0
         self.bind("<FocusIn>", self._on_main_focus_in)
@@ -10671,6 +10806,10 @@ class ClipperApp(tk.Tk):
                 self._active_tk_trim_key = None
 
         self._trim_last_launch_ts = now_ts
+        try:
+            self._warn_if_short_segment_has_longer_vod(video_path, clip_start_sec=float(clip.start_time))
+        except Exception:
+            pass
         self._set_trim_launch_busy(True, status_text=t("trim.opening_status"), trigger_widgets=trigger_widgets)
         try:
             if hasattr(self, "update_idletasks"):
@@ -10787,7 +10926,11 @@ class ClipperApp(tk.Tk):
         }
         job_data["playhead_sec"] = playhead_sec
         if was_clamped:
-            job_data["trim_range_warning"] = t("trim.out_of_segment_warn")
+            job_data["trim_range_warning"] = t(
+                "trim.out_of_segment_warn",
+                start=format_hms_clock(clip.start_time),
+                end=format_hms_clock(clip.end_time),
+            )
         child_env = dict(os.environ)
         child_env["PYTHONUTF8"] = "1"
         child_env["PYTHONIOENCODING"] = "utf-8"
@@ -13957,8 +14100,180 @@ class ClipperApp(tk.Tk):
             is_download_asset = False
         if is_download_asset:
             self._auto_assign_vod_group(parent.name, vod_title or stem, vod_uploader)
+        try:
+            self._warn_if_short_segment_has_longer_vod(video_path)
+        except Exception:
+            pass
         if source_url:
             self.after_idle(lambda url=source_url: self._maybe_offer_bridge_markers(url))
+
+    def _warn_if_short_segment_has_longer_vod(
+        self,
+        video_path: Path,
+        *,
+        current_dur: Optional[float] = None,
+        clip_start_sec: Optional[float] = None,
+    ) -> Optional[str]:
+        """若目前載入的為較短側錄分段且同直播庫索引／同資料夾另有較長完整檔，於執行日誌印出溫和提示。"""
+        found = find_longer_vod_sibling(
+            video_path,
+            current_dur=current_dur,
+            external_vod_records=getattr(self, "external_vod_records", None),
+        )
+        if found is None:
+            return None
+        longer_path, cur_d, longer_d, is_live_seg = found
+        clip_out_of_range = clip_start_sec is not None and float(clip_start_sec) >= cur_d
+        if not clip_out_of_range and not (is_live_seg or cur_d <= 1800.0):
+            return None
+        dedup_key = (str(video_path), str(longer_path))
+        if not clip_out_of_range and getattr(self, "_last_short_segment_hint_key", None) == dedup_key:
+            return None
+        self._last_short_segment_hint_key = dedup_key
+        msg = t(
+            "trim.short_segment_longer_vod_log",
+            current_name=video_path.name,
+            current_dur=format_hms_clock(cur_d),
+            longer_name=longer_path.name,
+            longer_dur=format_hms_clock(longer_d),
+        )
+        if hasattr(self, "log"):
+            self.log(msg)
+        return msg
+
+    def _schedule_browser_extension_update_check(self) -> None:
+        """啟動完成後於背景執行純本機瀏覽器插件指紋檢查（測試環境自動略過以免汙染本機快取）。"""
+        if getattr(self, "_shutdown_started", False):
+            return
+        if os.environ.get("VTPULSE_TEST_MODE", "").strip() == "1":
+            return
+        app_name = Path(sys.argv[0] or "").name.lower()
+        if "test_gui_smoke" in app_name or "unittest" in sys.modules or "pytest" in sys.modules:
+            return
+        ext_dir = Path(__file__).resolve().parent / "browser_extension"
+        cache_path = EXTENSION_FINGERPRINT_CACHE_PATH
+
+        def _worker() -> None:
+            self._run_browser_extension_update_check(ext_dir=ext_dir, cache_path=cache_path)
+
+        threading.Thread(target=_worker, name="vtp-ext-fp-check", daemon=True).start()
+
+    def _run_browser_extension_update_check(
+        self,
+        *,
+        ext_dir: Optional[Path] = None,
+        cache_path: Optional[Path] = None,
+    ) -> bool:
+        """純本機比對 browser_extension/ 指紋；僅於既有基準變動時透過 after(0, ...) 顯示非阻斷提醒。"""
+        target_ext_dir = Path(ext_dir) if ext_dir is not None else (Path(__file__).resolve().parent / "browser_extension")
+        target_cache_path = Path(cache_path) if cache_path is not None else EXTENSION_FINGERPRINT_CACHE_PATH
+        changed, _prev_fp, current_fp = check_browser_extension_fingerprint_change(
+            target_ext_dir,
+            target_cache_path,
+            auto_save_baseline=True,
+        )
+        if not changed or not current_fp:
+            return False
+
+        def _notify_on_ui() -> None:
+            if getattr(self, "_shutdown_started", False):
+                return
+            try:
+                if hasattr(self, "winfo_exists") and not self.winfo_exists():
+                    return
+            except (tk.TclError, RuntimeError):
+                return
+            msg = t("bridge.ext_updated_banner")
+            save_browser_extension_fingerprint(target_cache_path, current_fp)
+            if hasattr(self, "log"):
+                self.log(t("bridge.ext_updated_log"))
+            if hasattr(self, "status_var") and self.status_var is not None:
+                try:
+                    self.status_var.set(t("bridge.ext_updated_status"))
+                except (tk.TclError, RuntimeError):
+                    pass
+            self._show_browser_extension_update_banner(
+                message=msg,
+                fingerprint=current_fp,
+                cache_path=target_cache_path,
+            )
+
+        try:
+            self.after(0, _notify_on_ui)
+        except (tk.TclError, RuntimeError, AttributeError):
+            pass
+        return True
+
+    def _show_browser_extension_update_banner(
+        self,
+        *,
+        message: str,
+        fingerprint: str,
+        cache_path: Path,
+    ) -> None:
+        """在主視窗頂部顯示非阻斷溫和提示條，提醒使用者至 chrome://extensions 重新載入插件。"""
+        self._dismiss_browser_extension_update_banner(save_fp=False)
+        if not hasattr(self, "notebook"):
+            return
+        banner = tk.Frame(
+            self,
+            bg="#fef3c7",
+            highlightbackground="#f59e0b",
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        lbl = tk.Label(
+            banner,
+            text=f"🧩 {message}",
+            bg="#fef3c7",
+            fg="#92400e",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+            justify="left",
+            anchor="w",
+            wraplength=760,
+        )
+        lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def _ack_and_close() -> None:
+            self._dismiss_browser_extension_update_banner(save_fp=True)
+
+        def _open_guide_and_ack() -> None:
+            self._dismiss_browser_extension_update_banner(save_fp=True)
+            if hasattr(self, "open_browser_bridge_dialog"):
+                self.open_browser_bridge_dialog()
+
+        btn_ack = ttk.Button(banner, text=t("bridge.ext_updated_ack_btn"), command=_ack_and_close)
+        btn_ack.pack(side="right", padx=(4, 0))
+        btn_guide = ttk.Button(banner, text=t("bridge.ext_updated_guide_btn"), command=_open_guide_and_ack)
+        btn_guide.pack(side="right", padx=(4, 0))
+
+        self._ext_update_banner = banner
+        self._ext_update_pending_fp = fingerprint
+        self._ext_update_cache_path = Path(cache_path)
+        try:
+            banner.pack(before=self.notebook, fill="x", padx=8, pady=(4, 2))
+        except (tk.TclError, RuntimeError):
+            try:
+                banner.pack(fill="x", padx=8, pady=(4, 2))
+            except (tk.TclError, RuntimeError):
+                pass
+
+    def _dismiss_browser_extension_update_banner(self, *, save_fp: bool = True) -> None:
+        """關閉瀏覽器插件更新提醒條；若 save_fp=True 則更新基準指紋，下次重開不再重複提醒。"""
+        if save_fp:
+            fp = str(getattr(self, "_ext_update_pending_fp", "") or "").strip()
+            cp = getattr(self, "_ext_update_cache_path", None)
+            if fp and cp is not None:
+                save_browser_extension_fingerprint(Path(cp), fp)
+        banner = getattr(self, "_ext_update_banner", None)
+        self._ext_update_banner = None
+        if banner is not None:
+            try:
+                if banner.winfo_exists():
+                    banner.destroy()
+            except (tk.TclError, RuntimeError):
+                pass
 
     def _on_toggle_cloud_cut_mode(self) -> None:
         self._save_config()

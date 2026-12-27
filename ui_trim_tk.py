@@ -87,6 +87,7 @@ from trim_shortcuts import (
 
     WinImeGuard,
 
+    format_hms_clock,
     format_shortcut_hint,
 
     get_effective_keymap,
@@ -547,6 +548,16 @@ class ClipTrimDialog(tk.Toplevel):
         self.start_sec, self.end_sec, init_ph, self.trim_range_out_of_bounds = clamp_trim_range(
             self.clip.start_time, self.clip.end_time, initial_playhead_sec, self.video_dur
         )
+        self.trim_range_warning_text: str = (
+            t(
+                "trim.out_of_segment_warn",
+                start=format_hms_clock(self.clip.start_time),
+                end=format_hms_clock(self.clip.end_time),
+            )
+            if self.trim_range_out_of_bounds
+            else ""
+        )
+        self.warning_lbl: Optional[tk.Label] = None
 
         # 時間範圍已依實際片長夾限。
 
@@ -687,9 +698,26 @@ class ClipTrimDialog(tk.Toplevel):
 
 
         if self.trim_range_out_of_bounds:
-            ttk.Label(self, text=t("trim.out_of_segment_warn"), foreground="#9a6700", wraplength=880, justify="left").pack(
-                anchor="w", padx=12, pady=(0, 8)
+            warn_frame = tk.Frame(
+                self,
+                bg="#fef3c7",
+                highlightbackground="#f59e0b",
+                highlightthickness=1,
             )
+            warn_frame.pack(fill="x", padx=12, pady=(0, 8))
+            self.warning_lbl = tk.Label(
+                warn_frame,
+                text=f"⚠️ {self.trim_range_warning_text}",
+                bg="#fef3c7",
+                fg="#92400e",
+                font=("Microsoft JhengHei UI", 9, "bold"),
+                wraplength=860,
+                justify="left",
+                anchor="w",
+                padx=10,
+                pady=6,
+            )
+            self.warning_lbl.pack(fill="x")
 
         # 內嵌 16:9 畫面預覽監視器（拖曳把柄／點擊時間軸即時顯示該秒畫面，播放時聲畫同步）
 

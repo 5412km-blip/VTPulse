@@ -961,9 +961,12 @@ class QtTrimWindow(QMainWindow):
         root.addWidget(self.summary_lbl)
         warning_text = str(self.job.get("trim_range_warning") or "").strip()
         if warning_text:
-            self.warning_lbl = QLabel(warning_text)
+            self.warning_lbl = QLabel(f"⚠️ {warning_text}")
             self.warning_lbl.setWordWrap(True)
-            self.warning_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: bold;")
+            self.warning_lbl.setStyleSheet(
+                "background-color: #422006; border: 1px solid #f59e0b; border-radius: 6px; "
+                "color: #fde68a; font-size: 12px; font-weight: bold; padding: 8px 10px;"
+            )
             root.addWidget(self.warning_lbl)
 
         # 2. 60fps 硬體加速影片預覽區（純音訊時縮減高度並顯示音訊檔案提示，不報錯）

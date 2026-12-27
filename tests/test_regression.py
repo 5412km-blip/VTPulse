@@ -19262,8 +19262,8 @@ class TestInAppAutoUpdater(unittest.TestCase):
         tk_src = (PROJECT_ROOT / "ui_trim_tk.py").read_text(encoding="utf-8")
         self.assertNotIn('tr_text("trim.out_of_segment_warn")', conv_src)
         self.assertNotIn('tr_text("trim.out_of_segment_warn")', tk_src)
-        self.assertIn('t("trim.out_of_segment_warn")', conv_src)
-        self.assertIn('t("trim.out_of_segment_warn")', tk_src)
+        self.assertIn('"trim.out_of_segment_warn"', conv_src)
+        self.assertIn('"trim.out_of_segment_warn"', tk_src)
 
         # 2. get_video_duration：含 Emoji／全形空白檔名、format.duration 異常偏短時仍取串流最大有效片長，且使用 UTF-8 解碼
         with tempfile.TemporaryDirectory() as td:
@@ -19362,8 +19362,11 @@ class TestInAppAutoUpdater(unittest.TestCase):
 
             job_short = _capture_job_for_duration(305.6)
             self.assertTrue(job_short.get("was_clamped"))
-            self.assertEqual(job_short.get("trim_range_warning"), i18n.t("trim.out_of_segment_warn"))
+            expected_short_warn = i18n.t("trim.out_of_segment_warn", start="02:58:59", end="03:00:15")
+            self.assertEqual(job_short.get("trim_range_warning"), expected_short_warn)
             self.assertNotEqual(job_short.get("trim_range_warning"), "trim.out_of_segment_warn")
+            self.assertIn("02:58:59", str(job_short.get("trim_range_warning") or ""))
+            self.assertIn("03:00:15", str(job_short.get("trim_range_warning") or ""))
             self.assertAlmostEqual(float(job_short["requested_start_sec"]), clip_start, places=2)
             self.assertAlmostEqual(float(job_short["requested_end_sec"]), clip_end, places=2)
 
@@ -19425,6 +19428,215 @@ class TestInAppAutoUpdater(unittest.TestCase):
                         win_rec.close()
                         win_rec.deleteLater()
                 app.processEvents()
+
+    def test_short_segment_out_of_bounds_warning_and_longer_vod_hint(self) -> None:
+        """驗證短側錄分段誤開剪裁防呆：四語警告含原始起訖時間、不裸露 Key，且同場有較長完整檔時於日誌輸出溫和提示。"""
+        import i18n
+        from models import HighlightClip
+
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            warn_msg = i18n.t_for_lang("trim.out_of_segment_warn", lang, start="02:58:59", end="03:00:15")
+            self.assertNotEqual(warn_msg, "trim.out_of_segment_warn")
+            self.assertIn("02:58:59", warn_msg)
+            self.assertIn("03:00:15", warn_msg)
+            self.assertNotIn("{start}", warn_msg)
+            self.assertNotIn("{end}", warn_msg)
+
+            log_msg = i18n.t_for_lang(
+                "trim.short_segment_longer_vod_log",
+                lang,
+                current_name="stream_live_01.mkv",
+                current_dur="00:03:00",
+                longer_name="stream_full_vod.mp4",
+                longer_dur="04:00:00",
+            )
+            self.assertNotEqual(log_msg, "trim.short_segment_longer_vod_log")
+            self.assertIn("stream_live_01.mkv", log_msg)
+            self.assertIn("stream_full_vod.mp4", log_msg)
+            self.assertIn("00:03:00", log_msg)
+            self.assertIn("04:00:00", log_msg)
+
+        with tempfile.TemporaryDirectory() as td:
+            vod_dir = Path(td) / "vod_folder"
+            vod_dir.mkdir(parents=True, exist_ok=True)
+            short_seg = vod_dir / "test_live_20261227_01.mkv"
+            full_vod = vod_dir / "test_full_vod.mp4"
+            short_seg.write_bytes(b"short-live-seg")
+            full_vod.write_bytes(b"full-vod-data")
+
+            dur_map = {
+                str(short_seg.resolve()): 180.0,
+                str(full_vod.resolve()): 14400.0,
+            }
+
+            def _fake_dur(p: Path) -> Optional[float]:
+                return dur_map.get(str(Path(p).resolve()))
+
+            ext_records = {
+                "vod_folder": {
+                    "video_path": str(full_vod),
+                    "segments": [
+                        {"path": str(short_seg), "kind": "live_record", "duration_sec": 180.0},
+                        {"path": str(full_vod), "kind": "vod_download", "duration_sec": 14400.0},
+                    ],
+                }
+            }
+
+            with mock.patch.object(converter, "get_video_duration", side_effect=_fake_dur):
+                found = converter.find_longer_vod_sibling(
+                    short_seg,
+                    current_dur=180.0,
+                    external_vod_records=ext_records,
+                )
+                self.assertIsNotNone(found)
+                longer_path, cur_d, longer_d, is_live_seg = found  # type: ignore[misc]
+                self.assertEqual(longer_path.resolve(), full_vod.resolve())
+                self.assertAlmostEqual(cur_d, 180.0, places=2)
+                self.assertAlmostEqual(longer_d, 14400.0, places=2)
+                self.assertTrue(is_live_seg)
+
+                logged: list[str] = []
+                fake_app = mock.Mock()
+                fake_app.external_vod_records = ext_records
+                fake_app._last_short_segment_hint_key = None
+                fake_app.log.side_effect = logged.append
+
+                msg = converter.ClipperApp._warn_if_short_segment_has_longer_vod(
+                    fake_app,
+                    short_seg,
+                    clip_start_sec=10739.0,
+                )
+                self.assertIsNotNone(msg)
+                self.assertEqual(len(logged), 1)
+                self.assertIn(short_seg.name, logged[0])
+                self.assertIn(full_vod.name, logged[0])
+                self.assertIn("00:03:00", logged[0])
+                self.assertIn("04:00:00", logged[0])
+
+                # 確認 _launch_qt_trim_dialog 寫出的警告包含原始起訖時間而非裸露 Key
+                captured_job: dict[str, Any] = {}
+
+                class _DummyProc:
+                    pid = 99998
+                    def poll(self):
+                        return 0
+                    def wait(self):
+                        return 0
+
+                def _fake_popen(cmd, **_kw):
+                    captured_job.update(json.loads(Path(cmd[2]).read_text(encoding="utf-8")))
+                    return _DummyProc()
+
+                clip = HighlightClip(
+                    is_highlight=True,
+                    start_time=10739.0,
+                    end_time=10815.0,
+                    title="短分段測試精華",
+                    reason="測試",
+                    peak_sec=10739,
+                    selected=True,
+                )
+                fake_app.clips = [clip]
+                fake_app.trim_shortcut_preset = converter.PRESET_DAVINCI
+                fake_app.trim_custom_shortcuts = {}
+                fake_app.accurate_cut_var.get.return_value = False
+                fake_app._replaced_qt_trim_pids = set()
+                fake_app._trim_launch_in_progress = False
+                fake_app.after.side_effect = lambda _ms, _cb=None: None
+
+                with mock.patch.object(converter.subprocess, "Popen", side_effect=_fake_popen), \
+                     mock.patch.object(converter.threading, "Thread", return_value=mock.Mock()):
+                    ok = converter.ClipperApp._launch_qt_trim_dialog(fake_app, 0, short_seg)
+                self.assertTrue(ok)
+                self.assertTrue(captured_job.get("was_clamped"))
+                warn_out = str(captured_job.get("trim_range_warning") or "")
+                self.assertIn("02:58:59", warn_out)
+                self.assertIn("03:00:15", warn_out)
+                self.assertNotIn("trim.out_of_segment_warn", warn_out)
+
+    def test_browser_extension_fingerprint_update_reminder(self) -> None:
+        """驗證瀏覽器插件指紋偵測：首次啟動靜默建立基準不提醒 -> popup.js 變更後重開觸發一次溫和提醒並更新基準 -> 無變更重開不再重複提醒。"""
+        import i18n
+        import local_bridge
+
+        for key in (
+            "bridge.ext_updated_banner",
+            "bridge.ext_updated_log",
+            "bridge.ext_updated_status",
+            "bridge.ext_updated_ack_btn",
+            "bridge.ext_updated_guide_btn",
+        ):
+            for lang in i18n.SUPPORTED_LANGUAGES:
+                val = i18n.t_for_lang(key, lang)
+                self.assertTrue(val.strip(), f"{lang} 缺少 {key}")
+                self.assertNotEqual(val, key, f"{lang} 裸露 Key: {key}")
+
+        with tempfile.TemporaryDirectory() as td:
+            ext_dir = Path(td) / "browser_extension"
+            ext_dir.mkdir(parents=True, exist_ok=True)
+            cache_path = Path(td) / "cache" / "extension_fingerprint.json"
+
+            (ext_dir / "manifest.json").write_text(
+                json.dumps({"manifest_version": 3, "name": "VTPulse", "version": "1.2.3"}),
+                encoding="utf-8",
+            )
+            (ext_dir / "popup.js").write_text("console.log('v1');\n", encoding="utf-8")
+            (ext_dir / "content.js").write_text("console.log('content');\n", encoding="utf-8")
+            (ext_dir / "background.js").write_text("console.log('bg');\n", encoding="utf-8")
+            (ext_dir / "popup.html").write_text("<html></html>\n", encoding="utf-8")
+
+            def _make_fake_app() -> tuple[Any, list[str], list[dict[str, Any]], list[str]]:
+                logs: list[str] = []
+                banners: list[dict[str, Any]] = []
+                statuses: list[str] = []
+                app = mock.Mock()
+                app._shutdown_started = False
+                app.winfo_exists.return_value = True
+                app.log.side_effect = logs.append
+                app.status_var = mock.Mock()
+                app.status_var.set.side_effect = statuses.append
+                app._show_browser_extension_update_banner.side_effect = lambda **kw: banners.append(kw)
+                app.after.side_effect = lambda _ms, cb: cb()
+                return app, logs, banners, statuses
+
+            # 1. 首次啟動：靜默寫入基準指紋，不跳提醒
+            app1, logs1, banners1, statuses1 = _make_fake_app()
+            reminded1 = converter.ClipperApp._run_browser_extension_update_check(
+                app1, ext_dir=ext_dir, cache_path=cache_path
+            )
+            self.assertFalse(reminded1)
+            self.assertEqual(logs1, [])
+            self.assertEqual(banners1, [])
+            self.assertEqual(statuses1, [])
+            self.assertTrue(cache_path.is_file())
+            fp_v1 = local_bridge.load_browser_extension_fingerprint(cache_path)
+            self.assertTrue(fp_v1.startswith("1.2.3:"))
+
+            # 2. 模擬 popup.js 內容更新 -> 重開後正確觸發一次溫和提醒並更新基準指紋
+            (ext_dir / "popup.js").write_text("console.log('v2-updated');\n", encoding="utf-8")
+            app2, logs2, banners2, statuses2 = _make_fake_app()
+            reminded2 = converter.ClipperApp._run_browser_extension_update_check(
+                app2, ext_dir=ext_dir, cache_path=cache_path
+            )
+            self.assertTrue(reminded2)
+            self.assertEqual(len(logs2), 1)
+            self.assertEqual(logs2[0], i18n.t("bridge.ext_updated_log"))
+            self.assertEqual(len(banners2), 1)
+            self.assertEqual(banners2[0]["message"], i18n.t("bridge.ext_updated_banner"))
+            self.assertEqual(len(statuses2), 1)
+            self.assertEqual(statuses2[0], i18n.t("bridge.ext_updated_status"))
+            fp_v2 = local_bridge.load_browser_extension_fingerprint(cache_path)
+            self.assertNotEqual(fp_v1, fp_v2)
+
+            # 3. 再次無變更重開 -> 不再重複提醒
+            app3, logs3, banners3, statuses3 = _make_fake_app()
+            reminded3 = converter.ClipperApp._run_browser_extension_update_check(
+                app3, ext_dir=ext_dir, cache_path=cache_path
+            )
+            self.assertFalse(reminded3)
+            self.assertEqual(logs3, [])
+            self.assertEqual(banners3, [])
+            self.assertEqual(statuses3, [])
 
 
 if __name__ == "__main__":

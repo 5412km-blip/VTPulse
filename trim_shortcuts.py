@@ -352,6 +352,15 @@ class WinImeGuard:
                     self._imm32.ImmAssociateContext(hwnd, old)
             except Exception:
                 pass
+def format_hms_clock(sec: float) -> str:
+    """將秒數格式化為固定 HH:MM:SS（供剪裁防呆提示顯示原始起訖時間）。"""
+    total = max(0, int(float(sec or 0.0)))
+    h = total // 3600
+    m = (total % 3600) // 60
+    s = total % 60
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
 def is_valid_trim_range(start_sec: float, end_sec: float, min_gap: float = 0.05) -> bool:
     """檢查剪裁起訖區間是否有效（終點須嚴格晚於起點至少 min_gap 秒）。"""
     try:
