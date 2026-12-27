@@ -17087,6 +17087,232 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
             f"偵測到不存在於 locales/*.json 的翻譯鍵：{missing_refs[:20]}",
         )
 
+    def test_all_edit_dialogs_initial_disabled_dirty_roundtrip(self) -> None:
+        """永久守門：全站設定／編輯類對話框開啟未改動必為 disabled、改動變 normal、改回原值恢復 disabled，且具備三鍵未儲存防呆。"""
+        import ast
+        import importlib.util
+
+        # 1. 靜態檢查所有新增與既有的設定／編輯對話框皆包含初始 disabled 與三鍵未儲存防呆
+        expected_guards = [
+            ("ui_dialogs.py", 'self.save_btn = ttk.Button(btn_bar, text="✓ 儲存設定", command=self._save_and_close, state="disabled")'),
+            ("ui_dialogs.py", 'self.save_notes_btn = ttk.Button(note_act, text="✓ 儲存筆記", command=self._save_notes, state="disabled")'),
+            ("ui_dialogs.py", 'text=t("mcp_adv.save_client_btn")'),
+            ("converter.py", 'save_btn = ttk.Button(btn_row, text=t("ai.settings_save_apply_btn"), command=_save, style="Primary.TButton", state="disabled")'),
+            ("converter.py", 'save_btn = ttk.Button(bf, text="✓ 儲存修改", command=_commit, style="Primary.TButton", state="disabled")'),
+            ("custom_asr_dialog.py", 'self.btn_save = ttk.Button(btn_row, text="✓ 僅儲存設定", command=self._save_only, state="disabled")'),
+            ("ui_glossary.py", 'self.apply_btn = ttk.Button(btn_row, text="✓ 套用修改至選中資料夾", command=self._update_selected, state="disabled")'),
+            ("ui_glossary.py", 'save_btn = ttk.Button(btn_f, text="✓ 確定改名", command=_submit, style="Primary.TButton", state="disabled")'),
+            ("ui_tags_groups.py", 'self.apply_btn = ttk.Button(btn_row, text="✓ 套用修改至選中資料夾", command=self._update_selected, state="disabled")'),
+            ("ui_tags_groups.py", 'save_btn = ttk.Button(btn_f, text="✓ 確定改名", command=_submit, style="Primary.TButton", state="disabled")'),
+            ("ui_tags_groups.py", 'text=tr_text("✓ 儲存變更")'),
+            ("ui_sheet_batch.py", 'text="✓ 儲存變更"'),
+            ("ui_sheet_batch.py", 'text="✓ 套用修改並保存"'),
+            ("ui_vod_library.py", 'text=t("vod.save")'),
+            ("ui_vod_library.py", 'text="✓ 儲存"'),
+            ("ui_vod_library.py", 'save_btn = ttk.Button(btn_f, text="✓ 確定改名", command=_submit, style="Primary.TButton", state="disabled")'),
+            ("ui_trim_tk.py", 'self.save_btn = ttk.Button(bottom, text=t("trim.shortcut_save_btn"), command=self._save_and_close, state="disabled")'),
+        ]
+        for rel_file, marker in expected_guards:
+            src = (PROJECT_ROOT / rel_file).read_text(encoding="utf-8")
+            self.assertIn(marker, src, f"{rel_file} 缺少預期初始 disabled 儲存按鈕片段：{marker}")
+            self.assertIn("ask_unsaved_changes_three_way", src, f"{rel_file} 缺少三鍵未儲存關閉防呆")
+
+        # 2. 動態實測 QtShortcutConfigDialog：開啟 disabled -> 改動 enabled -> 改回原值恢復 disabled
+        if importlib.util.find_spec("PySide6") is not None:
+            import trim_qt
+            import trim_shortcuts
+            from PySide6.QtWidgets import QApplication
+
+            _qapp = QApplication.instance() or QApplication([])
+            base_map = dict(trim_shortcuts.SHORTCUT_PRESETS[trim_shortcuts.PRESET_DAVINCI])
+            dlg = trim_qt.QtShortcutConfigDialog(None, base_map)
+            try:
+                self.assertFalse(dlg.save_btn.isEnabled(), "QtShortcutConfigDialog 剛開啟時儲存鈕應為停用")
+                orig_in = base_map["mark_in"]
+                new_key = "F9" if orig_in != "F9" else "F10"
+                dlg.assign_combo_for_action("mark_in", new_key)
+                self.assertTrue(dlg.save_btn.isEnabled(), "QtShortcutConfigDialog 修改快捷鍵後儲存鈕應啟用")
+                dlg.assign_combo_for_action("mark_in", orig_in)
+                self.assertFalse(dlg.save_btn.isEnabled(), "QtShortcutConfigDialog 改回原值後儲存鈕應恢復停用")
+            finally:
+                dlg.close()
+                dlg.deleteLater()
+
+        # 3. 確認 CustomAsrManagerDialog 安裝完成回呼不再無條件強制 btn_save=normal
+        casr_src = (PROJECT_ROOT / "custom_asr_dialog.py").read_text(encoding="utf-8")
+        casr_tree = ast.parse(casr_src, filename="custom_asr_dialog.py")
+        for node in ast.walk(casr_tree):
+            if isinstance(node, ast.FunctionDef) and node.name == "_start_install":
+                seg = "\n".join(casr_src.splitlines()[node.lineno - 1 : node.end_lineno])
+                self.assertNotIn('self.btn_save.configure(state="normal")', seg)
+
+    def test_env_check_single_language_source_and_startup_locale_detection(self) -> None:
+        """永久守門：EnvCheckDialog 無殘留語言切換下拉選單，且首次啟動自動偵測系統語系／已設 config.json 不被覆蓋。"""
+        import ast
+        import env_check
+        import json
+        import tempfile
+
+        # 1. 靜態與類別契約：EnvCheckDialog 不得包含語言下拉選單與殘留回呼
+        self.assertFalse(hasattr(env_check.EnvCheckDialog, "_on_lang_selected"))
+        env_src = (PROJECT_ROOT / "env_check.py").read_text(encoding="utf-8")
+        env_tree = ast.parse(env_src, filename="env_check.py")
+        for node in ast.walk(env_tree):
+            if isinstance(node, ast.ClassDef) and node.name == "EnvCheckDialog":
+                cls_src = "\n".join(env_src.splitlines()[node.lineno - 1 : node.end_lineno])
+                self.assertNotIn("lang_cb", cls_src)
+                self.assertNotIn("_lang_var", cls_src)
+                self.assertNotIn("UI_LANGUAGE_LABELS", cls_src)
+                self.assertNotIn("Combobox", cls_src)
+
+        # 2. 首次啟動（無 config.json 或缺少 ui_language）自動依系統語系對應 ja/ko/en/zh-TW
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            missing_cfg = td_path / "config.json"
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, raw_locale="ja_JP.UTF-8"), "ja")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, raw_locale="ko_KR.UTF-8"), "ko")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, raw_locale="en_US.UTF-8"), "en")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, raw_locale="zh_TW.UTF-8"), "zh-TW")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, win_lang_id=0x0411), "ja")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, win_lang_id=0x0412), "ko")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, win_lang_id=0x0409), "en")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, win_lang_id=0x0404), "zh-TW")
+
+            # config.json 存在但尚未設定 ui_language 或為空字串時，仍自動偵測系統語系
+            missing_cfg.write_text(json.dumps({"ui_theme": "明亮清新（Light Pro）"}), encoding="utf-8")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, raw_locale="ja_JP"), "ja")
+            missing_cfg.write_text(json.dumps({"ui_language": ""}), encoding="utf-8")
+            self.assertEqual(i18n.resolve_startup_ui_language(missing_cfg, raw_locale="ko_KR"), "ko")
+
+            # 一旦 config.json 已寫入 ui_language，永遠以 config.json 為準，絕不被系統語系覆蓋
+            for saved_lang in ("zh-TW", "en", "ja", "ko"):
+                missing_cfg.write_text(json.dumps({"ui_language": saved_lang}), encoding="utf-8")
+                self.assertEqual(
+                    i18n.resolve_startup_ui_language(missing_cfg, raw_locale="ja_JP.UTF-8", win_lang_id=0x0411),
+                    saved_lang,
+                )
+                self.assertEqual(
+                    i18n.resolve_startup_ui_language(missing_cfg, raw_locale="en_US.UTF-8", win_lang_id=0x0409),
+                    saved_lang,
+                )
+
+    def test_isolated_component_safe_uninstall_offline(self) -> None:
+        """離線隔離測試：驗證白名單目錄大小計算、安全移除、路徑逃逸拒絕與任務執行中拒絕移除。"""
+        import bot
+        import env_check
+        import llm_client
+        import tempfile
+        import whisper_engine
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            bin_dir = root / "bin"
+            outside_dir = Path(td) / "outside_secret"
+            downloads_dir = root / "downloads"
+            clips_dir = root / "clips"
+            for d in (bin_dir, outside_dir, downloads_dir, clips_dir):
+                d.mkdir(parents=True, exist_ok=True)
+
+            # 建立受保護檔案與核心工具（絕不可被移除）
+            ytdlp_exe = bin_dir / "yt-dlp.exe"
+            ytdlp_exe.write_bytes(b"MZ" + b"Y" * 2048)
+            keep_outside = outside_dir / "secret.txt"
+            keep_outside.write_text("DO_NOT_DELETE", encoding="utf-8")
+            keep_dl = downloads_dir / "live.mkv"
+            keep_dl.write_bytes(b"MKV" * 100)
+            keep_clip = clips_dir / "clip.mp4"
+            keep_clip.write_bytes(b"MP4" * 100)
+
+            # 建立 4 個白名單隔離選配目錄與已知容量檔案
+            payload_sizes = {
+                "streamlink": 12000,
+                "cuda_runtime": 25000,
+                "audio_separator": 36000,
+                "cohere_transcribe": 48000,
+            }
+            for comp, sz in payload_sizes.items():
+                cdir = bin_dir / comp / "sub"
+                cdir.mkdir(parents=True, exist_ok=True)
+                (cdir / "payload.bin").write_bytes(b"\x00" * sz)
+
+            # 1. 驗證目錄大小計算精確與格式化文字
+            for comp, sz in payload_sizes.items():
+                got_sz = env_check.compute_directory_size_bytes(bin_dir / comp)
+                self.assertEqual(got_sz, sz)
+            self.assertIn("GB", env_check.format_approx_disk_size(int(1.8 * 1024 * 1024 * 1024)))
+            self.assertIn("MB", env_check.format_approx_disk_size(245 * 1024 * 1024))
+
+            # 2. 驗證 collect_env_health_report 僅對白名單隔離目錄標記 uninstall_component，絕不含 yt-dlp/ffmpeg/deno
+            with mock.patch.object(bot, "_get_yt_dlp_bin", return_value=str(ytdlp_exe)), \
+                 mock.patch.object(bot, "get_ffmpeg_bin", return_value="nonexistent_ff"), \
+                 mock.patch.object(bot, "get_ffprobe_bin", return_value="nonexistent_fp"), \
+                 mock.patch.object(bot, "find_streamlink_executable", return_value=str(bin_dir / "streamlink" / "streamlink.exe")), \
+                 mock.patch.object(bot, "get_streamlink_version", return_value=("7.0.0", (7, 0, 0))), \
+                 mock.patch.object(env_check.shutil, "which", return_value=None), \
+                 mock.patch.object(env_check, "_detect_js_runtime_info", return_value=(False, "", "")), \
+                 mock.patch.object(whisper_engine, "get_nvidia_cuda_runtime_status", return_value={"has_nvidia": True, "runtime_ready": True}), \
+                 mock.patch.object(llm_client, "get_gemini_api_key", return_value=""), \
+                 mock.patch.object(env_check.importlib.util, "find_spec", return_value=None):
+                rep = env_check.collect_env_health_report(project_root=root)
+            by_key = {it.key: it for it in rep.items}
+            for comp in ("streamlink", "cuda_runtime", "audio_separator", "cohere_transcribe"):
+                self.assertEqual(by_key[comp].uninstall_component, comp)
+                self.assertEqual(by_key[comp].disk_size_bytes, payload_sizes[comp])
+            for protected_key in ("python", "yt_dlp", "ffmpeg", "js_runtime", "pyside6", "rust_core"):
+                self.assertEqual(by_key[protected_key].uninstall_component, "", f"{protected_key} 不應提供一鍵移除")
+
+            # 3. 驗證任務執行中拒絕移除（不刪檔）
+            busy_res1 = env_check.uninstall_isolated_component("streamlink", project_root=root, is_busy=True)
+            self.assertFalse(busy_res1["ok"])
+            self.assertEqual(busy_res1["status"], "busy")
+            self.assertTrue((bin_dir / "streamlink").is_dir())
+
+            busy_res2 = env_check.uninstall_isolated_component(
+                "audio_separator",
+                project_root=root,
+                active_tasks_check=lambda: True,
+            )
+            self.assertFalse(busy_res2["ok"])
+            self.assertEqual(busy_res2["status"], "busy")
+            self.assertTrue((bin_dir / "audio_separator").is_dir())
+
+            # 4. 驗證路徑逃逸與非白名單項目一律拒絕（絕不刪除 bin/ 以外目錄或核心執行檔）
+            for bad_comp in ("yt_dlp", "ffmpeg", "deno", "../downloads", "../outside_secret", "bin/../clips", "", None):
+                bad_res = env_check.uninstall_isolated_component(bad_comp, project_root=root, is_busy=False)
+                self.assertFalse(bad_res["ok"], f"非白名單 {bad_comp!r} 必須被拒絕")
+                self.assertEqual(bad_res["status"], "not_allowed")
+
+            for escaped_target in (outside_dir, downloads_dir, clips_dir, bin_dir, root, bin_dir / "cuda_runtime"):
+                esc_res = env_check.uninstall_isolated_component(
+                    "streamlink",
+                    project_root=root,
+                    is_busy=False,
+                    target_path_override=escaped_target,
+                )
+                self.assertFalse(esc_res["ok"], f"路徑覆寫 {escaped_target} 必須被拒絕")
+                self.assertEqual(esc_res["status"], "not_allowed")
+
+            # 5. 驗證 4 個白名單隔離目錄安全移除，且釋放空間正確、外部與核心檔案 100% 完好
+            with mock.patch.object(whisper_engine, "release_cached_whisper_models") as m_release:
+                for comp, sz in payload_sizes.items():
+                    ok_res = env_check.uninstall_isolated_component(comp, project_root=root, is_busy=False)
+                    self.assertTrue(ok_res["ok"], f"{comp} 安全卸載失敗：{ok_res}")
+                    self.assertEqual(ok_res["status"], "removed")
+                    self.assertEqual(ok_res["freed_bytes"], sz)
+                    self.assertFalse((bin_dir / comp).exists())
+                self.assertGreaterEqual(m_release.call_count, 2, "移除 cuda_runtime/cohere_transcribe 應釋放常駐模型快取")
+
+            # 重複移除已不存在目錄回報 not_found
+            again_res = env_check.uninstall_isolated_component("streamlink", project_root=root, is_busy=False)
+            self.assertFalse(again_res["ok"])
+            self.assertEqual(again_res["status"], "not_found")
+
+            # 確認所有非白名單與外部資料夾絲毫未動
+            self.assertTrue(ytdlp_exe.is_file())
+            self.assertTrue(keep_outside.is_file())
+            self.assertTrue(keep_dl.is_file())
+            self.assertTrue(keep_clip.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

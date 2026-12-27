@@ -672,7 +672,9 @@ def run_gui_smoke() -> int:
                                 env_check.EnvCheckItem("yt_dlp", env_check.GROUP_REQUIRED, "env_check.item_ytdlp", env_check.STATUS_WARN, i18n.t("env_check.ytdlp_venv_warn", version="2025.09"), i18n.t("env_check.ytdlp_venv_hint"), "2025.09", "download_ytdlp", "env_check.btn_download_ytdlp", "https://github.com/yt-dlp/yt-dlp/releases/latest"),
                                 env_check.EnvCheckItem("ffmpeg", env_check.GROUP_REQUIRED, "env_check.item_ffmpeg", env_check.STATUS_OK, i18n.t("env_check.ffmpeg_ok", version="7.1"), i18n.t("env_check.ffmpeg_ok_detail"), "7.1"),
                                 env_check.EnvCheckItem("js_runtime", env_check.GROUP_REQUIRED, "env_check.item_js_runtime", env_check.STATUS_WARN, i18n.t("env_check.js_missing"), i18n.t("env_check.js_missing_hint"), "", "open_url", "env_check.btn_open_download", "https://nodejs.org/"),
-                                env_check.EnvCheckItem("cuda_runtime", env_check.GROUP_OPTIONAL, "env_check.item_cuda", env_check.STATUS_WARN, i18n.t("env_check.cuda_missing_dll"), i18n.t("env_check.cuda_missing_dll_detail"), "", "install_cuda", "cuda_runtime.install_button"),
+                                env_check.EnvCheckItem("cuda_runtime", env_check.GROUP_OPTIONAL, "env_check.item_cuda", env_check.STATUS_OK, i18n.t("env_check.cuda_ready") + i18n.t("env_check.size_suffix", size=env_check.format_approx_disk_size(1200 * 1024 * 1024)), i18n.t("env_check.cuda_ready_detail"), "CUDA ready", uninstall_component="cuda_runtime", disk_size_bytes=1200 * 1024 * 1024),
+                                env_check.EnvCheckItem("audio_separator", env_check.GROUP_OPTIONAL, "env_check.item_audio_separator", env_check.STATUS_OK, i18n.t("env_check.audio_sep_ok", size=env_check.format_approx_disk_size(1800 * 1024 * 1024)), i18n.t("env_check.audio_sep_detail"), "ready", uninstall_component="audio_separator", disk_size_bytes=1800 * 1024 * 1024),
+                                env_check.EnvCheckItem("streamlink", env_check.GROUP_OPTIONAL, "env_check.item_streamlink", env_check.STATUS_OK, i18n.t("env_check.streamlink_ok", version="7.1.0") + i18n.t("env_check.size_suffix", size=env_check.format_approx_disk_size(95 * 1024 * 1024)), i18n.t("env_check.streamlink_ok_detail", path="bin/streamlink/bin/streamlink.exe"), "7.1.0", uninstall_component="streamlink", disk_size_bytes=95 * 1024 * 1024),
                                 env_check.EnvCheckItem("config_summary", env_check.GROUP_OPTIONAL, "env_check.item_config_summary", env_check.STATUS_WARN, i18n.t("env_check.config_summary_line", ai=i18n.t("env_check.ai_not_configured"), sheet=i18n.t("env_check.sheet_not_configured")), i18n.t("env_check.config_summary_detail"), "", "open_ai_and_sheet"),
                             ],
                             has_required_missing=False,
@@ -1275,6 +1277,204 @@ def run_gui_smoke() -> int:
                     "EventPlannerWindow（含接力企劃分頁與批次貼入）四語與 800x600 夾限＋固定底列不裁切",
                     len(ep_lang_fails) == 0,
                     "; ".join(ep_lang_fails),
+                )
+
+                # 驗證 EnvCheckDialog 已無殘留語言下拉選單，且卸載按鈕正常呈現
+                import env_check as _ec_mod
+
+                _close_extra_toplevels()
+                _ec_rep = _ec_mod.EnvCheckReport(
+                    items=[
+                        _ec_mod.EnvCheckItem("python", _ec_mod.GROUP_REQUIRED, "env_check.item_python", _ec_mod.STATUS_OK, i18n.t("env_check.python_ok", version="3.9.9"), i18n.t("env_check.python_detail"), "3.9.9"),
+                        _ec_mod.EnvCheckItem("streamlink", _ec_mod.GROUP_OPTIONAL, "env_check.item_streamlink", _ec_mod.STATUS_OK, i18n.t("env_check.streamlink_ok", version="7.1.0"), i18n.t("env_check.streamlink_ok_detail", path="bin/streamlink"), "7.1.0", uninstall_component="streamlink", disk_size_bytes=50 * 1024 * 1024),
+                    ],
+                    has_required_missing=False,
+                    os_info="Windows 11",
+                    python_version="3.9.9",
+                    winget_available=False,
+                )
+                app.open_env_check_dialog(preloaded_report=_ec_rep)
+                app.update()
+                ec_win = getattr(app, "_env_check_window", None)
+                ec_combos: list[Any] = []
+                ec_uninstall_btns: list[Any] = []
+
+                def _walk_ec(w: tk.Misc) -> None:
+                    for ch in w.winfo_children():
+                        if isinstance(ch, ttk.Combobox):
+                            ec_combos.append(ch)
+                        if isinstance(ch, ttk.Button) and str(ch.cget("text")) == i18n.t("env_check.btn_uninstall"):
+                            ec_uninstall_btns.append(ch)
+                        _walk_ec(ch)
+
+                if ec_win is not None and ec_win.winfo_exists():
+                    _walk_ec(ec_win)
+                _check(
+                    "EnvCheckDialog 已移除語言下拉選單且顯示隔離元件移除鈕",
+                    ec_win is not None and not hasattr(ec_win, "lang_cb") and len(ec_combos) == 0 and len(ec_uninstall_btns) == 1,
+                    f"combos={len(ec_combos)}, uninstall_btns={len(ec_uninstall_btns)}",
+                )
+                _close_extra_toplevels()
+
+                # 全站設定／編輯對話框初始 disabled -> 修改變 normal -> 改回原值恢復 disabled 實機驗證
+                dirty_fails: list[str] = []
+
+                def _assert_btn_roundtrip(label: str, btn: ttk.Button, mutate_fn: Any, revert_fn: Any) -> None:
+                    app.update_idletasks()
+                    s0 = str(btn.cget("state"))
+                    if s0 != "disabled":
+                        dirty_fails.append(f"{label} 初始 state={s0} (應為 disabled)")
+                        return
+                    mutate_fn()
+                    app.update_idletasks()
+                    s1 = str(btn.cget("state"))
+                    if s1 != "normal":
+                        dirty_fails.append(f"{label} 修改後 state={s1} (應為 normal)")
+                        return
+                    revert_fn()
+                    app.update_idletasks()
+                    s2 = str(btn.cget("state"))
+                    if s2 != "disabled":
+                        dirty_fails.append(f"{label} 還原後 state={s2} (應為 disabled)")
+
+                # 1. AppSettingsDialog
+                _close_extra_toplevels()
+                app.open_settings_dialog()
+                app.update()
+                s_dlg = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "show_confirm_var")), None)
+                if s_dlg is not None:
+                    orig_sc = bool(s_dlg.show_confirm_var.get())
+                    _assert_btn_roundtrip("AppSettingsDialog", s_dlg.save_btn, lambda: s_dlg.show_confirm_var.set(not orig_sc), lambda: s_dlg.show_confirm_var.set(orig_sc))
+                else:
+                    dirty_fails.append("AppSettingsDialog 未開啟")
+                _close_extra_toplevels()
+
+                # 2. AI 設定（open_api_key_dialog）
+                app.open_api_key_dialog()
+                app.update()
+                ai_dlg = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_ai_dialog_refs")), None)
+                if ai_dlg is not None:
+                    refs = ai_dlg._ai_dialog_refs
+                    orig_k = refs["gem_key_var"].get()
+                    _assert_btn_roundtrip("AI 設定", refs["save_btn"], lambda: refs["gem_key_var"].set(orig_k + "_tmp"), lambda: refs["gem_key_var"].set(orig_k))
+                else:
+                    dirty_fails.append("AI 設定未開啟")
+                _close_extra_toplevels()
+
+                # 3. 橋接設定（open_browser_bridge_dialog）
+                app.open_browser_bridge_dialog()
+                app.update()
+                br_dlg = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_bridge_dialog_refs")), None)
+                if br_dlg is not None:
+                    brefs = br_dlg._bridge_dialog_refs
+                    orig_en = bool(brefs["enabled_var"].get())
+                    _assert_btn_roundtrip("瀏覽器橋接設定", brefs["save_btn"], lambda: brefs["enabled_var"].set(not orig_en), lambda: brefs["enabled_var"].set(orig_en))
+                else:
+                    dirty_fails.append("瀏覽器橋接設定未開啟")
+                _close_extra_toplevels()
+
+                # 4. 進階 MCP（AdvancedMcpDialog）
+                app.open_advanced_mcp_dialog()
+                app.update()
+                mcp_dlg = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "mcp_endpoint_var")), None)
+                if mcp_dlg is not None:
+                    orig_ep = mcp_dlg.mcp_endpoint_var.get()
+                    _assert_btn_roundtrip("AdvancedMcpDialog", mcp_dlg.save_btn, lambda: mcp_dlg.mcp_endpoint_var.set(orig_ep + "/x"), lambda: mcp_dlg.mcp_endpoint_var.set(orig_ep))
+                else:
+                    dirty_fails.append("AdvancedMcpDialog 未開啟")
+                _close_extra_toplevels()
+
+                # 5. 標籤編輯（VodTagsEditDialog）
+                if not app._current_vod_folder.strip():
+                    app._current_vod_folder = "gui_smoke_vod"
+                app.open_vod_tags_dialog()
+                app.update()
+                tag_dlg = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "extra_tags_var")), None)
+                if tag_dlg is not None:
+                    orig_et = tag_dlg.extra_tags_var.get()
+                    _assert_btn_roundtrip("VodTagsEditDialog", tag_dlg.save_btn, lambda: tag_dlg.extra_tags_var.set(orig_et + ", SmokeTag"), lambda: tag_dlg.extra_tags_var.set(orig_et))
+                else:
+                    dirty_fails.append("VodTagsEditDialog 未開啟")
+                _close_extra_toplevels()
+
+                # 6. Tk 快捷鍵設定（ShortcutConfigDialog）
+                import trim_shortcuts as _ts_mod
+                from ui_trim_tk import ShortcutConfigDialog as _TkScDlg
+
+                _sc_base = dict(_ts_mod.SHORTCUT_PRESETS[_ts_mod.PRESET_DAVINCI])
+                tk_sc = _TkScDlg(app, _sc_base, lambda _m: None)
+                tk_sc.update()
+                _orig_in_k = _sc_base["mark_in"]
+                _alt_in_k = "F9" if _orig_in_k != "F9" else "F10"
+                _assert_btn_roundtrip(
+                    "Tk ShortcutConfigDialog",
+                    tk_sc.save_btn,
+                    lambda: (tk_sc._keymap.__setitem__("mark_in", _alt_in_k), tk_sc._update_dirty_state()),
+                    lambda: (tk_sc._keymap.__setitem__("mark_in", _orig_in_k), tk_sc._update_dirty_state()),
+                )
+                tk_sc.destroy()
+
+                # 7. 直播庫「編輯標題與紀錄」與「編輯中繼資料」
+                from types import SimpleNamespace as _SNS
+
+                app.open_vod_library_window()
+                app.update()
+                vl_win = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_edit_selected_vod_record")), None)
+                if vl_win is not None:
+                    _fake_entry = _SNS(
+                        folder_name="smoke_vod_folder",
+                        title="Smoke Stream Title",
+                        uploader="SmokeVT",
+                        video_path="",
+                        note="initial note",
+                        is_external=False,
+                    )
+                    with mock.patch.object(vl_win, "_get_selected_vod_entries", return_value=[_fake_entry]):
+                        vl_win._edit_selected_vod_record()
+                        app.update()
+                        rec_dlg = next((w for w in vl_win.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_vtp_title_var")), None)
+                        if rec_dlg is not None:
+                            _orig_t = rec_dlg._vtp_title_var.get()
+                            _assert_btn_roundtrip("直播庫編輯紀錄", rec_dlg._vtp_save_btn, lambda: rec_dlg._vtp_title_var.set(_orig_t + "2"), lambda: rec_dlg._vtp_title_var.set(_orig_t))
+                            rec_dlg.destroy()
+                        else:
+                            dirty_fails.append("直播庫編輯紀錄未開啟")
+
+                        vl_win._edit_selected_vod_metadata()
+                        app.update()
+                        meta_dlg = next((w for w in vl_win.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_vtp_streamer_var")), None)
+                        if meta_dlg is not None:
+                            _orig_s = meta_dlg._vtp_streamer_var.get()
+                            _assert_btn_roundtrip("直播庫編輯中繼資料", meta_dlg._vtp_save_btn, lambda: meta_dlg._vtp_streamer_var.set(_orig_s + "2"), lambda: meta_dlg._vtp_streamer_var.set(_orig_s))
+                            meta_dlg.destroy()
+                        else:
+                            dirty_fails.append("直播庫編輯中繼資料未開啟")
+                else:
+                    dirty_fails.append("VodLibraryWindow 未開啟")
+                _close_extra_toplevels()
+
+                # 8. 表格批次「自訂表單名稱」
+                app.open_sheet_batch_window()
+                app.update()
+                sb_win = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_save_or_rename_profile_dialog")), None)
+                if sb_win is not None:
+                    sb_win._save_or_rename_profile_dialog()
+                    app.update()
+                    pf_dlg = next((w for w in sb_win.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "_vtp_name_var")), None)
+                    if pf_dlg is not None:
+                        _orig_pn = pf_dlg._vtp_name_var.get()
+                        _assert_btn_roundtrip("表格批次自訂表單名稱", pf_dlg._vtp_save_btn, lambda: pf_dlg._vtp_name_var.set(_orig_pn + "_v2"), lambda: pf_dlg._vtp_name_var.set(_orig_pn))
+                        pf_dlg.destroy()
+                    else:
+                        dirty_fails.append("表格批次自訂表單名稱未開啟")
+                else:
+                    dirty_fails.append("SheetBatchWindow 未開啟")
+                _close_extra_toplevels()
+
+                _check(
+                    "全站設定／編輯對話框初始 disabled→改動 normal→還原 disabled 閉環",
+                    len(dirty_fails) == 0,
+                    "; ".join(dirty_fails),
                 )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")

@@ -1044,7 +1044,17 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
 
 
+        def _is_dirty() -> bool:
+
+            return name_v.get().strip() != old_name
+
+
+
         def _submit(_e: object = None) -> None:
+
+            if not _is_dirty():
+
+                return
 
             new_name = name_v.get().strip()
 
@@ -1096,13 +1106,57 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
 
 
-        ttk.Button(btn_f, text="✓ 確定改名", command=_submit).pack(side="left")
+        def _request_close(_e: object = None) -> None:
 
-        ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
+            if _is_dirty():
+
+                from ui_theme import ask_unsaved_changes_three_way
+
+
+
+                ans = ask_unsaved_changes_three_way(dlg)
+
+                if ans is None:
+
+                    return
+
+                if ans is True:
+
+                    _submit()
+
+                    return
+
+            dlg.destroy()
+
+
+
+        save_btn = ttk.Button(btn_f, text="✓ 確定改名", command=_submit, style="Primary.TButton", state="disabled")
+
+        save_btn.pack(side="left")
+
+        ttk.Button(btn_f, text="取消", command=_request_close).pack(side="right")
+
+
+
+        def _sync_dirty(*_args: object) -> None:
+
+            if save_btn.winfo_exists():
+
+                save_btn.configure(state="normal" if _is_dirty() else "disabled")
+
+
+
+        name_v.trace_add("write", _sync_dirty)
+
+        dlg._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+
+        dlg._vtp_is_dirty = _is_dirty  # type: ignore[attr-defined]
 
         ent.bind("<Return>", _submit)
 
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.protocol("WM_DELETE_WINDOW", _request_close)
+
+        dlg.bind("<Escape>", _request_close)
 
         if hasattr(self.app, "_fit_dialog_to_content"):
 

@@ -551,10 +551,10 @@ class CustomAsrManagerDialog(tk.Toplevel):
                         return
                     self._set_install_progress(100.0, tr_log(f"✓ 已完成安裝：{installed.name}"))
                     self.btn_install.configure(state="normal")
-                    self.btn_save.configure(state="normal")
                     self.btn_delete.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
                     self._reload_list(select_id=installed.model_id)
+                    self._reset_form_snapshot()
                     self._notify_parent()
                     self._append_log(tr_log(f"=== 安裝完成！「{installed.engine_label}」已可於所有轉錄引擎選單直接使用 ==="))
                     self._append_log(
@@ -573,10 +573,10 @@ class CustomAsrManagerDialog(tk.Toplevel):
                         return
                     self._set_install_progress(0.0, tr_log("安裝未完成"))
                     self.btn_install.configure(state="normal")
-                    self.btn_save.configure(state="normal")
                     self.btn_delete.configure(state="normal")
                     self.btn_stop.configure(state="disabled")
                     self._reload_list(select_id=model.model_id)
+                    self._update_dirty_state()
                     self._append_log(tr_log(f"[失敗] {err_msg}"))
                     messagebox.showerror(tr_log("安裝未完成"), err_msg, parent=self)
 

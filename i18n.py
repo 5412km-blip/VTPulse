@@ -135,6 +135,30 @@ def detect_default_ui_language(
     return "en"
 
 
+def resolve_startup_ui_language(
+    config_path: Optional[Path] = None,
+    *,
+    raw_locale: Optional[str] = None,
+    win_lang_id: Optional[int] = None,
+) -> str:
+    """
+    解析啟動時應採用的介面語系：
+    1. 若 config.json 已存在且含有非空 ui_language，永遠以 config.json 為準（不被系統語系覆蓋）。
+    2. 若為首次啟動（無 config.json 或尚未寫入 ui_language），則自動偵測作業系統語系。
+    """
+    cfg_p = Path(config_path) if config_path is not None else (PROJECT_ROOT / "config.json")
+    try:
+        if cfg_p.is_file():
+            raw_cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            if isinstance(raw_cfg, dict):
+                saved_lang = str(raw_cfg.get("ui_language") or "").strip()
+                if saved_lang:
+                    return normalize_language_code(saved_lang)
+    except Exception:
+        pass
+    return detect_default_ui_language(raw_locale=raw_locale, win_lang_id=win_lang_id)
+
+
 def _load_catalog(lang_code: str) -> Dict[str, str]:
     code = normalize_language_code(lang_code)
     with _LOCK:

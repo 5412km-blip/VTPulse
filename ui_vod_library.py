@@ -1529,7 +1529,17 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
+        def _is_dirty() -> bool:
+
+            return name_v.get().strip() != old_name
+
+
+
         def _submit(_e: object = None) -> None:
+
+            if not _is_dirty():
+
+                return
 
             new_name = name_v.get().strip()
 
@@ -1575,13 +1585,57 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-        ttk.Button(btn_f, text="✓ 確定改名", command=_submit).pack(side="left")
+        def _request_close(_e: object = None) -> None:
 
-        ttk.Button(btn_f, text="取消", command=dlg.destroy).pack(side="right")
+            if _is_dirty():
+
+                from ui_theme import ask_unsaved_changes_three_way
+
+
+
+                ans = ask_unsaved_changes_three_way(dlg)
+
+                if ans is None:
+
+                    return
+
+                if ans is True:
+
+                    _submit()
+
+                    return
+
+            dlg.destroy()
+
+
+
+        save_btn = ttk.Button(btn_f, text="✓ 確定改名", command=_submit, style="Primary.TButton", state="disabled")
+
+        save_btn.pack(side="left")
+
+        ttk.Button(btn_f, text="取消", command=_request_close).pack(side="right")
+
+
+
+        def _sync_dirty(*_args: object) -> None:
+
+            if save_btn.winfo_exists():
+
+                save_btn.configure(state="normal" if _is_dirty() else "disabled")
+
+
+
+        name_v.trace_add("write", _sync_dirty)
+
+        dlg._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+
+        dlg._vtp_is_dirty = _is_dirty  # type: ignore[attr-defined]
 
         ent.bind("<Return>", _submit)
 
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.protocol("WM_DELETE_WINDOW", _request_close)
+
+        dlg.bind("<Escape>", _request_close)
 
         if hasattr(self.app, "_fit_dialog_to_content"):
 
@@ -2517,6 +2571,15 @@ class VodLibraryWindow(tk.Toplevel):
         if not single:
             ttk.Label(box, text=t("vod.batch_keep"), wraplength=400).pack(anchor="w")
 
+        init_streamer = streamer.get().strip()
+        init_categories = categories.get().strip()
+
+        def _is_dirty() -> bool:
+            return (
+                streamer.get().strip() != init_streamer
+                or categories.get().strip() != init_categories
+            )
+
         def save() -> None:
             name = streamer.get().strip()
             raw_tags = categories.get().strip()
@@ -2538,7 +2601,42 @@ class VodLibraryWindow(tk.Toplevel):
             dlg.destroy()
             self.refresh_library()
 
-        ttk.Button(box, text=t("vod.save"), command=save).pack(anchor="e", pady=(8, 0))
+        def _request_close(_event: object = None) -> None:
+            if _is_dirty():
+                from ui_theme import ask_unsaved_changes_three_way
+
+                ans = ask_unsaved_changes_three_way(dlg)
+                if ans is None:
+                    return
+                if ans is True:
+                    save()
+                    return
+            dlg.destroy()
+
+        btn_bar = ttk.Frame(box)
+        btn_bar.pack(side="bottom", fill="x", pady=(8, 0))
+        save_btn = ttk.Button(
+            btn_bar,
+            text=t("vod.save"),
+            command=save,
+            style="Primary.TButton",
+            state="disabled",
+        )
+        save_btn.pack(side="right", padx=(6, 0))
+        ttk.Button(btn_bar, text="取消", command=_request_close).pack(side="right")
+
+        def _sync_dirty(*_args: object) -> None:
+            if save_btn.winfo_exists():
+                save_btn.configure(state="normal" if _is_dirty() else "disabled")
+
+        streamer.trace_add("write", _sync_dirty)
+        categories.trace_add("write", _sync_dirty)
+        dlg._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+        dlg._vtp_is_dirty = _is_dirty  # type: ignore[attr-defined]
+        dlg._vtp_streamer_var = streamer  # type: ignore[attr-defined]
+        dlg._vtp_categories_var = categories  # type: ignore[attr-defined]
+        dlg.protocol("WM_DELETE_WINDOW", _request_close)
+        dlg.bind("<Escape>", _request_close)
         self.app._fit_dialog_to_content(dlg, min_w=380, max_w=560, min_h=180, max_h=330)
 
     def _edit_selected_vod_record(self) -> None:
@@ -2593,6 +2691,26 @@ class VodLibraryWindow(tk.Toplevel):
 
         note_text.insert("1.0", str((external or current_override).get("note") or entry.note))
 
+        init_title = title_var.get().strip()
+
+        init_uploader = uploader_var.get().strip()
+
+        init_note = note_text.get("1.0", "end-1c").strip()
+
+
+
+        def _is_dirty() -> bool:
+
+            return (
+
+                title_var.get().strip() != init_title
+
+                or uploader_var.get().strip() != init_uploader
+
+                or note_text.get("1.0", "end-1c").strip() != init_note
+
+            )
+
 
 
         def _save() -> None:
@@ -2629,11 +2747,89 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-        ttk.Button(buttons, text="✓ 儲存", command=_save).pack(side="right", padx=(6, 0))
+        def _request_close(_event: object = None) -> None:
 
-        ttk.Button(buttons, text="取消", command=dlg.destroy).pack(side="right")
+            if _is_dirty():
 
-        dlg.bind("<Escape>", lambda _event: dlg.destroy())
+                from ui_theme import ask_unsaved_changes_three_way
+
+
+
+                ans = ask_unsaved_changes_three_way(dlg)
+
+                if ans is None:
+
+                    return
+
+                if ans is True:
+
+                    _save()
+
+                    return
+
+            dlg.destroy()
+
+
+
+        save_btn = ttk.Button(
+
+            buttons,
+
+            text="✓ 儲存",
+
+            command=_save,
+
+            style="Primary.TButton",
+
+            state="disabled",
+
+        )
+
+        save_btn.pack(side="right", padx=(6, 0))
+
+        ttk.Button(buttons, text="取消", command=_request_close).pack(side="right")
+
+
+
+        def _sync_dirty(*_args: object) -> None:
+
+            try:
+
+                if note_text.edit_modified():
+
+                    note_text.edit_modified(False)
+
+            except Exception:
+
+                pass
+
+            if save_btn.winfo_exists():
+
+                save_btn.configure(state="normal" if _is_dirty() else "disabled")
+
+
+
+        title_var.trace_add("write", _sync_dirty)
+
+        uploader_var.trace_add("write", _sync_dirty)
+
+        note_text.edit_modified(False)
+
+        note_text.bind("<<Modified>>", _sync_dirty)
+
+        dlg._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+
+        dlg._vtp_is_dirty = _is_dirty  # type: ignore[attr-defined]
+
+        dlg._vtp_title_var = title_var  # type: ignore[attr-defined]
+
+        dlg._vtp_uploader_var = uploader_var  # type: ignore[attr-defined]
+
+        dlg._vtp_note_text = note_text  # type: ignore[attr-defined]
+
+        dlg.protocol("WM_DELETE_WINDOW", _request_close)
+
+        dlg.bind("<Escape>", _request_close)
 
         self.app._fit_dialog_to_content(dlg, min_w=520, max_w=700, min_h=300, max_h=500)
 

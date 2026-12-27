@@ -699,7 +699,14 @@ class SheetBatchWindow(tk.Toplevel):
         ent.selection_range(0, "end")
         ent.focus_set()
 
+        init_name = cur_name.strip()
+
+        def _is_dirty() -> bool:
+            return name_var.get().strip() != init_name
+
         def _confirm(_e: Optional[tk.Event] = None) -> None:
+            if not _is_dirty():
+                return
             clean = name_var.get().strip()
             if not clean:
                 messagebox.showwarning(tr_log("提示"), tr_log("名稱不能留空。"), parent=dlg)
@@ -718,11 +725,39 @@ class SheetBatchWindow(tk.Toplevel):
             self.status_var.set(tr_log(f"已將表單命名為「{clean}」（含網址、Webhook、下載模式與進度）。"))
             dlg.destroy()
 
-        ttk.Button(btn_row, text="✓ 儲存變更", command=_confirm).pack(side="right", padx=(6, 0))
-        ttk.Button(btn_row, text="取消", command=dlg.destroy).pack(side="right")
+        def _request_close(_e: Optional[tk.Event] = None) -> None:
+            if _is_dirty():
+                from ui_theme import ask_unsaved_changes_three_way
 
+                ans = ask_unsaved_changes_three_way(dlg)
+                if ans is None:
+                    return
+                if ans is True:
+                    _confirm()
+                    return
+            dlg.destroy()
+
+        save_btn = ttk.Button(
+            btn_row,
+            text="✓ 儲存變更",
+            command=_confirm,
+            style="Primary.TButton",
+            state="disabled",
+        )
+        save_btn.pack(side="right", padx=(6, 0))
+        ttk.Button(btn_row, text="取消", command=_request_close).pack(side="right")
+
+        def _sync_dirty(*_args: object) -> None:
+            if save_btn.winfo_exists():
+                save_btn.configure(state="normal" if _is_dirty() else "disabled")
+
+        name_var.trace_add("write", _sync_dirty)
+        dlg._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+        dlg._vtp_is_dirty = _is_dirty  # type: ignore[attr-defined]
+        dlg._vtp_name_var = name_var  # type: ignore[attr-defined]
         ent.bind("<Return>", _confirm)
-        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.protocol("WM_DELETE_WINDOW", _request_close)
+        dlg.bind("<Escape>", _request_close)
         if hasattr(self.app, "_fit_dialog_to_content"):
             self.app._fit_dialog_to_content(dlg, min_w=420, max_w=600, min_h=145, max_h=240)
 

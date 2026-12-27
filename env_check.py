@@ -22,8 +22,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
-from i18n import UI_LANGUAGE_LABELS, apply_i18n_to_widget_tree, get_language, normalize_language_code, t, tr_log
-from ui_theme import create_scrollable_frame
+from i18n import apply_i18n_to_widget_tree, get_language, t, tr_log
+from ui_theme import THEME_PALETTES, create_scrollable_frame, resolve_theme_name
 from version import (
     APP_VERSION,
     STATUS_LOCAL_ONLY,
@@ -79,6 +79,247 @@ class EnvCheckItem:
     action_kind: str = ""
     action_label_key: str = ""
     action_target: str = ""
+    uninstall_component: str = ""
+    disk_size_bytes: int = 0
+
+
+# 嚴格白名單：僅允許一鍵安全卸載專案 bin/ 下之獨立隔離選配子資料夾
+# 絕不包含系統共用工具（FFmpeg、Deno）或核心下載器（bin/yt-dlp.exe）
+ISOLATED_UNINSTALL_WHITELIST: Dict[str, Tuple[str, ...]] = {
+    "streamlink": ("bin", "streamlink"),
+    "cuda_runtime": ("bin", "cuda_runtime"),
+    "audio_separator": ("bin", "audio_separator"),
+    "cohere_transcribe": ("bin", "cohere_transcribe"),
+}
+
+_ISOLATED_UNINSTALL_TITLE_KEYS: Dict[str, str] = {
+    "streamlink": "env_check.item_streamlink",
+    "cuda_runtime": "env_check.item_cuda",
+    "audio_separator": "env_check.item_audio_separator",
+    "cohere_transcribe": "env_check.item_cohere_transcribe",
+}
+
+
+def resolve_isolated_uninstall_dir(
+    component: str,
+    project_root: Optional[Path] = None,
+) -> Path:
+    """
+    嚴格白名單路徑解析與雙重 resolve() 邊界驗證：
+    - 僅接受 ISOLATED_UNINSTALL_WHITELIST 內鍵名，拒絕任何外部路徑、相對跳層（..）或符號連結逃逸。
+    - 強制驗證目標必為 <project_root>/bin/ 之直屬隔離子資料夾。
+    """
+    if not isinstance(component, str):
+        raise ValueError(t("env_check.uninstall_not_allowed"))
+    comp = component.strip().lower()
+    rel_parts = ISOLATED_UNINSTALL_WHITELIST.get(comp)
+    if not rel_parts or len(rel_parts) != 2 or rel_parts[0] != "bin":
+        raise ValueError(t("env_check.uninstall_not_allowed"))
+
+    root = (Path(project_root) if project_root is not None else Path(__file__).resolve().parent).resolve()
+    raw_bin = root / "bin"
+    if raw_bin.is_symlink():
+        raise ValueError(t("env_check.uninstall_not_allowed"))
+    bin_root = raw_bin.resolve()
+    try:
+        bin_root.relative_to(root)
+    except ValueError as exc:
+        raise ValueError(t("env_check.uninstall_not_allowed")) from exc
+
+    raw_target = root.joinpath(*rel_parts)
+    if raw_target.is_symlink():
+        raise ValueError(t("env_check.uninstall_not_allowed"))
+    resolved_target = raw_target.resolve()
+    if resolved_target == bin_root or resolved_target == root or resolved_target.parent != bin_root:
+        raise ValueError(t("env_check.uninstall_not_allowed"))
+    try:
+        resolved_target.relative_to(bin_root)
+    except ValueError as exc:
+        raise ValueError(t("env_check.uninstall_not_allowed")) from exc
+    return resolved_target
+
+
+def compute_directory_size_bytes(directory: Path) -> int:
+    """計算指定目錄實際磁碟佔用位元組數（不追蹤符號連結，避免越界或迴圈）。"""
+    total = 0
+    try:
+        p = Path(directory)
+        if not p.is_dir() or p.is_symlink():
+            return 0
+        for dirpath, _dirnames, filenames in os.walk(p, followlinks=False):
+            for fname in filenames:
+                fp = Path(dirpath) / fname
+                try:
+                    st = fp.lstat()
+                    total += int(st.st_size)
+                except OSError:
+                    continue
+    except OSError:
+        return 0
+    return total
+
+
+def format_approx_disk_size(size_bytes: int) -> str:
+    """將位元組數格式化為友善的四語約略空間文字（例如「約 1.8 GB」、「約 245 MB」）。"""
+    val = max(0, int(size_bytes or 0))
+    if val >= 1024 * 1024 * 1024:
+        human = f"{val / (1024 * 1024 * 1024):.1f} GB"
+    elif val >= 1024 * 1024:
+        mb = val / (1024 * 1024)
+        human = f"{mb:.0f} MB" if mb >= 10 else f"{mb:.1f} MB"
+    elif val >= 1024:
+        human = f"{val / 1024:.0f} KB"
+    else:
+        human = "< 1 KB" if val > 0 else "0 B"
+    return t("env_check.disk_size_approx", size=human)
+
+
+def _release_resident_handles_for_uninstall(component: str) -> None:
+    """移除 CUDA／ASR 隔離元件前先安全釋放快取中的常駐模型句柄與 DLL 掃描快取。"""
+    comp = str(component or "").strip().lower()
+    if comp in ("cuda_runtime", "cohere_transcribe"):
+        try:
+            import whisper_engine
+
+            whisper_engine.release_cached_whisper_models()
+            if hasattr(whisper_engine, "_CT2_DLL_SCAN_CACHE"):
+                whisper_engine._CT2_DLL_SCAN_CACHE.clear()
+        except Exception:
+            pass
+
+
+def uninstall_isolated_component(
+    component: Any,
+    *,
+    project_root: Optional[Path] = None,
+    active_tasks_check: Optional[Callable[[], bool]] = None,
+    is_busy: Optional[bool] = None,
+    target_path_override: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    安全卸載專案 bin/ 內白名單隔離選配元件：
+    1. 嚴格驗證白名單鍵名與 resolve() 位於 <project_root>/bin/ 內（絕不誤刪外部檔案）。
+    2. 檢查是否有任務執行中（is_busy 或 active_tasks_check()），忙碌時拒絕移除防止鎖檔。
+    3. 與安裝共用全域互斥鎖，釋放常駐模型句柄後以 rmtree 移除並回傳釋放空間與結果。
+    """
+    comp = str(component or "").strip().lower() if isinstance(component, str) else ""
+    try:
+        target_dir = resolve_isolated_uninstall_dir(comp, project_root=project_root)
+    except ValueError:
+        return {
+            "ok": False,
+            "component": sanitize_env_api_text(comp, 64),
+            "status": "not_allowed",
+            "freed_bytes": 0,
+            "target_path": "",
+            "message": t("env_check.uninstall_not_allowed"),
+        }
+
+    # 若外部測試或呼叫端額外傳入路徑覆寫，仍強制驗證其 resolve() 必須精確等於白名單目標，防路徑逃逸
+    if target_path_override is not None:
+        try:
+            root = (Path(project_root) if project_root is not None else Path(__file__).resolve().parent).resolve()
+            bin_root = (root / "bin").resolve()
+            override_p = Path(target_path_override)
+            if override_p.is_symlink():
+                raise ValueError("symlink not allowed")
+            resolved_ov = override_p.resolve()
+            resolved_ov.relative_to(bin_root)
+            if resolved_ov != target_dir:
+                raise ValueError("path escape rejected")
+        except Exception:
+            return {
+                "ok": False,
+                "component": comp,
+                "status": "not_allowed",
+                "freed_bytes": 0,
+                "target_path": "",
+                "message": t("env_check.uninstall_not_allowed"),
+            }
+
+    busy_now = bool(is_busy) if is_busy is not None else False
+    if not busy_now and callable(active_tasks_check):
+        try:
+            busy_now = bool(active_tasks_check())
+        except Exception:
+            busy_now = True
+    if busy_now:
+        return {
+            "ok": False,
+            "component": comp,
+            "status": "busy",
+            "freed_bytes": 0,
+            "target_path": str(target_dir),
+            "message": t("env_check.uninstall_busy_msg"),
+        }
+
+    if not _ENV_INSTALL_MUTEX.acquire(blocking=False):
+        return {
+            "ok": False,
+            "component": comp,
+            "status": "busy",
+            "freed_bytes": 0,
+            "target_path": str(target_dir),
+            "message": t("env_check.uninstall_busy_msg"),
+        }
+
+    try:
+        if not target_dir.exists():
+            return {
+                "ok": False,
+                "component": comp,
+                "status": "not_found",
+                "freed_bytes": 0,
+                "target_path": str(target_dir),
+                "message": t("env_check.uninstall_not_found"),
+            }
+        if not target_dir.is_dir() or target_dir.is_symlink():
+            return {
+                "ok": False,
+                "component": comp,
+                "status": "not_allowed",
+                "freed_bytes": 0,
+                "target_path": str(target_dir),
+                "message": t("env_check.uninstall_not_allowed"),
+            }
+
+        freed_bytes = compute_directory_size_bytes(target_dir)
+        _release_resident_handles_for_uninstall(comp)
+
+        def _handle_readonly(func: Callable[..., Any], path: str, _exc_info: Any) -> None:
+            try:
+                os.chmod(path, 0o700)
+                func(path)
+            except Exception:
+                raise
+
+        shutil.rmtree(str(target_dir), onerror=_handle_readonly)
+        _refresh_env_caches_after_install()
+        disp_name = t(_ISOLATED_UNINSTALL_TITLE_KEYS.get(comp, comp))
+        size_txt = format_approx_disk_size(freed_bytes)
+        return {
+            "ok": True,
+            "component": comp,
+            "status": "removed",
+            "freed_bytes": freed_bytes,
+            "target_path": str(target_dir),
+            "message": t("env_check.uninstall_success", name=disp_name, size=size_txt),
+        }
+    except Exception as exc:
+        disp_name = t(_ISOLATED_UNINSTALL_TITLE_KEYS.get(comp, comp))
+        return {
+            "ok": False,
+            "component": comp,
+            "status": "failed",
+            "freed_bytes": 0,
+            "target_path": str(target_dir),
+            "message": t("env_check.uninstall_fail_msg", name=disp_name, error=str(exc)[:180]),
+        }
+    finally:
+        try:
+            _ENV_INSTALL_MUTEX.release()
+        except RuntimeError:
+            pass
 
 
 @dataclass
@@ -764,6 +1005,15 @@ def collect_env_health_report(
         cuda_status = {"has_nvidia": False, "runtime_ready": False}
     has_nv = bool(cuda_status.get("has_nvidia"))
     rt_ready = bool(cuda_status.get("runtime_ready"))
+    cuda_isolated_dir = root / "bin" / "cuda_runtime"
+    cuda_isolated_exists = cuda_isolated_dir.is_dir() and not cuda_isolated_dir.is_symlink()
+    cuda_disk_bytes = compute_directory_size_bytes(cuda_isolated_dir) if cuda_isolated_exists else 0
+    cuda_size_suffix = (
+        t("env_check.size_suffix", size=format_approx_disk_size(cuda_disk_bytes))
+        if cuda_isolated_exists
+        else ""
+    )
+    cuda_uninstall_key = "cuda_runtime" if cuda_isolated_exists else ""
     if dev_mode == "cpu":
         items.append(
             EnvCheckItem(
@@ -771,9 +1021,11 @@ def collect_env_health_report(
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_cuda",
                 status=STATUS_WARN,
-                summary=t("env_check.cuda_forced_cpu"),
+                summary=t("env_check.cuda_forced_cpu") + cuda_size_suffix,
                 detail=t("env_check.cuda_forced_cpu_detail"),
                 version="cpu",
+                uninstall_component=cuda_uninstall_key,
+                disk_size_bytes=cuda_disk_bytes,
             )
         )
     elif has_nv and rt_ready:
@@ -784,9 +1036,11 @@ def collect_env_health_report(
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_cuda",
                 status=STATUS_OK,
-                summary=t("env_check.cuda_ready"),
+                summary=t("env_check.cuda_ready") + cuda_size_suffix,
                 detail=t("env_check.cuda_ready_detail"),
                 version=f"CUDA ready (CT2 {ct2_ver})".strip() if ct2_ver else "CUDA ready",
+                uninstall_component=cuda_uninstall_key,
+                disk_size_bytes=cuda_disk_bytes,
             )
         )
     elif has_nv:
@@ -796,11 +1050,13 @@ def collect_env_health_report(
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_cuda",
                 status=STATUS_WARN,
-                summary=t("env_check.cuda_missing_dll"),
+                summary=t("env_check.cuda_missing_dll") + cuda_size_suffix,
                 detail=t("env_check.cuda_missing_dll_detail"),
                 version="NVIDIA GPU (DLL missing)",
                 action_kind="install_cuda",
                 action_label_key="cuda_runtime.install_button",
+                uninstall_component=cuda_uninstall_key,
+                disk_size_bytes=cuda_disk_bytes,
             )
         )
     else:
@@ -810,9 +1066,11 @@ def collect_env_health_report(
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_cuda",
                 status=STATUS_WARN,
-                summary=t("env_check.cuda_no_nvidia"),
+                summary=t("env_check.cuda_no_nvidia") + cuda_size_suffix,
                 detail=t("env_check.cuda_no_nvidia_detail"),
                 version="No NVIDIA GPU",
+                uninstall_component=cuda_uninstall_key,
+                disk_size_bytes=cuda_disk_bytes,
             )
         )
 
@@ -844,32 +1102,125 @@ def collect_env_health_report(
         )
     )
 
-    # 9. 隔離 AI 後端（bin/audio_separator/ 與 bin/cohere_transcribe/）
-    try:
-        sep_ok = bool(vocal_separator.is_separator_installed())
-    except Exception:
+    # 9a. 隔離人聲分離環境（bin/audio_separator/）
+    sep_dir = root / "bin" / "audio_separator"
+    sep_exists = sep_dir.is_dir() and not sep_dir.is_symlink()
+    sep_bytes = compute_directory_size_bytes(sep_dir) if sep_exists else 0
+    if sep_exists and root.resolve() == Path(__file__).resolve().parent.resolve():
+        try:
+            sep_ok = bool(vocal_separator.is_separator_installed())
+        except Exception:
+            sep_ok = False
+    elif sep_exists:
+        sep_ok = (sep_dir / ".venv" / "Lib" / "site-packages" / "audio_separator").is_dir()
+    else:
         sep_ok = False
-    try:
-        cohere_caps = whisper_engine.detect_cohere_capabilities()
-        cohere_ok = bool(cohere_caps.get("available") and cohere_caps.get("timestamp_runtime", True))
-    except Exception:
-        cohere_ok = False
-    sep_tag = t("env_check.state_ready") if sep_ok else t("env_check.state_not_installed")
-    cohere_tag = t("env_check.state_ready") if cohere_ok else t("env_check.state_not_installed")
-    items.append(
-        EnvCheckItem(
-            key="isolated_ai",
-            group=GROUP_OPTIONAL,
-            title_key="env_check.item_isolated_ai",
-            status=STATUS_OK if (sep_ok and cohere_ok) else STATUS_WARN,
-            summary=t("env_check.isolated_summary", sep=sep_tag, cohere=cohere_tag),
-            detail=t("env_check.isolated_detail"),
-            version=f"audio_separator={'ready' if sep_ok else 'absent'}, cohere={'ready' if cohere_ok else 'absent'}",
+    if sep_ok:
+        items.append(
+            EnvCheckItem(
+                key="audio_separator",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_audio_separator",
+                status=STATUS_OK,
+                summary=t("env_check.audio_sep_ok", size=format_approx_disk_size(sep_bytes)),
+                detail=t("env_check.audio_sep_detail"),
+                version="ready",
+                uninstall_component="audio_separator" if sep_exists else "",
+                disk_size_bytes=sep_bytes,
+            )
         )
-    )
+    elif sep_exists:
+        items.append(
+            EnvCheckItem(
+                key="audio_separator",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_audio_separator",
+                status=STATUS_WARN,
+                summary=t("env_check.audio_sep_partial", size=format_approx_disk_size(sep_bytes)),
+                detail=t("env_check.audio_sep_detail"),
+                version="partial",
+                uninstall_component="audio_separator",
+                disk_size_bytes=sep_bytes,
+            )
+        )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="audio_separator",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_audio_separator",
+                status=STATUS_WARN,
+                summary=t("env_check.audio_sep_missing"),
+                detail=t("env_check.audio_sep_detail"),
+                version="absent",
+            )
+        )
+
+    # 9b. 隔離 Cohere Transcribe 轉錄環境（bin/cohere_transcribe/）
+    cohere_dir = root / "bin" / "cohere_transcribe"
+    cohere_exists = cohere_dir.is_dir() and not cohere_dir.is_symlink()
+    cohere_bytes = compute_directory_size_bytes(cohere_dir) if cohere_exists else 0
+    if cohere_exists and root.resolve() == Path(__file__).resolve().parent.resolve():
+        try:
+            cohere_caps = whisper_engine.detect_cohere_capabilities()
+            cohere_ok = bool(cohere_caps.get("available") and cohere_caps.get("timestamp_runtime", True))
+        except Exception:
+            cohere_ok = False
+    elif cohere_exists:
+        cohere_ok = (cohere_dir / "cohere_worker.py").is_file() or (cohere_dir / ".venv").is_dir()
+    else:
+        cohere_ok = False
+    if cohere_ok:
+        items.append(
+            EnvCheckItem(
+                key="cohere_transcribe",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cohere_transcribe",
+                status=STATUS_OK,
+                summary=t("env_check.cohere_ok", size=format_approx_disk_size(cohere_bytes)),
+                detail=t("env_check.cohere_detail"),
+                version="ready",
+                uninstall_component="cohere_transcribe" if cohere_exists else "",
+                disk_size_bytes=cohere_bytes,
+            )
+        )
+    elif cohere_exists:
+        items.append(
+            EnvCheckItem(
+                key="cohere_transcribe",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cohere_transcribe",
+                status=STATUS_WARN,
+                summary=t("env_check.cohere_partial", size=format_approx_disk_size(cohere_bytes)),
+                detail=t("env_check.cohere_detail"),
+                version="partial",
+                uninstall_component="cohere_transcribe",
+                disk_size_bytes=cohere_bytes,
+            )
+        )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="cohere_transcribe",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_cohere_transcribe",
+                status=STATUS_WARN,
+                summary=t("env_check.cohere_missing"),
+                detail=t("env_check.cohere_detail"),
+                version="absent",
+            )
+        )
 
     # 9.5 Streamlink（選配：Twitch 進行中直播側錄去廣告引擎）
     sl_exe = bot.find_streamlink_executable(root)
+    sl_isolated_dir = root / "bin" / "streamlink"
+    sl_isolated_exists = sl_isolated_dir.is_dir() and not sl_isolated_dir.is_symlink()
+    sl_disk_bytes = compute_directory_size_bytes(sl_isolated_dir) if sl_isolated_exists else 0
+    sl_size_suffix = (
+        t("env_check.size_suffix", size=format_approx_disk_size(sl_disk_bytes))
+        if sl_isolated_exists
+        else ""
+    )
     if sl_exe:
         sl_ver, _sl_tuple = bot.get_streamlink_version(sl_exe)
         items.append(
@@ -878,9 +1229,11 @@ def collect_env_health_report(
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_streamlink",
                 status=STATUS_OK,
-                summary=t("env_check.streamlink_ok", version=sl_ver or "OK"),
+                summary=t("env_check.streamlink_ok", version=sl_ver or "OK") + sl_size_suffix,
                 detail=t("env_check.streamlink_ok_detail", path=sl_exe),
                 version=sl_ver or "installed",
+                uninstall_component="streamlink" if sl_isolated_exists else "",
+                disk_size_bytes=sl_disk_bytes,
             )
         )
     else:
@@ -890,12 +1243,14 @@ def collect_env_health_report(
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_streamlink",
                 status=STATUS_WARN,
-                summary=t("env_check.streamlink_missing"),
+                summary=t("env_check.streamlink_missing") + sl_size_suffix,
                 detail=t("env_check.streamlink_missing_hint"),
                 version="not installed",
                 action_kind="download_streamlink",
                 action_label_key="env_check.btn_download_streamlink",
                 action_target=_URL_STREAMLINK_RELEASES,
+                uninstall_component="streamlink" if sl_isolated_exists else "",
+                disk_size_bytes=sl_disk_bytes,
             )
         )
 
@@ -1283,7 +1638,9 @@ class EnvCheckDialog(tk.Toplevel):
         self._downloading_ytdlp = False
         self._downloading_streamlink = False
         self._installing_winget = False
+        self._uninstalling = False
         self._checking_update = False
+        self._pending_post_notice_success = False
         self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
 
         self.title(t("env_check.title"))
@@ -1332,32 +1689,18 @@ class EnvCheckDialog(tk.Toplevel):
         )
         self.close_btn.pack(side="right")
 
-        # 頂部狀態摘要列（右側附精簡四語切換選單，讓首次啟動精靈可直接切換語言）
+        # 頂部狀態摘要列（語系切換統一由主畫面頂部工具列管理，不於子視窗重複放置）
         header = ttk.Frame(self)
         header.pack(side="top", fill="x", padx=14, pady=(10, 4))
         self.header_status_var = tk.StringVar(value=t("env_check.scanning"))
-        lang_bar = ttk.Frame(header)
-        lang_bar.pack(side="right", anchor="ne", padx=(8, 0))
-        ttk.Label(lang_bar, text="🌐").pack(side="left", padx=(0, 2))
-        cur_lang = get_language()
-        self._lang_var = tk.StringVar(value=UI_LANGUAGE_LABELS.get(cur_lang, UI_LANGUAGE_LABELS["zh-TW"]))
-        self.lang_cb = ttk.Combobox(
-            lang_bar,
-            textvariable=self._lang_var,
-            values=list(UI_LANGUAGE_LABELS.values()),
-            state="readonly",
-            width=12,
-        )
-        self.lang_cb.pack(side="left")
-        self.lang_cb.bind("<<ComboboxSelected>>", self._on_lang_selected)
-
-        ttk.Label(
+        self.header_status_lbl = ttk.Label(
             header,
             textvariable=self.header_status_var,
-            wraplength=540,
+            wraplength=600,
             justify="left",
             font=("Microsoft JhengHei UI", 9, "bold"),
-        ).pack(side="left", anchor="w", fill="x", expand=True)
+        )
+        self.header_status_lbl.pack(side="left", anchor="w", fill="x", expand=True)
 
         # 中段可捲動內容區（沿用 ui_theme.create_scrollable_frame，含 Enter/Leave/Destroy 滾輪綁定）
         scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(self)
@@ -1383,17 +1726,24 @@ class EnvCheckDialog(tk.Toplevel):
 
         self.app._fit_dialog_to_content(self, min_w=640, max_w=820, min_h=440, max_h=680)
 
-    def _on_lang_selected(self, _event: Any = None) -> None:
-        selected_label = self._lang_var.get().strip()
-        if not selected_label:
+    def _set_header_status(self, text: str, *, success: bool = False) -> None:
+        self.header_status_var.set(text)
+        lbl = getattr(self, "header_status_lbl", None)
+        if lbl is None:
             return
         try:
-            if hasattr(self.app, "ui_language_var"):
-                self.app.ui_language_var.set(selected_label)
-            if hasattr(self.app, "_apply_ui_language"):
-                self.app._apply_ui_language(save=True)
+            if not lbl.winfo_exists():
+                return
+            if success:
+                theme_name = ""
+                try:
+                    theme_name = str(getattr(self.app, "ui_theme_var", None).get() or "")
+                except Exception:
+                    theme_name = ""
+                pal = THEME_PALETTES.get(resolve_theme_name(theme_name), {})
+                lbl.configure(foreground=pal.get("success", "#16A34A"))
             else:
-                self.refresh_i18n()
+                lbl.configure(foreground="")
         except Exception:
             pass
 
@@ -1402,8 +1752,6 @@ class EnvCheckDialog(tk.Toplevel):
         if not self.winfo_exists():
             return
         try:
-            cur_lang = normalize_language_code(get_language())
-            self._lang_var.set(UI_LANGUAGE_LABELS.get(cur_lang, UI_LANGUAGE_LABELS["zh-TW"]))
             self.title(t("env_check.title"))
             self.dismiss_chk.configure(text=t("env_check.dismiss_checkbox"))
             self.rescan_btn.configure(text=t("env_check.rescan_btn"))
@@ -1413,7 +1761,7 @@ class EnvCheckDialog(tk.Toplevel):
             if self._report is not None:
                 self._render_report(self._report)
             else:
-                self.header_status_var.set(t("env_check.scanning"))
+                self._set_header_status(t("env_check.scanning"), success=False)
         except Exception:
             pass
 
@@ -1502,12 +1850,13 @@ class EnvCheckDialog(tk.Toplevel):
         if bar.winfo_manager():
             bar.pack_forget()
 
-    def _start_scan(self, *, post_notice: str = "") -> None:
+    def _start_scan(self, *, post_notice: str = "", post_notice_success: bool = False) -> None:
         if self._scanning:
             return
         self._scanning = True
         self._pending_post_notice = str(post_notice or "").strip()
-        self.header_status_var.set(t("env_check.scanning"))
+        self._pending_post_notice_success = bool(post_notice_success)
+        self._set_header_status(t("env_check.scanning"), success=False)
         self.rescan_btn.configure(state="disabled")
         self._set_action_progress(-1.0)
         snap = self._snapshot_app_inputs()
@@ -1526,7 +1875,7 @@ class EnvCheckDialog(tk.Toplevel):
                     if self.winfo_exists():
                         self._stop_action_progress()
                         self.rescan_btn.configure(state="normal")
-                        self.header_status_var.set(t("env_check.scan_failed", error=err_txt))
+                        self._set_header_status(t("env_check.scan_failed", error=err_txt), success=False)
 
                 try:
                     self.after(0, _on_err)
@@ -1564,11 +1913,13 @@ class EnvCheckDialog(tk.Toplevel):
         else:
             summary_line = t("env_check.summary_all_ok", oks=ok_cnt)
         post_notice = str(getattr(self, "_pending_post_notice", "") or "").strip()
+        post_ok = bool(getattr(self, "_pending_post_notice_success", False))
         self._pending_post_notice = ""
+        self._pending_post_notice_success = False
         if post_notice:
-            self.header_status_var.set(f"✓ {post_notice}｜{summary_line}")
+            self._set_header_status(f"✓ {post_notice}｜{summary_line}", success=post_ok)
         else:
-            self.header_status_var.set(summary_line)
+            self._set_header_status(summary_line, success=False)
 
         req_items = [it for it in report.items if it.group == GROUP_REQUIRED]
         opt_items = [it for it in report.items if it.group == GROUP_OPTIONAL]
@@ -1588,6 +1939,9 @@ class EnvCheckDialog(tk.Toplevel):
             row.pack(fill="x", padx=8, pady=4)
             icon = _STATUS_ICON.get(it.status, "•")
             # 先 pack 右側操作按鈕，避免窄視窗或長語系文字壓縮右側按鈕導致裁切
+            has_uninstall = bool(
+                it.uninstall_component and it.uninstall_component in ISOLATED_UNINSTALL_WHITELIST
+            )
             if it.action_kind == "open_ai_and_sheet":
                 right = ttk.Frame(row)
                 right.pack(side="right", anchor="n", padx=(8, 0))
@@ -1601,14 +1955,22 @@ class EnvCheckDialog(tk.Toplevel):
                     text=t("env_check.btn_open_sheet"),
                     command=self.app.open_sheet_batch_window,
                 ).pack(side="left")
-            elif it.action_kind and it.action_label_key:
+            elif (it.action_kind and it.action_label_key) or has_uninstall:
                 right = ttk.Frame(row)
                 right.pack(side="right", anchor="n", padx=(8, 0))
-                ttk.Button(
-                    right,
-                    text=t(it.action_label_key),
-                    command=lambda item=it: self._run_item_action(item),
-                ).pack(side="right")
+                if it.action_kind and it.action_label_key:
+                    ttk.Button(
+                        right,
+                        text=t(it.action_label_key),
+                        command=lambda item=it: self._run_item_action(item),
+                    ).pack(side="left", padx=(0, 4) if has_uninstall else (0, 0))
+                if has_uninstall:
+                    ttk.Button(
+                        right,
+                        text=t("env_check.btn_uninstall"),
+                        style="Danger.TButton",
+                        command=lambda item=it: self._run_item_uninstall(item),
+                    ).pack(side="left")
 
             left = ttk.Frame(row)
             left.pack(side="left", fill="x", expand=True)
@@ -1628,6 +1990,180 @@ class EnvCheckDialog(tk.Toplevel):
                     style="Muted.TLabel",
                     font=("Microsoft JhengHei UI", 8),
                 ).pack(anchor="w", padx=(18, 0))
+
+    def _is_any_task_busy_for_uninstall(self) -> bool:
+        """於主執行緒檢查是否有進行中的側錄、人聲分離、字幕轉錄、下載或環境安裝任務。"""
+        if any(
+            bool(getattr(self, flag, False))
+            for flag in ("_downloading_ytdlp", "_downloading_streamlink", "_installing_winget", "_uninstalling")
+        ):
+            return True
+        try:
+            if hasattr(self.app, "_has_any_active_background_task") and self.app._has_any_active_background_task():
+                return True
+        except Exception:
+            return True
+        try:
+            vtab = getattr(self.app, "vocal_sep_tab", None)
+            if vtab is not None and (bool(getattr(vtab, "_running", False)) or bool(getattr(vtab, "_installing", False))):
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _confirm_isolated_uninstall_dialog(
+        self,
+        *,
+        component_name: str,
+        target_path: Path,
+        size_text: str,
+    ) -> bool:
+        """彈出唯一一次不可逆確認防呆視窗（Danger 樣式／四語文案，明確列出路徑與釋放空間）。"""
+        result = [False]
+        dlg = tk.Toplevel(self)
+        dlg.title(t("env_check.uninstall_confirm_title"))
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        box = ttk.Frame(dlg, padding=14)
+        box.pack(fill="both", expand=True)
+        btn_bar = ttk.Frame(box)
+        btn_bar.pack(side="bottom", fill="x", pady=(12, 0))
+
+        ttk.Label(
+            box,
+            text=t(
+                "env_check.uninstall_confirm_msg",
+                name=component_name,
+                path=str(target_path),
+                size=size_text,
+            ),
+            wraplength=460,
+            justify="left",
+        ).pack(anchor="w", fill="x")
+
+        def _confirm() -> None:
+            result[0] = True
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        def _cancel(_event: object = None) -> None:
+            result[0] = False
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        ttk.Button(
+            btn_bar,
+            text=t("env_check.uninstall_confirm_btn"),
+            style="Danger.TButton",
+            command=_confirm,
+        ).pack(side="left")
+        cancel_btn = ttk.Button(
+            btn_bar,
+            text=t("dialog.btn_cancel"),
+            command=_cancel,
+        )
+        cancel_btn.pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", _cancel)
+        dlg.bind("<Escape>", _cancel)
+        if hasattr(self.app, "_fit_dialog_to_content"):
+            self.app._fit_dialog_to_content(dlg, min_w=440, max_w=560, min_h=200, max_h=340)
+        cancel_btn.focus_set()
+        self.wait_window(dlg)
+        return bool(result[0])
+
+    def _run_item_uninstall(self, item: EnvCheckItem) -> None:
+        comp = str(item.uninstall_component or "").strip().lower()
+        if comp not in ISOLATED_UNINSTALL_WHITELIST:
+            return
+        if self._uninstalling:
+            return
+        if self._is_any_task_busy_for_uninstall():
+            busy_msg = t("env_check.uninstall_busy_msg")
+            self._set_header_status(busy_msg, success=False)
+            messagebox.showwarning(
+                t("env_check.uninstall_busy_title"),
+                busy_msg,
+                parent=self,
+            )
+            return
+
+        project_root = Path(__file__).resolve().parent
+        try:
+            target_dir = resolve_isolated_uninstall_dir(comp, project_root=project_root)
+        except ValueError as exc:
+            messagebox.showwarning(
+                t("env_check.uninstall_fail_title"),
+                str(exc),
+                parent=self,
+            )
+            return
+
+        if not target_dir.is_dir():
+            self._start_scan(post_notice=t("env_check.uninstall_not_found"), post_notice_success=False)
+            return
+
+        disp_name = t(item.title_key) if item.title_key else comp
+        size_bytes = item.disk_size_bytes if item.disk_size_bytes > 0 else compute_directory_size_bytes(target_dir)
+        size_txt = format_approx_disk_size(size_bytes)
+
+        if not self._confirm_isolated_uninstall_dialog(
+            component_name=disp_name,
+            target_path=target_dir,
+            size_text=size_txt,
+        ):
+            return
+
+        # 確認後再二次檢查一次任務狀態，避免確認期間有背景任務啟動
+        if self._is_any_task_busy_for_uninstall():
+            busy_msg = t("env_check.uninstall_busy_msg")
+            self._set_header_status(busy_msg, success=False)
+            messagebox.showwarning(
+                t("env_check.uninstall_busy_title"),
+                busy_msg,
+                parent=self,
+            )
+            return
+
+        self._uninstalling = True
+        self.rescan_btn.configure(state="disabled")
+        self._set_header_status(t("env_check.uninstall_running", name=disp_name), success=False)
+        self._set_action_progress(-1.0)
+
+        def _worker() -> None:
+            res = uninstall_isolated_component(
+                comp,
+                project_root=project_root,
+                is_busy=False,
+            )
+
+            def _on_done() -> None:
+                self._uninstalling = False
+                if not self.winfo_exists():
+                    return
+                self._stop_action_progress()
+                self.rescan_btn.configure(state="normal")
+                msg = str(res.get("message") or "")
+                if res.get("ok"):
+                    self._set_header_status(f"✓ {msg}", success=True)
+                    if hasattr(self.app, "log"):
+                        self.app.log(tr_log(f"[環境健檢] {msg}"))
+                    self._start_scan(post_notice=msg, post_notice_success=True)
+                else:
+                    self._set_header_status(msg, success=False)
+                    messagebox.showwarning(
+                        t("env_check.uninstall_fail_title"),
+                        msg,
+                        parent=self,
+                    )
+
+            try:
+                self.after(0, _on_done)
+            except (tk.TclError, RuntimeError):
+                self._uninstalling = False
+
+        threading.Thread(target=_worker, daemon=True, name=f"vtp-env-uninstall-{comp}").start()
 
     def _run_item_action(self, item: EnvCheckItem) -> None:
         if item.action_kind == "install_cuda":
@@ -1674,10 +2210,10 @@ class EnvCheckDialog(tk.Toplevel):
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
-                        self.header_status_var.set(f"✓ {msg}")
+                        self._set_header_status(f"✓ {msg}", success=True)
                         if hasattr(self.app, "log"):
                             self.app.log(tr_log(f"[環境健檢] {msg}"))
-                        self._start_scan(post_notice=msg)
+                        self._start_scan(post_notice=msg, post_notice_success=True)
                     else:
                         self.header_status_var.set(msg)
                         if item.action_target and messagebox.askyesno(
@@ -1735,10 +2271,10 @@ class EnvCheckDialog(tk.Toplevel):
                     self.rescan_btn.configure(state="normal")
                     if ok:
                         refresh_windows_process_path()
-                        self.header_status_var.set(f"✓ {msg}")
+                        self._set_header_status(f"✓ {msg}", success=True)
                         if hasattr(self.app, "log"):
                             self.app.log(tr_log(f"[環境健檢] {msg}"))
-                        self._start_scan(post_notice=msg)
+                        self._start_scan(post_notice=msg, post_notice_success=True)
                     else:
                         self.header_status_var.set(msg)
                         if item.action_target and messagebox.askyesno(
@@ -1826,10 +2362,10 @@ class EnvCheckDialog(tk.Toplevel):
                     if ok:
                         refresh_windows_process_path()
                         done_msg = t("env_check.winget_done_msg", pkg=pkg_id)
-                        self.header_status_var.set(f"✓ {done_msg}")
+                        self._set_header_status(f"✓ {done_msg}", success=True)
                         if hasattr(self.app, "log"):
                             self.app.log(tr_log(f"[環境健檢] {done_msg}"))
-                        self._start_scan(post_notice=done_msg)
+                        self._start_scan(post_notice=done_msg, post_notice_success=True)
                     else:
                         messagebox.showwarning(
                             t("env_check.winget_fail_title"),

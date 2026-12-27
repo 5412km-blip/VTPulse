@@ -582,6 +582,7 @@ from i18n import (
     get_language,
     normalize_language_code,
     normalize_song_split_code,
+    resolve_startup_ui_language,
     set_language,
     t,
     t_for_lang,
@@ -1088,20 +1089,8 @@ class ClipperApp(tk.Tk):
         global _ACTIVE_APP_REF
         _install_global_exception_hooks()
         # 優先於建立任何 UI 與印出第一行啟動日誌前，先讀取 config.json 套用儲存的介面語系；
-        # 若 config.json 不存在或未指定合法 ui_language，則自動偵測作業系統語系（海外預設英文）
-        _pre_lang_applied = False
-        try:
-            _cfg_p = Path(__file__).resolve().parent / "config.json"
-            if _cfg_p.is_file():
-                _pre_cfg = json.loads(_cfg_p.read_text(encoding="utf-8"))
-                _raw_lang = str(_pre_cfg.get("ui_language") or "").strip() if isinstance(_pre_cfg, dict) else ""
-                if _raw_lang:
-                    set_language(normalize_language_code(_raw_lang))
-                    _pre_lang_applied = True
-        except Exception:
-            pass
-        if not _pre_lang_applied:
-            set_language(detect_default_ui_language())
+        # 若 config.json 不存在或未指定合法 ui_language，則自動偵測作業系統語系（首次啟動即顯示對應母語）
+        set_language(resolve_startup_ui_language(Path(__file__).resolve().parent / "config.json"))
         set_windows_app_user_model_id("VTPulse.DesktopApp.1")
         super().__init__()
         install_toplevel_auto_prepare()
@@ -14312,10 +14301,19 @@ class ClipperApp(tk.Tk):
 
         save_btn_ref: List[Any] = []
 
+        def _capture_ai_snapshot() -> tuple[Any, ...]:
+            return (
+                prov_var.get(),
+                base_url_var.get(),
+                gem_key_var.get(),
+                oai_key_var.get(),
+                model_var.get(),
+                tuple(candidate_models[LLM_PROVIDER_GEMINI]),
+                tuple(candidate_models[LLM_PROVIDER_OPENAI]),
+            )
+
         def _mark_dirty(*_args: Any) -> None:
-            dirty[0] = original[0] is not None and (
-                prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get()
-            ) != original[0]
+            dirty[0] = original[0] is not None and _capture_ai_snapshot() != original[0]
             if save_btn_ref and save_btn_ref[0].winfo_exists():
                 save_btn_ref[0].configure(state="normal" if dirty[0] else "disabled")
 
@@ -14405,7 +14403,11 @@ class ClipperApp(tk.Tk):
                         for combo in model_cbs:
                             combo.configure(values=models)
                         model_var.set(models[0])
-                        dirty[0] = True
+                        _mark_dirty()
+                        if not dirty[0]:
+                            dirty[0] = True
+                            if save_btn_ref and save_btn_ref[0].winfo_exists():
+                                save_btn_ref[0].configure(state="normal")
                         self.log(tr_log(f"[AI 設定] 已從 Gemini API 篩選 {len(models)} 個高速模型（依序備援）：{', '.join(models[:6])}{'...' if len(models) > 6 else ''}"))
                         gem_detect_btn.configure(state="normal", text=tr_text("偵測可用模型"))
                         preview = "\n".join(f"{i}. {m}" for i, m in enumerate(models[:10], start=1))
@@ -14615,7 +14617,11 @@ class ClipperApp(tk.Tk):
                         for combo in model_cbs:
                             combo.configure(values=models)
                         model_var.set(models[0])
-                        dirty[0] = True
+                        _mark_dirty()
+                        if not dirty[0]:
+                            dirty[0] = True
+                            if save_btn_ref and save_btn_ref[0].winfo_exists():
+                                save_btn_ref[0].configure(state="normal")
                         self.log(tr_log(f"[AI 設定] 已從 {url_now} 篩選 {len(models)} 個高速模型（依序備援）：{', '.join(models[:6])}{'...' if len(models) > 6 else ''}"))
                         detect_btn.configure(state="normal", text=tr_text("偵測可用模型"))
                         preview = "\n".join(f"{i}. {m}" for i, m in enumerate(models[:8], start=1))
@@ -14798,7 +14804,7 @@ class ClipperApp(tk.Tk):
         gem_key_var.trace_add("write", _mark_dirty)
         oai_key_var.trace_add("write", _mark_dirty)
         model_var.trace_add("write", _mark_dirty)
-        original[0] = (prov_var.get(), base_url_var.get(), gem_key_var.get(), oai_key_var.get(), model_var.get())
+        original[0] = _capture_ai_snapshot()
         _mark_dirty()
         for combo in model_cbs:
             combo.configure(values=_models_for(prov_var.get()))
@@ -15888,7 +15894,15 @@ class ClipperApp(tk.Tk):
             e2.grid(row=1, column=1, sticky="ew", pady=4)
             eb.columnconfigure(1, weight=1)
 
+            init_in = v_in.get().strip()
+            init_out = v_out.get().strip()
+
+            def _is_dirty() -> bool:
+                return v_in.get().strip() != init_in or v_out.get().strip() != init_out
+
             def _commit(_ev: object = None) -> None:
+                if not _is_dirty():
+                    return
                 ns = parse_time_to_sec(v_in.get())
                 ne = parse_time_to_sec(v_out.get())
                 if ns is None or ne is None:
@@ -15905,13 +15919,36 @@ class ClipperApp(tk.Tk):
                 ed.destroy()
                 _refresh_tree()
 
+            def _request_close(_ev: object = None) -> None:
+                if _is_dirty():
+                    from ui_theme import ask_unsaved_changes_three_way
+
+                    ans = ask_unsaved_changes_three_way(ed)
+                    if ans is None:
+                        return
+                    if ans is True:
+                        _commit()
+                        return
+                ed.destroy()
+
             bf = ttk.Frame(eb)
             bf.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(10, 0))
-            ttk.Button(bf, text="✓ 儲存修改", command=_commit, style="Primary.TButton").pack(side="left")
-            ttk.Button(bf, text="取消", command=ed.destroy).pack(side="right")
+            save_btn = ttk.Button(bf, text="✓ 儲存修改", command=_commit, style="Primary.TButton", state="disabled")
+            save_btn.pack(side="left")
+            ttk.Button(bf, text="取消", command=_request_close).pack(side="right")
+
+            def _sync_dirty(*_args: object) -> None:
+                if save_btn.winfo_exists():
+                    save_btn.configure(state="normal" if _is_dirty() else "disabled")
+
+            v_in.trace_add("write", _sync_dirty)
+            v_out.trace_add("write", _sync_dirty)
+            ed._vtp_save_btn = save_btn  # type: ignore[attr-defined]
+            ed._vtp_is_dirty = _is_dirty  # type: ignore[attr-defined]
             e1.bind("<Return>", _commit)
             e2.bind("<Return>", _commit)
-            ed.bind("<Escape>", lambda _e: ed.destroy())
+            ed.protocol("WM_DELETE_WINDOW", _request_close)
+            ed.bind("<Escape>", _request_close)
             self._fit_dialog_to_content(ed, min_w=320, max_w=460, min_h=145, max_h=240)
             e1.focus_set()
             e1.selection_range(0, "end")
