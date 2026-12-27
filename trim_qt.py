@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import math
 import os
 import shutil
 import struct
@@ -830,11 +831,43 @@ class QtTrimWindow(QMainWindow):
         self.clip_idx = int(job.get("clip_idx", 0))
         self.video_path = Path(str(job.get("video_path", "")))
         self._is_audio_only: bool = self.video_path.suffix.lower() in _AUDIO_ONLY_EXTS
-        self.video_dur = max(1.0, float(job.get("video_dur", 300.0) or 300.0))
-        raw_ph = job.get("playhead_sec")
-        self.start_sec, self.end_sec, self.initial_playhead_sec, _was_clamped = clamp_trim_range(
-            job.get("start_sec", 0.0), job.get("end_sec", 30.0), raw_ph, self.video_dur
+        raw_start_in = float(job.get("start_sec", 0.0) or 0.0)
+        raw_end_in = float(job.get("end_sec", 30.0) or 30.0)
+        raw_dur_val = job.get("video_dur")
+        parsed_dur = 0.0
+        if raw_dur_val is not None:
+            try:
+                cand_dur = float(raw_dur_val)
+                if math.isfinite(cand_dur) and cand_dur > 0.0:
+                    parsed_dur = cand_dur
+            except (TypeError, ValueError):
+                parsed_dur = 0.0
+        self.video_dur = (
+            max(1.0, parsed_dur)
+            if parsed_dur > 0.0
+            else max(1.0, max(raw_start_in, raw_end_in) + 120.0, 300.0)
         )
+        raw_ph = job.get("playhead_sec")
+        self._requested_start_sec: float = float(
+            job.get("requested_start_sec") if job.get("requested_start_sec") is not None else raw_start_in
+        )
+        self._requested_end_sec: float = float(
+            job.get("requested_end_sec") if job.get("requested_end_sec") is not None else raw_end_in
+        )
+        if "requested_playhead_sec" in job:
+            self._requested_playhead_sec: Optional[float] = (
+                float(job["requested_playhead_sec"])
+                if job["requested_playhead_sec"] is not None
+                else None
+            )
+        else:
+            self._requested_playhead_sec = float(raw_ph) if raw_ph is not None else None
+        self.start_sec, self.end_sec, self.initial_playhead_sec, _was_clamped = clamp_trim_range(
+            raw_start_in, raw_end_in, raw_ph, self.video_dur
+        )
+        self._was_clamped_on_init: bool = bool(job.get("was_clamped") or _was_clamped)
+        self._user_modified_range: bool = False
+        self.warning_lbl: Optional[QLabel] = None
         self.view_start = max(0.0, min(self.start_sec, self.initial_playhead_sec) - 35.0)
         self.view_end = min(self.video_dur, max(self.end_sec, self.initial_playhead_sec) + 35.0)
         self.playhead_sec = self.initial_playhead_sec
@@ -928,10 +961,10 @@ class QtTrimWindow(QMainWindow):
         root.addWidget(self.summary_lbl)
         warning_text = str(self.job.get("trim_range_warning") or "").strip()
         if warning_text:
-            warning_lbl = QLabel(warning_text)
-            warning_lbl.setWordWrap(True)
-            warning_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: bold;")
-            root.addWidget(warning_lbl)
+            self.warning_lbl = QLabel(warning_text)
+            self.warning_lbl.setWordWrap(True)
+            self.warning_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: bold;")
+            root.addWidget(self.warning_lbl)
 
         # 2. 60fps 硬體加速影片預覽區（純音訊時縮減高度並顯示音訊檔案提示，不報錯）
         self.video_widget = VideoPreviewView(self)
@@ -1432,8 +1465,35 @@ class QtTrimWindow(QMainWindow):
 
     def _on_duration_changed(self, dur_ms: int) -> None:
         if dur_ms > 0:
-            self.video_dur = max(self.video_dur, dur_ms / 1000.0)
-            self.view_end = min(self.video_dur, max(self.view_end, self.end_sec + 10.0))
+            real_dur = dur_ms / 1000.0
+            self.video_dur = max(self.video_dur, real_dur)
+            if (
+                self._was_clamped_on_init
+                and not self._user_modified_range
+                and self._requested_start_sec < self.video_dur
+            ):
+                new_s, new_e, new_ph, still_clamped = clamp_trim_range(
+                    self._requested_start_sec,
+                    self._requested_end_sec,
+                    self._requested_playhead_sec,
+                    self.video_dur,
+                )
+                self.start_sec = new_s
+                self.end_sec = new_e
+                self.initial_playhead_sec = new_ph
+                self.playhead_sec = new_ph
+                self.view_start = max(0.0, min(new_s, new_ph) - 35.0)
+                self.view_end = min(self.video_dur, max(new_e, new_ph) + 35.0)
+                self._was_clamped_on_init = still_clamped
+                if not still_clamped and self.warning_lbl is not None:
+                    self.warning_lbl.hide()
+                if self.player.playbackState() != QMediaPlayer.PlaybackState.PlayingState:
+                    if new_ph > 0.05:
+                        self.player.setPosition(int(new_ph * 1000))
+                    self.status_lbl.setText(f"已定位：{_fmt_ts(new_ph)}")
+                self._load_waveform_async(clear_existing=True)
+            else:
+                self.view_end = min(self.video_dur, max(self.view_end, self.end_sec + 10.0))
             self._sync_ui_labels()
 
     def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
@@ -1528,10 +1588,12 @@ class QtTrimWindow(QMainWindow):
         self._sync_ui_labels()
 
     def _on_timeline_start_drag(self, new_s: float) -> None:
+        self._user_modified_range = True
         self.start_sec = max(0.0, min(self.video_dur, new_s))
         self._seek_to(self.start_sec, auto_play=False)
 
     def _on_timeline_end_drag(self, new_e: float) -> None:
+        self._user_modified_range = True
         self.end_sec = max(0.0, min(self.video_dur, new_e))
         self._seek_to(self.end_sec, auto_play=False)
 
@@ -1622,6 +1684,7 @@ class QtTrimWindow(QMainWindow):
         self._sync_undo_redo_buttons()
 
     def _mark_in(self) -> None:
+        self._user_modified_range = True
         new_s = max(0.0, min(self.video_dur, self.playhead_sec))
         if abs(new_s - self.start_sec) > 1e-4:
             self._push_undo_state()
@@ -1632,6 +1695,7 @@ class QtTrimWindow(QMainWindow):
         self._sync_ui_labels()
 
     def _mark_out(self) -> None:
+        self._user_modified_range = True
         new_e = max(0.0, min(self.video_dur, self.playhead_sec))
         if abs(new_e - self.end_sec) > 1e-4:
             self._push_undo_state()
@@ -1642,6 +1706,7 @@ class QtTrimWindow(QMainWindow):
         self._sync_ui_labels()
 
     def _nudge_start(self, delta: float) -> None:
+        self._user_modified_range = True
         new_s = max(0.0, min(self.video_dur, self.start_sec + delta))
         if abs(new_s - self.start_sec) > 1e-4:
             self._push_undo_state()
@@ -1650,6 +1715,7 @@ class QtTrimWindow(QMainWindow):
         self._seek_to(new_s, auto_play=False)
 
     def _nudge_end(self, delta: float) -> None:
+        self._user_modified_range = True
         new_e = max(0.0, min(self.video_dur, self.end_sec + delta))
         if abs(new_e - self.end_sec) > 1e-4:
             self._push_undo_state()

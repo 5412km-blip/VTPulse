@@ -10730,7 +10730,12 @@ class ClipperApp(tk.Tk):
         clip = clip_override if clip_override is not None else self.clips[clip_idx]
         if target_key is None:
             target_key = ClipperApp._make_local_trim_key(video_path, clip_idx, clip, pending_preview)
-        video_dur = get_video_duration(video_path) or max(float(clip.end_time) + 120.0, 300.0)
+        probed_dur = get_video_duration(video_path)
+        video_dur = (
+            float(probed_dur)
+            if (probed_dur is not None and math.isfinite(float(probed_dur)) and float(probed_dur) > 0.0)
+            else max(float(clip.end_time) + 120.0, 300.0)
+        )
         tmp_dir = Path(tempfile.mkdtemp(prefix="vtclip_qt_trim_"))
         job_path = tmp_dir / "job.json"
         res_path = tmp_dir / "result.json"
@@ -10747,6 +10752,10 @@ class ClipperApp(tk.Tk):
             "video_dur": float(video_dur),
             "start_sec": start_sec,
             "end_sec": end_sec,
+            "requested_start_sec": float(clip.start_time),
+            "requested_end_sec": float(clip.end_time),
+            "requested_playhead_sec": float(initial_playhead_sec) if initial_playhead_sec is not None else None,
+            "was_clamped": bool(was_clamped),
             "title": str(clip.title),
             "summary": build_clip_comment(clip) or "（無摘要）",
             "shortcut_preset": self.trim_shortcut_preset,
@@ -10778,7 +10787,7 @@ class ClipperApp(tk.Tk):
         }
         job_data["playhead_sec"] = playhead_sec
         if was_clamped:
-            job_data["trim_range_warning"] = tr_text("trim.out_of_segment_warn")
+            job_data["trim_range_warning"] = t("trim.out_of_segment_warn")
         child_env = dict(os.environ)
         child_env["PYTHONUTF8"] = "1"
         child_env["PYTHONIOENCODING"] = "utf-8"

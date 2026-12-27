@@ -535,7 +535,12 @@ class ClipTrimDialog(tk.Toplevel):
         self.video_path = Path(video_path) if video_path is not None else Path(app.video_var.get().strip())
         self._is_audio_only = self.video_path.suffix.lower() in _AUDIO_ONLY_EXTS
 
-        self.video_dur = get_video_duration(self.video_path) or max(self.clip.end_time + 120.0, 300.0)
+        probed_dur = get_video_duration(self.video_path)
+        self.video_dur = (
+            float(probed_dur)
+            if (probed_dur is not None and float(probed_dur) > 0.0 and float(probed_dur) == float(probed_dur))
+            else max(self.clip.end_time + 120.0, 300.0)
+        )
 
 
 
@@ -682,7 +687,7 @@ class ClipTrimDialog(tk.Toplevel):
 
 
         if self.trim_range_out_of_bounds:
-            ttk.Label(self, text=tr_text("trim.out_of_segment_warn"), foreground="#9a6700", wraplength=880, justify="left").pack(
+            ttk.Label(self, text=t("trim.out_of_segment_warn"), foreground="#9a6700", wraplength=880, justify="left").pack(
                 anchor="w", padx=12, pady=(0, 8)
             )
 

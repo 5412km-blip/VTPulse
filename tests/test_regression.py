@@ -19244,6 +19244,188 @@ class TestInAppAutoUpdater(unittest.TestCase):
         self.assertIn("shutdown_and_exit", events)
         self.assertIn("quit", events)
 
+    def test_long_vod_trim_qt_no_false_out_of_segment_clamp_and_i18n_warn(self) -> None:
+        """驗證 4 小時長片（含 Emoji／全形空白檔名）開啟 trim_qt 不誤觸 out_of_segment_warn、保留原始區間，且四語警告鍵正確翻譯。"""
+        import importlib.util
+        import subprocess
+        import i18n
+        import media_ops
+        from models import HighlightClip
+
+        # 1. 四語 locales 皆具 trim.out_of_segment_warn，且 converter.py / ui_trim_tk.py 均以 t() 而非 tr_text() 呼叫
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            msg = i18n.t_for_lang("trim.out_of_segment_warn", lang)
+            self.assertTrue(msg.strip(), f"{lang} 缺少 trim.out_of_segment_warn 翻譯")
+            self.assertNotEqual(msg, "trim.out_of_segment_warn", f"{lang} 不應直接回傳原始 Key")
+
+        conv_src = (PROJECT_ROOT / "converter.py").read_text(encoding="utf-8")
+        tk_src = (PROJECT_ROOT / "ui_trim_tk.py").read_text(encoding="utf-8")
+        self.assertNotIn('tr_text("trim.out_of_segment_warn")', conv_src)
+        self.assertNotIn('tr_text("trim.out_of_segment_warn")', tk_src)
+        self.assertIn('t("trim.out_of_segment_warn")', conv_src)
+        self.assertIn('t("trim.out_of_segment_warn")', tk_src)
+
+        # 2. get_video_duration：含 Emoji／全形空白檔名、format.duration 異常偏短時仍取串流最大有效片長，且使用 UTF-8 解碼
+        with tempfile.TemporaryDirectory() as td:
+            emoji_mp4 = Path(td) / "【 #聖誕企劃 】\u3000今年聖誕也有幼妲 🦜\u300004h18m.mp4"
+            emoji_mp4.write_bytes(b"fake-mp4-data")
+
+            fake_json = json.dumps({
+                "format": {"duration": "60.000000"},
+                "streams": [
+                    {"codec_type": "video", "disposition": {"attached_pic": 0}, "duration": "15488.000000"},
+                    {"codec_type": "audio", "disposition": {"attached_pic": 0}, "duration": "15488.080000"},
+                    {"codec_type": "video", "disposition": {"attached_pic": 1}, "duration": "99999.000000"},
+                ],
+            })
+            captured_kwargs: dict[str, Any] = {}
+
+            def _fake_run(cmd, **kwargs):
+                captured_kwargs.clear()
+                captured_kwargs.update(kwargs)
+                captured_kwargs["cmd"] = list(cmd)
+                return subprocess.CompletedProcess(cmd, 0, stdout=fake_json, stderr="")
+
+            orig_cache = dict(media_ops._VIDEO_DURATION_CACHE)
+            media_ops._VIDEO_DURATION_CACHE.clear()
+            try:
+                with mock.patch.object(media_ops.subprocess, "run", side_effect=_fake_run):
+                    probed = media_ops.get_video_duration(emoji_mp4)
+                self.assertAlmostEqual(float(probed or 0.0), 15488.08, places=2)
+                self.assertEqual(captured_kwargs.get("encoding"), "utf-8")
+                self.assertEqual(captured_kwargs.get("errors"), "replace")
+                self.assertIn("-i", captured_kwargs.get("cmd", []))
+                self.assertIn(str(emoji_mp4), captured_kwargs.get("cmd", []))
+
+                # MKV 僅於 stream tags.DURATION 記錄片長時亦可正確解析
+                mkv_parsed = media_ops._parse_ffprobe_duration_output(json.dumps({
+                    "format": {"duration": "N/A"},
+                    "streams": [
+                        {"codec_type": "video", "duration": "N/A", "tags": {"DURATION": "04:18:08.500000000"}},
+                    ],
+                }))
+                self.assertAlmostEqual(float(mkv_parsed or 0.0), 15488.5, places=2)
+            finally:
+                media_ops._VIDEO_DURATION_CACHE.clear()
+                media_ops._VIDEO_DURATION_CACHE.update(orig_cache)
+
+            # 3. _launch_qt_trim_dialog 寫出的 job.json 驗證（4 小時長片不誤觸警告；真短分段顯示翻譯文字而非原 Key）
+            clip_start = 2 * 3600 + 58 * 60 + 59.0  # 02:58:59 (10739.0s)
+            clip_end = 3 * 3600 + 0 * 60 + 15.0     # 03:00:15 (10815.0s)
+            long_clip = HighlightClip(
+                is_highlight=True,
+                start_time=clip_start,
+                end_time=clip_end,
+                title="長片精華測試",
+                reason="測試保留原始區間",
+                peak_sec=int(clip_start),
+                selected=True,
+            )
+
+            def _capture_job_for_duration(fake_dur: float) -> dict[str, Any]:
+                captured_job: dict[str, Any] = {}
+
+                class _DummyProc:
+                    pid = 99999
+                    def poll(self):
+                        return 0
+                    def wait(self):
+                        return 0
+
+                def _fake_popen(cmd, **_kw):
+                    jp = Path(cmd[2])
+                    captured_job.update(json.loads(jp.read_text(encoding="utf-8")))
+                    return _DummyProc()
+
+                fake_app = mock.Mock()
+                fake_app.clips = [long_clip]
+                fake_app.trim_shortcut_preset = converter.PRESET_DAVINCI
+                fake_app.trim_custom_shortcuts = {}
+                fake_app.accurate_cut_var.get.return_value = False
+                fake_app._replaced_qt_trim_pids = set()
+                fake_app._trim_launch_in_progress = False
+                fake_app.after.side_effect = lambda _ms, _cb=None: None
+
+                with mock.patch.object(converter, "get_video_duration", return_value=fake_dur), \
+                     mock.patch.object(converter.subprocess, "Popen", side_effect=_fake_popen), \
+                     mock.patch.object(converter.threading, "Thread", return_value=mock.Mock()):
+                    ok = converter.ClipperApp._launch_qt_trim_dialog(fake_app, 0, emoji_mp4)
+                self.assertTrue(ok)
+                return captured_job
+
+            job_long = _capture_job_for_duration(15488.0)
+            self.assertFalse(job_long.get("was_clamped"))
+            self.assertNotIn("trim_range_warning", job_long)
+            self.assertAlmostEqual(float(job_long["start_sec"]), clip_start, places=2)
+            self.assertAlmostEqual(float(job_long["end_sec"]), clip_end, places=2)
+            self.assertAlmostEqual(float(job_long["playhead_sec"]), clip_start, places=2)
+
+            job_short = _capture_job_for_duration(305.6)
+            self.assertTrue(job_short.get("was_clamped"))
+            self.assertEqual(job_short.get("trim_range_warning"), i18n.t("trim.out_of_segment_warn"))
+            self.assertNotEqual(job_short.get("trim_range_warning"), "trim.out_of_segment_warn")
+            self.assertAlmostEqual(float(job_short["requested_start_sec"]), clip_start, places=2)
+            self.assertAlmostEqual(float(job_short["requested_end_sec"]), clip_end, places=2)
+
+            # 4. QtTrimWindow 離線實測：
+            #    (a) 4 小時長片正常保留 02:58:59 ~ 03:00:15 且無警告
+            #    (b) 缺少 video_dur 時不退回 300s 誤夾限
+            #    (c) 若啟動前誤判短片長 60s，QMediaPlayer 回報真實 04:18:08 後自動還原 02:58:59 ~ 03:00:15 並隱藏警告
+            if importlib.util.find_spec("PySide6") is not None:
+                import trim_qt
+
+                app = trim_qt.QApplication.instance() or trim_qt.QApplication([])
+                with mock.patch.object(trim_qt, "_extract_waveform_peaks", return_value=[0.3, 0.7]):
+                    # (a) 正常 4 小時長片
+                    win_ok = trim_qt.QtTrimWindow(job_long, result_path=Path(td) / "res_ok.json")
+                    try:
+                        self.assertIsNone(win_ok.warning_lbl)
+                        self.assertAlmostEqual(win_ok.start_sec, clip_start, places=2)
+                        self.assertAlmostEqual(win_ok.end_sec, clip_end, places=2)
+                        self.assertAlmostEqual(win_ok.playhead_sec, clip_start, places=2)
+                        self.assertGreater(win_ok.view_start, 10600.0)
+                        self.assertGreater(win_ok.view_end, clip_end)
+                    finally:
+                        win_ok.close()
+                        win_ok.deleteLater()
+
+                    # (b) 缺少 video_dur 不退回 300s 誤夾限
+                    job_nodur = {
+                        "clip_idx": 0,
+                        "video_path": str(emoji_mp4),
+                        "start_sec": clip_start,
+                        "end_sec": clip_end,
+                        "title": "無片長鍵長片",
+                    }
+                    win_nodur = trim_qt.QtTrimWindow(job_nodur, result_path=Path(td) / "res_nodur.json")
+                    try:
+                        self.assertIsNone(win_nodur.warning_lbl)
+                        self.assertAlmostEqual(win_nodur.start_sec, clip_start, places=2)
+                        self.assertAlmostEqual(win_nodur.end_sec, clip_end, places=2)
+                    finally:
+                        win_nodur.close()
+                        win_nodur.deleteLater()
+
+                    # (c) 初始誤判短片長 60s -> QMediaPlayer 回報 04:18:08 (15488000ms) 後自動還原原始區間並隱藏警告
+                    job_recover = dict(job_short)
+                    job_recover["video_dur"] = 60.0
+                    win_rec = trim_qt.QtTrimWindow(job_recover, result_path=Path(td) / "res_rec.json")
+                    try:
+                        self.assertIsNotNone(win_rec.warning_lbl)
+                        self.assertAlmostEqual(win_rec.start_sec, 0.0, places=2)
+                        self.assertAlmostEqual(win_rec.end_sec, 30.0, places=2)
+                        win_rec._on_duration_changed(15488 * 1000)
+                        self.assertAlmostEqual(win_rec.video_dur, 15488.0, places=2)
+                        self.assertAlmostEqual(win_rec.start_sec, clip_start, places=2)
+                        self.assertAlmostEqual(win_rec.end_sec, clip_end, places=2)
+                        self.assertAlmostEqual(win_rec.playhead_sec, clip_start, places=2)
+                        self.assertGreater(win_rec.view_end, clip_end)
+                        self.assertTrue(win_rec.warning_lbl.isHidden())
+                    finally:
+                        win_rec.close()
+                        win_rec.deleteLater()
+                app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

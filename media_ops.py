@@ -349,30 +349,104 @@ def _put_bounded_meta_cache(cache: dict[Any, Any], key: Any, value: Any) -> None
         cache[key] = value
 
 
+_DURATION_TAG_RE = re.compile(r"^(?P<h>\d+):(?P<m>\d{2}):(?P<s>\d{2}(?:\.\d+)?)$")
+
+
+def _parse_duration_value(raw_val: Any) -> Optional[float]:
+    """將 ffprobe 數值字串或 HH:MM:SS.fff 標籤安全解析為正有限秒數。"""
+    if raw_val is None or isinstance(raw_val, bool):
+        return None
+    if isinstance(raw_val, (int, float)):
+        val = float(raw_val)
+        return val if (math.isfinite(val) and val > 0.0) else None
+    text = str(raw_val).strip()
+    if not text or text.upper() == "N/A":
+        return None
+    try:
+        val = float(text)
+        return val if (math.isfinite(val) and val > 0.0) else None
+    except ValueError:
+        pass
+    m = _DURATION_TAG_RE.match(text)
+    if m:
+        val = int(m.group("h")) * 3600.0 + int(m.group("m")) * 60.0 + float(m.group("s"))
+        return val if (math.isfinite(val) and val > 0.0) else None
+    return None
+
+
+def _parse_ffprobe_duration_output(raw_stdout: str) -> Optional[float]:
+    """解析 ffprobe JSON（format + video/audio streams）或純文字輸出，取最大有效正秒數。"""
+    text = (raw_stdout or "").strip()
+    if not text:
+        return None
+    candidates: List[float] = []
+    if text.startswith("{"):
+        try:
+            payload = json.loads(text)
+            if isinstance(payload, dict):
+                fmt = payload.get("format")
+                if isinstance(fmt, dict):
+                    fmt_dur = _parse_duration_value(fmt.get("duration"))
+                    if fmt_dur is not None:
+                        candidates.append(fmt_dur)
+                for stream in payload.get("streams") or []:
+                    if not isinstance(stream, dict):
+                        continue
+                    disp = stream.get("disposition")
+                    if isinstance(disp, dict) and bool(disp.get("attached_pic")):
+                        continue
+                    ctype = str(stream.get("codec_type") or "").strip().lower()
+                    if ctype and ctype not in ("video", "audio"):
+                        continue
+                    s_dur = _parse_duration_value(stream.get("duration"))
+                    if s_dur is not None:
+                        candidates.append(s_dur)
+                    tags = stream.get("tags")
+                    if isinstance(tags, dict):
+                        for tk_name, tk_val in tags.items():
+                            if str(tk_name).upper() == "DURATION" or str(tk_name).upper().startswith("DURATION-"):
+                                t_dur = _parse_duration_value(tk_val)
+                                if t_dur is not None:
+                                    candidates.append(t_dur)
+                if candidates:
+                    return max(candidates)
+        except Exception:
+            pass
+    for line in text.splitlines():
+        val = _parse_duration_value(line)
+        if val is not None:
+            candidates.append(val)
+    return max(candidates) if candidates else None
+
+
 def get_video_duration(video_path: Path) -> Optional[float]:
-    """透過 ffprobe 取得影片總長度（秒），具備執行緒安全有界快取與 8 秒逾時保護，避免卡住主介面"""
+    """透過 ffprobe 取得影片總長度（秒），同時參考 format 與 video/audio 串流片長並具備 UTF-8 安全解碼與快取。"""
     try:
         st = video_path.stat()
         ck = (str(video_path), int(st.st_mtime_ns), int(st.st_size))
         with _MEDIA_META_CACHE_LOCK:
             cached = _VIDEO_DURATION_CACHE.get(ck)
-        if cached is not None:
+        if cached is not None and math.isfinite(cached) and cached > 0.0:
             return cached
         proc = subprocess.run(
             [
                 get_ffprobe_bin(),
                 "-v", "error",
-                "-show_entries", "format=duration",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                str(video_path),
+                "-show_entries", "format=duration:stream=codec_type,disposition,duration:stream_tags=DURATION",
+                "-of", "json",
+                "-i", str(video_path),
             ],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             check=True,
             timeout=8,
             creationflags=_WIN_NO_WINDOW,
         )
-        val = float(proc.stdout.strip())
+        val = _parse_ffprobe_duration_output(proc.stdout)
+        if val is None or not math.isfinite(val) or val <= 0.0:
+            return None
         _put_bounded_meta_cache(_VIDEO_DURATION_CACHE, ck, val)
         return val
     except Exception:
