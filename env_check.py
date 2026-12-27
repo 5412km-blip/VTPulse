@@ -90,6 +90,7 @@ ISOLATED_UNINSTALL_WHITELIST: Dict[str, Tuple[str, ...]] = {
     "cuda_runtime": ("bin", "cuda_runtime"),
     "audio_separator": ("bin", "audio_separator"),
     "cohere_transcribe": ("bin", "cohere_transcribe"),
+    "speaker_diarization": ("bin", "diarization"),
 }
 
 _ISOLATED_UNINSTALL_TITLE_KEYS: Dict[str, str] = {
@@ -97,6 +98,7 @@ _ISOLATED_UNINSTALL_TITLE_KEYS: Dict[str, str] = {
     "cuda_runtime": "env_check.item_cuda",
     "audio_separator": "env_check.item_audio_separator",
     "cohere_transcribe": "env_check.item_cohere_transcribe",
+    "speaker_diarization": "env_check.item_speaker_diarization",
 }
 
 
@@ -1211,6 +1213,63 @@ def collect_env_health_report(
             )
         )
 
+    # 9c. 隔離離線語者分離環境（bin/diarization/）
+    diar_dir = root / "bin" / "diarization"
+    diar_exists = diar_dir.is_dir() and not diar_dir.is_symlink()
+    diar_bytes = compute_directory_size_bytes(diar_dir) if diar_exists else 0
+    diar_ok = False
+    if diar_exists:
+        try:
+            import speaker_diarization
+
+            diar_ok = bool(speaker_diarization.is_diarization_installed(root))
+        except Exception:
+            diar_ok = False
+    if diar_ok:
+        items.append(
+            EnvCheckItem(
+                key="speaker_diarization",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_speaker_diarization",
+                status=STATUS_OK,
+                summary=t("env_check.diar_ok", size=format_approx_disk_size(diar_bytes)),
+                detail=t("env_check.diar_detail"),
+                version="ready",
+                uninstall_component="speaker_diarization" if diar_exists else "",
+                disk_size_bytes=diar_bytes,
+            )
+        )
+    elif diar_exists:
+        items.append(
+            EnvCheckItem(
+                key="speaker_diarization",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_speaker_diarization",
+                status=STATUS_WARN,
+                summary=t("env_check.diar_partial", size=format_approx_disk_size(diar_bytes)),
+                detail=t("env_check.diar_detail"),
+                version="partial",
+                action_kind="install_diarization",
+                action_label_key="env_check.btn_install_diarization",
+                uninstall_component="speaker_diarization",
+                disk_size_bytes=diar_bytes,
+            )
+        )
+    else:
+        items.append(
+            EnvCheckItem(
+                key="speaker_diarization",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_speaker_diarization",
+                status=STATUS_WARN,
+                summary=t("env_check.diar_missing"),
+                detail=t("env_check.diar_detail"),
+                version="absent",
+                action_kind="install_diarization",
+                action_label_key="env_check.btn_install_diarization",
+            )
+        )
+
     # 9.5 Streamlink（選配：Twitch 進行中直播側錄去廣告引擎）
     sl_exe = bot.find_streamlink_executable(root)
     sl_isolated_dir = root / "bin" / "streamlink"
@@ -1321,6 +1380,7 @@ ENV_INSTALL_WHITELIST: Tuple[str, ...] = (
     "ffmpeg",
     "deno",
     "cuda_runtime",
+    "speaker_diarization",
 )
 
 _ACTION_KIND_TO_INSTALL_TARGET: Dict[str, str] = {
@@ -1329,6 +1389,7 @@ _ACTION_KIND_TO_INSTALL_TARGET: Dict[str, str] = {
     "winget_ffmpeg": "ffmpeg",
     "winget_deno": "deno",
     "install_cuda": "cuda_runtime",
+    "install_diarization": "speaker_diarization",
 }
 
 _WINGET_WHITELIST_PKG_IDS: Dict[str, str] = {
@@ -1570,6 +1631,19 @@ def install_env_component(
                     if ok
                     else "CUDA 執行期安裝已完成，但尚未偵測到就緒狀態，請重新檢視環境健檢。"
                 )
+            elif comp == "speaker_diarization":
+                import speaker_diarization
+
+                speaker_diarization.install_diarization_backend(
+                    project_root=root,
+                    local_only=False,
+                )
+                ok = bool(speaker_diarization.is_diarization_installed(root))
+                raw_msg = (
+                    t("env_check.diar_install_success")
+                    if ok
+                    else t("env_check.diar_install_failed", error="verification failed")
+                )
             else:
                 ok = False
                 raw_msg = "不支援的環境元件。"
@@ -1638,6 +1712,7 @@ class EnvCheckDialog(tk.Toplevel):
         self._downloading_ytdlp = False
         self._downloading_streamlink = False
         self._installing_winget = False
+        self._installing_diarization = False
         self._uninstalling = False
         self._checking_update = False
         self._pending_post_notice_success = False
@@ -1995,7 +2070,7 @@ class EnvCheckDialog(tk.Toplevel):
         """於主執行緒檢查是否有進行中的側錄、人聲分離、字幕轉錄、下載或環境安裝任務。"""
         if any(
             bool(getattr(self, flag, False))
-            for flag in ("_downloading_ytdlp", "_downloading_streamlink", "_installing_winget", "_uninstalling")
+            for flag in ("_downloading_ytdlp", "_downloading_streamlink", "_installing_winget", "_installing_diarization", "_uninstalling")
         ):
             return True
         try:
@@ -2168,6 +2243,86 @@ class EnvCheckDialog(tk.Toplevel):
     def _run_item_action(self, item: EnvCheckItem) -> None:
         if item.action_kind == "install_cuda":
             self.app._start_cuda_runtime_installation()
+            return
+        if item.action_kind == "install_diarization":
+            if self._installing_diarization:
+                return
+            local_only_now = bool(
+                getattr(self.app, "local_only_privacy_var", None)
+                and self.app.local_only_privacy_var.get()
+            ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+            if local_only_now:
+                msg = t("env_check.diar_install_local_only")
+                self._set_header_status(msg, success=False)
+                messagebox.showwarning(
+                    t("env_check.diar_install_fail_title"),
+                    msg,
+                    parent=self,
+                )
+                return
+            self._installing_diarization = True
+            self.rescan_btn.configure(state="disabled")
+            self._set_header_status(t("env_check.diar_installing"), success=False)
+            self._set_action_progress(-1.0)
+
+            def _diar_progress(pct: float, msg: str) -> None:
+                def _ui_prog() -> None:
+                    if self.winfo_exists():
+                        if msg:
+                            self.header_status_var.set(msg)
+                        self._set_action_progress(pct)
+
+                try:
+                    self.after(0, _ui_prog)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            def _diar_log(line: str) -> None:
+                if hasattr(self.app, "log"):
+                    try:
+                        self.after(0, lambda s=line: self.app.log(s))
+                    except (tk.TclError, RuntimeError):
+                        pass
+
+            def _diar_worker() -> None:
+                try:
+                    import speaker_diarization
+
+                    speaker_diarization.install_diarization_backend(
+                        log_cb=_diar_log,
+                        progress_cb=_diar_progress,
+                        project_root=Path(__file__).resolve().parent,
+                        local_only=local_only_now,
+                    )
+                    ok, msg = True, t("env_check.diar_install_success")
+                except Exception as exc:
+                    ok, msg = False, t("env_check.diar_install_failed", error=str(exc)[:180])
+
+                def _diar_done() -> None:
+                    self._installing_diarization = False
+                    if not self.winfo_exists():
+                        return
+                    self._stop_action_progress()
+                    self.rescan_btn.configure(state="normal")
+                    if ok:
+                        self._set_header_status(f"✓ {msg}", success=True)
+                        if hasattr(self.app, "log"):
+                            self.app.log(tr_log(f"[環境健檢] {msg}"))
+                        self._start_scan(post_notice=msg, post_notice_success=True)
+                    else:
+                        self._set_header_status(msg, success=False)
+                        messagebox.showwarning(
+                            t("env_check.diar_install_fail_title"),
+                            msg,
+                            parent=self,
+                        )
+
+                try:
+                    self.after(0, _diar_done)
+                except (tk.TclError, RuntimeError):
+                    self._installing_diarization = False
+
+            threading.Thread(target=_diar_worker, daemon=True, name="vtp-diar-install").start()
             return
         if item.action_kind == "download_ytdlp":
             if self._downloading_ytdlp:

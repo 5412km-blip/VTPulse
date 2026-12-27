@@ -87,6 +87,9 @@ Whisper GPU 一鍵安裝會依主 `.venv` 內的 CTranslate2 版本，按需從 
 | **Demucs (HTDemucs v4)** | https://github.com/adefossez/demucs | MIT License | 選配四軌／六軌樂器分離模型（經由 `audio-separator` 整合呼叫） |
 | **PyTorch / torchaudio** | https://pytorch.org/ | BSD 3-Clause License | 選配隔離子環境（`bin/cohere_transcribe/`、`bin/audio_separator/`、`bin/custom_asr/`）之深度學習推論框架 |
 | **soundfile (libsndfile)** | https://github.com/bastibe/python-soundfile | BSD 3-Clause / LGPL v2.1+ | 雙模型集成波形融合與無損音檔讀寫（隔離環境使用） |
+| **sherpa-onnx** | https://github.com/k2-fsa/sherpa-onnx | Apache License 2.0 | 選配離線語者分離（Speaker Diarization）與聲紋抽取推論引擎（隔離於 `bin/diarization/.venv`，免 PyTorch） |
+| **pyannote/segmentation-3.0** | https://github.com/k2-fsa/sherpa-onnx/releases/tag/speaker-segmentation-models | MIT License | 選配離線語者切分模型權重（免 Token 開源轉換版，按需下載至 `bin/diarization/models/`） |
+| **3D-Speaker CAM++ / ERes2Net** | https://github.com/modelscope/3D-Speaker | Apache License 2.0 | 選配離線中英雙語聲紋特徵模型權重（按需下載至 `bin/diarization/models/`） |
 
 ---
 

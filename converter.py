@@ -1304,6 +1304,13 @@ class ClipperApp(tk.Tk):
             for code, _lbl in self._srt_lang_choices
         }
         self.srt_ai_proofread_var = tk.BooleanVar(value=False)
+        self.srt_disable_vad_var = tk.BooleanVar(value=False)
+        self.srt_diarize_enabled_var = tk.BooleanVar(value=False)
+        self.srt_diarize_speakers_key: str = "auto"
+        self.srt_diarize_speakers_var = tk.StringVar(value="")
+        self.srt_diarize_output_mode_key: str = "merged"
+        self.srt_diarize_output_mode_var = tk.StringVar(value="")
+        self._srt_vad_tip: Optional[tk.Toplevel] = None
         self.srt_ggml_model_var = tk.StringVar(value="")
         self.srt_ggml_cli_var = tk.StringVar(value="")
         self.srt_same_dir_var = tk.BooleanVar(value=True)
@@ -2915,6 +2922,9 @@ class ClipperApp(tk.Tk):
             refresh_glossary = getattr(self, "_refresh_srt_glossary_choices", None)
             if callable(refresh_glossary):
                 refresh_glossary()
+            refresh_diar = getattr(self, "_refresh_srt_diarize_choices", None)
+            if callable(refresh_diar):
+                refresh_diar()
             for child in self.winfo_children():
                 if isinstance(child, tk.Toplevel):
                     apply_i18n_to_widget_tree(child)
@@ -5714,20 +5724,71 @@ class ClipperApp(tk.Tk):
         self.srt_glossary_cb.pack(side="left", padx=(4, 8))
         self.srt_glossary_cb.bind("<<ComboboxSelected>>", self._srt_glossary_selected)
         self._refresh_srt_glossary_choices()
-        r3 = ttk.Frame(cfg_frame)
-        r3.pack(fill="x", padx=8, pady=(0, 6))
-        ttk.Checkbutton(r3, text="AI 自動修正原文錯字", variable=self.srt_ai_proofread_var, command=self._schedule_save_config).pack(side="left", padx=(0, 12))
+        r3b = ttk.Frame(cfg_frame)
+        r3b.pack(fill="x", padx=8, pady=(0, 4))
+        ttk.Checkbutton(r3b, text="AI 自動修正原文錯字", variable=self.srt_ai_proofread_var, command=self._schedule_save_config).pack(side="left", padx=(0, 12))
+        self.srt_disable_vad_cb = ttk.Checkbutton(
+            r3b,
+            text=t("tab3.disable_vad"),
+            variable=self.srt_disable_vad_var,
+            command=self._schedule_save_config,
+        )
+        self.srt_disable_vad_cb._vtp_i18n_key = "tab3.disable_vad"
+        self.srt_disable_vad_cb.pack(side="left", padx=(0, 8))
+        self.srt_disable_vad_cb.bind("<Enter>", lambda _e: self._show_srt_vad_tooltip(self.srt_disable_vad_cb), add="+")
+        self.srt_disable_vad_cb.bind("<Leave>", lambda _e: self._hide_srt_vad_tooltip(), add="+")
+        self.srt_disable_vad_cb.bind("<Destroy>", lambda _e: self._hide_srt_vad_tooltip(), add="+")
+
+        r3_diar = ttk.Frame(cfg_frame)
+        r3_diar.pack(fill="x", padx=8, pady=(0, 4))
+        self.srt_diarize_cb = ttk.Checkbutton(
+            r3_diar,
+            text=t("tab3.diarize_enable"),
+            variable=self.srt_diarize_enabled_var,
+            command=self._on_srt_diarize_toggle,
+        )
+        self.srt_diarize_cb._vtp_i18n_key = "tab3.diarize_enable"
+        self.srt_diarize_cb.pack(side="left", padx=(0, 8))
+        self.srt_diarize_spk_lbl = ttk.Label(r3_diar, text=t("tab3.diarize_speakers_lbl"))
+        self.srt_diarize_spk_lbl._vtp_i18n_key = "tab3.diarize_speakers_lbl"
+        self.srt_diarize_spk_lbl.pack(side="left", padx=(0, 2))
+        self.srt_diarize_speakers_cb = ttk.Combobox(
+            r3_diar,
+            textvariable=self.srt_diarize_speakers_var,
+            width=6,
+            state="disabled",
+        )
+        self.srt_diarize_speakers_cb._vtp_i18n_skip = True
+        self.srt_diarize_speakers_cb.pack(side="left", padx=(0, 8))
+        self.srt_diarize_speakers_cb.bind("<<ComboboxSelected>>", self._on_srt_diarize_speakers_selected)
+        self.srt_diarize_out_lbl = ttk.Label(r3_diar, text=t("tab3.diarize_output_lbl"))
+        self.srt_diarize_out_lbl._vtp_i18n_key = "tab3.diarize_output_lbl"
+        self.srt_diarize_out_lbl.pack(side="left", padx=(0, 2))
+        self.srt_diarize_output_cb = ttk.Combobox(
+            r3_diar,
+            textvariable=self.srt_diarize_output_mode_var,
+            width=19,
+            state="disabled",
+        )
+        self.srt_diarize_output_cb._vtp_i18n_skip = True
+        self.srt_diarize_output_cb.pack(side="left", padx=(0, 4))
+        self.srt_diarize_output_cb.bind("<<ComboboxSelected>>", self._on_srt_diarize_output_selected)
+        self._refresh_srt_diarize_choices()
+        self._sync_srt_diarize_ui_state()
+
+        r3c = ttk.Frame(cfg_frame)
+        r3c.pack(fill="x", padx=8, pady=(0, 6))
         ttk.Checkbutton(
-            r3,
+            r3c,
             text="輸出到影片同一資料夾",
             variable=self.srt_same_dir_var,
             command=lambda: self._srt_toggle_out_dir_state(save=True),
         ).pack(side="left", padx=(0, 8))
-        self.srt_out_dir_entry = ttk.Entry(r3, textvariable=self.srt_out_dir_var, width=22)
+        self.srt_out_dir_entry = ttk.Entry(r3c, textvariable=self.srt_out_dir_var, width=22)
         self.srt_out_dir_entry.pack(side="left", fill="x", expand=True, padx=(4, 4))
         self.srt_out_dir_entry.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
         self.srt_out_dir_entry.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
-        self.srt_out_dir_btn = ttk.Button(r3, text="瀏覽...", command=self._srt_pick_out_dir)
+        self.srt_out_dir_btn = ttk.Button(r3c, text="瀏覽...", command=self._srt_pick_out_dir)
         self.srt_out_dir_btn.pack(side="left")
         self._srt_toggle_out_dir_state(save=False)
         self._sync_srt_engine_ui_states()
@@ -6239,6 +6300,45 @@ class ClipperApp(tk.Tk):
 
         self._run_in_thread(_worker)
 
+    def _show_srt_vad_tooltip(self, widget: tk.Misc) -> None:
+        self._hide_srt_vad_tooltip()
+        try:
+            tip = tk.Toplevel(self)
+            tip._vtp_prepared = True
+            tip.wm_overrideredirect(True)
+            tip.attributes("-topmost", True)
+            x = widget.winfo_rootx()
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+            tip.wm_geometry(f"+{max(8, x)}+{y}")
+            lbl = tk.Label(
+                tip,
+                text=t("tab3.disable_vad_tip"),
+                bg="#1f2937",
+                fg="#f9fafb",
+                font=("Microsoft JhengHei UI", 8),
+                padx=8,
+                pady=4,
+                relief="solid",
+                bd=1,
+                wraplength=360,
+                justify="left",
+            )
+            lbl.pack()
+            tip.deiconify()
+            self._srt_vad_tip = tip
+        except Exception:
+            pass
+
+    def _hide_srt_vad_tooltip(self) -> None:
+        tip = getattr(self, "_srt_vad_tip", None)
+        self._srt_vad_tip = None
+        if tip is not None:
+            try:
+                if tip.winfo_exists():
+                    tip.destroy()
+            except Exception:
+                pass
+
     def _srt_toggle_out_dir_state(self, *, save: bool = False) -> None:
         st = "disabled" if bool(self.srt_same_dir_var.get()) else "normal"
         if hasattr(self, "srt_out_dir_entry"):
@@ -6247,6 +6347,207 @@ class ClipperApp(tk.Tk):
             self.srt_out_dir_btn.configure(state=st)
         if save:
             self._schedule_save_config()
+
+    def _srt_diarize_speaker_options(self) -> List[tuple[str, str]]:
+        return [
+            ("auto", t("tab3.diarize_speakers_auto")),
+            ("2", t("tab3.diarize_speakers_n", n=2)),
+            ("3", t("tab3.diarize_speakers_n", n=3)),
+            ("4", t("tab3.diarize_speakers_n", n=4)),
+            ("5", t("tab3.diarize_speakers_n", n=5)),
+        ]
+
+    def _srt_diarize_output_options(self) -> List[tuple[str, str]]:
+        return [
+            ("merged", t("tab3.diarize_out_merged")),
+            ("split", t("tab3.diarize_out_split")),
+            ("both", t("tab3.diarize_out_both")),
+        ]
+
+    def _refresh_srt_diarize_choices(self) -> None:
+        spk_opts = self._srt_diarize_speaker_options()
+        spk_labels = [lbl for _k, lbl in spk_opts]
+        spk_map = dict(spk_opts)
+        if self.srt_diarize_speakers_key not in spk_map:
+            self.srt_diarize_speakers_key = "auto"
+        if hasattr(self, "srt_diarize_speakers_cb"):
+            self.srt_diarize_speakers_cb.configure(values=spk_labels)
+        self.srt_diarize_speakers_var.set(spk_map[self.srt_diarize_speakers_key])
+
+        out_opts = self._srt_diarize_output_options()
+        out_labels = [lbl for _k, lbl in out_opts]
+        out_map = dict(out_opts)
+        if self.srt_diarize_output_mode_key not in out_map:
+            self.srt_diarize_output_mode_key = "merged"
+        if hasattr(self, "srt_diarize_output_cb"):
+            self.srt_diarize_output_cb.configure(values=out_labels)
+        self.srt_diarize_output_mode_var.set(out_map[self.srt_diarize_output_mode_key])
+
+    def _sync_srt_diarize_ui_state(self) -> None:
+        enabled = bool(self.srt_diarize_enabled_var.get()) if hasattr(self, "srt_diarize_enabled_var") else False
+        st = "readonly" if enabled else "disabled"
+        if hasattr(self, "srt_diarize_speakers_cb"):
+            self.srt_diarize_speakers_cb.configure(state=st)
+        if hasattr(self, "srt_diarize_output_cb"):
+            self.srt_diarize_output_cb.configure(state=st)
+
+    def _on_srt_diarize_speakers_selected(self, _event: object = None) -> None:
+        cur_lbl = self.srt_diarize_speakers_var.get()
+        for k, lbl in self._srt_diarize_speaker_options():
+            if lbl == cur_lbl:
+                self.srt_diarize_speakers_key = k
+                break
+        self._schedule_save_config()
+
+    def _on_srt_diarize_output_selected(self, _event: object = None) -> None:
+        cur_lbl = self.srt_diarize_output_mode_var.get()
+        for k, lbl in self._srt_diarize_output_options():
+            if lbl == cur_lbl:
+                self.srt_diarize_output_mode_key = k
+                break
+        self._schedule_save_config()
+
+    def _on_srt_diarize_toggle(self) -> None:
+        self._sync_srt_diarize_ui_state()
+        self._schedule_save_config()
+        if not bool(self.srt_diarize_enabled_var.get()):
+            return
+        if os.environ.get("VTPULSE_TEST_MODE", "").strip() == "1":
+            return
+        try:
+            import speaker_diarization
+
+            if speaker_diarization.is_diarization_installed():
+                return
+        except Exception:
+            return
+        self._open_diarize_install_dialog()
+
+    def _open_diarize_install_dialog(self) -> None:
+        local_only_now = bool(
+            getattr(self, "local_only_privacy_var", None) and self.local_only_privacy_var.get()
+        ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+        if local_only_now:
+            messagebox.showwarning(
+                t("env_check.diar_install_fail_title"),
+                t("env_check.diar_install_local_only"),
+                parent=self,
+            )
+            return
+
+        dlg = tk.Toplevel(self)
+        dlg.title(t("diar.install_prompt_title"))
+        dlg.transient(self)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+
+        box = ttk.Frame(dlg, padding=14)
+        box.pack(fill="both", expand=True)
+        btn_bar = ttk.Frame(box)
+        btn_bar.pack(side="bottom", fill="x", pady=(10, 0))
+
+        ttk.Label(
+            box,
+            text=t("diar.install_prompt_msg"),
+            wraplength=440,
+            justify="left",
+        ).pack(anchor="w", fill="x", pady=(0, 8))
+
+        status_var = tk.StringVar(value="")
+        status_lbl = ttk.Label(box, textvariable=status_var, wraplength=440, justify="left")
+        status_lbl.pack(anchor="w", fill="x", pady=(0, 4))
+
+        prog_var = tk.DoubleVar(value=0.0)
+        prog_bar = ttk.Progressbar(box, variable=prog_var, maximum=100.0, mode="determinate")
+        prog_bar.pack(fill="x", pady=(0, 4))
+
+        cancel_evt = threading.Event()
+        installing_flag = [False]
+
+        def _on_close(_event: object = None) -> None:
+            cancel_evt.set()
+            if dlg.winfo_exists():
+                dlg.destroy()
+
+        def _start_install() -> None:
+            if installing_flag[0]:
+                return
+            installing_flag[0] = True
+            install_btn.configure(state="disabled")
+            status_var.set(t("env_check.diar_installing"))
+
+            def _pcb(pct: float, msg: str) -> None:
+                def _ui() -> None:
+                    if not dlg.winfo_exists():
+                        return
+                    if msg:
+                        status_var.set(msg)
+                    if pct < 0.0:
+                        prog_bar.configure(mode="indeterminate")
+                        prog_bar.start(12)
+                    else:
+                        prog_bar.stop()
+                        prog_bar.configure(mode="determinate")
+                        prog_var.set(max(0.0, min(100.0, float(pct))))
+
+                try:
+                    self.after(0, _ui)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            def _log(line: str) -> None:
+                try:
+                    self.after(0, lambda s=line: self._srt_log(s))
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            def _worker() -> None:
+                try:
+                    import speaker_diarization
+
+                    speaker_diarization.install_diarization_backend(
+                        log_cb=_log,
+                        progress_cb=_pcb,
+                        cancel_event=cancel_evt,
+                        local_only=local_only_now,
+                    )
+                    ok, msg = True, t("env_check.diar_install_success")
+                except Exception as exc:
+                    ok, msg = False, t("env_check.diar_install_failed", error=str(exc)[:180])
+
+                def _done() -> None:
+                    installing_flag[0] = False
+                    if not dlg.winfo_exists():
+                        return
+                    prog_bar.stop()
+                    prog_bar.configure(mode="determinate")
+                    if ok:
+                        prog_var.set(100.0)
+                        status_var.set(f"✓ {msg}")
+                        self._srt_log(t("diar.log_tag_msg", msg=msg))
+                        self.after(600, lambda: dlg.destroy() if dlg.winfo_exists() else None)
+                    else:
+                        install_btn.configure(state="normal")
+                        status_var.set(msg)
+
+                try:
+                    self.after(0, _done)
+                except (tk.TclError, RuntimeError):
+                    installing_flag[0] = False
+
+            threading.Thread(target=_worker, daemon=True, name="vtp-tab3-diar-install").start()
+
+        install_btn = ttk.Button(
+            btn_bar,
+            text=t("diar.install_btn"),
+            style="Primary.TButton",
+            command=_start_install,
+        )
+        install_btn.pack(side="left")
+        ttk.Button(btn_bar, text=t("dialog.btn_cancel"), command=_on_close).pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", _on_close)
+        dlg.bind("<Escape>", _on_close)
+        self._fit_dialog_to_content(dlg, min_w=440, max_w=540, min_h=200, max_h=320)
 
     def _srt_pick_ggml_model(self) -> None:
         p = filedialog.askopenfilename(
@@ -7002,6 +7303,21 @@ class ClipperApp(tk.Tk):
         whisper_device_state = {"device": whisper_device}
         lang_code = _resolve_asr_lang_code(self.srt_lang_lbl_var.get())
         ai_proofread = bool(self.srt_ai_proofread_var.get())
+        disable_vad = (
+            bool(self.srt_disable_vad_var.get())
+            if getattr(self, "srt_disable_vad_var", None) is not None
+            else False
+        )
+        diarize_enabled = (
+            bool(self.srt_diarize_enabled_var.get())
+            if getattr(self, "srt_diarize_enabled_var", None) is not None
+            else False
+        )
+        diarize_speakers_key = str(getattr(self, "srt_diarize_speakers_key", "auto") or "auto").strip().lower()
+        diarize_num_speakers = int(diarize_speakers_key) if diarize_speakers_key.isdigit() else -1
+        diarize_output_mode = str(getattr(self, "srt_diarize_output_mode_key", "merged") or "merged").strip().lower()
+        if diarize_output_mode not in ("merged", "split", "both"):
+            diarize_output_mode = "merged"
         ggml_cli = self.srt_ggml_cli_var.get().strip()
         ggml_model = self.srt_ggml_model_var.get().strip()
         use_glossary = bool(self.srt_use_glossary_var.get())
@@ -7109,11 +7425,12 @@ class ClipperApp(tk.Tk):
                                 )
 
                         if not is_existing_srt:
-                            def _pcb(p_val: float, st_msg: str, _pos: int = pos, _ht: bool = has_trans) -> None:
+                            def _pcb(p_val: float, st_msg: str, _pos: int = pos, _ht: bool = has_trans, _de: bool = diarize_enabled) -> None:
                                 if p_val < 0.0:
                                     self._srt_set_progress(-1.0, f"[{_pos}/{total}] {st_msg}")
                                     return
-                                scaled = p_val * 0.45 if _ht else p_val
+                                asr_weight = 0.35 if (_ht and _de) else (0.45 if _ht else (0.70 if _de else 1.0))
+                                scaled = p_val * asr_weight
                                 overall = ((_pos - 1) + scaled / 100.0) / max(1, total) * 100.0
                                 self._srt_set_progress(overall, f"[{_pos}/{total}] {st_msg}")
 
@@ -7125,12 +7442,66 @@ class ClipperApp(tk.Tk):
                                 ggml_model_path=ggml_model,
                                 language=lang_code,
                                 initial_prompt=item_init_prompt,
+                                vad_filter=not disable_vad,
                                 cancel_event=self._srt_stop_evt,
                                 log=self._srt_log,
                                 progress_cb=_pcb,
                                 device=whisper_device,
                                 device_state=whisper_device_state,
                             )
+
+                        # 若勾選「區分講者」且來源為音訊／影片，執行離線語者分離（失敗或未安裝則優雅退回一般輸出）
+                        diar_segments: Optional[List[Dict[str, Any]]] = None
+                        diar_speaker_names: Dict[str, str] = {}
+                        if diarize_enabled and not is_existing_srt and base_segs and not self._srt_stop_evt.is_set():
+                            import speaker_diarization
+
+                            if not speaker_diarization.is_diarization_installed():
+                                self._srt_log(t("diar.fallback_warn", reason="bin/diarization not installed"))
+                            else:
+                                item["status"] = t("diar.status_analyzing")
+                                self.after(0, self._srt_refresh_tree)
+                                diar_lo = 0.35 if has_trans else 0.70
+                                diar_span = 0.15 if has_trans else 0.28
+
+                                def _diar_pcb(p_val: float, st_msg: str, _pos: int = pos, _lo: float = diar_lo, _sp: float = diar_span) -> None:
+                                    if p_val < 0.0:
+                                        self._srt_set_progress(-1.0, f"[{_pos}/{total}] {st_msg}")
+                                        return
+                                    frac = _lo + _sp * (max(0.0, min(100.0, float(p_val))) / 100.0)
+                                    overall = ((_pos - 1) + frac) / max(1, total) * 100.0
+                                    self._srt_set_progress(overall, f"[{_pos}/{total}] {st_msg}")
+
+                                try:
+                                    diar_res = speaker_diarization.run_speaker_diarization(
+                                        media_p,
+                                        num_speakers=diarize_num_speakers,
+                                        cancel_event=self._srt_stop_evt,
+                                        log=self._srt_log,
+                                        progress_cb=_diar_pcb,
+                                    )
+                                    raw_diar_segs = diar_res.get("segments") if isinstance(diar_res, dict) else None
+                                    if isinstance(raw_diar_segs, list) and raw_diar_segs:
+                                        diar_segments = raw_diar_segs
+                                        if has_trans:
+                                            aligned_preview = speaker_diarization.assign_speakers_to_segments(
+                                                base_segs,
+                                                diar_segments,
+                                            )
+                                            diar_speaker_names = speaker_diarization.infer_speaker_names_with_llm(
+                                                aligned_preview,
+                                                provider=llm_provider,
+                                                model_name=llm_model,
+                                                api_key=llm_api_key,
+                                                base_url=llm_base_url,
+                                                local_only=srt_local_only,
+                                                log=self._srt_log,
+                                            )
+                                except Exception as diar_exc:
+                                    if self._srt_stop_evt.is_set():
+                                        raise
+                                    self._srt_log(t("diar.fallback_warn", reason=str(diar_exc)[:160]))
+                                    diar_segments = None
 
                         saved_srts: List[Path] = []
                         # 1. 若有勾選「原文」，若同時勾選「啟用 AI 校對」則先經 AI 抓同音錯字潤飾，否則 0 AI 直接輸出
@@ -7155,8 +7526,8 @@ class ClipperApp(tk.Tk):
                                     _pos: int = pos,
                                     _has_extra: bool = bool(trans_targets),
                                 ) -> None:
-                                    lo = 0.45
-                                    span = 0.15 if _has_extra else 0.50
+                                    lo = 0.50 if diar_segments else 0.45
+                                    span = 0.15 if _has_extra else (0.98 - lo)
                                     frac = lo + span * (max(0.0, min(100.0, float(p_val))) / 100.0)
                                     overall = ((_pos - 1) + frac) / max(1, total) * 100.0
                                     self._srt_set_progress(overall, f"[{_pos}/{total}] {st_msg}")
@@ -7192,15 +7563,38 @@ class ClipperApp(tk.Tk):
                                             orig_lang_key, strict_lang_only=True, selected_groups=item_glossary_groups
                                         ),
                                     )
-                                orig_out = make_unique_srt_path(self._srt_resolve_out_path(media_p, target_lang=TARGET_LANG_NONE))
-                                write_segments_to_srt(
-                                    orig_segs,
-                                    orig_out,
-                                    to_traditional=is_zh_orig,
-                                    target_script="zh-TW" if is_zh_orig else "",
-                                )
-                                saved_srts.append(orig_out)
-                                self._srt_log(tr_log(f"  -> [原文{'+AI校對' if ai_proofread else ''}] 已輸出 {orig_out.name}（{len(orig_segs)} 句）"))
+                                orig_base_path = self._srt_resolve_out_path(media_p, target_lang=TARGET_LANG_NONE)
+                                if diar_segments:
+                                    import speaker_diarization
+
+                                    diar_orig = speaker_diarization.assign_speakers_to_segments(
+                                        orig_segs,
+                                        diar_segments,
+                                        speaker_names=diar_speaker_names,
+                                    )
+                                    out_paths = speaker_diarization.write_diarized_srt_outputs(
+                                        diar_orig,
+                                        orig_base_path,
+                                        output_mode=diarize_output_mode,
+                                        to_traditional=is_zh_orig,
+                                        target_script="zh-TW" if is_zh_orig else "",
+                                    )
+                                    saved_srts.extend(out_paths)
+                                    names_txt = ", ".join(p.name for p in out_paths)
+                                    orig_tag = t("tab3.lang_orig") + ("+AI" if ai_proofread else "")
+                                    self._srt_log(
+                                        t("diar.log_exported_srt", tag=orig_tag, files=names_txt, count=len(orig_segs))
+                                    )
+                                else:
+                                    orig_out = make_unique_srt_path(orig_base_path)
+                                    write_segments_to_srt(
+                                        orig_segs,
+                                        orig_out,
+                                        to_traditional=is_zh_orig,
+                                        target_script="zh-TW" if is_zh_orig else "",
+                                    )
+                                    saved_srts.append(orig_out)
+                                    self._srt_log(tr_log(f"  -> [原文{'+AI校對' if ai_proofread else ''}] 已輸出 {orig_out.name}（{len(orig_segs)} 句）"))
 
                         # 2. 針對每個勾選的翻譯／校對目標語言依序輸出（同一次語音辨識複用，完全不重跑 Whisper！）
                         for t_i, t_lang in enumerate(trans_targets, start=1):
@@ -7210,7 +7604,7 @@ class ClipperApp(tk.Tk):
                             self.after(0, self._srt_refresh_tree)
 
                             def _tcb(p_val: float, st_msg: str, _pos: int = pos, _ti: int = t_i, _tn: int = len(trans_targets), _ap: bool = (ai_proofread and TARGET_LANG_NONE in selected_langs)) -> None:
-                                base_lo = 0.60 if _ap else 0.45
+                                base_lo = 0.65 if (_ap and diar_segments) else (0.60 if _ap else (0.50 if diar_segments else 0.45))
                                 base_span = 1.0 - base_lo
                                 frac = base_lo + base_span * (((_ti - 1) + (p_val / 100.0)) / max(1, _tn))
                                 overall = ((_pos - 1) + frac) / max(1, total) * 100.0
@@ -7241,10 +7635,32 @@ class ClipperApp(tk.Tk):
                                     ),
                                 )
                             eff_script = "zh-TW" if t_lang in ("zh-TW", "yue") else ("zh-CN" if t_lang == "zh-CN" else "")
-                            t_out = make_unique_srt_path(self._srt_resolve_out_path(media_p, target_lang=t_lang))
-                            write_segments_to_srt(t_segs, t_out, to_traditional=(eff_script == "zh-TW"), target_script=eff_script)
-                            saved_srts.append(t_out)
-                            self._srt_log(tr_log(f"  -> [{t_lang}] 已輸出 {t_out.name}（{len(t_segs)} 句）"))
+                            t_base_path = self._srt_resolve_out_path(media_p, target_lang=t_lang)
+                            if diar_segments:
+                                import speaker_diarization
+
+                                diar_t = speaker_diarization.assign_speakers_to_segments(
+                                    t_segs,
+                                    diar_segments,
+                                    speaker_names=diar_speaker_names,
+                                )
+                                out_paths = speaker_diarization.write_diarized_srt_outputs(
+                                    diar_t,
+                                    t_base_path,
+                                    output_mode=diarize_output_mode,
+                                    to_traditional=(eff_script == "zh-TW"),
+                                    target_script=eff_script,
+                                )
+                                saved_srts.extend(out_paths)
+                                names_txt = ", ".join(p.name for p in out_paths)
+                                self._srt_log(
+                                    t("diar.log_exported_srt", tag=t_lang, files=names_txt, count=len(t_segs))
+                                )
+                            else:
+                                t_out = make_unique_srt_path(t_base_path)
+                                write_segments_to_srt(t_segs, t_out, to_traditional=(eff_script == "zh-TW"), target_script=eff_script)
+                                saved_srts.append(t_out)
+                                self._srt_log(tr_log(f"  -> [{t_lang}] 已輸出 {t_out.name}（{len(t_segs)} 句）"))
 
                         dt = time.perf_counter() - t0
                         if self._srt_stop_evt.is_set():
@@ -7614,6 +8030,22 @@ class ClipperApp(tk.Tk):
                 self.srt_use_glossary_var.set(bool(data["srt_use_glossary"]))
             if "srt_ai_proofread" in data:
                 self.srt_ai_proofread_var.set(bool(data["srt_ai_proofread"]))
+            if "srt_disable_vad" in data and hasattr(self, "srt_disable_vad_var"):
+                self.srt_disable_vad_var.set(bool(data["srt_disable_vad"]))
+            if "srt_diarize_enabled" in data and hasattr(self, "srt_diarize_enabled_var"):
+                self.srt_diarize_enabled_var.set(bool(data["srt_diarize_enabled"]))
+            if "srt_diarize_speakers" in data:
+                spk_v = str(data.get("srt_diarize_speakers") or "auto").strip().lower()
+                if spk_v in ("auto", "2", "3", "4", "5"):
+                    self.srt_diarize_speakers_key = spk_v
+            if "srt_diarize_output_mode" in data:
+                out_v = str(data.get("srt_diarize_output_mode") or "merged").strip().lower()
+                if out_v in ("merged", "split", "both"):
+                    self.srt_diarize_output_mode_key = out_v
+            if hasattr(self, "_refresh_srt_diarize_choices"):
+                self._refresh_srt_diarize_choices()
+            if hasattr(self, "_sync_srt_diarize_ui_state"):
+                self._sync_srt_diarize_ui_state()
 
         _load_field("grouping_and_srt", _load_grouping_and_srt)
 
@@ -7881,6 +8313,18 @@ class ClipperApp(tk.Tk):
                 "srt_use_glossary": bool(self.srt_use_glossary_var.get()),
                 "srt_glossary_group_override": getattr(self, "srt_glossary_group_override", ""),
                 "srt_ai_proofread": bool(self.srt_ai_proofread_var.get()),
+                "srt_disable_vad": (
+                    bool(self.srt_disable_vad_var.get())
+                    if getattr(self, "srt_disable_vad_var", None) is not None
+                    else False
+                ),
+                "srt_diarize_enabled": (
+                    bool(self.srt_diarize_enabled_var.get())
+                    if getattr(self, "srt_diarize_enabled_var", None) is not None
+                    else False
+                ),
+                "srt_diarize_speakers": str(getattr(self, "srt_diarize_speakers_key", "auto") or "auto").strip().lower(),
+                "srt_diarize_output_mode": str(getattr(self, "srt_diarize_output_mode_key", "merged") or "merged").strip().lower(),
                 "ai_chunk_size": _safe_get_tk_int(self.ai_chunk_size_var, 5, min_val=1, max_val=30),
                 "ai_timeout_sec": _safe_get_tk_int(self.ai_timeout_sec_var, 90, min_val=20, max_val=300),
                 "song_lyrics_fallback": bool(self.song_lyrics_fallback_var.get()),

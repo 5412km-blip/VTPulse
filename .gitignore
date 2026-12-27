@@ -72,6 +72,7 @@ bin/custom_asr/
 bin/audio_separator/
 bin/cuda_runtime/
 bin/streamlink/
+bin/diarization/
 !bin/README.md
 !bin/cohere_transcribe/README.md
 

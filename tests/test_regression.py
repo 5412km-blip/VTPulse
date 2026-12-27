@@ -17313,6 +17313,471 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
             self.assertTrue(keep_dl.is_file())
             self.assertTrue(keep_clip.is_file())
 
+    def test_faster_whisper_vad_tuning_song_repeat_guard_and_tab3_toggle(self) -> None:
+        """離線驗證：一般模式溫和 VAD 參數、停用 VAD 繁中提示詞與副歌重複保護、歌詞對齊與分頁 3 開關映射。"""
+        import tempfile
+        import types
+        import converter
+        import lyrics_aligner
+        import whisper_engine as we
+        import local_bridge as _lb_iso
+
+        captured_fw_calls: list[dict[str, Any]] = []
+
+        class _FakeModel:
+            def transcribe(self, _wav_path: str, **kwargs: Any):
+                captured_fw_calls.append(dict(kwargs))
+                seg = types.SimpleNamespace(
+                    start=0.0,
+                    end=1.2,
+                    text="測試字幕",
+                    words=[types.SimpleNamespace(start=0.0, end=1.2)],
+                )
+                info = types.SimpleNamespace(duration=1.2)
+                return [seg], info
+
+        with tempfile.TemporaryDirectory() as td:
+            media_f = Path(td) / "sample.wav"
+            media_f.write_bytes(b"RIFF")
+
+            def _fake_extract(_media: Path, out_wav: Path, **_kw: Any) -> Path:
+                out_wav.write_bytes(b"RIFF")
+                return out_wav
+
+            # 1. 一般模式（vad_filter=True）：驗證溫和 VAD 參數、compression_ratio_threshold=2.4、不含 hallucination_silence_threshold
+            with mock.patch.object(we, "_extract_wav_16k_mono", side_effect=_fake_extract), \
+                 mock.patch.object(we, "_get_cached_faster_whisper", return_value=_FakeModel()), \
+                 mock.patch.object(we, "detect_whisper_capabilities", return_value={"has_faster_whisper": True, "has_openai_whisper": False, "recommended": we.ENGINE_FASTER_WHISPER}):
+                segs_on = we.transcribe_media_to_segments(
+                    media_f,
+                    engine=we.ENGINE_FASTER_WHISPER,
+                    model_size="large-v2",
+                    language="zh",
+                    vad_filter=True,
+                )
+            self.assertEqual(len(segs_on), 1)
+            kw_on = captured_fw_calls[-1]
+            self.assertTrue(kw_on["vad_filter"])
+            self.assertEqual(
+                kw_on["vad_parameters"],
+                {"threshold": 0.32, "min_silence_duration_ms": 600, "speech_pad_ms": 300},
+            )
+            self.assertEqual(kw_on["compression_ratio_threshold"], 2.4)
+            self.assertFalse(kw_on["condition_on_previous_text"])
+            self.assertNotIn("hallucination_silence_threshold", kw_on)
+            self.assertIn("台灣繁體中文", kw_on.get("initial_prompt", ""))
+
+            # 2. 防漏句／含唱歌模式（vad_filter=False）且 language="zh" 未填詞庫時仍保留繁中提示詞
+            with mock.patch.object(we, "_extract_wav_16k_mono", side_effect=_fake_extract), \
+                 mock.patch.object(we, "_get_cached_faster_whisper", return_value=_FakeModel()), \
+                 mock.patch.object(we, "detect_whisper_capabilities", return_value={"has_faster_whisper": True, "has_openai_whisper": False, "recommended": we.ENGINE_FASTER_WHISPER}):
+                segs_off = we.transcribe_media_to_segments(
+                    media_f,
+                    engine=we.ENGINE_FASTER_WHISPER,
+                    model_size="large-v2",
+                    language="zh",
+                    initial_prompt="",
+                    vad_filter=False,
+                )
+            self.assertEqual(len(segs_off), 1)
+            kw_off = captured_fw_calls[-1]
+            self.assertFalse(kw_off["vad_filter"])
+            self.assertNotIn("vad_parameters", kw_off)
+            self.assertNotIn("hallucination_silence_threshold", kw_off)
+            self.assertEqual(kw_off["compression_ratio_threshold"], 2.6)
+            self.assertIn("台灣繁體中文", kw_off.get("initial_prompt", ""))
+
+            # 3. filter_hallucination_segments：一般模式第 3 次過濾；allow_song_repeats=True 保留 3~5 次、第 6 次起攔截
+            chorus_7 = [we.SrtSegment(float(i), float(i) + 0.8, "La la la") for i in range(7)]
+            kept_default = we.filter_hallucination_segments(chorus_7)
+            self.assertEqual(len(kept_default), 2)
+            kept_song = we.filter_hallucination_segments(chorus_7, allow_song_repeats=True)
+            self.assertEqual(len(kept_song), 5)
+
+            # 4. lyrics_aligner.run_forced_lyrics_alignment 預設停用 VAD（vad_filter=False）
+            align_calls: list[dict[str, Any]] = []
+
+            def _fake_align_transcribe(_p: Path, **kwargs: Any) -> list[we.SrtSegment]:
+                align_calls.append(dict(kwargs))
+                return [we.SrtSegment(0.0, 2.0, "測試歌詞")]
+
+            out_srt = Path(td) / "aligned.srt"
+            with mock.patch.object(lyrics_aligner, "transcribe_media_to_segments", side_effect=_fake_align_transcribe):
+                lyrics_aligner.run_forced_lyrics_alignment(media_f, "測試歌詞", out_srt)
+            self.assertEqual(len(align_calls), 1)
+            self.assertFalse(align_calls[0]["vad_filter"])
+
+            # 5. 分頁 3 srt_disable_vad 勾選狀態正確映射 vad_filter=False（隔離 CONFIG_PATH，不碰真實設定檔）
+            tab3_calls: list[dict[str, Any]] = []
+
+            def _fake_tab3_transcribe(_p: Path, **kwargs: Any) -> list[we.SrtSegment]:
+                tab3_calls.append(dict(kwargs))
+                return [we.SrtSegment(0.0, 1.0, "測試一句")]
+
+            iso_cfg = Path(td) / "config.json"
+            with mock.patch.object(converter, "CONFIG_PATH", iso_cfg), \
+                 mock.patch.object(converter, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(_lb_iso, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True), \
+                 mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True), \
+                 mock.patch.object(converter, "transcribe_media_to_segments", side_effect=_fake_tab3_transcribe):
+                os.environ["VTPULSE_TEST_MODE"] = "1"
+                app = converter.ClipperApp()
+                app.withdraw()
+                try:
+                    self.assertFalse(app.srt_disable_vad_var.get())
+                    app._srt_items = [{"path": media_f, "status": "待轉錄", "out_srt": None}]
+                    app.srt_same_dir_var.set(True)
+                    app.srt_use_glossary_var.set(False)
+                    app.srt_ai_proofread_var.set(False)
+                    app.srt_disable_vad_var.set(True)
+                    # 同步執行背景執行緒以決定性驗證參數傳遞
+                    with mock.patch.object(app, "_run_in_thread", side_effect=lambda fn: fn()):
+                        app._srt_start(resume_only=False)
+                    self.assertEqual(len(tab3_calls), 1)
+                    self.assertFalse(tab3_calls[0]["vad_filter"])
+                    # 驗證持久化欄位已寫入隔離 config.json
+                    saved_cfg = json.loads(iso_cfg.read_text(encoding="utf-8"))
+                    self.assertTrue(saved_cfg.get("srt_disable_vad"))
+                finally:
+                    try:
+                        app.destroy()
+                    except Exception:
+                        pass
+
+    def test_subtitle_trailing_punctuation_cleanup_and_lyrics_preserved(self) -> None:
+        """離線驗證：行尾停頓標點確定性清理、AI 校對與翻譯 Prompt＋後處理，且歌詞強制對齊保留原始標點。"""
+        import io
+        import tempfile
+        import types
+        import lyrics_aligner
+        import whisper_engine as we
+
+        # 1. 單元測試 strip_subtitle_trailing_punctuation
+        cases = [
+            ("我們出道了。", "我們出道了"),
+            ("而且我們等會，", "而且我們等會"),
+            ("我是幼妲。", "我是幼妲"),
+            ("沒錯、", "沒錯"),
+            ("先這樣；", "先這樣"),
+            ("而且我們等會,", "而且我們等會"),
+            ("歡迎你們來到這個奇怪的夜，我是幼妲。", "歡迎你們來到這個奇怪的夜，我是幼妲"),
+            ("第一行，\n第二行。", "第一行\n第二行"),
+            ("我們出道啦！", "我們出道啦！"),
+            ("誰要過這種節呢？", "誰要過這種節呢？"),
+            ("謝——", "謝——"),
+            ("特別特別的……", "特別特別的……"),
+            ("Wait...", "Wait..."),
+            ("v3.5", "v3.5"),
+            ("「我們出道了。」", "「我們出道了。」"),
+            ("「我們出道了」，", "「我們出道了」"),
+        ]
+        for raw_txt, expected in cases:
+            self.assertEqual(we.strip_subtitle_trailing_punctuation(raw_txt), expected, raw_txt)
+
+        # 2. translate_srt_segments（校對 auto_proofread 與翻譯 zh-TW）：驗證 Prompt 規範＋模型偷帶句尾標點仍被剝除
+        src_segs = [
+            we.SrtSegment(0.0, 2.0, "我們出道了。"),
+            we.SrtSegment(2.0, 4.0, "歡迎你們來到這個奇怪的夜，我是幼妲。"),
+            we.SrtSegment(4.0, 6.0, "我們出道啦！"),
+        ]
+        captured_prompts: list[str] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def _fake_urlopen(req, timeout=60):
+            body = json.loads(req.data.decode("utf-8"))
+            captured_prompts.append(body["messages"][0]["content"])
+            llm_json = json.dumps(
+                {
+                    "1": "我們出道了。",
+                    "2": "歡迎你們來到這個奇怪的夜，我是幼妲，",
+                    "3": "我們出道啦！",
+                },
+                ensure_ascii=False,
+            )
+            payload = json.dumps({"choices": [{"message": {"content": llm_json}}]}, ensure_ascii=False).encode("utf-8")
+            return _FakeResp(payload)
+
+        with mock.patch.object(we.urllib.request, "urlopen", side_effect=_fake_urlopen):
+            proof_out = we.translate_srt_segments(
+                src_segs,
+                "auto_proofread",
+                provider="openai",
+                model_name="qwen2.5",
+                base_url="http://127.0.0.1:11434/v1",
+            )
+            trans_out = we.translate_srt_segments(
+                src_segs,
+                "zh-TW",
+                provider="openai",
+                model_name="qwen2.5",
+                base_url="http://127.0.0.1:11434/v1",
+            )
+
+        self.assertEqual(len(captured_prompts), 2)
+        for p_txt in captured_prompts:
+            self.assertIn("每行句尾嚴禁加上逗號", p_txt)
+        for res_segs in (proof_out, trans_out):
+            self.assertEqual([s.text for s in res_segs], [
+                "我們出道了",
+                "歡迎你們來到這個奇怪的夜，我是幼妲",
+                "我們出道啦！",
+            ])
+
+        # 3. transcribe_media_to_segments 轉錄輸出亦會剝除句尾 。／，且預設繁中 initial_prompt 含無句尾逗句號指引
+        seen_init_prompts: list[str] = []
+
+        class _FakeFwModel:
+            def transcribe(self, _wav_path: str, **kwargs: Any):
+                seen_init_prompts.append(str(kwargs.get("initial_prompt") or ""))
+                seg = types.SimpleNamespace(
+                    start=0.0,
+                    end=1.5,
+                    text="而且我們等會，",
+                    words=[types.SimpleNamespace(start=0.0, end=1.5)],
+                )
+                return [seg], types.SimpleNamespace(duration=1.5)
+
+        with tempfile.TemporaryDirectory() as td:
+            media_f = Path(td) / "clip.wav"
+            media_f.write_bytes(b"RIFF")
+            with mock.patch.object(we, "_extract_wav_16k_mono", side_effect=lambda _m, o, **_k: (o.write_bytes(b"RIFF"), o)[1]), \
+                 mock.patch.object(we, "_get_cached_faster_whisper", return_value=_FakeFwModel()), \
+                 mock.patch.object(we, "detect_whisper_capabilities", return_value={"has_faster_whisper": True, "has_openai_whisper": False, "recommended": we.ENGINE_FASTER_WHISPER}):
+                asr_out = we.transcribe_media_to_segments(media_f, engine=we.ENGINE_FASTER_WHISPER, language="zh")
+        self.assertEqual([s.text for s in asr_out], ["而且我們等會"])
+        self.assertTrue(seen_init_prompts and "不加逗號與句號" in seen_init_prompts[0])
+
+        # 4. lyrics_aligner 強制對齊仍 100% 保留使用者原始歌詞標點（不可被清理）
+        orig_lyrics = ["我們出道了。", "而且我們等會，"]
+        aligned = lyrics_aligner.align_lyrics_lines_to_segments(
+            orig_lyrics,
+            [we.SrtSegment(0.0, 2.0, "我們出道了"), we.SrtSegment(2.0, 4.0, "而且我們等會")],
+        )
+        self.assertEqual([s.text for s in aligned], orig_lyrics)
+
+    def test_speaker_diarization_align_and_outputs(self) -> None:
+        """語者分離核心：最大重疊對齊、無重疊就近補齊、多人與自訂真名、合併與拆軌安全檔名不覆蓋"""
+        import i18n
+        import speaker_diarization as sd
+        import whisper_engine as we
+
+        orig_lang = i18n.get_language()
+        try:
+            i18n.set_language("zh-TW")
+            srt_segs = [
+                we.SrtSegment(0.0, 3.0, "大家好我是幼妲"),      # 與 speaker_0 重疊 2.5s > speaker_1 0.5s
+                we.SrtSegment(3.2, 5.0, "哈囉我是若可"),        # 與 speaker_1 重疊 1.8s
+                we.SrtSegment(5.8, 7.0, "這句無重疊就近補齊"),  # 與 speaker_1 距離 0.8s (<= 1.5s)
+                we.SrtSegment(15.0, 16.5, "太遠不強行貼標"),    # 與所有語者距離 > 1.5s
+                we.SrtSegment(20.0, 22.0, "第三位來賓登場"),    # speaker_2
+            ]
+            diar_segs = [
+                {"start": 0.0, "end": 2.5, "speaker": "speaker_0"},
+                {"start": 2.5, "end": 5.0, "speaker": "speaker_1"},
+                {"start": 19.5, "end": 22.5, "speaker": "speaker_2"},
+            ]
+
+            # 1. 預設語系標籤對齊
+            aligned_default = sd.assign_speakers_to_segments(srt_segs, diar_segs)
+            self.assertEqual(
+                [s.speaker for s in aligned_default],
+                ["講者1", "講者2", "講者2", "", "講者3"],
+            )
+
+            # 2. 自訂真名對應表（含特殊非法檔名字元測試）
+            custom_names = {"speaker_0": "幼妲:A/B", "speaker_1": "若可"}
+            aligned_named = sd.assign_speakers_to_segments(srt_segs[:3], diar_segs, speaker_names=custom_names)
+            self.assertEqual([s.speaker for s in aligned_named], ["幼妲:A/B", "若可", "若可"])
+
+            with tempfile.TemporaryDirectory() as td:
+                base_srt = Path(td) / "interview.srt"
+
+                # 3. 合併模式：加 [講者] 前綴
+                merged_paths = sd.write_diarized_srt_outputs(
+                    aligned_named,
+                    base_srt,
+                    output_mode=sd.DIAR_OUTPUT_MERGED,
+                )
+                self.assertEqual(len(merged_paths), 1)
+                self.assertEqual(merged_paths[0].name, "interview.srt")
+                merged_txt = merged_paths[0].read_text(encoding="utf-8-sig")
+                self.assertIn("[幼妲:A/B] 大家好我是幼妲", merged_txt)
+                self.assertIn("[若可] 哈囉我是若可", merged_txt)
+
+                # 4. 拆軌模式：各講者獨立 SRT、檔名安全清洗、再跑一次不覆蓋
+                split_paths_1 = sd.write_diarized_srt_outputs(
+                    aligned_named,
+                    base_srt,
+                    output_mode=sd.DIAR_OUTPUT_SPLIT,
+                )
+                self.assertEqual(len(split_paths_1), 2)
+                self.assertEqual(split_paths_1[0].name, "interview_[幼妲_A_B].srt")
+                self.assertEqual(split_paths_1[1].name, "interview_[若可].srt")
+                self.assertIn("大家好我是幼妲", split_paths_1[0].read_text(encoding="utf-8-sig"))
+                self.assertNotIn("[幼妲:A/B]", split_paths_1[0].read_text(encoding="utf-8-sig"))
+
+                split_paths_2 = sd.write_diarized_srt_outputs(
+                    aligned_named,
+                    base_srt,
+                    output_mode=sd.DIAR_OUTPUT_SPLIT,
+                )
+                self.assertEqual(split_paths_2[0].name, "interview_[幼妲_A_B] (2).srt")
+                self.assertEqual(split_paths_2[1].name, "interview_[若可] (2).srt")
+
+                # 5. 兩者皆輸出模式
+                both_paths = sd.write_diarized_srt_outputs(
+                    aligned_named,
+                    base_srt,
+                    output_mode=sd.DIAR_OUTPUT_BOTH,
+                )
+                self.assertEqual(len(both_paths), 3)
+        finally:
+            i18n.set_language(orig_lang)
+
+    def test_speaker_diarization_env_whitelist_uninstall_and_local_only(self) -> None:
+        """env_check 白名單含 bin/diarization、安全卸載與僅本機模式安裝攔截"""
+        import env_check
+        import speaker_diarization as sd
+
+        self.assertEqual(env_check.ISOLATED_UNINSTALL_WHITELIST.get("speaker_diarization"), ("bin", "diarization"))
+        self.assertIn("speaker_diarization", env_check.ENV_INSTALL_WHITELIST)
+
+        # 1. 僅本機模式攔截安裝（後端函式與 env_check 統一入口）
+        with self.assertRaises(RuntimeError):
+            sd.install_diarization_backend(local_only=True)
+        res_blocked = env_check.install_env_component("speaker_diarization", local_only=True)
+        self.assertFalse(res_blocked["ok"])
+        self.assertEqual(res_blocked["status"], "local_only_blocked")
+
+        # 2. 隔離安全卸載與忙碌防鎖檔
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            diar_dir = fake_root / "bin" / "diarization"
+            (diar_dir / "models").mkdir(parents=True, exist_ok=True)
+            (diar_dir / "models" / "dummy.onnx").write_bytes(b"0" * 4096)
+
+            busy_res = env_check.uninstall_isolated_component(
+                "speaker_diarization",
+                project_root=fake_root,
+                is_busy=True,
+            )
+            self.assertFalse(busy_res["ok"])
+            self.assertEqual(busy_res["status"], "busy")
+            self.assertTrue(diar_dir.is_dir())
+
+            ok_res = env_check.uninstall_isolated_component(
+                "speaker_diarization",
+                project_root=fake_root,
+                is_busy=False,
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertEqual(ok_res["status"], "removed")
+            self.assertGreaterEqual(ok_res["freed_bytes"], 4096)
+            self.assertFalse(diar_dir.exists())
+
+    def test_speaker_diarization_tar_zip_slip_and_config_persistence(self) -> None:
+        """Tar/Zip Slip 路徑穿越防護與分頁 3 區分講者新設定項隔離持久化讀寫"""
+        import io
+        import tarfile
+        import zipfile
+        import tkinter as tk
+        import speaker_diarization as sd
+
+        # 1. Tar Slip & Zip Slip 防護
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            dest = td_p / "out"
+            dest.mkdir()
+
+            bad_tar = td_p / "evil.tar.bz2"
+            with tarfile.open(str(bad_tar), "w:bz2") as tf:
+                ti = tarfile.TarInfo(name="../escaped.txt")
+                payload = b"evil"
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            with self.assertRaises(ValueError):
+                sd.safe_extract_tar_bz2(bad_tar, dest)
+            self.assertFalse((td_p / "escaped.txt").exists())
+
+            sym_tar = td_p / "sym.tar.bz2"
+            with tarfile.open(str(sym_tar), "w:bz2") as tf:
+                ti = tarfile.TarInfo(name="link.onnx")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "../target.onnx"
+                tf.addfile(ti)
+            with self.assertRaises(ValueError):
+                sd.safe_extract_tar_bz2(sym_tar, dest)
+
+            bad_zip = td_p / "evil.zip"
+            with zipfile.ZipFile(str(bad_zip), "w") as zf:
+                zf.writestr("../../escaped_zip.txt", "evil")
+            with self.assertRaises(ValueError):
+                sd.safe_extract_zip(bad_zip, dest)
+
+            good_tar = td_p / "good.tar.bz2"
+            with tarfile.open(str(good_tar), "w:bz2") as tf:
+                ti = tarfile.TarInfo(name="sherpa-onnx-pyannote-segmentation-3-0/model.onnx")
+                payload = b"ONNX" * 512
+                ti.size = len(payload)
+                tf.addfile(ti, io.BytesIO(payload))
+            extracted = sd.safe_extract_tar_bz2(good_tar, dest)
+            self.assertEqual(len(extracted), 1)
+            self.assertTrue((dest / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx").is_file())
+
+        # 2. 分頁 3 新設定項持久化讀寫（完全隔離暫存 config.json，絕不碰本機 config.json）
+        with tempfile.TemporaryDirectory() as td:
+            iso_cfg = Path(td) / "config.json"
+            iso_cfg.write_text(
+                json.dumps(
+                    {
+                        "srt_diarize_enabled": True,
+                        "srt_diarize_speakers": "3",
+                        "srt_diarize_output_mode": "both",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            import local_bridge
+            with mock.patch.dict(os.environ, {"VTPULSE_TEST_MODE": "1"}), \
+                 mock.patch.object(converter, "CONFIG_PATH", iso_cfg), \
+                 mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True), \
+                 mock.patch.object(converter, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(local_bridge, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True):
+                app = converter.ClipperApp()
+                try:
+                    self.assertTrue(bool(app.srt_diarize_enabled_var.get()))
+                    self.assertEqual(app.srt_diarize_speakers_key, "3")
+                    self.assertEqual(app.srt_diarize_output_mode_key, "both")
+                    self.assertEqual(str(app.srt_diarize_speakers_cb.cget("state")), "readonly")
+                    self.assertEqual(str(app.srt_diarize_output_cb.cget("state")), "readonly")
+
+                    app.srt_diarize_enabled_var.set(False)
+                    app.srt_diarize_speakers_key = "2"
+                    app.srt_diarize_output_mode_key = "split"
+                    app._sync_srt_diarize_ui_state()
+                    app._save_config()
+                    saved = json.loads(iso_cfg.read_text(encoding="utf-8"))
+                    self.assertIs(saved["srt_diarize_enabled"], False)
+                    self.assertEqual(saved["srt_diarize_speakers"], "2")
+                    self.assertEqual(saved["srt_diarize_output_mode"], "split")
+                finally:
+                    app._shutdown_started = True
+                    if getattr(app, "_bridge_server", None) is not None:
+                        try:
+                            app._bridge_server.stop()
+                        except Exception:
+                            pass
+                    app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1476,6 +1476,68 @@ def run_gui_smoke() -> int:
                     len(dirty_fails) == 0,
                     "; ".join(dirty_fails),
                 )
+
+                # 驗證分頁 3「區分講者」列與新版「關閉靜音過濾（停用 VAD）」文案於 800x600 四語零裁切，且勾選切換下拉狀態
+                import i18n as _i18n_mod
+
+                orig_geo = app.geometry()
+                orig_lang_t3 = _i18n_mod.get_language()
+                tab3_diar_fails: List[str] = []
+                try:
+                    app.geometry("800x600")
+                    app.notebook.select(2)
+                    app.update()
+                    for lang_c, exp_vad in (
+                        ("zh-TW", "關閉靜音過濾（停用 VAD）"),
+                        ("en", "No Silence Filter (Disable VAD)"),
+                        ("ja", "無音カット無効（VADオフ）"),
+                        ("ko", "무음 필터 끄기 (VAD 비활성화)"),
+                    ):
+                        app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[lang_c])
+                        app._apply_ui_language(save=False, force=True)
+                        app.update_idletasks()
+                        app.update()
+                        got_vad = str(app.srt_disable_vad_cb.cget("text"))
+                        if got_vad != exp_vad:
+                            tab3_diar_fails.append(f"{lang_c} disable_vad 文案不符: {got_vad!r} != {exp_vad!r}")
+                        win_r = app.winfo_rootx() + app.winfo_width()
+                        win_b = app.winfo_rooty() + app.winfo_height()
+                        for w_name, w_obj in (
+                            ("srt_disable_vad_cb", app.srt_disable_vad_cb),
+                            ("srt_diarize_cb", app.srt_diarize_cb),
+                            ("srt_diarize_speakers_cb", app.srt_diarize_speakers_cb),
+                            ("srt_diarize_output_cb", app.srt_diarize_output_cb),
+                        ):
+                            wx2 = w_obj.winfo_rootx() + w_obj.winfo_width()
+                            wy2 = w_obj.winfo_rooty() + w_obj.winfo_height()
+                            if wx2 > win_r + 2 or wy2 > win_b + 2 or w_obj.winfo_width() <= 1:
+                                tab3_diar_fails.append(
+                                    f"{lang_c} {w_name} 800x600 裁切 (w={w_obj.winfo_width()}, x2={wx2}>{win_r}, y2={wy2}>{win_b})"
+                                )
+                    # 驗證勾選／取消勾選切換下拉狀態
+                    app.srt_diarize_enabled_var.set(False)
+                    app._on_srt_diarize_toggle()
+                    app.update()
+                    if str(app.srt_diarize_speakers_cb.cget("state")) != "disabled" or str(app.srt_diarize_output_cb.cget("state")) != "disabled":
+                        tab3_diar_fails.append("取消勾選區分講者時下拉未呈 disabled")
+                    app.srt_diarize_enabled_var.set(True)
+                    app._on_srt_diarize_toggle()
+                    app.update()
+                    if str(app.srt_diarize_speakers_cb.cget("state")) == "disabled" or str(app.srt_diarize_output_cb.cget("state")) == "disabled":
+                        tab3_diar_fails.append("勾選區分講者時下拉未啟用")
+                    app.srt_diarize_enabled_var.set(False)
+                    app._on_srt_diarize_toggle()
+                    app.update()
+                finally:
+                    app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[orig_lang_t3])
+                    app._apply_ui_language(save=False, force=True)
+                    app.geometry(orig_geo)
+                    app.update()
+                _check(
+                    "分頁 3 區分講者列與新版停用 VAD 文案四語 800x600 零裁切＋下拉連動",
+                    len(tab3_diar_fails) == 0,
+                    "; ".join(tab3_diar_fails),
+                )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
             app.after(50, finish_smoke)
