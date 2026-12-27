@@ -18318,6 +18318,433 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
         finally:
             i18n.set_language(orig_lang)
 
+    def test_dual_trim_inverted_in_out_red_warning_and_guard(self) -> None:
+        """Qt6 與 Tk 雙剪裁器皆允許 start >= end（顯示紅燈、停用按鈕並守衛套用／輸出），設回 end > start 後立即恢復綠色可用"""
+        import importlib.util
+        import tkinter as tk
+        import i18n
+        import trim_shortcuts
+        import ui_trim_tk
+        from models import HighlightClip
+
+        orig_lang = i18n.get_language()
+        i18n.set_language("zh-TW")
+        try:
+            # 1. 純 Python 區間合法性判定
+            self.assertTrue(trim_shortcuts.is_valid_trim_range(0.0, 15.0))
+            self.assertTrue(trim_shortcuts.is_valid_trim_range(10.0, 10.06))
+            self.assertFalse(trim_shortcuts.is_valid_trim_range(15.0, 15.0))
+            self.assertFalse(trim_shortcuts.is_valid_trim_range(25.0, 15.0))
+
+            # 2. Tk ClipTrimDialog（標準模式 & pick_range_only 模式）
+            root = tk.Tk()
+            root.withdraw()
+            try:
+                with tempfile.TemporaryDirectory() as td:
+                    fake_wav = Path(td) / "talk.wav"
+                    fake_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                    root.trim_shortcut_preset = trim_shortcuts.PRESET_DAVINCI
+                    root.trim_custom_shortcuts = {}
+                    root.clips = []
+                    root.video_var = tk.StringVar(value=str(fake_wav))
+                    root.accurate_cut_var = tk.BooleanVar(value=False)
+                    root._learn_from_clip_trim = lambda _c: None
+
+                    applied: list[HighlightClip] = []
+                    clip = HighlightClip(is_highlight=True, start_time=0.0, end_time=15.0, title="demo", reason="", peak_sec=0)
+                    with mock.patch.object(ui_trim_tk, "get_video_duration", return_value=120.0), \
+                         mock.patch.object(ui_trim_tk, "extract_waveform_peaks", return_value=[0.3, 0.7, 0.5]), \
+                         mock.patch.object(ui_trim_tk, "grab_video_frame_ppm", return_value=None):
+                        dlg = ui_trim_tk.ClipTrimDialog(
+                            root,
+                            0,
+                            initial_playhead_sec=0.0,
+                            clip_override=clip,
+                            on_apply=lambda c: applied.append(c),
+                            video_path=fake_wav,
+                        )
+                        root.update()
+                        try:
+                            # 初始有效（綠燈、按鈕啟用）
+                            self.assertTrue(dlg.is_range_valid())
+                            self.assertEqual(dlg._timeline_range_color, "green")
+                            self.assertEqual(str(dlg.btn_apply_only.cget("state")), "normal")
+                            self.assertEqual(str(dlg.btn_apply_export.cget("state")), "normal")
+
+                            # 拖曳到 40s 按「設開頭 (I)」-> 不被夾回 14.5s，直接進入紅燈無效狀態
+                            dlg._playhead_sec = 40.0
+                            dlg._on_mark_in()
+                            root.update()
+                            self.assertAlmostEqual(dlg.start_sec, 40.0, places=2)
+                            self.assertAlmostEqual(dlg.end_sec, 15.0, places=2)
+                            self.assertFalse(dlg.is_range_valid())
+                            self.assertEqual(dlg._timeline_range_color, "red")
+                            self.assertEqual(dlg.dur_lbl_var.get(), i18n.t("trim.invalid_range_hint"))
+                            self.assertEqual(str(dlg.btn_apply_only.cget("state")), "disabled")
+                            self.assertEqual(str(dlg.btn_apply_export.cget("state")), "disabled")
+
+                            # 雙重防呆守衛：直接呼叫 _apply_only / _apply_and_export 均不得觸發回呼或關閉視窗
+                            dlg._apply_only()
+                            dlg._apply_and_export()
+                            root.update()
+                            self.assertEqual(applied, [])
+                            self.assertTrue(dlg.winfo_exists())
+
+                            # 復原可回到原本 0~15s 綠燈；重做回到 40~15s 紅燈
+                            dlg._undo()
+                            self.assertTrue(dlg.is_range_valid())
+                            self.assertAlmostEqual(dlg.start_sec, 0.0, places=2)
+                            dlg._redo()
+                            self.assertFalse(dlg.is_range_valid())
+                            self.assertAlmostEqual(dlg.start_sec, 40.0, places=2)
+
+                            # 再將游標移到 55s 按「設結尾 (O)」-> 立即恢復綠燈與可用按鈕，並可正常套用
+                            dlg._playhead_sec = 55.0
+                            dlg._on_mark_out()
+                            root.update()
+                            self.assertAlmostEqual(dlg.end_sec, 55.0, places=2)
+                            self.assertTrue(dlg.is_range_valid())
+                            self.assertEqual(dlg._timeline_range_color, "green")
+                            self.assertEqual(str(dlg.btn_apply_only.cget("state")), "normal")
+                            self.assertEqual(str(dlg.btn_apply_export.cget("state")), "normal")
+
+                            dlg._apply_only()
+                            root.update()
+                            self.assertEqual(len(applied), 1)
+                            self.assertEqual((applied[0].start_time, applied[0].end_time), (40.0, 55.0))
+                        finally:
+                            if dlg.winfo_exists():
+                                dlg._on_close()
+            finally:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+
+            # 3. Qt6 QtTrimWindow（若環境具備 PySide6，以離線無顯示事件迴圈實測狀態與雙重守衛）
+            if importlib.util.find_spec("PySide6") is not None:
+                import trim_qt
+                from PySide6.QtWidgets import QApplication
+
+                qapp = QApplication.instance() or QApplication([])
+                with tempfile.TemporaryDirectory() as td:
+                    td_p = Path(td)
+                    res_p = td_p / "qt_res.json"
+                    fake_wav = td_p / "qt_talk.wav"
+                    fake_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+                    job = {
+                        "clip_idx": 0,
+                        "video_path": str(fake_wav),
+                        "video_dur": 120.0,
+                        "start_sec": 0.0,
+                        "end_sec": 15.0,
+                        "playhead_sec": 0.0,
+                        "title": "qt_demo",
+                        "summary": "demo",
+                        "ui_labels": {"invalid_range_hint": i18n.t("trim.invalid_range_hint")},
+                    }
+                    with mock.patch.object(trim_qt, "_extract_waveform_peaks", return_value=[0.4, 0.8]):
+                        qwin = trim_qt.QtTrimWindow(job, result_path=res_p)
+                        try:
+                            self.assertTrue(qwin.is_range_valid())
+                            self.assertTrue(qwin.btn_apply_only.isEnabled())
+                            self.assertTrue(qwin.btn_export.isEnabled())
+
+                            # 游標跳至 42s 按 I -> 不夾回舊 end(15s)，立即亮紅停用按鈕並守衛輸出
+                            qwin.playhead_sec = 42.0
+                            qwin._mark_in()
+                            self.assertAlmostEqual(qwin.start_sec, 42.0, places=2)
+                            self.assertAlmostEqual(qwin.end_sec, 15.0, places=2)
+                            self.assertFalse(qwin.is_range_valid())
+                            self.assertFalse(qwin.timeline.is_range_valid())
+                            self.assertFalse(qwin.btn_apply_only.isEnabled())
+                            self.assertFalse(qwin.btn_export.isEnabled())
+                            self.assertEqual(qwin.dur_lbl.text(), i18n.t("trim.invalid_range_hint"))
+
+                            qwin._apply_only()
+                            qwin._apply_and_export()
+                            self.assertEqual(qwin.result_payload.get("action"), "cancel")
+                            self.assertFalse(res_p.exists())
+
+                            # 再跳至 58s 按 O -> 立即恢復有效與可點擊，套用寫出結果
+                            qwin.playhead_sec = 58.0
+                            qwin._mark_out()
+                            self.assertAlmostEqual(qwin.end_sec, 58.0, places=2)
+                            self.assertTrue(qwin.is_range_valid())
+                            self.assertTrue(qwin.timeline.is_range_valid())
+                            self.assertTrue(qwin.btn_apply_only.isEnabled())
+                            self.assertTrue(qwin.btn_export.isEnabled())
+
+                            qwin._apply_only()
+                            self.assertEqual(qwin.result_payload.get("action"), "apply")
+                            self.assertEqual((qwin.result_payload.get("start_sec"), qwin.result_payload.get("end_sec")), (42.0, 58.0))
+                            self.assertTrue(res_p.is_file())
+                        finally:
+                            qwin.close()
+                            qapp.processEvents()
+        finally:
+            i18n.set_language(orig_lang)
+
+    def test_voiceprint_dialog_multi_select_batch_delete_and_save_and_close(self) -> None:
+        """聲紋庫雙清單皆啟用拖曳連選與多選批次刪除，點擊「儲存並關閉」寫入磁碟並關閉視窗，未存關閉觸發防呆"""
+        import tkinter as tk
+        import i18n
+        import speaker_diarization as sd
+        import ui_voiceprints as uv
+
+        orig_lang = i18n.get_language()
+        i18n.set_language("zh-TW")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                vp_path = Path(td) / "speaker_voiceprints.json"
+                init_store = sd.normalize_voiceprint_store({"threshold": 0.62})
+                sd.add_voiceprint_speaker(init_store, "灰妲")
+                sd.add_voiceprint_speaker(init_store, "洛可")
+                sd.add_voiceprint_speaker(init_store, "小祈")
+                sd.add_voiceprint_sample(init_store, "灰妲", [1.0, 0.0, 0.0], label="s1.wav", start_sec=0.0, end_sec=5.0)
+                sd.add_voiceprint_sample(init_store, "灰妲", [0.8, 0.6, 0.0], label="s2.wav", start_sec=5.0, end_sec=10.0)
+                sd.add_voiceprint_sample(init_store, "灰妲", [0.0, 1.0, 0.0], label="s3.wav", start_sec=10.0, end_sec=15.0)
+                sd.save_voiceprint_store(init_store, path=vp_path)
+
+                root.status_var = tk.StringVar(value="")
+                root.log = lambda _m: None
+
+                dlg = uv.VoiceprintLibraryDialog(root, store_path=vp_path)
+                root.update()
+                try:
+                    # 1. 驗證雙清單皆支援 extended 多選與共用拖曳連選
+                    self.assertEqual(str(dlg.speakers_tree.cget("selectmode")), "extended")
+                    self.assertEqual(str(dlg.samples_tree.cget("selectmode")), "extended")
+                    self.assertTrue(getattr(dlg.speakers_tree, "_vtpulse_drag_select_enabled", False))
+                    self.assertTrue(getattr(dlg.samples_tree, "_vtpulse_drag_select_enabled", False))
+                    self.assertEqual(str(dlg.save_btn.cget("text")), i18n.t("voiceprint.btn_save"))
+                    self.assertEqual(str(dlg.save_btn.cget("state")), "disabled")
+
+                    # 2. 多選批次刪除 2 筆樣本（驗證確認提示被呼叫、樣本剩 1 筆且質心重算、Dirty State 亮起）
+                    smp_iids = dlg.samples_tree.get_children()
+                    self.assertEqual(len(smp_iids), 3)
+                    dlg.samples_tree.selection_set((smp_iids[0], smp_iids[1]))
+                    with mock.patch.object(uv.messagebox, "askyesno", return_value=True) as mock_yesno:
+                        dlg._on_delete_sample()
+                        self.assertTrue(mock_yesno.called)
+                        self.assertIn("2", mock_yesno.call_args[0][1])
+                    self.assertEqual(len(dlg._find_speaker_entry("灰妲")["samples"]), 1)
+                    self.assertAlmostEqual(dlg._find_speaker_entry("灰妲")["centroid"][1], 1.0, places=4)
+                    self.assertEqual(str(dlg.save_btn.cget("state")), "normal")
+
+                    # 3. 多選批次刪除 2 位主播（洛可、小祈）
+                    spk_iids = dlg.speakers_tree.get_children()
+                    self.assertEqual(len(spk_iids), 3)
+                    dlg.speakers_tree.selection_set((spk_iids[1], spk_iids[2]))
+                    with mock.patch.object(uv.messagebox, "askyesno", return_value=True) as mock_yesno_spk:
+                        dlg._on_delete_speaker()
+                        self.assertTrue(mock_yesno_spk.called)
+                        self.assertIn("2", mock_yesno_spk.call_args[0][1])
+                    self.assertEqual([s["name"] for s in dlg._working_store["speakers"]], ["灰妲"])
+
+                    # 4. 未儲存變更按取消／關閉 -> 觸發防呆提示，回傳 None 應留在視窗
+                    with mock.patch.object(uv, "ask_unsaved_changes_three_way", return_value=None) as mock_unsaved:
+                        dlg._on_close()
+                        self.assertTrue(mock_unsaved.called)
+                    self.assertTrue(dlg.winfo_exists())
+
+                    # 5. 點擊「✓ 儲存並關閉」-> 寫入磁碟並直接關閉視窗
+                    ok = dlg._save_and_close()
+                    root.update()
+                    self.assertTrue(ok)
+                    self.assertFalse(dlg.winfo_exists())
+                    reloaded = sd.load_voiceprint_store(vp_path)
+                    self.assertEqual([s["name"] for s in reloaded["speakers"]], ["灰妲"])
+                    self.assertEqual(len(reloaded["speakers"][0]["samples"]), 1)
+                finally:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+
+                # 6. 再開一次修改門檻後按取消選「放棄」(False) -> 關閉且不寫入磁碟
+                dlg2 = uv.VoiceprintLibraryDialog(root, store_path=vp_path)
+                root.update()
+                try:
+                    dlg2.threshold_str_var.set("0.75")
+                    dlg2._on_threshold_spin_changed()
+                    self.assertTrue(dlg2._is_dirty())
+                    with mock.patch.object(uv, "ask_unsaved_changes_three_way", return_value=False) as mock_discard:
+                        dlg2._on_close()
+                        self.assertTrue(mock_discard.called)
+                    root.update()
+                    self.assertFalse(dlg2.winfo_exists())
+                    reloaded2 = sd.load_voiceprint_store(vp_path)
+                    self.assertAlmostEqual(float(reloaded2["threshold"]), 0.62, places=2)
+                finally:
+                    if dlg2.winfo_exists():
+                        dlg2.destroy()
+        finally:
+            i18n.set_language(orig_lang)
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_voiceprint_qt_range_picker_no_pipe_deadlock_and_safe_fallback(self) -> None:
+        """聲紋庫啟動 trim_qt.py 不可使用未排空 PIPE（避免 Windows 4KB 管道死鎖），並驗證 apply/cancel、開窗前失敗退回 Tk、開窗後異常不亂跳 Tk 與無孤兒 QLineEdit"""
+        import importlib.util
+        import subprocess
+        import tkinter as tk
+        import speaker_diarization as sd
+        import ui_voiceprints as uv
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                vp_path = td_p / "speaker_voiceprints.json"
+                fake_mp4 = td_p / "sample.mp4"
+                fake_mp4.write_bytes(b"\x00" * 64)
+                st = sd.normalize_voiceprint_store({})
+                sd.add_voiceprint_speaker(st, "幼妲")
+                sd.save_voiceprint_store(st, path=vp_path)
+
+                root.trim_shortcut_preset = "DaVinci Resolve（達芬奇）"
+                root.trim_custom_shortcuts = {}
+                root.clips = []
+                logs: list[str] = []
+                root.log = logs.append
+
+                dlg = uv.VoiceprintLibraryDialog(root, store_path=vp_path)
+                root.update()
+                try:
+                    def _run_case(child_behavior: Any) -> tuple[list[Any], list[Any], list[dict[str, Any]]]:
+                        picked_ev: list[Any] = []
+                        fallback_ev: list[Any] = []
+                        popen_seen: list[dict[str, Any]] = []
+
+                        class _FakeProc:
+                            def __init__(self, rc_val: int) -> None:
+                                self._rc = rc_val
+
+                            def wait(self) -> int:
+                                return self._rc
+
+                        def _fake_popen(cmd, **kw):
+                            popen_seen.append({
+                                "stdin": kw.get("stdin"),
+                                "stdout": kw.get("stdout"),
+                                "stderr": kw.get("stderr"),
+                                "env": kw.get("env") or {},
+                                "creationflags": kw.get("creationflags"),
+                            })
+                            job = json.loads(Path(cmd[2]).read_text(encoding="utf-8"))
+                            res_p = Path(cmd[3])
+                            rc_v = child_behavior(job, res_p)
+                            # 驗證可寫入 > 64KB 到 stderr 檔案物件而絕不卡死
+                            if kw.get("stderr") not in (None, subprocess.PIPE, subprocess.DEVNULL):
+                                kw["stderr"].write("X" * 70000 + "\n")
+                                kw["stderr"].flush()
+                            return _FakeProc(rc_v)
+
+                        with mock.patch("importlib.util.find_spec", return_value=object()), \
+                             mock.patch.object(uv.subprocess, "Popen", side_effect=_fake_popen), \
+                             mock.patch.object(dlg, "_open_tk_range_picker", side_effect=lambda *a, **kw: (fallback_ev.append(True), root.quit())):
+                            def _start() -> None:
+                                ok = dlg._launch_qt_range_picker(
+                                    fake_mp4,
+                                    speaker_name="幼妲",
+                                    duration=30.0,
+                                    init_start=0.0,
+                                    init_end=15.0,
+                                    on_range_picked=lambda s, e: (picked_ev.append(("apply", s, e)), root.quit()),
+                                    on_cancelled=lambda: (picked_ev.append(("cancel",)), root.quit()),
+                                )
+                                self.assertTrue(ok)
+                            tid = root.after(4000, root.quit)
+                            root.after(10, _start)
+                            root.mainloop()
+                            try:
+                                root.after_cancel(tid)
+                            except Exception:
+                                pass
+                        return picked_ev, fallback_ev, popen_seen
+
+                    # 1. 正常 apply：絕不使用 PIPE，設定 UTF-8 環境變數與 ready_file
+                    def _case_apply(job: dict[str, Any], res_p: Path) -> int:
+                        self.assertTrue(job.get("pick_range_only"))
+                        self.assertTrue(job.get("ready_file"))
+                        Path(job["ready_file"]).write_text("ready", encoding="ascii")
+                        res_p.write_text(json.dumps({"action": "apply", "start_sec": 4.2, "end_sec": 13.8}), encoding="utf-8")
+                        return 0
+
+                    ev1, fb1, pop1 = _run_case(_case_apply)
+                    self.assertEqual(ev1, [("apply", 4.2, 13.8)])
+                    self.assertEqual(fb1, [])
+                    self.assertEqual(pop1[0]["stdin"], subprocess.DEVNULL)
+                    self.assertEqual(pop1[0]["stdout"], subprocess.DEVNULL)
+                    self.assertNotEqual(pop1[0]["stderr"], subprocess.PIPE)
+                    self.assertEqual(pop1[0]["env"].get("PYTHONUTF8"), "1")
+                    self.assertEqual(pop1[0]["env"].get("PYTHONIOENCODING"), "utf-8")
+                    self.assertFalse(dlg._picker_open)
+
+                    # 2. 正常 cancel
+                    def _case_cancel(job: dict[str, Any], res_p: Path) -> int:
+                        Path(job["ready_file"]).write_text("ready", encoding="ascii")
+                        res_p.write_text(json.dumps({"action": "cancel"}), encoding="utf-8")
+                        return 0
+
+                    ev2, fb2, _ = _run_case(_case_cancel)
+                    self.assertEqual(ev2, [("cancel",)])
+                    self.assertEqual(fb2, [])
+
+                    # 3. 開窗前啟動失敗（rc=1 且未產生 ready_file）-> 安全退回 Tk 剪裁視窗
+                    ev3, fb3, _ = _run_case(lambda _job, _res: 1)
+                    self.assertEqual(fb3, [True])
+                    self.assertEqual(ev3, [])
+
+                    # 4. 已成功開窗（ready_file 已寫入）後異常中止（rc=1 無 payload）-> 記錄日誌並取消，不亂跳 Tk
+                    def _case_crash_after_ready(job: dict[str, Any], _res: Path) -> int:
+                        Path(job["ready_file"]).write_text("ready", encoding="ascii")
+                        return 1
+
+                    ev4, fb4, _ = _run_case(_case_crash_after_ready)
+                    self.assertEqual(fb4, [])
+                    self.assertEqual(ev4, [("cancel",)])
+                    self.assertTrue(any("rc=1" in ln for ln in logs))
+                finally:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+
+                # 5. 驗證 trim_qt.py pick_range_only=True 不產生無 parent 的孤兒 QLineEdit 頂層視窗
+                if importlib.util.find_spec("PySide6") is not None:
+                    import trim_qt
+                    from PySide6.QtWidgets import QApplication, QLineEdit
+
+                    qapp = QApplication.instance() or QApplication([])
+                    job_qt = {
+                        "clip_idx": 0,
+                        "pick_range_only": True,
+                        "video_path": str(fake_mp4),
+                        "video_dur": 30.0,
+                        "start_sec": 0.0,
+                        "end_sec": 15.0,
+                        "playhead_sec": 0.0,
+                        "title": "sample.mp4",
+                        "summary": "tip",
+                    }
+                    with mock.patch.object(trim_qt, "_extract_waveform_peaks", return_value=[0.3, 0.6]):
+                        qwin = trim_qt.QtTrimWindow(job_qt, result_path=td_p / "qres.json")
+                        try:
+                            self.assertIsNotNone(qwin.title_edit.parent())
+                            orphan_edits = [w for w in qapp.topLevelWidgets() if isinstance(w, QLineEdit)]
+                            self.assertEqual(orphan_edits, [])
+                        finally:
+                            qwin.close()
+                            qapp.processEvents()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

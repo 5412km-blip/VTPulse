@@ -298,11 +298,23 @@ class WinImeGuard:
     def __init__(self) -> None:
         self._saved_himc: Dict[int, int] = {}
         self._imm32 = None
+        self._user32 = None
         if os.name == "nt":
             try:
-                self._imm32 = ctypes.windll.imm32
+                from ctypes import wintypes
+
+                imm32 = ctypes.windll.imm32
+                imm32.ImmAssociateContext.argtypes = [wintypes.HWND, wintypes.HANDLE]
+                imm32.ImmAssociateContext.restype = wintypes.HANDLE
+                self._imm32 = imm32
+
+                user32 = ctypes.windll.user32
+                user32.GetParent.argtypes = [wintypes.HWND]
+                user32.GetParent.restype = wintypes.HWND
+                self._user32 = user32
             except Exception:
                 self._imm32 = None
+                self._user32 = None
 
     def _get_hwnds(self, widget: object) -> List[int]:
         hwnds: List[int] = []
@@ -311,10 +323,10 @@ class WinImeGuard:
             if wid:
                 hwnds.append(wid)
             # Tkinter Toplevel 的外層容器視窗句柄（GetParent）一併處理，避免 IME 附著在外框
-            if os.name == "nt":
-                parent = ctypes.windll.user32.GetParent(wid)
+            if os.name == "nt" and self._user32 is not None:
+                parent = int(self._user32.GetParent(wid) or 0)
                 if parent and parent not in hwnds:
-                    hwnds.append(int(parent))
+                    hwnds.append(parent)
         except Exception:
             pass
         return hwnds
@@ -324,9 +336,9 @@ class WinImeGuard:
             return
         for hwnd in self._get_hwnds(widget):
             try:
-                old = self._imm32.ImmAssociateContext(hwnd, 0)
+                old = int(self._imm32.ImmAssociateContext(hwnd, None) or 0)
                 if old and hwnd not in self._saved_himc:
-                    self._saved_himc[hwnd] = int(old)
+                    self._saved_himc[hwnd] = old
             except Exception:
                 pass
 
@@ -340,6 +352,14 @@ class WinImeGuard:
                     self._imm32.ImmAssociateContext(hwnd, old)
             except Exception:
                 pass
+def is_valid_trim_range(start_sec: float, end_sec: float, min_gap: float = 0.05) -> bool:
+    """檢查剪裁起訖區間是否有效（終點須嚴格晚於起點至少 min_gap 秒）。"""
+    try:
+        return (float(end_sec) - float(start_sec)) >= float(min_gap)
+    except (TypeError, ValueError):
+        return False
+
+
 def clamp_trim_range(start_sec, end_sec, playhead_sec, video_dur):
     """將剪裁區間與播放位置限制在目前分段片長內。"""
     duration = max(0.0, float(video_dur or 0.0))

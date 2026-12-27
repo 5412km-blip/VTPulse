@@ -52,10 +52,13 @@ from trim_shortcuts import PRESET_DAVINCI, clamp_trim_range
 from ui_theme import (
     THEME_PALETTES,
     ask_unsaved_changes_three_way,
+    bind_tree_standard_shortcuts,
     center_window_on_parent,
     create_scrollable_frame,
+    enable_drag_multi_select,
     get_screen_work_area,
     resolve_theme_name,
+    style_toplevel_window,
 )
 
 _MEDIA_FILETYPES = (
@@ -74,11 +77,13 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         store_path: Optional[Path] = None,
     ) -> None:
         super().__init__(app)
+        self.withdraw()
         self.app = app
         self._store_path: Path = Path(store_path) if store_path is not None else DEFAULT_VOICEPRINTS_PATH
         self._working_store: Dict[str, Any] = load_voiceprint_store(self._store_path)
         self._selected_speaker: str = ""
         self._busy: bool = False
+        self._picker_open: bool = False
         self._cancel_event = threading.Event()
         self._syncing_threshold: bool = False
 
@@ -137,9 +142,14 @@ class VoiceprintLibraryDialog(tk.Toplevel):
                 max_h=min(max(target_h, 520), limit_h),
             )
         else:
+            try:
+                style_toplevel_window(self)
+            except Exception:
+                pass
             self.geometry(f"{target_w}x{target_h}")
             self.update_idletasks()
             center_window_on_parent(self, self.app)
+            self.deiconify()
 
         try:
             self.resizable(True, True)
@@ -164,7 +174,7 @@ class VoiceprintLibraryDialog(tk.Toplevel):
             text=t("voiceprint.btn_save"),
             style="Primary.TButton",
             state="disabled",
-            command=self._save_changes,
+            command=self._save_and_close,
         )
         self.save_btn.pack(side="right", padx=(6, 0))
 
@@ -237,8 +247,9 @@ class VoiceprintLibraryDialog(tk.Toplevel):
             columns=("name", "count"),
             show="headings",
             height=9,
-            selectmode="browse",
+            selectmode="extended",
         )
+        enable_drag_multi_select(self.speakers_tree)
         self.speakers_tree.heading("name", text=t("voiceprint.col_speaker"))
         self.speakers_tree.heading("count", text=t("voiceprint.col_samples"))
         self.speakers_tree.column("name", width=110, minwidth=70, anchor="w", stretch=True)
@@ -248,8 +259,10 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         spk_sb.pack(side="right", fill="y")
         self.speakers_tree.configure(yscrollcommand=spk_sb.set)
         self.speakers_tree.bind("<<TreeviewSelect>>", self._on_speaker_selected)
-        self.speakers_tree.bind("<F2>", lambda _e: self._on_rename_speaker())
-        self.speakers_tree.bind("<Delete>", lambda _e: self._on_delete_speaker())
+        self.speakers_tree.bind("<F2>", lambda _e: (self._on_rename_speaker(), "break")[1])
+        self.speakers_tree.bind("<Double-1>", self._on_speakers_double_click)
+        self.speakers_tree.bind("<Button-3>", self._on_speakers_right_click)
+        bind_tree_standard_shortcuts(self.speakers_tree, on_delete=self._on_delete_speaker)
 
         spk_btns = ttk.Frame(self.lf_speakers)
         spk_btns.pack(fill="x", padx=6, pady=(2, 6))
@@ -294,8 +307,9 @@ class VoiceprintLibraryDialog(tk.Toplevel):
             columns=("label", "range", "date"),
             show="headings",
             height=5,
-            selectmode="browse",
+            selectmode="extended",
         )
+        enable_drag_multi_select(self.samples_tree)
         self.samples_tree.heading("label", text=t("voiceprint.col_source"))
         self.samples_tree.heading("range", text=t("voiceprint.col_range"))
         self.samples_tree.heading("date", text=t("voiceprint.col_date"))
@@ -306,7 +320,8 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         smp_sb = ttk.Scrollbar(smp_tree_f, orient="vertical", command=self.samples_tree.yview)
         smp_sb.pack(side="right", fill="y")
         self.samples_tree.configure(yscrollcommand=smp_sb.set)
-        self.samples_tree.bind("<Delete>", lambda _e: self._on_delete_sample())
+        self.samples_tree.bind("<Button-3>", self._on_samples_right_click)
+        bind_tree_standard_shortcuts(self.samples_tree, on_delete=self._on_delete_sample)
 
         self.extract_guide_lbl = ttk.Label(
             self.lf_samples,
@@ -537,14 +552,105 @@ class VoiceprintLibraryDialog(tk.Toplevel):
             dt = str(smp.get("created_at", "") or "-")
             self.samples_tree.insert("", "end", iid=sid or None, values=(lbl, rng, dt))
 
+    def _get_selected_speaker_names(self) -> List[str]:
+        names: List[str] = []
+        seen = set()
+        for iid in self.speakers_tree.selection():
+            vals = self.speakers_tree.item(iid, "values")
+            nm = str(vals[0]).strip() if vals else ""
+            if nm and nm not in seen:
+                seen.add(nm)
+                names.append(nm)
+        return names
+
     def _on_speaker_selected(self, _event: object = None) -> None:
         sel = self.speakers_tree.selection()
         if not sel:
             self._selected_speaker = ""
         else:
-            vals = self.speakers_tree.item(sel[0], "values")
+            focused = self.speakers_tree.focus()
+            pick_iid = focused if (focused and focused in sel) else sel[0]
+            vals = self.speakers_tree.item(pick_iid, "values")
             self._selected_speaker = str(vals[0]) if vals else ""
         self._refresh_samples_tree()
+
+    def _on_speakers_double_click(self, event: tk.Event) -> None:
+        if self._busy:
+            return
+        try:
+            region = self.speakers_tree.identify_region(event.x, event.y)
+            row = self.speakers_tree.identify_row(event.y)
+        except Exception:
+            return
+        if region not in ("cell", "tree") or not row:
+            return
+        self.speakers_tree.selection_set(row)
+        self.speakers_tree.focus(row)
+        self._on_speaker_selected()
+        self._on_rename_speaker()
+
+    def _on_speakers_right_click(self, event: tk.Event) -> None:
+        if self._busy:
+            return
+        row = self.speakers_tree.identify_row(event.y)
+        if row:
+            if row not in self.speakers_tree.selection():
+                self.speakers_tree.selection_set(row)
+            self.speakers_tree.focus(row)
+            self._on_speaker_selected()
+        names = self._get_selected_speaker_names()
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label=t("voiceprint.menu_rename"),
+            command=self._on_rename_speaker,
+            state="normal" if len(names) == 1 else "disabled",
+        )
+        menu.add_command(
+            label=t("voiceprint.menu_extract"),
+            command=self._on_extract_sample,
+            state="normal" if len(names) == 1 else "disabled",
+        )
+        menu.add_separator()
+        menu.add_command(
+            label=t("voiceprint.menu_delete_speakers", count=len(names)),
+            command=self._on_delete_speaker,
+            state="normal" if names else "disabled",
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
+
+    def _on_samples_right_click(self, event: tk.Event) -> None:
+        if self._busy:
+            return
+        row = self.samples_tree.identify_row(event.y)
+        if row and row not in self.samples_tree.selection():
+            self.samples_tree.selection_set(row)
+            self.samples_tree.focus(row)
+        sel = self.samples_tree.selection()
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(
+            label=t("voiceprint.menu_extract"),
+            command=self._on_extract_sample,
+            state="normal" if self._selected_speaker else "disabled",
+        )
+        menu.add_separator()
+        menu.add_command(
+            label=t("voiceprint.menu_delete_samples", count=len(sel)),
+            command=self._on_delete_sample,
+            state="normal" if (self._selected_speaker and sel) else "disabled",
+        )
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            try:
+                menu.grab_release()
+            except Exception:
+                pass
 
     def _on_threshold_scale_changed(self, raw_val: str) -> None:
         if self._syncing_threshold:
@@ -680,20 +786,36 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         self._set_status(t("voiceprint.status_speaker_renamed", old=old_name, new=new_name), success=True)
 
     def _on_delete_speaker(self) -> None:
-        if self._busy or not self._selected_speaker:
+        if self._busy:
             return
-        name = self._selected_speaker
+        names = self._get_selected_speaker_names()
+        if not names and self._selected_speaker:
+            names = [self._selected_speaker]
+        if not names:
+            return
+        if len(names) == 1:
+            confirm_msg = t("voiceprint.delete_speaker_confirm", name=names[0])
+        else:
+            preview = "、".join(names[:6]) + ("…" if len(names) > 6 else "")
+            confirm_msg = t("voiceprint.delete_speakers_batch_confirm", count=len(names), names=preview)
         if not messagebox.askyesno(
             t("voiceprint.delete_speaker_title"),
-            t("voiceprint.delete_speaker_confirm", name=name),
+            confirm_msg,
             parent=self,
         ):
             return
-        if delete_voiceprint_speaker(self._working_store, name):
+        deleted = 0
+        for nm in names:
+            if delete_voiceprint_speaker(self._working_store, nm):
+                deleted += 1
+        if deleted > 0:
             self._selected_speaker = ""
             self._refresh_speakers_tree()
             self._update_dirty_state()
-            self._set_status(t("voiceprint.status_speaker_deleted", name=name), success=False)
+            if deleted == 1:
+                self._set_status(t("voiceprint.status_speaker_deleted", name=names[0]), success=False)
+            else:
+                self._set_status(t("voiceprint.status_speakers_batch_deleted", count=deleted), success=False)
 
     # ------------------------------------------------------------------
     # 視覺化試聽選區間擷取、刪除與試比對
@@ -806,6 +928,8 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         tmp_dir = Path(tempfile.mkdtemp(prefix="vtp_vp_trim_"))
         job_path = tmp_dir / "job.json"
         res_path = tmp_dir / "result.json"
+        ready_path = tmp_dir / "ready"
+        err_log_path = tmp_dir / "qt_stderr.log"
 
         job_data: Dict[str, Any] = {
             "clip_idx": 0,
@@ -841,11 +965,28 @@ class VoiceprintLibraryDialog(tk.Toplevel):
                 "shortcut_unsaved_save_btn": t("dialog.btn_save"),
                 "shortcut_unsaved_discard_btn": t("dialog.btn_discard"),
                 "shortcut_unsaved_cancel_btn": t("dialog.btn_cancel"),
+                "invalid_range_hint": t("trim.invalid_range_hint"),
                 "apply_range_btn": t("voiceprint.trim_apply_btn"),
                 "cancel_btn": t("dialog.btn_cancel"),
             },
             "accurate_cut": False,
+            "ready_file": str(ready_path),
         }
+
+        had_grab = False
+        try:
+            if self.grab_current() is self:
+                self.grab_release()
+                had_grab = True
+        except Exception:
+            had_grab = False
+
+        child_env = dict(os.environ)
+        child_env["PYTHONUTF8"] = "1"
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        child_env.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false;qt.multimedia.playbackengine*=false")
+
+        err_fh = None
         try:
             job_path.write_text(json.dumps(job_data, ensure_ascii=False, indent=2), encoding="utf-8")
             qt_py = Path(sys.executable)
@@ -854,49 +995,92 @@ class VoiceprintLibraryDialog(tk.Toplevel):
                 if qt_pyw.is_file():
                     qt_py = qt_pyw
             qt_cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+            err_fh = open(err_log_path, "w", encoding="utf-8", errors="replace")
             proc = subprocess.Popen(
                 [str(qt_py), str(trim_qt_script), str(job_path), str(res_path)],
                 cwd=str(Path(__file__).resolve().parent),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
                 creationflags=qt_cf,
             )
         except Exception:
+            if had_grab:
+                try:
+                    self.grab_set()
+                except Exception:
+                    pass
             shutil.rmtree(str(tmp_dir), ignore_errors=True)
             return False
+        finally:
+            if err_fh is not None:
+                try:
+                    err_fh.close()
+                except Exception:
+                    pass
+
+        self._picker_open = True
 
         def _wait_qt() -> None:
             try:
                 rc = proc.wait()
+                qt_was_ready = ready_path.is_file()
                 payload: Optional[Dict[str, Any]] = None
                 if res_path.is_file():
                     try:
                         payload = json.loads(res_path.read_text(encoding="utf-8"))
                     except Exception:
                         payload = None
+                err_tail = ""
+                if rc != 0 and err_log_path.is_file():
+                    try:
+                        raw_err = err_log_path.read_text(encoding="utf-8", errors="replace").strip()
+                        if raw_err:
+                            err_tail = " | ".join(ln.strip() for ln in raw_err.splitlines()[-4:] if ln.strip())[:240]
+                    except Exception:
+                        err_tail = ""
 
                 def _finish_on_ui() -> None:
+                    self._picker_open = False
                     if not self.winfo_exists():
                         return
+                    if had_grab:
+                        try:
+                            self.grab_set()
+                        except Exception:
+                            pass
                     if isinstance(payload, dict) and payload.get("action") == "apply":
                         s_v = float(payload.get("start_sec", start_s))
                         e_v = float(payload.get("end_sec", end_s))
                         on_range_picked(s_v, e_v)
                     elif rc != 0 and payload is None:
-                        self._open_tk_range_picker(
-                            media_path,
-                            speaker_name=speaker_name,
-                            duration=duration,
-                            init_start=init_start,
-                            init_end=init_end,
-                            on_range_picked=on_range_picked,
-                            on_cancelled=on_cancelled,
-                        )
+                        if hasattr(self.app, "log"):
+                            try:
+                                detail = f" ({err_tail})" if err_tail else ""
+                                self.app.log(t("diar.log_tag_msg", msg=f"Qt6 trim exited rc={rc}{detail}"))
+                            except Exception:
+                                pass
+                        if not qt_was_ready:
+                            # 僅於 Qt6 視窗真正啟動前即失敗時自動安全降級至 Tk 剪裁器
+                            self._open_tk_range_picker(
+                                media_path,
+                                speaker_name=speaker_name,
+                                duration=duration,
+                                init_start=init_start,
+                                init_end=init_end,
+                                on_range_picked=on_range_picked,
+                                on_cancelled=on_cancelled,
+                            )
+                        else:
+                            on_cancelled()
                     else:
                         on_cancelled()
 
                 try:
                     self.after(0, _finish_on_ui)
                 except (tk.TclError, RuntimeError):
-                    pass
+                    self._picker_open = False
             finally:
                 shutil.rmtree(str(tmp_dir), ignore_errors=True)
 
@@ -993,7 +1177,7 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         threading.Thread(target=_worker, daemon=True, name="vtp-vp-extract").start()
 
     def _on_extract_sample(self) -> None:
-        if self._busy:
+        if self._busy or self._picker_open:
             return
         if not self._selected_speaker:
             messagebox.showwarning(t("voiceprint.title"), t("voiceprint.err_select_speaker_first"), parent=self)
@@ -1035,14 +1219,32 @@ class VoiceprintLibraryDialog(tk.Toplevel):
     def _on_delete_sample(self) -> None:
         if self._busy or not self._selected_speaker:
             return
-        sel = self.samples_tree.selection()
+        sel = list(self.samples_tree.selection())
         if not sel:
             return
-        sample_id = str(sel[0])
-        if remove_voiceprint_sample(self._working_store, self._selected_speaker, sample_id):
+        if len(sel) == 1:
+            vals = self.samples_tree.item(sel[0], "values")
+            smp_lbl = str(vals[0]) if vals else str(sel[0])
+            confirm_msg = t("voiceprint.delete_sample_confirm", speaker=self._selected_speaker, label=smp_lbl)
+        else:
+            confirm_msg = t("voiceprint.delete_samples_batch_confirm", speaker=self._selected_speaker, count=len(sel))
+        if not messagebox.askyesno(
+            t("voiceprint.delete_sample_title"),
+            confirm_msg,
+            parent=self,
+        ):
+            return
+        deleted = 0
+        for sample_id in sel:
+            if remove_voiceprint_sample(self._working_store, self._selected_speaker, str(sample_id)):
+                deleted += 1
+        if deleted > 0:
             self._refresh_speakers_tree(select_name=self._selected_speaker)
             self._update_dirty_state()
-            self._set_status(t("voiceprint.status_sample_deleted"), success=False)
+            if deleted == 1:
+                self._set_status(t("voiceprint.status_sample_deleted"), success=False)
+            else:
+                self._set_status(t("voiceprint.status_samples_batch_deleted", count=deleted), success=False)
 
     def _on_test_audio(self) -> None:
         if self._busy:
@@ -1129,11 +1331,25 @@ class VoiceprintLibraryDialog(tk.Toplevel):
         self._update_dirty_state()
         done_msg = t("voiceprint.status_saved")
         self._set_status(f"✓ {done_msg}", success=True)
+        if hasattr(self.app, "status_var"):
+            try:
+                self.app.status_var.set(f"✓ {done_msg}")
+            except Exception:
+                pass
         if hasattr(self.app, "log"):
             try:
                 self.app.log(t("diar.log_tag_msg", msg=done_msg))
             except Exception:
                 pass
+        return True
+
+    def _save_and_close(self) -> bool:
+        if self._busy:
+            return False
+        if not self._save_changes():
+            return False
+        if self.winfo_exists():
+            self.destroy()
         return True
 
     def _on_close(self, _event: object = None) -> None:

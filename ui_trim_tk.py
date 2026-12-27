@@ -91,6 +91,8 @@ from trim_shortcuts import (
 
     get_effective_keymap,
 
+    is_valid_trim_range,
+
     match_shortcut_action,
     clamp_trim_range,
 
@@ -552,6 +554,7 @@ class ClipTrimDialog(tk.Toplevel):
 
 
         self.waveform: List[float] = []
+        self._timeline_range_color: str = "green" if is_valid_trim_range(self.start_sec, self.end_sec) else "red"
 
         self._dragging: Optional[str] = None
 
@@ -782,7 +785,8 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        ttk.Label(tune, textvariable=self.dur_lbl_var, foreground="#333").pack(side="right", padx=(6, 0))
+        self.dur_lbl = ttk.Label(tune, textvariable=self.dur_lbl_var, foreground="#1b7a3d")
+        self.dur_lbl.pack(side="right", padx=(6, 0))
 
         ttk.Button(tune, text="縮窄視角", width=10, takefocus=False, command=self._narrow_view).pack(side="right", padx=(0, 2))
 
@@ -918,7 +922,8 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.play_status_var = tk.StringVar(value="波形與畫面載入中...")
 
-        ttk.Label(aux_bar, textvariable=self.play_status_var, foreground="#555").pack(side="right")
+        self.play_status_lbl = ttk.Label(aux_bar, textvariable=self.play_status_var, foreground="#555")
+        self.play_status_lbl.pack(side="right")
 
 
 
@@ -1053,6 +1058,7 @@ class ClipTrimDialog(tk.Toplevel):
 
 
         self._update_time_labels()
+        self._redraw_timeline()
 
 
 
@@ -1340,16 +1346,17 @@ class ClipTrimDialog(tk.Toplevel):
         self._playhead_sec = target
 
         need_reload = False
+        lo = min(self.start_sec, self.end_sec)
+        hi = max(self.start_sec, self.end_sec)
+        if lo < self.view_start + 5.0:
 
-        if self.start_sec < self.view_start + 5.0:
-
-            self.view_start = max(0.0, self.start_sec - 20.0)
+            self.view_start = max(0.0, lo - 20.0)
 
             need_reload = True
 
-        if self.end_sec > self.view_end - 5.0:
+        if hi > self.view_end - 5.0:
 
-            self.view_end = min(self.video_dur, self.end_sec + 20.0)
+            self.view_end = min(self.video_dur, hi + 20.0)
 
             need_reload = True
 
@@ -1357,13 +1364,13 @@ class ClipTrimDialog(tk.Toplevel):
 
             self._load_waveform_async()
 
+        if self.is_range_valid():
+            self.play_status_var.set(tr_log(f"↶ 已復原上一步：{self._fmt_ts(prev_s)} ~ {self._fmt_ts(prev_e)}"))
         self._update_time_labels()
 
         self._redraw_timeline()
 
         self._request_static_frame(target)
-
-        self.play_status_var.set(tr_log(f"↶ 已復原上一步：{self._fmt_ts(prev_s)} ~ {self._fmt_ts(prev_e)}"))
 
         self._sync_undo_redo_buttons()
 
@@ -1396,16 +1403,17 @@ class ClipTrimDialog(tk.Toplevel):
         self._playhead_sec = target
 
         need_reload = False
+        lo = min(self.start_sec, self.end_sec)
+        hi = max(self.start_sec, self.end_sec)
+        if lo < self.view_start + 5.0:
 
-        if self.start_sec < self.view_start + 5.0:
-
-            self.view_start = max(0.0, self.start_sec - 20.0)
+            self.view_start = max(0.0, lo - 20.0)
 
             need_reload = True
 
-        if self.end_sec > self.view_end - 5.0:
+        if hi > self.view_end - 5.0:
 
-            self.view_end = min(self.video_dur, self.end_sec + 20.0)
+            self.view_end = min(self.video_dur, hi + 20.0)
 
             need_reload = True
 
@@ -1413,13 +1421,13 @@ class ClipTrimDialog(tk.Toplevel):
 
             self._load_waveform_async()
 
+        if self.is_range_valid():
+            self.play_status_var.set(tr_log(f"↷ 已取消復原（重做）：{self._fmt_ts(next_s)} ~ {self._fmt_ts(next_e)}"))
         self._update_time_labels()
 
         self._redraw_timeline()
 
         self._request_static_frame(target)
-
-        self.play_status_var.set(tr_log(f"↷ 已取消復原（重做）：{self._fmt_ts(next_s)} ~ {self._fmt_ts(next_e)}"))
 
         self._sync_undo_redo_buttons()
 
@@ -1431,7 +1439,7 @@ class ClipTrimDialog(tk.Toplevel):
 
             return None
 
-        new_start = max(0.0, min(self.end_sec - 0.5, self._playhead_sec))
+        new_start = max(0.0, min(self.video_dur, self._playhead_sec))
 
         if abs(new_start - self.start_sec) > 1e-4:
 
@@ -1439,11 +1447,11 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.start_sec = new_start
 
+        if self.is_range_valid():
+            self.play_status_var.set(tr_log(f"已設起點 (In)：{self._fmt_ts(self.start_sec)}"))
         self._update_time_labels()
 
         self._redraw_timeline()
-
-        self.play_status_var.set(tr_log(f"已設起點 (In)：{self._fmt_ts(self.start_sec)}"))
 
         return "break"
 
@@ -1455,7 +1463,7 @@ class ClipTrimDialog(tk.Toplevel):
 
             return None
 
-        new_end = min(self.video_dur, max(self.start_sec + 0.5, self._playhead_sec))
+        new_end = max(0.0, min(self.video_dur, self._playhead_sec))
 
         if abs(new_end - self.end_sec) > 1e-4:
 
@@ -1463,11 +1471,11 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.end_sec = new_end
 
+        if self.is_range_valid():
+            self.play_status_var.set(tr_log(f"已設終點 (Out)：{self._fmt_ts(self.end_sec)}"))
         self._update_time_labels()
 
         self._redraw_timeline()
-
-        self.play_status_var.set(tr_log(f"已設終點 (Out)：{self._fmt_ts(self.end_sec)}"))
 
         return "break"
 
@@ -1616,6 +1624,9 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
+    def is_range_valid(self) -> bool:
+        return is_valid_trim_range(self.start_sec, self.end_sec)
+
     def _toggle_play_selection(self) -> None:
 
         if self._playing:
@@ -1624,9 +1635,13 @@ class ClipTrimDialog(tk.Toplevel):
 
         else:
 
-            start_at = self._playhead_sec if (self.start_sec <= self._playhead_sec < self.end_sec - 0.3) else self.start_sec
-
-            self._play_range(start_at, self.end_sec)
+            if self.is_range_valid():
+                start_at = self._playhead_sec if (self.start_sec <= self._playhead_sec < self.end_sec - 0.3) else self.start_sec
+                self._play_range(start_at, self.end_sec)
+            else:
+                start_at = max(0.0, min(self.video_dur, self._playhead_sec))
+                end_at = min(self.video_dur, max(start_at + 15.0, self.view_end))
+                self._play_range(start_at, end_at)
 
 
 
@@ -1780,11 +1795,30 @@ class ClipTrimDialog(tk.Toplevel):
 
     def _update_time_labels(self) -> None:
 
+        valid = self.is_range_valid()
+        self._timeline_range_color = "green" if valid else "red"
         self.start_lbl_var.set(self._fmt_ts(self.start_sec))
-
         self.end_lbl_var.set(self._fmt_ts(self.end_sec))
-
-        self.dur_lbl_var.set(f"長度：{max(0.0, self.end_sec - self.start_sec):.1f}s")
+        warn_txt = t("trim.invalid_range_hint")
+        if valid:
+            self.dur_lbl_var.set(f"長度：{max(0.0, self.end_sec - self.start_sec):.1f}s")
+            if hasattr(self, "dur_lbl"):
+                self.dur_lbl.configure(foreground="#1b7a3d")
+            if hasattr(self, "play_status_lbl"):
+                self.play_status_lbl.configure(foreground="#555")
+            if self.play_status_var.get() == warn_txt:
+                self.play_status_var.set(tr_log("就緒（拖曳綠／紅線即時看幀，按空白鍵播放）"))
+        else:
+            self.dur_lbl_var.set(warn_txt)
+            if hasattr(self, "dur_lbl"):
+                self.dur_lbl.configure(foreground="#dc2626")
+            self.play_status_var.set(warn_txt)
+            if hasattr(self, "play_status_lbl"):
+                self.play_status_lbl.configure(foreground="#dc2626")
+        if hasattr(self, "btn_apply_only"):
+            self.btn_apply_only.configure(state="normal" if valid else "disabled")
+        if hasattr(self, "btn_apply_export"):
+            self.btn_apply_export.configure(state="normal" if (valid and not self._pick_range_only) else "disabled")
 
 
 
@@ -1842,7 +1876,7 @@ class ClipTrimDialog(tk.Toplevel):
 
                     self.waveform = peaks
 
-                    if not self._playing:
+                    if not self._playing and self.is_range_valid():
 
                         self.play_status_var.set(tr_log("就緒（拖曳綠／紅線即時看幀，按空白鍵播放）"))
 
@@ -2008,7 +2042,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._stop_playback()
 
-        new_start = max(0.0, min(self.end_sec - 0.5, self.start_sec + delta))
+        new_start = max(0.0, min(self.video_dur, self.start_sec + delta))
 
         if abs(new_start - self.start_sec) > 1e-4:
 
@@ -2018,10 +2052,14 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._playhead_sec = self.start_sec
 
+        need_reload = False
         if self.start_sec < self.view_start + 5.0:
-
             self.view_start = max(0.0, self.start_sec - 20.0)
-
+            need_reload = True
+        if self.start_sec > self.view_end - 5.0:
+            self.view_end = min(self.video_dur, self.start_sec + 20.0)
+            need_reload = True
+        if need_reload:
             self._load_waveform_async()
 
         self._update_time_labels()
@@ -2036,7 +2074,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._stop_playback()
 
-        new_end = min(self.video_dur, max(self.start_sec + 0.5, self.end_sec + delta))
+        new_end = max(0.0, min(self.video_dur, self.end_sec + delta))
 
         if abs(new_end - self.end_sec) > 1e-4:
 
@@ -2046,10 +2084,14 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._playhead_sec = self.end_sec
 
+        need_reload = False
+        if self.end_sec < self.view_start + 5.0:
+            self.view_start = max(0.0, self.end_sec - 20.0)
+            need_reload = True
         if self.end_sec > self.view_end - 5.0:
-
             self.view_end = min(self.video_dur, self.end_sec + 20.0)
-
+            need_reload = True
+        if need_reload:
             self._load_waveform_async()
 
         self._update_time_labels()
@@ -2076,15 +2118,23 @@ class ClipTrimDialog(tk.Toplevel):
 
         max_bar_h = (h - ruler_h) * 0.44
 
+        valid = self.is_range_valid()
+        self._timeline_range_color = "green" if valid else "red"
 
-
-        # 選取區間高亮背景
+        # 選取區間高亮背景（有效＝綠色；開頭晚於／等於結尾＝醒目紅燈警示）
 
         x1 = self._sec_to_x(self.start_sec, w)
 
         x2 = self._sec_to_x(self.end_sec, w)
+        lo_x = min(x1, x2)
+        hi_x = max(x1, x2)
+        lo_s = min(self.start_sec, self.end_sec)
+        hi_s = max(self.start_sec, self.end_sec)
 
-        c.create_rectangle(x1, ruler_h, x2, h, fill="#1f4456", outline="")
+        if valid:
+            c.create_rectangle(lo_x, ruler_h, hi_x, h, fill="#1b4332", outline="")
+        else:
+            c.create_rectangle(lo_x, ruler_h, max(lo_x + 2.0, hi_x), h, fill="#5c1d1d", outline="#e53935", width=2)
 
 
 
@@ -2117,6 +2167,7 @@ class ClipTrimDialog(tk.Toplevel):
         if self.waveform:
 
             n = len(self.waveform)
+            sel_wave_color = "#48bb78" if valid else "#f87171"
 
             for i, amp in enumerate(self.waveform):
 
@@ -2126,9 +2177,9 @@ class ClipTrimDialog(tk.Toplevel):
 
                 bh = max(2.0, amp * max_bar_h)
 
-                in_sel = self.start_sec <= sec <= self.end_sec
+                in_sel = lo_s <= sec <= hi_s
 
-                color = "#4fd1c5" if in_sel else "#4a5568"
+                color = sel_wave_color if in_sel else "#4a5568"
 
                 c.create_line(bx, mid_y - bh, bx, mid_y + bh, fill=color, width=2)
 
@@ -2146,15 +2197,17 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        # 綠色起點把柄與紅色終點把柄
+        # 起點／終點把柄（有效＝綠起點＋紅終點；反向無效＝雙紅警示）
+        in_col = "#48bb78" if valid else "#e53935"
+        out_col = "#f56565" if valid else "#e53935"
 
-        c.create_line(x1, ruler_h, x1, h, fill="#48bb78", width=3)
+        c.create_line(x1, ruler_h, x1, h, fill=in_col, width=3)
 
-        c.create_polygon(x1 - 7, ruler_h, x1 + 7, ruler_h, x1, ruler_h + 11, fill="#48bb78", outline="")
+        c.create_polygon(x1 - 7, ruler_h, x1 + 7, ruler_h, x1, ruler_h + 11, fill=in_col, outline="")
 
-        c.create_line(x2, ruler_h, x2, h, fill="#f56565", width=3)
+        c.create_line(x2, ruler_h, x2, h, fill=out_col, width=3)
 
-        c.create_polygon(x2 - 7, ruler_h, x2 + 7, ruler_h, x2, ruler_h + 11, fill="#f56565", outline="")
+        c.create_polygon(x2 - 7, ruler_h, x2 + 7, ruler_h, x2, ruler_h + 11, fill=out_col, outline="")
 
 
 
@@ -2192,7 +2245,8 @@ class ClipTrimDialog(tk.Toplevel):
 
             self._redraw_timeline()
 
-            self._play_range(clicked_sec, max(clicked_sec + 8.0, self.end_sec))
+            play_end = max(clicked_sec + 8.0, self.end_sec) if self.is_range_valid() else min(self.video_dur, clicked_sec + 15.0)
+            self._play_range(clicked_sec, play_end)
 
 
 
@@ -2208,13 +2262,13 @@ class ClipTrimDialog(tk.Toplevel):
 
         if self._dragging == "start":
 
-            self.start_sec = max(0.0, min(self.end_sec - 0.5, sec))
+            self.start_sec = max(0.0, min(self.video_dur, sec))
 
             self._playhead_sec = self.start_sec
 
         elif self._dragging == "end":
 
-            self.end_sec = min(self.video_dur, max(self.start_sec + 0.5, sec))
+            self.end_sec = max(0.0, min(self.video_dur, sec))
 
             self._playhead_sec = self.end_sec
 
@@ -2306,7 +2360,8 @@ class ClipTrimDialog(tk.Toplevel):
 
                 self.btn_play.configure(text=tr_text("▶ 聲畫同步播放選取區間"))
 
-            self.play_status_var.set(tr_log("已停止播放"))
+            if self.is_range_valid():
+                self.play_status_var.set(tr_log("已停止播放"))
 
 
 
@@ -2724,6 +2779,10 @@ class ClipTrimDialog(tk.Toplevel):
 
 
     def _apply_to_clip(self) -> None:
+        if hasattr(self, "start_sec") and hasattr(self, "end_sec") and not is_valid_trim_range(self.start_sec, self.end_sec):
+            if hasattr(self, "_update_time_labels"):
+                self._update_time_labels()
+            return
 
         self.clip.start_time = round(self.start_sec, 2)
 
@@ -2765,6 +2824,10 @@ class ClipTrimDialog(tk.Toplevel):
 
 
     def _apply_only(self) -> None:
+        if hasattr(self, "start_sec") and hasattr(self, "end_sec") and not is_valid_trim_range(self.start_sec, self.end_sec):
+            if hasattr(self, "_update_time_labels"):
+                self._update_time_labels()
+            return
 
         self._apply_to_clip()
 
@@ -2773,6 +2836,12 @@ class ClipTrimDialog(tk.Toplevel):
 
 
     def _apply_and_export(self) -> None:
+        if getattr(self, "_pick_range_only", False):
+            return
+        if hasattr(self, "start_sec") and hasattr(self, "end_sec") and not is_valid_trim_range(self.start_sec, self.end_sec):
+            if hasattr(self, "_update_time_labels"):
+                self._update_time_labels()
+            return
 
         self._stop_playback()
 

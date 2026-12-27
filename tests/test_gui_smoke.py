@@ -1566,9 +1566,18 @@ def run_gui_smoke() -> int:
                                 db = vp_dlg.winfo_rooty() + dh
                                 cv_r = vp_dlg._canvas.winfo_rootx() + vp_dlg._canvas.winfo_width()
 
-                                # 驗證安心提示文字已呈現且符合語系
+                                # 驗證安心提示文字與「儲存並關閉」文案、雙清單多選拖曳
                                 if str(vp_dlg.privacy_lbl.cget("text")) != _i18n_mod.t("voiceprint.privacy_notice"):
                                     vp_fails.append(f"{lang_c} ({wa_label}) privacy_lbl 文案不符")
+                                if str(vp_dlg.save_btn.cget("text")) != _i18n_mod.t("voiceprint.btn_save"):
+                                    vp_fails.append(f"{lang_c} ({wa_label}) save_btn 文案不符")
+                                if (
+                                    str(vp_dlg.speakers_tree.cget("selectmode")) != "extended"
+                                    or str(vp_dlg.samples_tree.cget("selectmode")) != "extended"
+                                    or not getattr(vp_dlg.speakers_tree, "_vtpulse_drag_select_enabled", False)
+                                    or not getattr(vp_dlg.samples_tree, "_vtpulse_drag_select_enabled", False)
+                                ):
+                                    vp_fails.append(f"{lang_c} ({wa_label}) 雙清單未啟用 extended 拖曳連選")
 
                                 # 驗證底部按鈕位於視窗可視範圍內
                                 for b_name, b_obj in (("save_btn", vp_dlg.save_btn), ("cancel_btn", vp_dlg.cancel_btn)):
@@ -1607,7 +1616,14 @@ def run_gui_smoke() -> int:
                                     s2 = str(vp_dlg.save_btn.cget("state"))
                                     if (s0, s1, s2) != ("disabled", "normal", "disabled"):
                                         vp_fails.append(f"VoiceprintLibraryDialog Dirty State 異常: {(s0, s1, s2)}")
-                                vp_dlg.destroy()
+                                    vp_dlg.threshold_str_var.set("0.66")
+                                    vp_dlg._on_threshold_spin_changed()
+                                    vp_dlg._save_and_close()
+                                    app.update()
+                                    if vp_dlg.winfo_exists():
+                                        vp_fails.append("VoiceprintLibraryDialog 儲存並關閉後視窗未關閉")
+                                if vp_dlg.winfo_exists():
+                                    vp_dlg.destroy()
                                 app.update()
                 finally:
                     app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[orig_lang_t3])

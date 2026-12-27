@@ -10735,6 +10735,7 @@ class ClipperApp(tk.Tk):
         job_path = tmp_dir / "job.json"
         res_path = tmp_dir / "result.json"
         ready_path = tmp_dir / "ready"
+        err_log_path = tmp_dir / "qt_stderr.log"
         start_sec, end_sec, playhead_sec, was_clamped = clamp_trim_range(
             clip.start_time, clip.end_time, initial_playhead_sec, video_dur
         )
@@ -10770,6 +10771,7 @@ class ClipperApp(tk.Tk):
                 "shortcut_unsaved_save_btn": t("dialog.btn_save"),
                 "shortcut_unsaved_discard_btn": t("dialog.btn_discard"),
                 "shortcut_unsaved_cancel_btn": t("dialog.btn_cancel"),
+                "invalid_range_hint": t("trim.invalid_range_hint"),
             },
             "accurate_cut": bool(self.accurate_cut_var.get()) if hasattr(self, "accurate_cut_var") else False,
             "ready_file": str(ready_path),
@@ -10777,6 +10779,11 @@ class ClipperApp(tk.Tk):
         job_data["playhead_sec"] = playhead_sec
         if was_clamped:
             job_data["trim_range_warning"] = tr_text("trim.out_of_segment_warn")
+        child_env = dict(os.environ)
+        child_env["PYTHONUTF8"] = "1"
+        child_env["PYTHONIOENCODING"] = "utf-8"
+        child_env.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false;qt.multimedia.playbackengine*=false")
+        err_fh = None
         try:
             job_path.write_text(json.dumps(job_data, ensure_ascii=False, indent=2), encoding="utf-8")
             _qt_py = Path(sys.executable)
@@ -10785,15 +10792,26 @@ class ClipperApp(tk.Tk):
                 if _qt_pyw.is_file():
                     _qt_py = _qt_pyw
             _qt_cf = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+            err_fh = open(err_log_path, "w", encoding="utf-8", errors="replace")
             proc = subprocess.Popen(
                 [str(_qt_py), str(trim_qt_script), str(job_path), str(res_path)],
                 cwd=str(Path(__file__).resolve().parent),
+                env=child_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=err_fh,
                 creationflags=_qt_cf,
             )
         except Exception as exc:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             self.log(tr_log(f"[60fps 剪裁] 啟動 PySide6 視窗失敗，自動退回內建預覽：{exc}"))
             return False
+        finally:
+            if err_fh is not None:
+                try:
+                    err_fh.close()
+                except Exception:
+                    pass
 
         self._active_qt_trim_proc = proc
         self._active_qt_trim_key = target_key
@@ -10829,6 +10847,7 @@ class ClipperApp(tk.Tk):
         def _wait_worker() -> None:
             try:
                 rc = proc.wait()
+                qt_was_ready = ready_path.is_file()
                 was_replaced = False
                 pid_val = getattr(proc, "pid", None)
                 if pid_val is not None and int(pid_val) in getattr(self, "_replaced_qt_trim_pids", set()):
@@ -10840,6 +10859,14 @@ class ClipperApp(tk.Tk):
                         payload = json.loads(res_path.read_text(encoding="utf-8"))
                     except Exception:
                         payload = None
+                err_tail = ""
+                if rc != 0 and err_log_path.is_file():
+                    try:
+                        raw_err = err_log_path.read_text(encoding="utf-8", errors="replace").strip()
+                        if raw_err:
+                            err_tail = " | ".join(ln.strip() for ln in raw_err.splitlines()[-4:] if ln.strip())[:240]
+                    except Exception:
+                        err_tail = ""
 
                 def _cleanup_on_ui() -> None:
                     if getattr(self, "_active_qt_trim_proc", None) is proc:
@@ -10856,16 +10883,20 @@ class ClipperApp(tk.Tk):
                         )
                     self.after(0, _apply_and_cleanup)
                 elif rc != 0 and not was_replaced:
-                    def _fallback_tk() -> None:
+                    def _handle_qt_abnormal(tail: str = err_tail, was_ready: bool = qt_was_ready) -> None:
                         _cleanup_on_ui()
-                        self.log(tr_log(f"[60fps 剪裁] Qt 視窗異常結束（exit={rc}），自動退回內建剪裁視窗。"))
-                        dlg = ClipTrimDialog(
-                            self, clip_idx, initial_playhead_sec=initial_playhead_sec,
-                            clip_override=clip_override, on_apply=on_apply, video_path=video_path,
-                        )
-                        self._active_tk_trim_dialog = dlg
-                        self._active_tk_trim_key = target_key
-                    self.after(0, _fallback_tk)
+                        detail = f" ({tail})" if tail else ""
+                        if not was_ready:
+                            self.log(tr_log(f"[60fps 剪裁] Qt 視窗異常結束（exit={rc}），自動退回內建剪裁視窗。") + detail)
+                            dlg = ClipTrimDialog(
+                                self, clip_idx, initial_playhead_sec=initial_playhead_sec,
+                                clip_override=clip_override, on_apply=on_apply, video_path=video_path,
+                            )
+                            self._active_tk_trim_dialog = dlg
+                            self._active_tk_trim_key = target_key
+                        else:
+                            self.log(tr_log(f"[60fps 剪裁] Qt 視窗異常結束（exit={rc}）") + detail)
+                    self.after(0, _handle_qt_abnormal)
                 else:
                     self.after(0, _cleanup_on_ui)
             finally:

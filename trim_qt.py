@@ -48,6 +48,7 @@ from trim_shortcuts import (
     WinImeGuard,
     format_shortcut_hint,
     get_effective_keymap,
+    is_valid_trim_range,
     match_shortcut_action,
     clamp_trim_range,
 )
@@ -368,16 +369,19 @@ class WaveformTimelineWidget(QWidget):
             return
         super().wheelEvent(event)
 
+    def is_range_valid(self) -> bool:
+        return is_valid_trim_range(self.start_sec, self.end_sec)
+
     def _apply_drag(self, x: float) -> None:
         sec = self._x_to_sec(x)
         if self._dragging == "start":
-            new_s = max(self.view_start, min(sec, self.end_sec - 0.5))
+            new_s = max(self.view_start, min(self.view_end, sec))
             self.start_sec = new_s
             self.playhead_sec = new_s
             self.update()
             self.startChanged.emit(new_s)
         elif self._dragging == "end":
-            new_e = min(self.view_end, max(sec, self.start_sec + 0.5))
+            new_e = max(self.view_start, min(self.view_end, sec))
             self.end_sec = new_e
             self.playhead_sec = new_e
             self.update()
@@ -419,13 +423,19 @@ class WaveformTimelineWidget(QWidget):
             p.drawText(int(tx) + 3, 15, _fmt_ts(t))
             t += step
 
-        # 選取區間高亮背景
+        # 選取區間高亮背景（有效＝綠色；開頭晚於／等於結尾＝醒目紅燈警示）
         sx = self._sec_to_x(self.start_sec)
         ex = self._sec_to_x(self.end_sec)
-        p.fillRect(
-            QRectF(sx, wave_top, max(1.0, ex - sx), wave_bottom - wave_top),
-            QColor(56, 189, 248, 36),
-        )
+        valid = self.is_range_valid()
+        lo_x = min(sx, ex)
+        hi_x = max(sx, ex)
+        sel_rect = QRectF(lo_x, wave_top, max(2.0, hi_x - lo_x), wave_bottom - wave_top)
+        if valid:
+            p.fillRect(sel_rect, QColor(34, 197, 94, 48))
+        else:
+            p.fillRect(sel_rect, QColor(229, 57, 53, 85))
+            p.setPen(QPen(QColor("#E53935"), 1.5))
+            p.drawRect(sel_rect)
 
         # 中心基準線
         p.setPen(QPen(QColor("#263042"), 1))
@@ -441,14 +451,15 @@ class WaveformTimelineWidget(QWidget):
             pen_w = max(1.0, min(3.0, px_per_bar * 0.85))
             left_bound = self._pad_x - 4
             right_bound = w - self._pad_x + 4
+            sel_wave_col = QColor("#4ade80") if valid else QColor("#f87171")
             for idx, peak in enumerate(self.waveform):
                 sec = self.wave_start + ((idx + 0.5) / n) * w_span
                 bx = self._sec_to_x(sec)
                 if bx < left_bound or bx > right_bound:
                     continue
                 bh = max(2.0, peak * wave_amp)
-                in_sel = sx <= bx <= ex
-                col = QColor("#38bdf8") if in_sel else QColor("#475569")
+                in_sel = lo_x <= bx <= hi_x
+                col = sel_wave_col if in_sel else QColor("#475569")
                 p.setPen(QPen(col, pen_w))
                 p.drawLine(int(bx), int(wave_mid - bh), int(bx), int(wave_mid + bh))
         else:
@@ -457,18 +468,22 @@ class WaveformTimelineWidget(QWidget):
             msg = "音訊波形載入中..." if self.loading_waveform else "（無音訊波形資料，仍可直接拖曳時間軸與播放）"
             p.drawText(self.rect().adjusted(0, ruler_h, 0, 0), Qt.AlignmentFlag.AlignCenter, msg)
 
-        # 綠色起點把柄 (IN)
-        p.setPen(QPen(QColor("#22c55e"), 2.5))
+        # 起點把柄 (IN)（有效＝綠色；無效反向＝醒目紅色）
+        in_line_col = "#22c55e" if valid else "#E53935"
+        in_tag_col = "#16a34a" if valid else "#E53935"
+        p.setPen(QPen(QColor(in_line_col), 2.5))
         p.drawLine(int(sx), ruler_h, int(sx), h)
-        p.fillRect(QRectF(sx - 14, 2, 28, 18), QColor("#16a34a"))
+        p.fillRect(QRectF(sx - 14, 2, 28, 18), QColor(in_tag_col))
         p.setPen(QColor("#ffffff"))
         p.setFont(QFont("Consolas", 8, QFont.Weight.Bold))
         p.drawText(QRectF(sx - 14, 2, 28, 18), Qt.AlignmentFlag.AlignCenter, "IN")
 
-        # 紅色終點把柄 (OUT)
-        p.setPen(QPen(QColor("#ef4444"), 2.5))
+        # 終點把柄 (OUT)
+        out_line_col = "#ef4444" if valid else "#E53935"
+        out_tag_col = "#dc2626" if valid else "#b91c1c"
+        p.setPen(QPen(QColor(out_line_col), 2.5))
         p.drawLine(int(ex), ruler_h, int(ex), h)
-        p.fillRect(QRectF(ex - 16, 2, 32, 18), QColor("#dc2626"))
+        p.fillRect(QRectF(ex - 16, 2, 32, 18), QColor(out_tag_col))
         p.setPen(QColor("#ffffff"))
         p.drawText(QRectF(ex - 16, 2, 32, 18), Qt.AlignmentFlag.AlignCenter, "OUT")
 
@@ -558,6 +573,7 @@ _DEFAULT_QT_SHORTCUT_LABELS: Dict[str, str] = {
     "shortcut_unsaved_save_btn": "儲存",
     "shortcut_unsaved_discard_btn": "放棄",
     "shortcut_unsaved_cancel_btn": "取消",
+    "invalid_range_hint": "開頭晚於結尾，請重新設定區間（無法套用／輸出）",
 }
 
 
@@ -824,6 +840,8 @@ class QtTrimWindow(QMainWindow):
         self.playhead_sec = self.initial_playhead_sec
 
         self._play_stop_sec: Optional[float] = None
+        self._initial_seek_done: bool = False
+        self._last_valid_ui_state: Optional[bool] = None
         self._wave_gen = 0
         self._undo_stack: List[tuple[float, float]] = []
         self._redo_stack: List[tuple[float, float]] = []
@@ -861,6 +879,7 @@ class QtTrimWindow(QMainWindow):
         self.player.setVideoOutput(self.video_widget.video_item)
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
+        self.player.mediaStatusChanged.connect(self._on_media_status_changed)
 
         # 60fps 游標更新計時器（16ms）
         self._ui_timer = QTimer(self)
@@ -870,16 +889,14 @@ class QtTrimWindow(QMainWindow):
 
         if self.video_path.is_file():
             self.player.setSource(QUrl.fromLocalFile(str(self.video_path)))
-            # 預載到起點幀
-            QTimer.singleShot(120, lambda: self._seek_to(self.initial_playhead_sec, auto_play=False))
+            # 安全備援：若後端於 mediaStatusChanged 未觸發，400ms 後僅於媒體已載入時補做一次首幀預載
+            QTimer.singleShot(400, self._ensure_initial_frame_loaded)
 
         self._load_waveform_async(clear_existing=True)
         self._sync_ui_labels()
-        self._ime_guard.disable_ime(self._ime_target)
         self.setFocus()
-        app_inst = QApplication.instance()
-        if app_inst is not None:
-            app_inst.installEventFilter(self)
+        # 延後至視窗建立原生 HWND 後再停用 IME，避免在 __init__ 尚未 show() 前過早建立 native window
+        QTimer.singleShot(0, self._disable_window_ime_safe)
 
     def _build_ui(self) -> None:
         central = QWidget(self)
@@ -888,17 +905,16 @@ class QtTrimWindow(QMainWindow):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(6)
 
-        # 1. 標題列（pick_range_only 模式下隱藏片段標題編輯列，聚焦試聽與選取區間）
-        top_row = QHBoxLayout()
-        title_lbl = QLabel("片段標題：")
-        top_row.addWidget(title_lbl)
-        self.title_edit = QLineEdit(str(self.job.get("title", "")))
-        self.title_edit.installEventFilter(self)
-        top_row.addWidget(self.title_edit, 1)
+        # 1. 標題列（pick_range_only 模式下不建立孤兒版面與孤兒頂層元件，以 central 為 parent 靜默隱藏）
+        self.title_edit = QLineEdit(str(self.job.get("title", "")), central)
         if self.pick_range_only:
-            title_lbl.hide()
             self.title_edit.hide()
         else:
+            top_row = QHBoxLayout()
+            title_lbl = QLabel("片段標題：", central)
+            top_row.addWidget(title_lbl)
+            self.title_edit.installEventFilter(self)
+            top_row.addWidget(self.title_edit, 1)
             root.addLayout(top_row)
 
         summary_txt = str(self.job.get("summary") or "（無摘要）")
@@ -1376,6 +1392,44 @@ class QtTrimWindow(QMainWindow):
         rate = float(self.rate_combo.currentData() or 1.0)
         self.player.setPlaybackRate(rate)
 
+    def _disable_window_ime_safe(self) -> None:
+        try:
+            self._ime_guard.disable_ime(self._ime_target)
+        except Exception:
+            pass
+
+    def _on_media_status_changed(self, status: QMediaPlayer.MediaStatus) -> None:
+        if self._initial_seek_done:
+            return
+        if status in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
+            self._initial_seek_done = True
+            self._apply_initial_frame_preload()
+
+    def _ensure_initial_frame_loaded(self) -> None:
+        if self._initial_seek_done:
+            return
+        status = self.player.mediaStatus()
+        if status in (
+            QMediaPlayer.MediaStatus.LoadedMedia,
+            QMediaPlayer.MediaStatus.BufferedMedia,
+        ):
+            self._initial_seek_done = True
+            self._apply_initial_frame_preload()
+
+    def _apply_initial_frame_preload(self) -> None:
+        """媒體正式載入完成後才預載首幀；若起點為 0 秒僅 pause() 避免多餘 seek(0) 與 FFmpeg backend 搶鎖。"""
+        sec = max(0.0, min(self.video_dur, float(self.initial_playhead_sec)))
+        self.playhead_sec = sec
+        self._play_stop_sec = None
+        if sec > 0.05:
+            self.player.setPosition(int(sec * 1000))
+        self.player.pause()
+        self.status_lbl.setText(f"已定位：{_fmt_ts(sec)}")
+        self._sync_ui_labels()
+
     def _on_duration_changed(self, dur_ms: int) -> None:
         if dur_ms > 0:
             self.video_dur = max(self.video_dur, dur_ms / 1000.0)
@@ -1419,10 +1473,38 @@ class QtTrimWindow(QMainWindow):
         if gen == self._wave_gen:
             self.timeline.set_waveform(peaks, loading=False, wave_start=vs, wave_end=ve)
 
+    def is_range_valid(self) -> bool:
+        return is_valid_trim_range(self.start_sec, self.end_sec)
+
+    def _invalid_range_hint(self) -> str:
+        ui_labels = self.job.get("ui_labels") if isinstance(self.job.get("ui_labels"), dict) else {}
+        return str(ui_labels.get("invalid_range_hint") or _DEFAULT_QT_SHORTCUT_LABELS["invalid_range_hint"])
+
     def _sync_ui_labels(self) -> None:
+        valid = self.is_range_valid()
+        state_changed = valid != self._last_valid_ui_state
+        self._last_valid_ui_state = valid
         self.start_lbl.setText(f"起點：{_fmt_ts(self.start_sec)}")
         self.end_lbl.setText(f"終點：{_fmt_ts(self.end_sec)}")
-        self.dur_lbl.setText(f"長度：{max(0.0, self.end_sec - self.start_sec):.2f} 秒")
+        if valid:
+            self.dur_lbl.setText(f"長度：{max(0.0, self.end_sec - self.start_sec):.2f} 秒")
+            if state_changed:
+                self.dur_lbl.setStyleSheet("color: #4ade80; font-family: Consolas; font-weight: bold;")
+                if hasattr(self, "status_lbl"):
+                    self.status_lbl.setStyleSheet("color: #facc15; font-size: 12px;")
+        else:
+            warn_txt = self._invalid_range_hint()
+            self.dur_lbl.setText(warn_txt)
+            if hasattr(self, "status_lbl"):
+                self.status_lbl.setText(warn_txt)
+            if state_changed:
+                self.dur_lbl.setStyleSheet("color: #f87171; font-weight: bold;")
+                if hasattr(self, "status_lbl"):
+                    self.status_lbl.setStyleSheet("color: #f87171; font-size: 12px; font-weight: bold;")
+        if hasattr(self, "btn_apply_only"):
+            self.btn_apply_only.setEnabled(valid)
+        if hasattr(self, "btn_export"):
+            self.btn_export.setEnabled(valid and not self.pick_range_only)
         self.timeline.set_range(
             self.view_start,
             self.view_end,
@@ -1446,15 +1528,15 @@ class QtTrimWindow(QMainWindow):
         self._sync_ui_labels()
 
     def _on_timeline_start_drag(self, new_s: float) -> None:
-        self.start_sec = new_s
-        self._seek_to(new_s, auto_play=False)
+        self.start_sec = max(0.0, min(self.video_dur, new_s))
+        self._seek_to(self.start_sec, auto_play=False)
 
     def _on_timeline_end_drag(self, new_e: float) -> None:
-        self.end_sec = new_e
-        self._seek_to(new_e, auto_play=False)
+        self.end_sec = max(0.0, min(self.video_dur, new_e))
+        self._seek_to(self.end_sec, auto_play=False)
 
     def _on_timeline_scrub(self, sec: float, start_playing: bool) -> None:
-        stop_at = self.end_sec if (start_playing and sec < self.end_sec) else None
+        stop_at = self.end_sec if (start_playing and self.is_range_valid() and sec < self.end_sec) else None
         self._seek_to(sec, auto_play=start_playing, stop_at=stop_at)
 
     def _toggle_play(self) -> None:
@@ -1462,10 +1544,13 @@ class QtTrimWindow(QMainWindow):
             self.player.pause()
             self.status_lbl.setText(f"已暫停：{_fmt_ts(self.playhead_sec)}")
         else:
-            start_at = self.playhead_sec
-            if start_at >= self.end_sec - 0.1 or start_at < self.start_sec - 0.1:
-                start_at = self.start_sec
-            self._seek_to(start_at, auto_play=True, stop_at=self.end_sec)
+            if self.is_range_valid():
+                start_at = self.playhead_sec
+                if start_at >= self.end_sec - 0.1 or start_at < self.start_sec - 0.1:
+                    start_at = self.start_sec
+                self._seek_to(start_at, auto_play=True, stop_at=self.end_sec)
+            else:
+                self._seek_to(self.playhead_sec, auto_play=True, stop_at=None)
 
     def _preview_head(self) -> None:
         s = max(0.0, self.start_sec - 5.0)
@@ -1537,25 +1622,27 @@ class QtTrimWindow(QMainWindow):
         self._sync_undo_redo_buttons()
 
     def _mark_in(self) -> None:
-        new_s = max(0.0, min(self.playhead_sec, self.end_sec - 0.5))
+        new_s = max(0.0, min(self.video_dur, self.playhead_sec))
         if abs(new_s - self.start_sec) > 1e-4:
             self._push_undo_state()
         self.start_sec = new_s
         self._ensure_view_covers()
+        if self.is_range_valid():
+            self.status_lbl.setText(f"已設起點 (IN)：{_fmt_ts(new_s)}")
         self._sync_ui_labels()
-        self.status_lbl.setText(f"已設起點 (IN)：{_fmt_ts(new_s)}")
 
     def _mark_out(self) -> None:
-        new_e = min(self.video_dur, max(self.playhead_sec, self.start_sec + 0.5))
+        new_e = max(0.0, min(self.video_dur, self.playhead_sec))
         if abs(new_e - self.end_sec) > 1e-4:
             self._push_undo_state()
         self.end_sec = new_e
         self._ensure_view_covers()
+        if self.is_range_valid():
+            self.status_lbl.setText(f"已設終點 (OUT)：{_fmt_ts(new_e)}")
         self._sync_ui_labels()
-        self.status_lbl.setText(f"已設終點 (OUT)：{_fmt_ts(new_e)}")
 
     def _nudge_start(self, delta: float) -> None:
-        new_s = max(0.0, min(self.start_sec + delta, self.end_sec - 0.5))
+        new_s = max(0.0, min(self.video_dur, self.start_sec + delta))
         if abs(new_s - self.start_sec) > 1e-4:
             self._push_undo_state()
         self.start_sec = new_s
@@ -1563,7 +1650,7 @@ class QtTrimWindow(QMainWindow):
         self._seek_to(new_s, auto_play=False)
 
     def _nudge_end(self, delta: float) -> None:
-        new_e = min(self.video_dur, max(self.end_sec + delta, self.start_sec + 0.5))
+        new_e = max(0.0, min(self.video_dur, self.end_sec + delta))
         if abs(new_e - self.end_sec) > 1e-4:
             self._push_undo_state()
         self.end_sec = new_e
@@ -1572,11 +1659,13 @@ class QtTrimWindow(QMainWindow):
 
     def _ensure_view_covers(self) -> None:
         changed = False
-        if self.start_sec < self.view_start + 5.0:
-            self.view_start = max(0.0, self.start_sec - 25.0)
+        lo = min(self.start_sec, self.end_sec)
+        hi = max(self.start_sec, self.end_sec)
+        if lo < self.view_start + 5.0:
+            self.view_start = max(0.0, lo - 25.0)
             changed = True
-        if self.end_sec > self.view_end - 5.0:
-            self.view_end = min(self.video_dur, self.end_sec + 25.0)
+        if hi > self.view_end - 5.0:
+            self.view_end = min(self.video_dur, hi + 25.0)
             changed = True
         if changed:
             self._load_waveform_async()
@@ -1598,17 +1687,17 @@ class QtTrimWindow(QMainWindow):
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         """視窗任意處按住 Ctrl+滾輪 放大縮小視角、Alt+滾輪 左右平移時間軸"""
-        mods = event.modifiers()
+        ctrl_down, alt_down = _get_live_ctrl_alt(event.modifiers())
         delta = event.angleDelta().y()
         if delta == 0:
             delta = event.angleDelta().x()
-        if delta != 0 and (mods & Qt.KeyboardModifier.ControlModifier):
-            self._on_timeline_zoom(self.playhead_sec, 0.78 if delta > 0 else 1.28)
+        if delta != 0 and ctrl_down:
+            self._on_timeline_zoom(self.playhead_sec, 0.80 if delta > 0 else 1.25)
             event.accept()
             return
-        if delta != 0 and (mods & Qt.KeyboardModifier.AltModifier):
+        if delta != 0 and alt_down:
             span = max(1.0, self.view_end - self.view_start)
-            step = span * 0.18
+            step = span * 0.16
             self._on_timeline_pan(-step if delta > 0 else step)
             event.accept()
             return
@@ -1674,10 +1763,16 @@ class QtTrimWindow(QMainWindow):
                     pass
 
     def _apply_only(self) -> None:
+        if not self.is_range_valid():
+            self._sync_ui_labels()
+            return
         self._save_result("apply")
         self.close()
 
     def _apply_and_export(self) -> None:
+        if self.pick_range_only or not self.is_range_valid():
+            self._sync_ui_labels()
+            return
         self._save_result("apply_and_export")
         self.close()
 
