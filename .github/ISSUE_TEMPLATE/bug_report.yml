@@ -1,0 +1,72 @@
+name: "🐛 Bug Report / 問題回報"
+description: "Report a bug, error, or unexpected behavior in VTPulse / 回報 VTPulse 的錯誤、異常或閃退問題"
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感謝您協助改進 VTPulse！您可以使用繁體中文或英文填寫以下資訊，越完整的環境與步驟越能幫助我們快速定位問題。
+        Thank you for helping improve VTPulse! You may fill out this form in Traditional Chinese or English.
+
+  - type: dropdown
+    id: os
+    attributes:
+      label: "Operating System / 作業系統"
+      description: "Select the operating system you are running VTPulse on. / 請選擇您執行 VTPulse 的作業系統。"
+      options:
+        - Windows 11
+        - Windows 10
+        - macOS
+        - Linux
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: "VTPulse Version / VTPulse 版本號"
+      description: "Optional. Check the window title or release tag if known. / 選填，可於程式視窗標題或 Releases 標籤查看。"
+      placeholder: "e.g. v1.x.x"
+    validations:
+      required: false
+
+  - type: dropdown
+    id: module
+    attributes:
+      label: "Affected Module / 發生問題的功能模組"
+      description: "Select the module where the issue occurred. / 請選擇發生異常的功能模組。"
+      options:
+        - "啟動／安裝環境 (Startup / Environment Setup)"
+        - "分頁 1 直播精華 (Tab 1: Stream Highlights)"
+        - "分頁 2 人聲分離 (Tab 2: Vocal Separation)"
+        - "分頁 3 字幕／聲紋 (Tab 3: Subtitles / Voiceprint)"
+        - "分頁 4 純下載影片 (Tab 4: Video Downloader)"
+        - "分頁 5 圖片下載 (Tab 5: Image Downloader)"
+        - "直播側錄／預約排程／連動 (Live Recording / Scheduler / Collab)"
+        - "瀏覽器插件／MCP (Browser Extension / MCP)"
+        - "其他 (Other)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: "Description & Steps to Reproduce / 問題描述與重現步驟"
+      description: "Describe what happened, what you expected, and how to reproduce the issue. / 請說明實際發生的狀況、預期行為，以及可重現的詳細步驟。"
+      placeholder: |
+        1. 前往「...」／ Go to '...'
+        2. 點擊或執行「...」／ Click or run '...'
+        3. 發生異常／ See error
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: "Error Messages / Screenshots / Diagnostic Logs（錯誤訊息／截圖／診斷日誌）"
+      description: "⚠️ Privacy reminder: Please remove personal API keys, tokens, cookies, or private file paths before posting. You can also drag and drop screenshots directly below. / ⚠️ 隱私提醒：送出前請務必先移除個人 API Key、Token、Cookie 或隱私路徑；截圖可直接拖曳至下方欄位上傳。"
+      placeholder: "Paste error messages or diagnostic logs here... / 請在此貼上錯誤訊息或診斷日誌..."
+    validations:
+      required: false

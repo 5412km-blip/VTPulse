@@ -160,3 +160,13 @@ VTPulse 的誕生仰賴眾多優秀開源專案與社群貢獻者，特此致謝
 ## 🤝 連動多視角
 
 透過企劃排程管理主副視角、UTC 或單點校準，將副視角精華集中存至 downloads/collabs/，並匯出多軌 FCPXML 供後製使用。
+
+---
+
+## 💬 問題回報與意見回饋（Feedback & Support）
+
+歡迎透過 [**VTPulse 回饋總機入口**](https://github.com/5412km-blip/VTPulse/issues/new/choose) 聯絡我們，頁面提供三種分流管道：
+
+- **🐛 Bug 回報（GitHub Issue Forms）**：依引導填寫作業系統、模組與重現步驟，快速追蹤修復。
+- **💡 功能許願與討論投票（GitHub Discussions）**：提出新功能建議、參與投票或交流使用技巧。
+- **📝 免帳號回饋表單（Google Forms）**：無須註冊 GitHub 帳號即可直接回報問題或提供建議。

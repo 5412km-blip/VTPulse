@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: "💡 Feature Requests & Q&A / 功能許願與使用討論"
+    url: https://github.com/5412km-blip/VTPulse/discussions
+    about: "Ask questions, share ideas, or vote on feature requests. / 提出新功能許願、投票，或詢問使用方式與交流討論。"
+  - name: "📝 Feedback Form (No GitHub Account Needed) / 免帳號回饋與問題回報表單"
+    url: https://forms.gle/W8M8junZjNhEzd7w7
+    about: "Submit bug reports or feedback via Google Forms without a GitHub account. / 無須 GitHub 帳號，直接透過 Google 表單回報問題或提供建議。"
