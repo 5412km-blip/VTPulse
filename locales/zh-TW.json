@@ -1570,5 +1570,13 @@
   "mcp_p2.err_invalid_project_mode": "不支援的企劃模式（僅允許 relay 或 collab）。",
   "mcp_p2.err_project_title_required": "企劃標題不可為空白。",
   "mcp_p2.err_project_members_required": "請至少提供一位有效的企劃成員。",
-  "mcp_p2.project_created": "已建立企劃「{title}」（共 {count} 位成員）。"
+  "mcp_p2.project_created": "已建立企劃「{title}」（共 {count} 位成員）。",
+  "mcp_relay.log_transcribe_start": "[自動接力] 開始單槽轉錄 {stream_key}（{filename}）...",
+  "mcp_relay.log_transcribe_done": "[自動接力] 已完成轉錄 {stream_key} → {filename}（共 {count} 句）。",
+  "mcp_relay.err_not_ready": "自動接力管線模組尚未就緒。",
+  "mcp_relay.err_stream_keys_empty": "請至少提供一筆有效的 stream_key。",
+  "mcp_relay.log_job_started": "[自動接力] 已建立接力作業 {job_id}（共 {count} 場）。",
+  "mcp_relay.msg_job_started": "已建立自動接力作業 {job_id}（共 {count} 場），將於下載就緒後依序單槽轉錄並建立索引。",
+  "mcp_relay.log_job_cancelled": "[自動接力] 已取消作業 {job_id} 尚未開始的 {count} 筆接力項目（不刪除任何既有影片或字幕）。",
+  "mcp_relay.msg_job_cancelled": "已取消自動接力作業 {job_id} 尚未開始的步驟（已保留既有影片與字幕檔）。"
 }

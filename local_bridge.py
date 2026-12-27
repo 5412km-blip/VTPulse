@@ -157,6 +157,15 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "project_title_required": "請提供非空的企劃標題。",
         "project_members_required": "請提供至少 1 筆有效的成員資料（上限 50 筆）。",
         "project_member_invalid": "成員資料格式錯誤（每項皆須具備非空 name 與公開 http(s):// url）。",
+        "relay_not_enabled": "主程式尚未啟用自動接力管線橋接功能。",
+        "relay_start_failed": "建立自動接力管線任務時發生錯誤。",
+        "relay_status_failed": "查詢自動接力管線狀態時發生錯誤。",
+        "relay_cancel_failed": "取消自動接力管線任務時發生錯誤。",
+        "relay_stream_keys_invalid": "stream_keys 必須為非空邏輯 stream_key 字串陣列（禁止路徑或控制字元）。",
+        "relay_stream_keys_too_many": "單次自動接力最多僅允許 20 筆 stream_key。",
+        "relay_job_id_required": "請提供有效的接力作業 job_id。",
+        "relay_job_not_found": "找不到對應的接力作業 job_id。",
+        "relay_invalid_on_error": "不支援的 on_error 策略（僅允許 continue 或 stop）。",
     },
     "en": {
         "live_range_blocked": (
@@ -281,6 +290,15 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "project_title_required": "Please provide a non-empty project title.",
         "project_members_required": "Please provide 1 to 50 valid member entries.",
         "project_member_invalid": "Invalid member entry (each member requires non-empty name and a public http(s):// url).",
+        "relay_not_enabled": "Auto relay pipeline bridge endpoints are not enabled in the main app.",
+        "relay_start_failed": "Failed to start auto relay pipeline job.",
+        "relay_status_failed": "Failed to read auto relay pipeline status.",
+        "relay_cancel_failed": "Failed to cancel auto relay pipeline job.",
+        "relay_stream_keys_invalid": "stream_keys must be a non-empty array of logical stream_key strings (no disk paths or control characters).",
+        "relay_stream_keys_too_many": "At most 20 stream_keys are allowed per relay job.",
+        "relay_job_id_required": "Please provide a valid relay job_id.",
+        "relay_job_not_found": "No relay job found for the specified job_id.",
+        "relay_invalid_on_error": "Unsupported on_error policy (allowed: continue, stop).",
     },
     "ja": {
         "live_range_blocked": (
@@ -405,6 +423,15 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "project_title_required": "空でない企画タイトルを指定してください。",
         "project_members_required": "有効なメンバーを 1〜50 件指定してください。",
         "project_member_invalid": "メンバー情報の形式が無効です（各項目に空でない name と公開 http(s):// url が必要です）。",
+        "relay_not_enabled": "メインアプリで自動リレーパイプラインのブリッジ機能が有効になっていません。",
+        "relay_start_failed": "自動リレーパイプラインの開始中にエラーが発生しました。",
+        "relay_status_failed": "自動リレーパイプラインの状態取得中にエラーが発生しました。",
+        "relay_cancel_failed": "自動リレーパイプラインのキャンセル中にエラーが発生しました。",
+        "relay_stream_keys_invalid": "stream_keys は空でない論理 stream_key 配列で指定してください（パスや制御文字は不可）。",
+        "relay_stream_keys_too_many": "1 回の自動リレーで指定できる stream_key は最大 20 件までです。",
+        "relay_job_id_required": "有効なリレー作業の job_id を指定してください。",
+        "relay_job_not_found": "指定された job_id のリレー作業が見つかりません。",
+        "relay_invalid_on_error": "未対応の on_error 方針です（continue または stop のみ対応）。",
     },
     "ko": {
         "live_range_blocked": (
@@ -529,6 +556,15 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "project_title_required": "비어 있지 않은 기획 제목을 입력하세요.",
         "project_members_required": "유효한 멤버 항목을 1~50개 입력하세요.",
         "project_member_invalid": "멤버 항목 형식이 올바르지 않습니다 (각 항목에 비어 있지 않은 name과 공개 http(s):// url 필요).",
+        "relay_not_enabled": "메인 앱에서 자동 릴레이 파이프라인 브리지 기능이 활성화되어 있지 않습니다.",
+        "relay_start_failed": "자동 릴레이 파이프라인 작업을 시작하는 중 오류가 발생했습니다.",
+        "relay_status_failed": "자동 릴레이 파이프라인 상태를 조회하는 중 오류가 발생했습니다.",
+        "relay_cancel_failed": "자동 릴레이 파이프라인 작업을 취소하는 중 오류가 발생했습니다.",
+        "relay_stream_keys_invalid": "stream_keys는 비어 있지 않은 논리 stream_key 문자열 배열이어야 합니다 (경로·제어 문자 불가).",
+        "relay_stream_keys_too_many": "한 번의 자동 릴레이에는 최대 20개의 stream_key만 허용됩니다.",
+        "relay_job_id_required": "유효한 릴레이 작업 job_id를 입력하세요.",
+        "relay_job_not_found": "해당 job_id의 릴레이 작업을 찾을 수 없습니다.",
+        "relay_invalid_on_error": "지원하지 않는 on_error 정책입니다 (continue 또는 stop만 허용).",
     },
 }
 
@@ -1844,6 +1880,9 @@ class LocalBridgeServer:
         on_get_streamer_memory: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_update_streamer_memory: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_create_relay_or_collab: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_start_relay: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_get_relay_status: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_cancel_relay: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.token = str(token)
@@ -1878,6 +1917,9 @@ class LocalBridgeServer:
         self.on_get_streamer_memory = on_get_streamer_memory
         self.on_update_streamer_memory = on_update_streamer_memory
         self.on_create_relay_or_collab = on_create_relay_or_collab
+        self.on_start_relay = on_start_relay
+        self.on_get_relay_status = on_get_relay_status
+        self.on_cancel_relay = on_cancel_relay
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -2493,6 +2535,40 @@ class LocalBridgeServer:
                     self._send_json(http_code, res)
                     return
 
+                if path == "/api/relay/status":
+                    if not self._authorized():
+                        return
+                    if bridge.on_get_relay_status is None:
+                        self._send_json(501, {"ok": False, "error": _bt("relay_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    jid_str = _sanitize_bridge_header_str((qs.get("job_id") or [""])[0], max_len=64)
+                    if jid_str and ("\\" in jid_str or "/" in jid_str or ".." in jid_str):
+                        self._send_json(400, {"ok": False, "error": _bt("relay_job_id_required")})
+                        return
+                    try:
+                        res = dict(bridge.on_get_relay_status({"job_id": jid_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_status_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("relay_status_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    if http_code == 404 and not res.get("error"):
+                        res["error"] = _bt("relay_job_not_found")
+                    self._send_json(http_code, res)
+                    return
+
                 self._send_json(404, {"ok": False, "error": _bt("not_found")})
 
             def do_POST(self) -> None:
@@ -2521,6 +2597,8 @@ class LocalBridgeServer:
                     "/api/glossary/edit",
                     "/api/streamer_memory/update",
                     "/api/schedules/relay_or_collab",
+                    "/api/relay/start",
+                    "/api/relay/cancel",
                 ):
                     self._send_json(404, {"ok": False, "error": _bt("not_found")})
                     return
@@ -3088,6 +3166,103 @@ class LocalBridgeServer:
                     else:
                         http_code = 201 if res.get("ok", True) else 400
                     res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/relay/start":
+                    if bridge.on_start_relay is None:
+                        self._send_json(501, {"ok": False, "error": _bt("relay_not_enabled")})
+                        return
+                    for forbidden_k in ("output_path", "output_dir", "folder_path", "path", "dir", "dest", "file_path"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    raw_keys = body.get("stream_keys")
+                    if not isinstance(raw_keys, list) or not raw_keys:
+                        self._send_json(400, {"ok": False, "error": _bt("relay_stream_keys_invalid")})
+                        return
+                    if len(raw_keys) > 20:
+                        self._send_json(400, {"ok": False, "error": _bt("relay_stream_keys_too_many")})
+                        return
+                    clean_keys: list[str] = []
+                    for item in raw_keys:
+                        if not isinstance(item, str):
+                            self._send_json(400, {"ok": False, "error": _bt("relay_stream_keys_invalid")})
+                            return
+                        sk = item.strip()
+                        if (
+                            not sk
+                            or len(sk) > 200
+                            or "\\" in sk
+                            or "/" in sk
+                            or ".." in sk
+                            or any(ord(c) < 32 or ord(c) == 127 for c in sk)
+                            or re.match(r"^[A-Za-z]:$", sk)
+                        ):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                            return
+                        clean_keys.append(sk)
+                    raw_on_err = body.get("on_error")
+                    on_err_val = "continue"
+                    if raw_on_err is not None and str(raw_on_err).strip() != "":
+                        on_err_val = str(raw_on_err).strip().lower()
+                        if on_err_val not in ("continue", "stop"):
+                            self._send_json(400, {"ok": False, "error": _bt("relay_invalid_on_error")})
+                            return
+                    clean_relay_req: dict[str, Any] = {
+                        "stream_keys": clean_keys,
+                        "glossary_category": _sanitize_bridge_header_str(body.get("glossary_category"), max_len=120),
+                        "diarize_enabled": bool(body.get("diarize_enabled", False)),
+                        "search_query": _sanitize_bridge_header_str(body.get("search_query"), max_len=200),
+                        "on_error": on_err_val,
+                    }
+                    try:
+                        res = dict(bridge.on_start_relay(clean_relay_req))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_start_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("relay_start_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("conflict"):
+                        http_code = 409
+                    else:
+                        http_code = 202 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/relay/cancel":
+                    if bridge.on_cancel_relay is None:
+                        self._send_json(501, {"ok": False, "error": _bt("relay_not_enabled")})
+                        return
+                    jid = _sanitize_bridge_header_str(body.get("job_id"), max_len=64)
+                    if not jid or "\\" in jid or "/" in jid or ".." in jid:
+                        self._send_json(400, {"ok": False, "error": _bt("relay_job_id_required")})
+                        return
+                    try:
+                        res = dict(bridge.on_cancel_relay({"job_id": jid}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_cancel_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("relay_cancel_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    if http_code == 404 and not res.get("error"):
+                        res["error"] = _bt("relay_job_not_found")
                     self._send_json(http_code, res)
                     return
                 if path == "/api/channels":

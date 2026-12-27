@@ -19881,6 +19881,8 @@ class TestInAppAutoUpdater(unittest.TestCase):
                 on_run_analysis=lambda p: converter.ClipperApp._bridge_run_analysis(app, p),
                 on_export_clips=lambda p: converter.ClipperApp._bridge_export_clips(app, p),
             )
+            import gc
+            gc.collect()
             self.assertTrue(bridge.start())
             try:
                 cfg_path = td_path / "bridge_config.json"
@@ -20091,6 +20093,10 @@ class TestInAppAutoUpdater(unittest.TestCase):
                     nle_export,
                     "probe_video_stream_info",
                     return_value={"duration": 180.0, "width": 1920, "height": 1080, "fps_num": 30, "fps_den": 1},
+                ), mock.patch.object(
+                    nle_export,
+                    "read_video_range_offset_sec",
+                    return_value=0.0,
                 ):
                     r_exp_fcp = srv_pipe.handle_message({
                         "jsonrpc": "2.0", "id": 22, "method": "tools/call",
@@ -20779,6 +20785,512 @@ class TestInAppAutoUpdater(unittest.TestCase):
                 self.assertEqual(anchor_mem["name"], "主視角B")
                 manifest_file = downloads_dir / "collabs" / "四人麥塊連動" / "collab_manifest.json"
                 self.assertTrue(manifest_file.is_file())
+            finally:
+                bridge.stop()
+
+
+class TestRelayPipelineAndMcpTools(unittest.TestCase):
+    """離線隔離測試：自動接力管線、磁碟實測下載證據、單槽互斥、去重、local_only 與 3 支接力 MCP 工具。"""
+
+    def test_relay_disk_evidence_and_no_path_leak(self) -> None:
+        import relay_pipeline
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dl_dir = base / "downloads"
+            vdl_dir = base / "video_downloads"
+            dl_dir.mkdir()
+            vdl_dir.mkdir()
+            hist_path = base / "download_history.json"
+            hist_path.write_text(json.dumps({"generic": [], "media": []}), encoding="utf-8")
+            sk = "yt:RelayVid001"
+
+            # 1. 無檔案且無活躍下載 -> 明確標示 not_started_or_missing
+            ev0, ent0, mp0 = relay_pipeline.observe_stream_disk_evidence(
+                sk,
+                entries=[],
+                downloads_dir=dl_dir,
+                video_downloads_dir=vdl_dir,
+                download_history_path=hist_path,
+                active_download_keys=set(),
+                prev_evidence=None,
+                now_ts=1766540000.0,
+            )
+            self.assertFalse(ev0["file_observed"])
+            self.assertFalse(ev0["active_temp_file"])
+            self.assertEqual(ev0["diagnosis"], "not_started_or_missing")
+            self.assertEqual(ev0["missing_streak"], 1)
+            self.assertIsNone(ent0)
+            self.assertIsNone(mp0)
+
+            # 2. 出現 .part 暫存檔且第二次觀測檔案成長 -> downloading_growing
+            part_file = dl_dir / "RelayVid001.mp4.part"
+            part_file.write_bytes(b"a" * 4096)
+            ev1, _e1, _m1 = relay_pipeline.observe_stream_disk_evidence(
+                sk,
+                entries=[],
+                downloads_dir=dl_dir,
+                video_downloads_dir=vdl_dir,
+                download_history_path=hist_path,
+                active_download_keys={sk.casefold()},
+                prev_evidence=ev0,
+                now_ts=1766540015.0,
+            )
+            self.assertTrue(ev1["active_temp_file"])
+            self.assertEqual(ev1["size_bytes"], 4096)
+
+            part_file.write_bytes(b"a" * 16384)
+            ev2, _e2, _m2 = relay_pipeline.observe_stream_disk_evidence(
+                sk,
+                entries=[],
+                downloads_dir=dl_dir,
+                video_downloads_dir=vdl_dir,
+                download_history_path=hist_path,
+                active_download_keys={sk.casefold()},
+                prev_evidence=ev1,
+                now_ts=1766540030.0,
+            )
+            self.assertTrue(ev2["active_temp_file"])
+            self.assertTrue(ev2["size_growing"])
+            self.assertEqual(ev2["diagnosis"], "downloading_growing")
+
+            # 3. 正式檔落盤 + 寫入下載歷史 + 歸入直播庫 -> ready_on_disk，且嚴禁暴露磁碟路徑
+            part_file.unlink()
+            final_mp4 = dl_dir / "stream_ok" / "RelayVid001_stream.mp4"
+            final_mp4.parent.mkdir(parents=True)
+            final_mp4.write_bytes(b"V" * 32768)
+            hist_path.write_text(
+                json.dumps(
+                    {
+                        "generic": [
+                            {
+                                "status": "完成",
+                                "url": "https://www.youtube.com/watch?v=RelayVid001",
+                                "file": str(final_mp4),
+                            }
+                        ],
+                        "media": [],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            entry = LocalVodEntry(
+                folder_name="stream_ok",
+                title="測試接力場次",
+                video_path=final_mp4,
+                chat_path=None,
+                clip_dir=base / "clips" / "stream_ok",
+                clip_files=[],
+                mtime=1766540050.0,
+                source_url="https://www.youtube.com/watch?v=RelayVid001",
+                uploader="TestVT",
+            )
+            ev3, ent3, mp3 = relay_pipeline.observe_stream_disk_evidence(
+                sk,
+                entries=[entry],
+                downloads_dir=dl_dir,
+                video_downloads_dir=vdl_dir,
+                download_history_path=hist_path,
+                active_download_keys=set(),
+                prev_evidence=ev2,
+                now_ts=1766540060.0,
+            )
+            # 第一次大小變大（16384 -> 32768），再觀測一次穩定後即 ready_on_disk
+            ev4, ent4, mp4_p = relay_pipeline.observe_stream_disk_evidence(
+                sk,
+                entries=[entry],
+                downloads_dir=dl_dir,
+                video_downloads_dir=vdl_dir,
+                download_history_path=hist_path,
+                active_download_keys=set(),
+                prev_evidence=ev3,
+                now_ts=1766540075.0,
+            )
+            self.assertTrue(ev4["file_observed"])
+            self.assertFalse(ev4["active_temp_file"])
+            self.assertFalse(ev4["size_growing"])
+            self.assertTrue(ev4["download_history_matched"])
+            self.assertEqual(ev4["diagnosis"], "ready_on_disk")
+            self.assertIsNotNone(ent4)
+            self.assertEqual(mp4_p, final_mp4)
+            raw_json = json.dumps(ev4, ensure_ascii=False)
+            self.assertNotIn(str(base), raw_json)
+            self.assertNotRegex(raw_json, r"[A-Za-z]:\\")
+
+    def test_relay_state_machine_auto_transcribe_index_search_and_dedup(self) -> None:
+        import relay_pipeline
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dl_dir = base / "downloads"
+            dl_dir.mkdir()
+            jobs_file = base / "relay_jobs.json"
+            db_file = base / "search_index.db"
+            sk = "yt:CuteClip999"
+
+            entries_box: list[Any] = []
+            transcribe_calls: list[tuple[str, str, bool, bool]] = []
+
+            def _fake_transcribe(media_p: Path, s_key: str, g_cat: str, diar: bool, loc_only: bool) -> Path:
+                transcribe_calls.append((s_key, g_cat, diar, loc_only))
+                out_srt = media_p.with_suffix(".srt")
+                out_srt.write_text(
+                    "1\n00:00:05,000 --> 00:00:08,500\n今天這段真的超可愛！\n\n"
+                    "2\n00:00:10,000 --> 00:00:13,000\n大家晚安謝謝收看\n",
+                    encoding="utf-8",
+                )
+                return out_srt
+
+            mgr = relay_pipeline.RelayPipelineManager(
+                storage_path=jobs_file,
+                db_path=db_file,
+                scan_entries=lambda: list(entries_box),
+                get_downloads_dir=lambda: dl_dir,
+                get_video_downloads_dir=lambda: base / "video_downloads",
+                get_download_history_path=lambda: base / "download_history.json",
+                get_active_download_keys=lambda: set(),
+                is_srt_busy=lambda: False,
+                is_local_only=lambda: True,
+                transcribe_media=_fake_transcribe,
+            )
+
+            # 檔案尚未下載完成 -> 建立作業為 queued_download
+            job = mgr.start_job(
+                [sk],
+                glossary_category="Hololive",
+                diarize_enabled=False,
+                search_query="可愛",
+                auto_start_worker=False,
+            )
+            jid = job["job_id"]
+            self.assertEqual(job["status"], relay_pipeline.JOB_RUNNING)
+            self.assertEqual(job["items"][0]["status"], relay_pipeline.ITEM_QUEUED_DOWNLOAD)
+            self.assertEqual(job["items"][0]["evidence"]["diagnosis"], "not_started_or_missing")
+            self.assertTrue(jobs_file.is_file())
+
+            # 模擬下載完成歸庫（兩次大小穩定後轉入 waiting_library 並接力轉錄 + 建索引 + 關鍵字檢索）
+            vid_dir = dl_dir / "cute_stream"
+            vid_dir.mkdir()
+            vid_file = vid_dir / "cute_stream.mp4"
+            vid_file.write_bytes(b"M" * 8192)
+            entries_box.append(
+                LocalVodEntry(
+                    folder_name="cute_stream",
+                    title="雜談歌回精華",
+                    video_path=vid_file,
+                    chat_path=None,
+                    clip_dir=base / "clips" / "cute_stream",
+                    clip_files=[],
+                    mtime=1766540100.0,
+                    source_url="https://www.youtube.com/watch?v=CuteClip999",
+                    uploader="CuteVT",
+                )
+            )
+            # 首次觀測大小由 0 變 8192 -> 第二次確認不再成長即 ready_on_disk 並執行單槽轉錄
+            mgr._refresh_pending_evidence()
+            processed = mgr.tick_once()
+            self.assertEqual(processed, 1)
+            self.assertEqual(len(transcribe_calls), 1)
+            self.assertEqual(transcribe_calls[0], (sk, "Hololive", False, True))
+
+            st = mgr.get_status(jid, refresh_evidence=False)
+            self.assertTrue(st["ok"])
+            j_done = st["job"]
+            self.assertEqual(j_done["status"], relay_pipeline.JOB_DONE)
+            item_done = j_done["items"][0]
+            self.assertEqual(item_done["status"], relay_pipeline.ITEM_DONE)
+            self.assertFalse(item_done["deduped"])
+            self.assertGreaterEqual(len(item_done["search_hits"]), 1)
+            self.assertIn("可愛", item_done["search_hits"][0]["text"])
+            raw_done = json.dumps(st, ensure_ascii=False)
+            self.assertNotIn(str(base), raw_done)
+            self.assertNotRegex(raw_done, r"[A-Za-z]:\\")
+
+            # 對同一已建索引 stream_key 再次建立接力作業 -> 自動去重略過重複轉錄，仍回傳關鍵字命中
+            job2 = mgr.start_job([sk], search_query="可愛", auto_start_worker=False)
+            processed2 = mgr.tick_once()
+            self.assertEqual(processed2, 1)
+            self.assertEqual(len(transcribe_calls), 1, "已建索引之場次不應重複轉錄")
+            st2 = mgr.get_status(job2["job_id"], refresh_evidence=False)
+            self.assertEqual(st2["job"]["status"], relay_pipeline.JOB_DONE)
+            self.assertTrue(st2["job"]["items"][0]["deduped"])
+            self.assertEqual(st2["job"]["items"][0]["note"], "reused_existing_index")
+            self.assertGreaterEqual(len(st2["job"]["items"][0]["search_hits"]), 1)
+
+    def test_relay_single_slot_mutex_and_error_policies(self) -> None:
+        import relay_pipeline
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dl_dir = base / "downloads"
+            dl_dir.mkdir()
+
+            def _make_ready_entry(vid: str) -> LocalVodEntry:
+                d = dl_dir / vid
+                d.mkdir(parents=True, exist_ok=True)
+                vp = d / f"{vid}.mp4"
+                vp.write_bytes(b"X" * 2048)
+                return LocalVodEntry(
+                    folder_name=vid,
+                    title=vid,
+                    video_path=vp,
+                    chat_path=None,
+                    clip_dir=base / "clips" / vid,
+                    clip_files=[],
+                    mtime=1766540200.0,
+                    source_url=f"https://www.youtube.com/watch?v={vid}",
+                    uploader="VT",
+                )
+
+            e1 = _make_ready_entry("SlotVid001A")
+            e2 = _make_ready_entry("SlotVid002B")
+            started_evt = threading.Event()
+            release_evt = threading.Event()
+            active_now = [0]
+            max_concurrent = [0]
+            srt_busy = [False]
+
+            def _slow_transcribe(media_p: Path, _sk: str, _g: str, _d: bool, _lo: bool) -> Path:
+                active_now[0] += 1
+                max_concurrent[0] = max(max_concurrent[0], active_now[0])
+                started_evt.set()
+                release_evt.wait(timeout=3.0)
+                active_now[0] -= 1
+                out = media_p.with_suffix(".srt")
+                out.write_text("1\n00:00:01,000 --> 00:00:02,000\nok\n", encoding="utf-8")
+                return out
+
+            mgr = relay_pipeline.RelayPipelineManager(
+                storage_path=base / "jobs_mutex.json",
+                db_path=base / "idx_mutex.db",
+                scan_entries=lambda: [e1, e2],
+                get_downloads_dir=lambda: dl_dir,
+                get_video_downloads_dir=lambda: base / "vdl",
+                get_download_history_path=lambda: base / "hist.json",
+                get_active_download_keys=lambda: set(),
+                is_srt_busy=lambda: srt_busy[0],
+                is_local_only=lambda: False,
+                transcribe_media=_slow_transcribe,
+            )
+            mgr.start_job(["yt:SlotVid001A", "yt:SlotVid002B"], auto_start_worker=False)
+
+            # is_srt_busy=True 時必須暫緩
+            srt_busy[0] = True
+            self.assertEqual(mgr.tick_once(), 0)
+            srt_busy[0] = False
+
+            # 背景啟動第 1 筆轉錄，確認併發 tick_once 絕不啟動第 2 筆（單槽互斥）
+            t1 = threading.Thread(target=mgr.tick_once)
+            t1.start()
+            self.assertTrue(started_evt.wait(timeout=2.0))
+            self.assertEqual(mgr.tick_once(), 0)
+            release_evt.set()
+            t1.join(timeout=3.0)
+            self.assertEqual(max_concurrent[0], 1)
+
+            # on_error="stop" 策略：第 1 場失敗即中止後續場次
+            e3 = _make_ready_entry("ErrStop001A")
+            e4 = _make_ready_entry("ErrStop002B")
+            mgr_stop = relay_pipeline.RelayPipelineManager(
+                storage_path=base / "jobs_stop.json",
+                db_path=base / "idx_stop.db",
+                scan_entries=lambda: [e3, e4],
+                get_downloads_dir=lambda: dl_dir,
+                get_video_downloads_dir=lambda: base / "vdl",
+                get_download_history_path=lambda: base / "hist.json",
+                get_active_download_keys=lambda: set(),
+                is_srt_busy=lambda: False,
+                is_local_only=lambda: False,
+                transcribe_media=lambda *_a: (_ for _ in ()).throw(RuntimeError("boom C:\\secret\\path.mp4")),
+            )
+            j_stop = mgr_stop.start_job(["yt:ErrStop001A", "yt:ErrStop002B"], on_error="stop", auto_start_worker=False)
+            mgr_stop.tick_once()
+            st_stop = mgr_stop.get_status(j_stop["job_id"], refresh_evidence=False)["job"]
+            self.assertEqual(st_stop["status"], relay_pipeline.JOB_FAILED)
+            self.assertEqual(st_stop["items"][0]["status"], relay_pipeline.ITEM_FAILED)
+            self.assertNotIn("C:\\", st_stop["items"][0]["error"])
+            self.assertEqual(st_stop["items"][1]["status"], relay_pipeline.ITEM_CANCELLED)
+
+    def test_relay_mcp_gate_bridge_roundtrip_and_cancel_preserves_files(self) -> None:
+        import socket as _sock
+        import local_bridge
+        import relay_pipeline
+        import vtpulse_mcp_server as mcp_srv
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            dl_dir = base / "downloads"
+            dl_dir.mkdir()
+            kept_mp4 = dl_dir / "keep_me.mp4"
+            kept_srt = dl_dir / "keep_me.srt"
+            kept_mp4.write_bytes(b"video_keep")
+            kept_srt.write_text("1\n00:00:00,000 --> 00:00:01,000\nkeep\n", encoding="utf-8")
+
+            entry_keep = LocalVodEntry(
+                folder_name="downloads",
+                title="Keep Stream",
+                video_path=kept_mp4,
+                chat_path=None,
+                clip_dir=base / "clips" / "keep",
+                clip_files=[],
+                mtime=1766540300.0,
+                source_url="https://www.youtube.com/watch?v=KeepMe00001",
+                uploader="KeepVT",
+            )
+            mgr = relay_pipeline.RelayPipelineManager(
+                storage_path=base / "relay_jobs.json",
+                db_path=base / "search_index.db",
+                scan_entries=lambda: [entry_keep],
+                get_downloads_dir=lambda: dl_dir,
+                get_video_downloads_dir=lambda: base / "vdl",
+                get_download_history_path=lambda: base / "hist.json",
+                get_active_download_keys=lambda: set(),
+                is_srt_busy=lambda: False,
+                is_local_only=lambda: True,
+                transcribe_media=None,
+            )
+
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                port = int(s.getsockname()[1])
+            tok = "relay_test_tok_secret_987654"
+            cfg_p = base / "bridge_config.json"
+            cfg_p.write_text(json.dumps({"port": port, "token": tok}), encoding="utf-8")
+
+            def _on_start(body: dict[str, Any]) -> dict[str, Any]:
+                job = mgr.start_job(
+                    stream_keys=body["stream_keys"],
+                    glossary_category=body.get("glossary_category", ""),
+                    diarize_enabled=bool(body.get("diarize_enabled", False)),
+                    search_query=body.get("search_query", ""),
+                    on_error=body.get("on_error", "continue"),
+                    auto_start_worker=False,
+                )
+                return {"ok": True, "job_id": job["job_id"], "status": job["status"], "job": job, "message": "started"}
+
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=tok,
+                get_status=lambda: {"connected": True, "version": "test", "busy": False},
+                on_send_url=lambda _b: "ok",
+                on_add_marker=lambda _b: None,
+                on_start_relay=_on_start,
+                on_get_relay_status=lambda p: mgr.get_status(p.get("job_id", ""), refresh_evidence=True),
+                on_cancel_relay=lambda p: mgr.cancel_job(p.get("job_id", "")),
+            )
+            import gc
+            gc.collect()
+            self.assertTrue(bridge.start())
+            try:
+                client = mcp_srv.BridgeClient(config_path=cfg_p, timeout_sec=5.0)
+                srv_ro = mcp_srv.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=False)
+                srv_pipe = mcp_srv.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=True)
+
+                # 1. tools/list 與 --allow-pipeline 權限閘道驗證
+                ro_names = {t_def["name"] for t_def in srv_ro.get_tool_definitions()}
+                pipe_names = {t_def["name"] for t_def in srv_pipe.get_tool_definitions()}
+                self.assertIn("vtpulse_get_relay_status", ro_names)
+                self.assertNotIn("vtpulse_start_relay", ro_names)
+                self.assertNotIn("vtpulse_cancel_relay", ro_names)
+                self.assertIn("vtpulse_start_relay", pipe_names)
+                self.assertIn("vtpulse_cancel_relay", pipe_names)
+
+                r_gate_start = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "vtpulse_start_relay", "arguments": {"stream_keys": ["yt:KeepMe00001"]}},
+                })
+                self.assertTrue(r_gate_start["result"]["isError"])
+                self.assertIn("--allow-pipeline", r_gate_start["result"]["content"][0]["text"])
+
+                r_gate_cancel = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "vtpulse_cancel_relay", "arguments": {"job_id": "relay_xxx"}},
+                })
+                self.assertTrue(r_gate_cancel["result"]["isError"])
+
+                # 2. 唯讀狀態查詢（無任務時回空摘要）
+                r_empty = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_relay_status", "arguments": {}},
+                })
+                self.assertFalse(r_empty["result"]["isError"], r_empty)
+                d_empty = json.loads(r_empty["result"]["content"][0]["text"])
+                self.assertEqual(d_empty["count"], 0)
+
+                # 3. 安全驗證：拒絕磁碟路徑、超額 21 筆、自訂輸出路徑
+                r_bad_path = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "vtpulse_start_relay", "arguments": {"stream_keys": [r"D:\vtuber_clipper\a.mp4"]}},
+                })
+                self.assertTrue(r_bad_path["result"]["isError"])
+
+                r_too_many = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "vtpulse_start_relay", "arguments": {"stream_keys": [f"yt:Vid{i:05d}" for i in range(21)]}},
+                })
+                self.assertTrue(r_too_many["result"]["isError"])
+
+                r_custom_dir = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "vtpulse_start_relay", "arguments": {"stream_keys": ["yt:KeepMe00001"], "output_dir": r"C:\evil"}},
+                })
+                self.assertTrue(r_custom_dir["result"]["isError"])
+
+                # 4. 正常建立接力作業並查詢狀態（零實體路徑、不含 Token）
+                r_start = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_start_relay",
+                        "arguments": {
+                            "stream_keys": ["yt:KeepMe00001", "yt:NotDownloadedYet1"],
+                            "search_query": "可愛",
+                        },
+                    },
+                })
+                self.assertFalse(r_start["result"]["isError"], r_start)
+                raw_start = r_start["result"]["content"][0]["text"]
+                self.assertNotIn(str(base), raw_start)
+                self.assertNotIn(tok, raw_start)
+                self.assertNotRegex(raw_start, r"[A-Za-z]:\\")
+                d_start = json.loads(raw_start)
+                jid = d_start["job_id"]
+                self.assertTrue(jid.startswith("relay_"))
+                self.assertEqual(len(d_start["job"]["items"]), 2)
+                self.assertEqual(d_start["job"]["items"][0]["evidence"]["diagnosis"], "ready_on_disk")
+                self.assertEqual(d_start["job"]["items"][1]["evidence"]["diagnosis"], "not_started_or_missing")
+
+                # 5. 未知 job_id 查詢與取消皆回 404 錯誤
+                r_404_st = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_relay_status", "arguments": {"job_id": "relay_nonexistent"}},
+                })
+                self.assertTrue(r_404_st["result"]["isError"])
+
+                r_404_cancel = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": "vtpulse_cancel_relay", "arguments": {"job_id": "relay_nonexistent"}},
+                })
+                self.assertTrue(r_404_cancel["result"]["isError"])
+
+                # 6. 取消作業：未開始項目轉 cancelled，且絕不刪除磁碟既有影片或 SRT
+                r_cancel = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "vtpulse_cancel_relay", "arguments": {"job_id": jid}},
+                })
+                self.assertFalse(r_cancel["result"]["isError"], r_cancel)
+                raw_cancel = r_cancel["result"]["content"][0]["text"]
+                self.assertNotIn(str(base), raw_cancel)
+                self.assertNotIn(tok, raw_cancel)
+                d_cancel = json.loads(raw_cancel)
+                self.assertEqual(d_cancel["cancelled_items"], 2)
+                self.assertEqual(d_cancel["job"]["status"], relay_pipeline.JOB_CANCELLED)
+                self.assertTrue(kept_mp4.is_file())
+                self.assertTrue(kept_srt.is_file())
             finally:
                 bridge.stop()
 

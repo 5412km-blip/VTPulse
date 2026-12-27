@@ -1570,5 +1570,13 @@
   "mcp_p2.err_invalid_project_mode": "Unsupported project mode (allowed: relay, collab).",
   "mcp_p2.err_project_title_required": "Project title cannot be empty.",
   "mcp_p2.err_project_members_required": "Please provide at least one valid project member.",
-  "mcp_p2.project_created": "Created project '{title}' with {count} member(s)."
+  "mcp_p2.project_created": "Created project '{title}' with {count} member(s).",
+  "mcp_relay.log_transcribe_start": "[Auto Relay] Starting single-slot transcription for {stream_key} ({filename})...",
+  "mcp_relay.log_transcribe_done": "[Auto Relay] Completed transcription for {stream_key} -> {filename} ({count} segments).",
+  "mcp_relay.err_not_ready": "Auto relay pipeline module is not ready.",
+  "mcp_relay.err_stream_keys_empty": "Please provide at least one valid stream_key.",
+  "mcp_relay.log_job_started": "[Auto Relay] Started relay job {job_id} ({count} stream(s)).",
+  "mcp_relay.msg_job_started": "Created auto relay job {job_id} for {count} stream(s); items will be transcribed and indexed sequentially once ready.",
+  "mcp_relay.log_job_cancelled": "[Auto Relay] Cancelled {count} pending item(s) in job {job_id} (existing media and SRT files preserved).",
+  "mcp_relay.msg_job_cancelled": "Cancelled pending steps in auto relay job {job_id} (existing video and SRT files preserved)."
 }

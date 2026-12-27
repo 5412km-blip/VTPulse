@@ -1283,6 +1283,19 @@ class ClipperApp(tk.Tk):
             get_active_live_count=lambda: len(self._active_live_records_snapshot()),
             on_change=self._notify_event_planner_refresh,
         )
+        from relay_pipeline import RelayPipelineManager
+        self._relay_stop_evt = threading.Event()
+        self.relay_pipeline = RelayPipelineManager(
+            scan_entries=self._bridge_scan_library_entries,
+            get_downloads_dir=self._bridge_get_downloads_dir,
+            get_video_downloads_dir=self._bridge_get_video_downloads_dir,
+            get_download_history_path=lambda: DOWNLOAD_HISTORY_PATH,
+            get_active_download_keys=self._bridge_get_active_download_keys,
+            is_srt_busy=lambda: bool(getattr(self, "_srt_running", False)),
+            is_local_only=self._bridge_is_local_only,
+            transcribe_media=self._relay_transcribe_media_sync,
+            log=self._relay_safe_log,
+        )
         self._live_record_lock = threading.Lock()
         self._live_record_pool: dict[str, dict[str, Any]] = {}
         self._vod_paused_for_live: bool = False
@@ -2688,6 +2701,9 @@ class ClipperApp(tk.Tk):
                 ],
             }
             _atomic_write_text(DOWNLOAD_HISTORY_PATH, json.dumps(payload, ensure_ascii=False, indent=2))
+            rp = getattr(self, "relay_pipeline", None)
+            if rp is not None:
+                rp.notify_download_completed()
         except Exception as exc:
             try:
                 self.log(tr_log(f"[警告] 儲存下載歷史失敗（{DOWNLOAD_HISTORY_PATH.name}）：{exc}"))
@@ -13242,6 +13258,321 @@ class ClipperApp(tk.Tk):
             resp["local_only_warning"] = t("planner.local_only_banner")
         return resp
 
+    def _bridge_is_local_only(self) -> bool:
+        """執行緒安全查詢是否啟用僅本機隱私模式（不跨執行緒讀取 Tk 變數）。"""
+        snap = dict(self._bridge_snapshot) if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
+        return bool(snap.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+
+    def _bridge_get_video_downloads_dir(self) -> Path:
+        snap = dict(self._bridge_snapshot) if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
+        raw = str(snap.get("video_downloads_dir") or "").strip()
+        if raw:
+            return Path(raw)
+        return Path(__file__).resolve().parent / "video_downloads"
+
+    def _relay_safe_log(self, msg: str) -> None:
+        text = str(msg or "").strip()
+        if not text:
+            return
+        try:
+            self.after(0, lambda m=text: self.log(m))
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _bridge_get_active_download_keys(self) -> set[str]:
+        """執行緒安全收集目前正在側錄、下載或排隊中的 stream_key 與影片 ID（供磁碟證據判斷）。"""
+        keys: set[str] = set()
+
+        def _add_url_and_key(raw_url: str, raw_key: str = "") -> None:
+            rk = str(raw_key or "").strip()
+            if rk:
+                keys.add(rk.casefold())
+            u = str(raw_url or "").strip()
+            if u:
+                sk = compute_stream_key(u)
+                if sk:
+                    keys.add(sk.casefold())
+                vid = extract_video_id(u)
+                if vid:
+                    keys.add(vid.casefold())
+
+        try:
+            for item in self._active_live_records_snapshot():
+                _add_url_and_key(str(item.get("url") or ""), str(item.get("stream_key") or ""))
+        except Exception:
+            pass
+        try:
+            with self._generic_queue_lock:
+                tasks_snap = list(self._generic_tasks)
+            for task in tasks_snap:
+                if getattr(task, "status", "") in ("探測中", "排隊中", "下載中"):
+                    _add_url_and_key(
+                        str(getattr(task, "target_url", "") or getattr(task, "url", "") or "")
+                    )
+        except Exception:
+            pass
+        try:
+            with self._bridge_stream_lock:
+                q_snap = list(self._bridge_stream_queue)
+                cur_u = str(getattr(self, "_bridge_stream_current_url", "") or "")
+            for qi in q_snap:
+                _add_url_and_key(str(qi.get("url") or ""))
+            if getattr(self, "_bridge_stream_running", False) and cur_u:
+                _add_url_and_key(cur_u)
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_vod_cancel_token", None) is not None:
+                _add_url_and_key(str(getattr(self, "_active_vod_task_url", "") or ""))
+        except Exception:
+            pass
+        return keys
+
+    def _relay_transcribe_media_sync(
+        self,
+        media_path: Path,
+        stream_key: str,
+        glossary_category: str,
+        diarize_enabled: bool,
+        local_only: bool,
+    ) -> Optional[Path]:
+        """背景單槽同步執行分頁 3 離線轉錄（所有 Tk 讀取經 after(0, ...) 快照，嚴守 local_only 護欄）。"""
+        cfg_box: dict[str, Any] = {
+            "engine_key": "faster_whisper",
+            "model_size": "large-v3-turbo",
+            "whisper_device": "auto",
+            "lang_code": "",
+            "disable_vad": False,
+            "ggml_cli": "",
+            "ggml_model": "",
+            "use_glossary": True,
+            "glossary_ai_select": False,
+            "diarize_num_speakers": 2,
+            "diarize_output_mode": "merged",
+            "llm_provider": LLM_PROVIDER_GEMINI,
+            "llm_model": "gemini-3.5-flash-lite",
+            "llm_base_url": DEFAULT_OPENAI_BASE_URL,
+            "srt_glossary_group_override": "",
+        }
+        snap_evt = threading.Event()
+
+        def _capture_on_main() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    return
+                if hasattr(self, "srt_engine_lbl_var"):
+                    cfg_box["engine_key"] = _resolve_asr_engine_key(self.srt_engine_lbl_var.get())
+                if hasattr(self, "srt_model_var"):
+                    cfg_box["model_size"] = self.srt_model_var.get().strip() or "large-v3-turbo"
+                if hasattr(self, "whisper_device_var"):
+                    cfg_box["whisper_device"] = self.whisper_device_var.get() or "auto"
+                if hasattr(self, "srt_lang_lbl_var"):
+                    cfg_box["lang_code"] = _resolve_asr_lang_code(self.srt_lang_lbl_var.get())
+                if getattr(self, "srt_disable_vad_var", None) is not None:
+                    cfg_box["disable_vad"] = bool(self.srt_disable_vad_var.get())
+                if hasattr(self, "srt_ggml_cli_var"):
+                    cfg_box["ggml_cli"] = self.srt_ggml_cli_var.get().strip()
+                if hasattr(self, "srt_ggml_model_var"):
+                    cfg_box["ggml_model"] = self.srt_ggml_model_var.get().strip()
+                if hasattr(self, "srt_use_glossary_var"):
+                    cfg_box["use_glossary"] = bool(self.srt_use_glossary_var.get())
+                if hasattr(self, "glossary_ai_select_var"):
+                    cfg_box["glossary_ai_select"] = bool(self.glossary_ai_select_var.get())
+                sp_key = str(getattr(self, "srt_diarize_speakers_key", "2") or "2").strip().lower()
+                cfg_box["diarize_num_speakers"] = int(sp_key) if sp_key in ("2", "3", "4", "5", "6") else 2
+                om_key = str(getattr(self, "srt_diarize_output_mode_key", "merged") or "merged").strip().lower()
+                cfg_box["diarize_output_mode"] = om_key if om_key in ("merged", "split", "both") else "merged"
+                if hasattr(self, "llm_provider_var"):
+                    cfg_box["llm_provider"] = self.llm_provider_var.get().strip() or LLM_PROVIDER_GEMINI
+                if hasattr(self, "model_var"):
+                    cfg_box["llm_model"] = self.model_var.get().strip() or "gemini-3.5-flash-lite"
+                if hasattr(self, "llm_base_url_var"):
+                    cfg_box["llm_base_url"] = self.llm_base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL
+                cfg_box["srt_glossary_group_override"] = str(getattr(self, "srt_glossary_group_override", "") or "")
+            finally:
+                snap_evt.set()
+
+        try:
+            self.after(0, _capture_on_main)
+            snap_evt.wait(timeout=2.0)
+        except (tk.TclError, RuntimeError):
+            pass
+
+        if getattr(self, "_shutdown_started", False):
+            raise RuntimeError("app_shutting_down")
+
+        self._srt_running = True
+        self._relay_stop_evt.clear()
+        try:
+            self._relay_safe_log(
+                t("mcp_relay.log_transcribe_start", stream_key=stream_key, filename=media_path.name)
+            )
+            eff_override = str(glossary_category or "").strip() or str(cfg_box["srt_glossary_group_override"] or "")
+            eff_use_glossary = bool(cfg_box["use_glossary"]) or bool(glossary_category)
+            item_init_prompt = ""
+            item_glossary_groups: Optional[List[dict[str, Any]]] = None
+            if eff_use_glossary:
+                params_override = {
+                    "provider": cfg_box["llm_provider"],
+                    "model_name": cfg_box["llm_model"],
+                    "base_url": cfg_box["llm_base_url"],
+                    "glossary_ai_select": False if local_only else bool(cfg_box["glossary_ai_select"]),
+                    "srt_glossary_group_override": eff_override,
+                    "local_only": bool(local_only),
+                }
+                parent_hint = media_path.parent.name if media_path.parent else ""
+                item_glossary_groups = self._select_glossary_for_context(
+                    title=media_path.stem,
+                    uploader=parent_hint,
+                    filename=media_path.name,
+                    sample_text="",
+                    log=self._relay_safe_log,
+                    params_override=params_override,
+                )
+                item_init_prompt = self._build_whisper_initial_prompt(
+                    lang_code=str(cfg_box["lang_code"] or ""),
+                    selected_groups=item_glossary_groups,
+                    title_override=media_path.stem,
+                    uploader_override="",
+                )
+
+            device_state = {"device": str(cfg_box["whisper_device"] or "auto")}
+            base_segs = transcribe_media_to_segments(
+                media_path,
+                engine=str(cfg_box["engine_key"] or "faster_whisper"),
+                model_size=str(cfg_box["model_size"] or "large-v3-turbo"),
+                ggml_cli_path=str(cfg_box["ggml_cli"] or ""),
+                ggml_model_path=str(cfg_box["ggml_model"] or ""),
+                language=str(cfg_box["lang_code"] or ""),
+                initial_prompt=item_init_prompt,
+                vad_filter=not bool(cfg_box["disable_vad"]),
+                cancel_event=self._relay_stop_evt,
+                log=self._relay_safe_log,
+                progress_cb=None,
+                device=str(cfg_box["whisper_device"] or "auto"),
+                device_state=device_state,
+            )
+            if not base_segs:
+                raise RuntimeError("empty_transcript_segments")
+
+            lang_code = str(cfg_box["lang_code"] or "")
+            is_zh_orig = lang_code.strip().lower() in ("zh", "zh-tw")
+            if eff_use_glossary and item_glossary_groups:
+                orig_lang_key = (
+                    lang_code
+                    if lang_code in ("ja", "en", "ko", "yue", "id", "de", "fr", "zh-CN")
+                    else ("zh-TW" if is_zh_orig else "")
+                )
+                base_segs = apply_text_replacements(
+                    base_segs,
+                    self._get_glossary_translation_pairs(
+                        orig_lang_key, strict_lang_only=True, selected_groups=item_glossary_groups
+                    ),
+                )
+
+            out_base = media_path.with_suffix(".srt")
+            saved_srt: Optional[Path] = None
+            if diarize_enabled:
+                import speaker_diarization
+
+                if speaker_diarization.is_diarization_installed():
+                    try:
+                        diar_res = speaker_diarization.run_speaker_diarization(
+                            media_path,
+                            num_speakers=int(cfg_box["diarize_num_speakers"] or 2),
+                            asr_segments=base_segs,
+                            cancel_event=self._relay_stop_evt,
+                            log=self._relay_safe_log,
+                            progress_cb=None,
+                        )
+                        raw_diar_segs = diar_res.get("segments") if isinstance(diar_res, dict) else None
+                        if isinstance(raw_diar_segs, list) and raw_diar_segs:
+                            aligned = speaker_diarization.assign_speakers_to_segments(base_segs, raw_diar_segs)
+                            out_paths = speaker_diarization.write_diarized_srt_outputs(
+                                aligned,
+                                out_base,
+                                output_mode=str(cfg_box["diarize_output_mode"] or "merged"),
+                                to_traditional=is_zh_orig,
+                                target_script="zh-TW" if is_zh_orig else "",
+                            )
+                            if out_paths:
+                                saved_srt = out_paths[0]
+                    except Exception as diar_exc:
+                        self._relay_safe_log(t("diar.fallback_warn", reason=str(diar_exc)[:160]))
+                else:
+                    self._relay_safe_log(t("diar.fallback_warn", reason="bin/diarization not installed"))
+
+            if saved_srt is None:
+                out_srt = make_unique_srt_path(out_base)
+                write_segments_to_srt(
+                    base_segs,
+                    out_srt,
+                    to_traditional=is_zh_orig,
+                    target_script="zh-TW" if is_zh_orig else "",
+                )
+                saved_srt = out_srt
+
+            self._relay_safe_log(
+                t("mcp_relay.log_transcribe_done", stream_key=stream_key, filename=saved_srt.name, count=len(base_segs))
+            )
+            return saved_srt
+        finally:
+            self._srt_running = False
+
+    def _bridge_start_relay(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """建立「下載完成 → 自動接力轉錄／建索引（可選關鍵字檢索）」背景接力任務，不阻塞橋接。"""
+        rp = getattr(self, "relay_pipeline", None)
+        if rp is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_relay.err_not_ready")}
+        stream_keys = payload.get("stream_keys")
+        if not isinstance(stream_keys, list) or not stream_keys:
+            raise ValueError(t("mcp_relay.err_stream_keys_empty"))
+        job = rp.start_job(
+            stream_keys=stream_keys,
+            glossary_category=str(payload.get("glossary_category") or ""),
+            diarize_enabled=bool(payload.get("diarize_enabled", False)),
+            search_query=str(payload.get("search_query") or ""),
+            on_error=str(payload.get("on_error") or "continue"),
+            auto_start_worker=True,
+        )
+        self._relay_safe_log(
+            t("mcp_relay.log_job_started", job_id=job.get("job_id", ""), count=len(job.get("items") or []))
+        )
+        resp: dict[str, Any] = {
+            "ok": True,
+            "job_id": job.get("job_id", ""),
+            "status": job.get("status", "running"),
+            "job": job,
+            "message": t("mcp_relay.msg_job_started", job_id=job.get("job_id", ""), count=len(job.get("items") or [])),
+        }
+        if self._bridge_is_local_only():
+            resp["local_only"] = True
+        return resp
+
+    def _bridge_get_relay_status(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀查詢接力作業進度與磁碟實測下載證據（零實體路徑）。"""
+        rp = getattr(self, "relay_pipeline", None)
+        if rp is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_relay.err_not_ready")}
+        jid = str((params or {}).get("job_id") or "").strip()
+        return rp.get_status(job_id=jid, refresh_evidence=True)
+
+    def _bridge_cancel_relay(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """取消尚未開始的接力步驟（絕不刪除已下載影片或已產出 SRT）。"""
+        rp = getattr(self, "relay_pipeline", None)
+        if rp is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_relay.err_not_ready")}
+        jid = str((payload or {}).get("job_id") or "").strip()
+        res = rp.cancel_job(jid)
+        if res.get("ok"):
+            self._relay_safe_log(
+                t("mcp_relay.log_job_cancelled", job_id=jid, count=int(res.get("cancelled_items") or 0))
+            )
+            res["message"] = t("mcp_relay.msg_job_cancelled", job_id=jid)
+        return res
+
     def _bridge_check_env(self) -> dict[str, Any]:
         """唯讀環境健檢摘要（供 GET /api/env_status 與 MCP vtpulse_check_env 使用，不碰 Tkinter 元件）。"""
         from env_check import build_env_status_summary
@@ -13625,6 +13956,9 @@ class ClipperApp(tk.Tk):
             on_get_streamer_memory=self._bridge_get_streamer_memory,
             on_update_streamer_memory=self._bridge_update_streamer_memory,
             on_create_relay_or_collab=self._bridge_create_relay_or_collab,
+            on_start_relay=self._bridge_start_relay,
+            on_get_relay_status=self._bridge_get_relay_status,
+            on_cancel_relay=self._bridge_cancel_relay,
         )
         project_root = Path(__file__).resolve().parent
         def _bg_launcher_setup() -> None:
@@ -15158,6 +15492,13 @@ class ClipperApp(tk.Tk):
                 sched.stop()
             except Exception:
                 pass
+        rp = getattr(self, "relay_pipeline", None)
+        if rp is not None:
+            try:
+                self._relay_stop_evt.set()
+                rp.stop()
+            except Exception:
+                pass
         if self._tray_icon is not None:
             self._tray_icon.stop()
             self._tray_icon = None
@@ -15386,6 +15727,9 @@ class ClipperApp(tk.Tk):
                 self.log(tr_log(f"[本機直播庫] 已自動建立同場直播紀錄「{rec_title}」（第 1 段）。"))
             else:
                 self.log(tr_log(f"[本機直播庫] 已自動歸併至同場直播「{rec_title}」（累計共 {total_segs} 段）。"))
+            rp = getattr(self, "relay_pipeline", None)
+            if rp is not None:
+                rp.notify_download_completed()
 
         try:
             self.after(0, _do_merge)

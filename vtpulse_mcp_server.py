@@ -174,6 +174,8 @@ MAX_GLOSSARY_ENTRY_LEN = 120
 MAX_MEMORY_NOTES_LEN = 1000
 MAX_MEMORY_TERMS_BATCH = 100
 MAX_PROJECT_MEMBERS = 50
+MAX_RELAY_STREAM_KEYS = 20
+VALID_RELAY_ON_ERROR = ("continue", "stop")
 PIPELINE_TOOL_NAMES = (
     "vtpulse_load_vod",
     "vtpulse_edit_highlights",
@@ -182,6 +184,8 @@ PIPELINE_TOOL_NAMES = (
     "vtpulse_separate_vocals",
     "vtpulse_transcribe",
     "vtpulse_create_relay_or_collab",
+    "vtpulse_start_relay",
+    "vtpulse_cancel_relay",
 )
 
 _MCP_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
@@ -840,6 +844,152 @@ def _sanitize_schedule_payload(data: Any) -> Dict[str, Any]:
     return out
 
 
+def _sanitize_relay_evidence(raw_ev: Any) -> Dict[str, Any]:
+    """清洗磁碟實測下載證據（嚴格白名單，絕不暴露任何本機磁碟路徑）。"""
+    ev = raw_ev if isinstance(raw_ev, dict) else {}
+    try:
+        sb = max(0, int(ev.get("size_bytes") or 0))
+    except (TypeError, ValueError):
+        sb = 0
+    try:
+        sm = round(max(0.0, float(ev.get("size_mb") if ev.get("size_mb") is not None else sb / (1024.0 * 1024.0))), 2)
+    except (TypeError, ValueError):
+        sm = 0.0
+    try:
+        streak = max(0, int(ev.get("missing_streak") or 0))
+    except (TypeError, ValueError):
+        streak = 0
+    return {
+        "file_observed": bool(ev.get("file_observed", False)),
+        "active_temp_file": bool(ev.get("active_temp_file", False)),
+        "size_bytes": sb,
+        "size_mb": sm,
+        "size_growing": bool(ev.get("size_growing", False)),
+        "last_observed_at": _clean_text_strict(ev.get("last_observed_at"), 64),
+        "download_history_matched": bool(ev.get("download_history_matched", False)),
+        "has_active_download": bool(ev.get("has_active_download", False)),
+        "missing_streak": streak,
+        "diagnosis": _clean_text_strict(ev.get("diagnosis"), 60),
+    }
+
+
+def _sanitize_relay_job(raw_job: Any) -> Dict[str, Any]:
+    """清洗單筆自動接力管線作業摘要（去敏感化、零本機磁碟路徑）。"""
+    job = raw_job if isinstance(raw_job, dict) else {}
+    raw_items = job.get("items")
+    clean_items: List[Dict[str, Any]] = []
+    if isinstance(raw_items, list):
+        for it in raw_items[:MAX_RELAY_STREAM_KEYS]:
+            if not isinstance(it, dict):
+                continue
+            try:
+                prog = round(max(0.0, min(100.0, float(it.get("progress") or 0.0))), 1)
+            except (TypeError, ValueError):
+                prog = 0.0
+            raw_hits = it.get("search_hits")
+            clean_hits: List[Dict[str, Any]] = []
+            if isinstance(raw_hits, list):
+                for h in raw_hits[:50]:
+                    if not isinstance(h, dict):
+                        continue
+                    try:
+                        hs = round(max(0.0, float(h.get("start_sec") or 0.0)), 2)
+                    except (TypeError, ValueError):
+                        hs = 0.0
+                    try:
+                        he = round(max(hs, float(h.get("end_sec") if h.get("end_sec") is not None else hs)), 2)
+                    except (TypeError, ValueError):
+                        he = hs
+                    clean_hits.append(
+                        {
+                            "stream_key": _sanitize_no_sensitive_or_path(h.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+                            "title": _sanitize_no_sensitive_or_path(h.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+                            "streamer": _sanitize_no_sensitive_or_path(h.get("streamer"), MAX_STREAMER_LEN, replace_path_with=""),
+                            "start_sec": hs,
+                            "end_sec": he,
+                            "source": "chat" if _clean_text_strict(h.get("source"), 20).lower() == "chat" else "subtitle",
+                            "text": _sanitize_no_sensitive_or_path(h.get("text"), MAX_SEARCH_TEXT_LEN, replace_path_with=""),
+                        }
+                    )
+            clean_items.append(
+                {
+                    "stream_key": _sanitize_no_sensitive_or_path(it.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+                    "status": _clean_text_strict(it.get("status"), 40),
+                    "progress": prog,
+                    "error": _sanitize_no_sensitive_or_path(it.get("error"), 240, replace_path_with=""),
+                    "note": _sanitize_no_sensitive_or_path(it.get("note"), 240, replace_path_with=""),
+                    "deduped": bool(it.get("deduped", False)),
+                    "evidence": _sanitize_relay_evidence(it.get("evidence")),
+                    "search_hits": clean_hits,
+                }
+            )
+    try:
+        overall_prog = round(max(0.0, min(100.0, float(job.get("progress") or 0.0))), 1)
+    except (TypeError, ValueError):
+        overall_prog = 0.0
+    return {
+        "job_id": _clean_text_strict(job.get("job_id"), 64),
+        "status": _clean_text_strict(job.get("status"), 40),
+        "progress": overall_prog,
+        "glossary_category": _sanitize_no_sensitive_or_path(job.get("glossary_category"), 120, replace_path_with=""),
+        "diarize_enabled": bool(job.get("diarize_enabled", False)),
+        "search_query": _sanitize_no_sensitive_or_path(job.get("search_query"), MAX_TITLE_LEN, replace_path_with=""),
+        "on_error": "stop" if _clean_text_strict(job.get("on_error"), 20).lower() == "stop" else "continue",
+        "items": clean_items,
+    }
+
+
+def _sanitize_relay_status_payload(data: Any) -> Dict[str, Any]:
+    """清洗 GET /api/relay/status 回傳（支援單一 job_id 或最近任務摘要）。"""
+    src = data if isinstance(data, dict) else {}
+    if isinstance(src.get("job"), dict):
+        return {
+            "ok": bool(src.get("ok", True)),
+            "job": _sanitize_relay_job(src.get("job")),
+        }
+    raw_jobs = src.get("jobs")
+    clean_jobs: List[Dict[str, Any]] = []
+    if isinstance(raw_jobs, list):
+        for j in raw_jobs[:10]:
+            if isinstance(j, dict):
+                clean_jobs.append(_sanitize_relay_job(j))
+    latest = _sanitize_relay_job(src.get("latest_job")) if isinstance(src.get("latest_job"), dict) else (clean_jobs[0] if clean_jobs else None)
+    return {
+        "ok": bool(src.get("ok", True)),
+        "count": len(clean_jobs),
+        "latest_job": latest,
+        "jobs": clean_jobs,
+    }
+
+
+def _sanitize_relay_start_payload(data: Any) -> Dict[str, Any]:
+    src = data if isinstance(data, dict) else {}
+    out: Dict[str, Any] = {
+        "ok": bool(src.get("ok", True)),
+        "job_id": _clean_text_strict(src.get("job_id"), 64),
+        "status": _clean_text_strict(src.get("status"), 40),
+        "job": _sanitize_relay_job(src.get("job")),
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+    if src.get("local_only"):
+        out["local_only"] = True
+    return out
+
+
+def _sanitize_relay_cancel_payload(data: Any) -> Dict[str, Any]:
+    src = data if isinstance(data, dict) else {}
+    try:
+        cancelled_cnt = max(0, int(src.get("cancelled_items") or 0))
+    except (TypeError, ValueError):
+        cancelled_cnt = 0
+    return {
+        "ok": bool(src.get("ok", True)),
+        "cancelled_items": cancelled_cnt,
+        "job": _sanitize_relay_job(src.get("job")),
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+
+
 class BridgeClient:
     """動態讀取 bridge_config.json 並強制僅連線至 127.0.0.1 的本機橋接客戶端。"""
 
@@ -1382,6 +1532,21 @@ class VTPulseMCPServer:
                 },
             },
             {
+                "name": "vtpulse_get_relay_status",
+                "description": "唯讀查詢「下載完成 → 自動接力轉錄／建索引」接力作業進度、可選關鍵字命中摘要，以及各 stream_key 的實際磁碟下載證據（是否觀察到檔案／.part 成長／not_started_or_missing，不含任何本機磁碟路徑）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": {
+                            "type": ["string", "null"],
+                            "maxLength": 64,
+                            "description": "選填接力作業 ID（省略則回傳最近任務摘要）。",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "vtpulse_install_env_component",
                 "description": f"透過官方白名單單鍵補齊缺失環境元件（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}；嚴禁自訂網址、路徑或任意指令；受僅本機模式與安裝互斥鎖保護）。",
                 "inputSchema": {
@@ -1624,6 +1789,62 @@ class VTPulseMCPServer:
                                 },
                             },
                             "required": ["mode", "title", "members"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_start_relay",
+                        "description": "建立「下載完成 → 自動接力分頁 3 轉 SRT → 更新 search_index.db 全文索引（可選關鍵字檢索）」背景接力管線任務，立即回傳 job_id 與磁碟實測下載證據（單槽互斥防 VRAM 過載，嚴守僅本機模式；需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "stream_keys": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": MAX_RELAY_STREAM_KEYS,
+                                    "items": {"type": "string"},
+                                    "description": f"有序邏輯 stream_key 清單（必填，1～{MAX_RELAY_STREAM_KEYS} 筆；嚴禁傳入本機磁碟路徑）。",
+                                },
+                                "glossary_category": {
+                                    "type": ["string", "null"],
+                                    "maxLength": 120,
+                                    "description": "選填專名詞庫分類名稱。",
+                                },
+                                "diarize_enabled": {
+                                    "type": ["boolean", "null"],
+                                    "default": False,
+                                    "description": "選填是否啟用離線語者分離。",
+                                },
+                                "search_query": {
+                                    "type": ["string", "null"],
+                                    "maxLength": MAX_TITLE_LEN,
+                                    "description": "選填索引完成後自動執行的本機關鍵字檢索詞（例如「可愛」）。",
+                                },
+                                "on_error": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_RELAY_ON_ERROR) + [None],
+                                    "default": "continue",
+                                    "description": "選填單場失敗時策略：continue（記錄原因並續跑下一場，預設）或 stop（中止後續場次）。",
+                                },
+                            },
+                            "required": ["stream_keys"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_cancel_relay",
+                        "description": "取消指定接力作業尚未開始的接力步驟（絕不刪除任何已下載影片或已產出 SRT 字幕檔；需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "job_id": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 64,
+                                    "description": "必填接力作業 job_id。",
+                                },
+                            },
+                            "required": ["job_id"],
                             "additionalProperties": False,
                         },
                     },
@@ -2136,6 +2357,24 @@ class VTPulseMCPServer:
                 return self._tool_err(str(data.get("error") or f"讀取逐字稿失敗（HTTP {status}）。"))
             return self._tool_ok(_sanitize_transcript_payload(data, max_items=limit_val))
 
+        if name == "vtpulse_get_relay_status":
+            raw_jid = arguments.get("job_id")
+            jid_str = ""
+            if raw_jid is not None and str(raw_jid).strip():
+                jid_str = _clean_text_strict(raw_jid, 64)
+                if "\\" in jid_str or "/" in jid_str or ".." in jid_str:
+                    return self._tool_err("job_id 格式無效（不可包含路徑符號）。")
+            path = "/api/relay/status"
+            if jid_str:
+                path += f"?job_id={urllib.parse.quote(jid_str, safe='')}"
+            try:
+                status, data = self.bridge.request_json("GET", path)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"查詢接力管線狀態失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_relay_status_payload(data))
+
         if name in PIPELINE_TOOL_NAMES and not self.allow_pipeline:
             return self._tool_err(
                 f"已拒絕呼叫 {name}：寫入／觸發型剪輯與分析管線工具預設關閉。"
@@ -2503,6 +2742,58 @@ class VTPulseMCPServer:
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"建立企劃排程失敗（HTTP {status}）。"))
             return self._tool_ok(_sanitize_relay_or_collab_payload(data))
+
+        if name == "vtpulse_start_relay":
+            for forbidden_k in ("output_path", "output_dir", "folder_path", "path", "dir", "dest", "file_path"):
+                if forbidden_k in arguments and arguments[forbidden_k] is not None:
+                    return self._tool_err("基於安全護欄，vtpulse_start_relay 不接受本機磁碟路徑參數。")
+            raw_keys = arguments.get("stream_keys")
+            if not isinstance(raw_keys, list) or not raw_keys:
+                return self._tool_err("stream_keys 必須為非空字串陣列。")
+            if len(raw_keys) > MAX_RELAY_STREAM_KEYS:
+                return self._tool_err(f"stream_keys 單次上限為 {MAX_RELAY_STREAM_KEYS} 筆。")
+            clean_keys: List[str] = []
+            for idx, item in enumerate(raw_keys, start=1):
+                ok_sk, sk_or_err = _validate_logical_stream_key(item, field_name=f"stream_keys[{idx}]")
+                if not ok_sk:
+                    return self._tool_err(sk_or_err)
+                clean_keys.append(sk_or_err)
+            raw_on_err = arguments.get("on_error")
+            on_err_str = str(raw_on_err).strip().lower() if (raw_on_err is not None and str(raw_on_err).strip()) else "continue"
+            if on_err_str not in VALID_RELAY_ON_ERROR:
+                return self._tool_err(f"不支援的 on_error 參數（僅允許 {', '.join(VALID_RELAY_ON_ERROR)}）。")
+            raw_diar = arguments.get("diarize_enabled")
+            if raw_diar is not None and not isinstance(raw_diar, bool):
+                return self._tool_err("diarize_enabled 必須為布林值。")
+            payload_relay: Dict[str, Any] = {
+                "stream_keys": clean_keys,
+                "glossary_category": _sanitize_no_sensitive_or_path(arguments.get("glossary_category"), 120, replace_path_with=""),
+                "diarize_enabled": bool(raw_diar) if raw_diar is not None else False,
+                "search_query": _sanitize_no_sensitive_or_path(arguments.get("search_query"), MAX_TITLE_LEN, replace_path_with=""),
+                "on_error": on_err_str,
+            }
+            try:
+                status, data = self.bridge.request_json("POST", "/api/relay/start", payload_relay)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"啟動自動接力管線失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_relay_start_payload(data))
+
+        if name == "vtpulse_cancel_relay":
+            raw_jid = arguments.get("job_id")
+            if not isinstance(raw_jid, str) or not raw_jid.strip():
+                return self._tool_err("job_id 必須為非空字串。")
+            jid_str = _clean_text_strict(raw_jid, 64)
+            if not jid_str or "\\" in jid_str or "/" in jid_str or ".." in jid_str:
+                return self._tool_err("job_id 格式無效（不可包含路徑符號）。")
+            try:
+                status, data = self.bridge.request_json("POST", "/api/relay/cancel", {"job_id": jid_str})
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"取消自動接力管線失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_relay_cancel_payload(data))
 
         if name == "vtpulse_install_env_component":
             raw_comp = arguments.get("component")

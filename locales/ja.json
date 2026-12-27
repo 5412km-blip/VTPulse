@@ -1570,5 +1570,13 @@
   "mcp_p2.err_invalid_project_mode": "未対応の企画モードです（relay または collab のみ対応）。",
   "mcp_p2.err_project_title_required": "企画タイトルは空欄にできません。",
   "mcp_p2.err_project_members_required": "有効なメンバーを 1 件以上指定してください。",
-  "mcp_p2.project_created": "企画「{title}」（メンバー {count} 名）を作成しました。"
+  "mcp_p2.project_created": "企画「{title}」（メンバー {count} 名）を作成しました。",
+  "mcp_relay.log_transcribe_start": "[自動リレー] {stream_key}（{filename}）の文字起こしを単一スロットで開始しました...",
+  "mcp_relay.log_transcribe_done": "[自動リレー] {stream_key} の文字起こしが完了しました → {filename}（全 {count} 件）。",
+  "mcp_relay.err_not_ready": "自動リレーパイプラインの準備ができていません。",
+  "mcp_relay.err_stream_keys_empty": "有効な stream_key を 1 件以上指定してください。",
+  "mcp_relay.log_job_started": "[自動リレー] リレー作業 {job_id} を作成しました（全 {count} 件）。",
+  "mcp_relay.msg_job_started": "自動リレー作業 {job_id}（全 {count} 件）を開始しました。保存完了後に順番に文字起こしと索引登録を行います。",
+  "mcp_relay.log_job_cancelled": "[自動リレー] 作業 {job_id} の未開始ステップ {count} 件をキャンセルしました（既存の動画・字幕は保持されます）。",
+  "mcp_relay.msg_job_cancelled": "自動リレー作業 {job_id} の未開始ステップをキャンセルしました（既存の動画・SRT は削除しません）。"
 }
