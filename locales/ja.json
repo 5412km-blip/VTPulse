@@ -1345,7 +1345,6 @@
   "tab3.disable_vad_tip": "既定では VAD が無音・非音声区間を自動カットして高速化と誤認識防止を行います。オンにすると全区間をフィルタなしで文字起こしするため、歌枠・抽出済みボーカル・小声の抜け対策に適しています（通常雑談はオフ推奨）。",
   "tab3.diarize_enable": "👥 話者分離（コラボ向け）",
   "tab3.diarize_speakers_lbl": "人数：",
-  "tab3.diarize_speakers_auto": "自動",
   "tab3.diarize_speakers_n": "{n}人",
   "tab3.diarize_output_lbl": "出力：",
   "tab3.diarize_out_merged": "統合（話者タグ付き）",

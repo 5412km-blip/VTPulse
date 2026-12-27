@@ -1345,7 +1345,6 @@
   "tab3.disable_vad_tip": "By default, VAD filters out silent/non-speech segments to speed up transcription and prevent hallucinations. Enable this to transcribe the entire audio without filtering—best for singing, separated vocals, or soft speech (keep off for normal talking streams).",
   "tab3.diarize_enable": "👥 Diarize Speakers",
   "tab3.diarize_speakers_lbl": "Speakers:",
-  "tab3.diarize_speakers_auto": "Auto",
   "tab3.diarize_speakers_n": "{n}",
   "tab3.diarize_output_lbl": "Output:",
   "tab3.diarize_out_merged": "Merged ([Speaker])",

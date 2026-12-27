@@ -1345,7 +1345,6 @@
   "tab3.disable_vad_tip": "預設會先用 VAD 自動切掉無人聲／靜音段以加快速度並防幻覺；勾選後將關閉過濾、強制全段完整辨識，適合唱歌、純人聲分離檔或輕聲漏句時開啟（一般雜談建議維持關閉）。",
   "tab3.diarize_enable": "👥 區分講者（訪談／連動）",
   "tab3.diarize_speakers_lbl": "人數：",
-  "tab3.diarize_speakers_auto": "自動",
   "tab3.diarize_speakers_n": "{n} 人",
   "tab3.diarize_output_lbl": "輸出：",
   "tab3.diarize_out_merged": "合併（加講者標籤）",

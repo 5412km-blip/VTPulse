@@ -1345,7 +1345,6 @@
   "tab3.disable_vad_tip": "기본적으로 VAD가 무음·비음성 구간을 자동 제거해 속도를 높이고 환각을 줄입니다. 체크하면 필터 없이 전체 구간을 인식하므로 노래, 분리된 보컬, 작은 목소리 누락 방지에 적합합니다(일반 잡담은 끄기 권장).",
   "tab3.diarize_enable": "👥 화자 분리 (합방/인터뷰)",
   "tab3.diarize_speakers_lbl": "인원:",
-  "tab3.diarize_speakers_auto": "자동",
   "tab3.diarize_speakers_n": "{n}명",
   "tab3.diarize_output_lbl": "출력:",
   "tab3.diarize_out_merged": "병합 (화자 태그)",

@@ -1500,6 +1500,9 @@ def run_gui_smoke() -> int:
                         got_vad = str(app.srt_disable_vad_cb.cget("text"))
                         if got_vad != exp_vad:
                             tab3_diar_fails.append(f"{lang_c} disable_vad 文案不符: {got_vad!r} != {exp_vad!r}")
+                        spk_vals = list(app.srt_diarize_speakers_cb.cget("values") or ())
+                        if len(spk_vals) != 5 or any(v in ("自動", "Auto", "자동") for v in spk_vals):
+                            tab3_diar_fails.append(f"{lang_c} 人數下拉選項異常: {spk_vals!r}")
                         win_r = app.winfo_rootx() + app.winfo_width()
                         win_b = app.winfo_rooty() + app.winfo_height()
                         for w_name, w_obj in (

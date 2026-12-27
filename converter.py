@@ -1306,7 +1306,7 @@ class ClipperApp(tk.Tk):
         self.srt_ai_proofread_var = tk.BooleanVar(value=False)
         self.srt_disable_vad_var = tk.BooleanVar(value=False)
         self.srt_diarize_enabled_var = tk.BooleanVar(value=False)
-        self.srt_diarize_speakers_key: str = "auto"
+        self.srt_diarize_speakers_key: str = "2"
         self.srt_diarize_speakers_var = tk.StringVar(value="")
         self.srt_diarize_output_mode_key: str = "merged"
         self.srt_diarize_output_mode_var = tk.StringVar(value="")
@@ -6357,11 +6357,11 @@ class ClipperApp(tk.Tk):
 
     def _srt_diarize_speaker_options(self) -> List[tuple[str, str]]:
         return [
-            ("auto", t("tab3.diarize_speakers_auto")),
             ("2", t("tab3.diarize_speakers_n", n=2)),
             ("3", t("tab3.diarize_speakers_n", n=3)),
             ("4", t("tab3.diarize_speakers_n", n=4)),
             ("5", t("tab3.diarize_speakers_n", n=5)),
+            ("6", t("tab3.diarize_speakers_n", n=6)),
         ]
 
     def _srt_diarize_output_options(self) -> List[tuple[str, str]]:
@@ -6376,7 +6376,7 @@ class ClipperApp(tk.Tk):
         spk_labels = [lbl for _k, lbl in spk_opts]
         spk_map = dict(spk_opts)
         if self.srt_diarize_speakers_key not in spk_map:
-            self.srt_diarize_speakers_key = "auto"
+            self.srt_diarize_speakers_key = "2"
         if hasattr(self, "srt_diarize_speakers_cb"):
             self.srt_diarize_speakers_cb.configure(values=spk_labels)
         self.srt_diarize_speakers_var.set(spk_map[self.srt_diarize_speakers_key])
@@ -7337,8 +7337,8 @@ class ClipperApp(tk.Tk):
             if getattr(self, "srt_diarize_enabled_var", None) is not None
             else False
         )
-        diarize_speakers_key = str(getattr(self, "srt_diarize_speakers_key", "auto") or "auto").strip().lower()
-        diarize_num_speakers = int(diarize_speakers_key) if diarize_speakers_key.isdigit() else -1
+        diarize_speakers_key = str(getattr(self, "srt_diarize_speakers_key", "2") or "2").strip().lower()
+        diarize_num_speakers = int(diarize_speakers_key) if diarize_speakers_key in ("2", "3", "4", "5", "6") else 2
         diarize_output_mode = str(getattr(self, "srt_diarize_output_mode_key", "merged") or "merged").strip().lower()
         if diarize_output_mode not in ("merged", "split", "both"):
             diarize_output_mode = "merged"
@@ -8101,9 +8101,8 @@ class ClipperApp(tk.Tk):
             if "srt_diarize_enabled" in data and hasattr(self, "srt_diarize_enabled_var"):
                 self.srt_diarize_enabled_var.set(bool(data["srt_diarize_enabled"]))
             if "srt_diarize_speakers" in data:
-                spk_v = str(data.get("srt_diarize_speakers") or "auto").strip().lower()
-                if spk_v in ("auto", "2", "3", "4", "5"):
-                    self.srt_diarize_speakers_key = spk_v
+                spk_v = str(data.get("srt_diarize_speakers") or "2").strip().lower()
+                self.srt_diarize_speakers_key = spk_v if spk_v in ("2", "3", "4", "5", "6") else "2"
             if "srt_diarize_output_mode" in data:
                 out_v = str(data.get("srt_diarize_output_mode") or "merged").strip().lower()
                 if out_v in ("merged", "split", "both"):
@@ -8389,7 +8388,11 @@ class ClipperApp(tk.Tk):
                     if getattr(self, "srt_diarize_enabled_var", None) is not None
                     else False
                 ),
-                "srt_diarize_speakers": str(getattr(self, "srt_diarize_speakers_key", "auto") or "auto").strip().lower(),
+                "srt_diarize_speakers": (
+                    str(getattr(self, "srt_diarize_speakers_key", "2") or "2").strip().lower()
+                    if str(getattr(self, "srt_diarize_speakers_key", "2") or "2").strip().lower() in ("2", "3", "4", "5", "6")
+                    else "2"
+                ),
                 "srt_diarize_output_mode": str(getattr(self, "srt_diarize_output_mode_key", "merged") or "merged").strip().lower(),
                 "ai_chunk_size": _safe_get_tk_int(self.ai_chunk_size_var, 5, min_val=1, max_val=30),
                 "ai_timeout_sec": _safe_get_tk_int(self.ai_timeout_sec_var, 90, min_val=20, max_val=300),

@@ -1924,8 +1924,8 @@ def rescore_segments_with_voiceprints(
     """
     純 Python 確定性「逐句聲紋複檢」演算法：
     - 規則 A（已配對已知主播之間互校）：當本場已配對出 ≥ 2 位已知主播集合 K，針對歸在 A∈K 的有效句向量，
-      若另一位已知主播 B∈K 滿足 score(B) >= max(0.45, threshold - 0.14) 且 score(B) - score(A) >= 0.08，
-      改歸屬為 B。若僅配對出 1 位已知主播且聲紋庫共有 ≥ 2 位，則採嚴格門檻 score(B) >= threshold 才切換。
+      須嚴格達標 score(B) >= threshold 且 score(B) - score(A) >= 0.08 才改歸屬為 B（防唱歌／模糊句誤搬）。
+      若僅配對出 1 位已知主播且聲紋庫共有 ≥ 2 位，同樣採嚴格門檻 score(B) >= threshold 才切換。
     - 規則 B（未配對異常群集回收）：針對歸於未配對講者（如講者3）的句子，僅當某已知主播 B∈K
       嚴格達標 score(B) >= threshold 且領先第二高分（含其他已知主播與該未配對群集自身質心）>= 0.08 時，
       才拉回 B，絕不將真正的新來賓硬貼成已知主播。
@@ -1990,7 +1990,6 @@ def rescore_segments_with_voiceprints(
         if nc:
             norm_cluster_embs[str(cid or "").strip()] = nc
 
-    rule_a_floor = max(0.45, round(eff_th - 0.14, 4))
     updated: List[DiarizedSrtSegment] = []
     corrected_count = 0
 
@@ -2007,12 +2006,12 @@ def rescore_segments_with_voiceprints(
         new_sid = cur_sid
 
         if cur_name in known_names:
-            # 規則 A：已配對已知主播之間互校
+            # 規則 A：已配對已知主播之間嚴格互校（須嚴格 >= threshold 且領先 >= margin，防唱歌／模糊句誤搬）
             if len(known_names) >= 2:
                 scores_k = {nm: cosine_similarity(emb, vp_centroids[nm]) for nm in known_names}
                 best_b, best_score = max(scores_k.items(), key=lambda kv: (kv[1], kv[0]))
                 cur_score = scores_k[cur_name]
-                if best_b != cur_name and best_score >= rule_a_floor and (best_score - cur_score) >= eff_margin:
+                if best_b != cur_name and best_score >= eff_th and (best_score - cur_score) >= eff_margin:
                     new_name = best_b
                     new_sid = known_name_to_sid.get(best_b, cur_sid)
             elif len(vp_centroids) >= 2:

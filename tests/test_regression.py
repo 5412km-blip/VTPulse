@@ -17731,14 +17731,14 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
             self.assertEqual(len(extracted), 1)
             self.assertTrue((dest / "sherpa-onnx-pyannote-segmentation-3-0" / "model.onnx").is_file())
 
-        # 2. 分頁 3 新設定項持久化讀寫（完全隔離暫存 config.json，絕不碰本機 config.json）
+        # 2. 分頁 3 新設定項持久化讀寫＋舊設定 "auto" 向下相容正規化為 "2"（完全隔離暫存 config.json）
         with tempfile.TemporaryDirectory() as td:
             iso_cfg = Path(td) / "config.json"
             iso_cfg.write_text(
                 json.dumps(
                     {
                         "srt_diarize_enabled": True,
-                        "srt_diarize_speakers": "3",
+                        "srt_diarize_speakers": "auto",
                         "srt_diarize_output_mode": "both",
                     },
                     ensure_ascii=False,
@@ -17754,20 +17754,24 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
                  mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True):
                 app = converter.ClipperApp()
                 try:
+                    # 舊版 "auto" 須自動靜默正規化為 "2"，且選項僅包含 2~6 人（不含自動）
                     self.assertTrue(bool(app.srt_diarize_enabled_var.get()))
-                    self.assertEqual(app.srt_diarize_speakers_key, "3")
+                    self.assertEqual(app.srt_diarize_speakers_key, "2")
+                    spk_keys = [k for k, _lbl in app._srt_diarize_speaker_options()]
+                    self.assertEqual(spk_keys, ["2", "3", "4", "5", "6"])
+                    self.assertNotIn("auto", spk_keys)
                     self.assertEqual(app.srt_diarize_output_mode_key, "both")
                     self.assertEqual(str(app.srt_diarize_speakers_cb.cget("state")), "readonly")
                     self.assertEqual(str(app.srt_diarize_output_cb.cget("state")), "readonly")
 
                     app.srt_diarize_enabled_var.set(False)
-                    app.srt_diarize_speakers_key = "2"
+                    app.srt_diarize_speakers_key = "6"
                     app.srt_diarize_output_mode_key = "split"
                     app._sync_srt_diarize_ui_state()
                     app._save_config()
                     saved = json.loads(iso_cfg.read_text(encoding="utf-8"))
                     self.assertIs(saved["srt_diarize_enabled"], False)
-                    self.assertEqual(saved["srt_diarize_speakers"], "2")
+                    self.assertEqual(saved["srt_diarize_speakers"], "6")
                     self.assertEqual(saved["srt_diarize_output_mode"], "split")
                 finally:
                     app._shutdown_started = True
@@ -18128,8 +18132,8 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
                 sd.DiarizedSrtSegment(0.0, 2.0, "我是洛可悠", speaker="灰妲", speaker_id="speaker_0"),
                 # 1: 規則 A 差距不足 0.08（洛可 0.72 vs 灰妲 0.69 -> 差 0.03 < 0.08，保守維持灰妲）
                 sd.DiarizedSrtSegment(2.0, 4.0, "曖昧句維持原歸屬", speaker="灰妲", speaker_id="speaker_0"),
-                # 2: 規則 A 純雜音低分（洛可 0.40 < floor 0.48 -> 保守維持灰妲）
-                sd.DiarizedSrtSegment(4.0, 5.5, "純雜音不亂拉", speaker="灰妲", speaker_id="speaker_0"),
+                # 2: 規則 A 嚴格門檻防誤搬（唱歌／模糊句洛可 0.56 < 門檻 0.62，雖領先灰妲 0.35 達 0.21 仍保守維持灰妲）
+                sd.DiarizedSrtSegment(4.0, 5.5, "唱歌模糊句低於門檻不誤搬", speaker="灰妲", speaker_id="speaker_0"),
                 # 3: 規則 B 異常群集回收（歸在講者3，實際高度像洛可 0.90 >= 0.62 且大幅領先 speaker_2 質心）
                 sd.DiarizedSrtSegment(6.0, 8.0, "被拆散的洛可句", speaker="講者3", speaker_id="speaker_2"),
                 # 4: 規則 B 新來賓保護（分數遠低於 0.62 -> 維持講者3）
@@ -18140,9 +18144,9 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
                 sd.DiarizedSrtSegment(12.0, 12.3, "嗯", speaker="灰妲", speaker_id="speaker_0"),
             ]
             asr_embs = [
-                [0.41, 0.85, 0.0, 0.33],   # 0 -> 拉回洛可
-                [0.69, 0.72, 0.0, 0.0],    # 1 -> 維持灰妲
-                [0.20, 0.40, 0.0, 0.89],   # 2 -> 維持灰妲
+                [0.41, 0.85, 0.0, 0.33],   # 0 -> 嚴格達標 (0.85 >= 0.62, 差 0.44 >= 0.08) 拉回洛可
+                [0.69, 0.72, 0.0, 0.0],    # 1 -> 差距不足 0.08 維持灰妲
+                [0.35, 0.56, 0.0, 0.75],   # 2 -> 0.56 < 0.62（低於嚴格門檻）維持灰妲不誤搬
                 [0.10, 0.90, 0.20, 0.37],  # 3 -> 救回洛可
                 [0.15, 0.15, 0.97, 0.0],   # 4 -> 保護講者3
                 [0.65, 0.0, 0.76, 0.0],    # 5 -> 保護講者3（自身群集 0.76 > 0.65）
