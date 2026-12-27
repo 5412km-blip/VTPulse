@@ -2468,6 +2468,7 @@ def build_vtpulse_mcp_server_entry(
     server_script: Optional[Path] = None,
     project_root: Optional[Path] = None,
     allow_stop: bool = False,
+    allow_pipeline: bool = False,
 ) -> Dict[str, Any]:
     """組出 mcpServers.vtpulse 物件（保證使用 python.exe、含 cwd，絕不含任何 Token 或 API Key）。"""
     root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
@@ -2476,6 +2477,8 @@ def build_vtpulse_mcp_server_entry(
     args: List[str] = [str(srv_path)]
     if allow_stop:
         args.append("--allow-stop")
+    if allow_pipeline:
+        args.append("--allow-pipeline")
     return {
         "command": str(py_path),
         "args": args,
@@ -2489,6 +2492,7 @@ def build_claude_desktop_mcp_config(
     server_script: Optional[Path] = None,
     project_root: Optional[Path] = None,
     allow_stop: bool = False,
+    allow_pipeline: bool = False,
 ) -> str:
     """動態組出合法的 MCP 客戶端設定 JSON 片段（保證使用 python.exe、含 cwd、絕不含任何 Token 或 API Key）。"""
     entry = build_vtpulse_mcp_server_entry(
@@ -2496,6 +2500,7 @@ def build_claude_desktop_mcp_config(
         server_script=server_script,
         project_root=project_root,
         allow_stop=allow_stop,
+        allow_pipeline=allow_pipeline,
     )
     payload = {
         "mcpServers": {
@@ -2584,6 +2589,7 @@ def build_codex_mcp_toml_block(
     server_script: Optional[Path] = None,
     project_root: Optional[Path] = None,
     allow_stop: bool = False,
+    allow_pipeline: bool = False,
 ) -> str:
     """純標準庫產生 ChatGPT Desktop / Codex 用的 [mcp_servers.vtpulse] TOML 區塊（絕不含 Token 或 pythonw.exe）。"""
     entry = build_vtpulse_mcp_server_entry(
@@ -2591,6 +2597,7 @@ def build_codex_mcp_toml_block(
         server_script=server_script,
         project_root=project_root,
         allow_stop=allow_stop,
+        allow_pipeline=allow_pipeline,
     )
     cmd_lit = json.dumps(entry["command"], ensure_ascii=False)
     args_lit = "[" + ", ".join(json.dumps(a, ensure_ascii=False) for a in entry["args"]) + "]"
@@ -2698,6 +2705,7 @@ def _inspect_codex_toml_registration(path: Path, info: Dict[str, Any]) -> Dict[s
     has_pythonw = bool(re.search(r"(?i)pythonw\.exe", sec_blob))
     has_cwd = bool(re.search(r"(?m)^\s*cwd\s*=", sec_blob))
     info["allow_stop"] = "--allow-stop" in sec_blob
+    info["allow_pipeline"] = "--allow-pipeline" in sec_blob
     info["needs_update"] = has_pythonw or (not has_cwd)
     return info
 
@@ -2742,6 +2750,7 @@ def inspect_mcp_client_registration(
         "needs_update": False,
         "invalid_json": False,
         "allow_stop": False,
+        "allow_pipeline": False,
     }
     if target_id == MCP_TARGET_CODEX:
         return _inspect_codex_toml_registration(path, info)
@@ -2763,6 +2772,7 @@ def inspect_mcp_client_registration(
         cwd_str = str(entry.get("cwd") or "").strip()
         args_val = entry.get("args")
         info["allow_stop"] = isinstance(args_val, list) and ("--allow-stop" in args_val)
+        info["allow_pipeline"] = isinstance(args_val, list) and ("--allow-pipeline" in args_val)
         info["needs_update"] = cmd_str.lower().endswith("pythonw.exe") or (not cwd_str)
     return info
 
@@ -2776,6 +2786,7 @@ def _install_vtpulse_mcp_to_codex_toml(
     path: Path,
     *,
     allow_stop: bool = False,
+    allow_pipeline: bool = False,
     python_exe: Optional[Path] = None,
     server_script: Optional[Path] = None,
     project_root: Optional[Path] = None,
@@ -2786,6 +2797,7 @@ def _install_vtpulse_mcp_to_codex_toml(
         server_script=server_script,
         project_root=project_root,
         allow_stop=allow_stop,
+        allow_pipeline=allow_pipeline,
     )
     orig_text = ""
     orig_bytes: Optional[bytes] = None
@@ -2876,6 +2888,7 @@ def install_vtpulse_mcp_to_client(
     target_id: str,
     *,
     allow_stop: bool = False,
+    allow_pipeline: bool = False,
     config_path: Optional[Path] = None,
     python_exe: Optional[Path] = None,
     server_script: Optional[Path] = None,
@@ -2905,6 +2918,7 @@ def install_vtpulse_mcp_to_client(
         return _install_vtpulse_mcp_to_codex_toml(
             path,
             allow_stop=allow_stop,
+            allow_pipeline=allow_pipeline,
             python_exe=python_exe,
             server_script=server_script,
             project_root=project_root,
@@ -2940,6 +2954,7 @@ def install_vtpulse_mcp_to_client(
         server_script=server_script,
         project_root=project_root,
         allow_stop=allow_stop,
+        allow_pipeline=allow_pipeline,
     )
     try:
         _atomic_write_json_file(path, data)
@@ -3024,6 +3039,7 @@ def detect_all_mcp_clients(
 def install_vtpulse_mcp_to_all_detected(
     *,
     allow_stop: bool = False,
+    allow_pipeline: bool = False,
     python_exe: Optional[Path] = None,
     server_script: Optional[Path] = None,
     project_root: Optional[Path] = None,
@@ -3056,6 +3072,7 @@ def install_vtpulse_mcp_to_all_detected(
         ok, msg = install_vtpulse_mcp_to_client(
             item["target_id"],
             allow_stop=allow_stop,
+            allow_pipeline=allow_pipeline,
             config_path=Path(item["path"]),
             python_exe=python_exe,
             server_script=server_script,
@@ -3154,6 +3171,10 @@ class AdvancedMcpDialog(tk.Toplevel):
             tid: tk.StringVar(value="") for tid in _MCP_ALL_TARGETS
         }
         self.allow_stop_var = tk.BooleanVar(value=False)
+        _app_allow_pipeline = getattr(app, "mcp_allow_pipeline_var", None)
+        self.allow_pipeline_var = tk.BooleanVar(
+            value=bool(_app_allow_pipeline.get()) if _app_allow_pipeline is not None else False
+        )
         self.mcp_enabled_var = tk.BooleanVar(value=bool(app.mcp_enabled_var.get()))
         self.mcp_transport_var = tk.StringVar(value=app.mcp_transport_var.get() or "http")
         self.mcp_endpoint_var = tk.StringVar(value=app.mcp_endpoint_var.get() or "http://127.0.0.1:8000/mcp")
@@ -3205,7 +3226,7 @@ class AdvancedMcpDialog(tk.Toplevel):
 
         self._build_server_section(content)
         self._build_client_section(content)
-        for var in (self.mcp_enabled_var, self.mcp_transport_var, self.mcp_endpoint_var):
+        for var in (self.allow_pipeline_var, self.mcp_enabled_var, self.mcp_transport_var, self.mcp_endpoint_var):
             tid = var.trace_add("write", self._update_dirty_state)
             self._dirty_trace_records.append((var, tid))
         self._initial_snapshot = self._capture_client_snapshot()
@@ -3265,7 +3286,32 @@ class AdvancedMcpDialog(tk.Toplevel):
             sec_a,
             textvariable=self.allow_stop_notice_var,
             foreground="#b45309",
-            wraplength=580,
+            wraplength=560,
+            justify="left",
+            font=("Microsoft JhengHei UI", 8, "bold"),
+        ).pack(anchor="w", padx=10, pady=(0, 4))
+
+        self.allow_pipeline_chk = ttk.Checkbutton(
+            sec_a,
+            text=t("mcp_adv.allow_pipeline_checkbox"),
+            variable=self.allow_pipeline_var,
+            command=self._on_allow_pipeline_toggled,
+        )
+        self.allow_pipeline_chk.pack(anchor="w", padx=10, pady=(2, 0))
+        ttk.Label(
+            sec_a,
+            text=t("mcp_adv.allow_pipeline_desc"),
+            wraplength=560,
+            justify="left",
+            style="Muted.TLabel",
+            font=("Microsoft JhengHei UI", 8),
+        ).pack(anchor="w", padx=26, pady=(0, 2))
+        self.allow_pipeline_notice_var = tk.StringVar(value="")
+        ttk.Label(
+            sec_a,
+            textvariable=self.allow_pipeline_notice_var,
+            foreground="#b45309",
+            wraplength=560,
             justify="left",
             font=("Microsoft JhengHei UI", 8, "bold"),
         ).pack(anchor="w", padx=10, pady=(0, 4))
@@ -3483,12 +3529,17 @@ class AdvancedMcpDialog(tk.Toplevel):
             parent=self,
         ):
             return
-        res = install_vtpulse_mcp_to_all_detected(allow_stop=bool(self.allow_stop_var.get()))
+        res = install_vtpulse_mcp_to_all_detected(
+            allow_stop=bool(self.allow_stop_var.get()),
+            allow_pipeline=bool(self.allow_pipeline_var.get()),
+        )
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if res["ok"]:
             if hasattr(self, "allow_stop_notice_var"):
                 self.allow_stop_notice_var.set("")
+            if hasattr(self, "allow_pipeline_notice_var"):
+                self.allow_pipeline_notice_var.set("")
             messagebox.showinfo(t("mcp_adv.install_ok_title"), res["message"], parent=self)
         else:
             messagebox.showwarning(t("mcp_adv.install_fail_title"), res["message"], parent=self)
@@ -3527,12 +3578,15 @@ class AdvancedMcpDialog(tk.Toplevel):
         ok, msg = install_vtpulse_mcp_to_client(
             target_id,
             allow_stop=bool(self.allow_stop_var.get()),
+            allow_pipeline=bool(self.allow_pipeline_var.get()),
         )
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if ok:
             if hasattr(self, "allow_stop_notice_var"):
                 self.allow_stop_notice_var.set("")
+            if hasattr(self, "allow_pipeline_notice_var"):
+                self.allow_pipeline_notice_var.set("")
             messagebox.showinfo(t("mcp_adv.install_ok_title"), msg, parent=self)
         else:
             messagebox.showwarning(t("mcp_adv.install_fail_title"), msg, parent=self)
@@ -3556,9 +3610,10 @@ class AdvancedMcpDialog(tk.Toplevel):
 
     def _build_current_target_preview_text(self) -> str:
         allow_stop = bool(self.allow_stop_var.get())
+        allow_pipeline = bool(self.allow_pipeline_var.get())
         if self._current_target_id() == MCP_TARGET_CODEX:
-            return build_codex_mcp_toml_block(allow_stop=allow_stop)
-        return build_claude_desktop_mcp_config(allow_stop=allow_stop)
+            return build_codex_mcp_toml_block(allow_stop=allow_stop, allow_pipeline=allow_pipeline)
+        return build_claude_desktop_mcp_config(allow_stop=allow_stop, allow_pipeline=allow_pipeline)
 
     def _on_allow_stop_toggled(self) -> None:
         self._refresh_config_preview()
@@ -3568,6 +3623,15 @@ class AdvancedMcpDialog(tk.Toplevel):
                 self.allow_stop_notice_var.set(t("mcp_adv.allow_stop_reapply_hint"))
             else:
                 self.allow_stop_notice_var.set("")
+
+    def _on_allow_pipeline_toggled(self) -> None:
+        self._refresh_config_preview()
+        if hasattr(self, "allow_pipeline_notice_var"):
+            has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
+            if has_registered:
+                self.allow_pipeline_notice_var.set(t("mcp_adv.allow_pipeline_reapply_hint"))
+            else:
+                self.allow_pipeline_notice_var.set("")
 
     def _refresh_config_preview(self) -> None:
         cfg_text = self._build_current_target_preview_text()
@@ -3646,6 +3710,7 @@ class AdvancedMcpDialog(tk.Toplevel):
 
     def _capture_client_snapshot(self) -> Dict[str, Any]:
         return {
+            "mcp_allow_pipeline": bool(self.allow_pipeline_var.get()),
             "mcp_enabled": bool(self.mcp_enabled_var.get()),
             "mcp_transport": self.mcp_transport_var.get().strip() or "http",
             "mcp_endpoint": self.mcp_endpoint_var.get().strip(),
@@ -3664,6 +3729,8 @@ class AdvancedMcpDialog(tk.Toplevel):
             self.client_save_status_var.set("")
 
     def _save_client_settings(self) -> None:
+        if hasattr(self.app, "mcp_allow_pipeline_var") and self.app.mcp_allow_pipeline_var is not None:
+            self.app.mcp_allow_pipeline_var.set(bool(self.allow_pipeline_var.get()))
         self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))
         self.app.mcp_transport_var.set(self.mcp_transport_var.get().strip() or "http")
         self.app.mcp_endpoint_var.set(self.mcp_endpoint_var.get().strip())

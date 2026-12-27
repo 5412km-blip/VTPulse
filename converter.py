@@ -1362,6 +1362,7 @@ class ClipperApp(tk.Tk):
         self._manual_update_checking: bool = False
         self._update_dialog_window: Optional[Any] = None
         self.mcp_enabled_var = tk.BooleanVar(value=False)
+        self.mcp_allow_pipeline_var = tk.BooleanVar(value=False)
         self.mcp_transport_var = tk.StringVar(value="http")
         self.mcp_endpoint_var = tk.StringVar(value="http://127.0.0.1:8000/mcp")
         self.ai_chunk_size_var = tk.IntVar(value=5)
@@ -8271,6 +8272,8 @@ class ClipperApp(tk.Tk):
                 self.ui_language_var.set(UI_LANGUAGE_LABELS.get(_lang_c, UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE]))
             if "mcp_enabled" in data:
                 self.mcp_enabled_var.set(bool(data["mcp_enabled"]))
+            if "mcp_allow_pipeline" in data:
+                self.mcp_allow_pipeline_var.set(bool(data["mcp_allow_pipeline"]))
             if "mcp_transport" in data and str(data["mcp_transport"]).strip() in ("http", "stdio"):
                 self.mcp_transport_var.set(str(data["mcp_transport"]).strip())
             if "mcp_endpoint" in data:
@@ -8538,6 +8541,11 @@ class ClipperApp(tk.Tk):
                 "ui_theme": resolve_theme_name(to_canonical_zh(self.ui_theme_var.get())),
                 "ui_language": getattr(self, "_pending_ui_language", None) or get_language(),
                 "mcp_enabled": bool(self.mcp_enabled_var.get()),
+                "mcp_allow_pipeline": (
+                    bool(self.mcp_allow_pipeline_var.get())
+                    if getattr(self, "mcp_allow_pipeline_var", None) is not None
+                    else False
+                ),
                 "mcp_transport": self.mcp_transport_var.get().strip() or "http",
                 "mcp_endpoint": self.mcp_endpoint_var.get().strip(),
                 "sheet_google_url": self.sheet_google_url_var.get().strip(),
@@ -10364,7 +10372,7 @@ class ClipperApp(tk.Tk):
             return
         self._search_window = KeywordSearchWindow(self)
 
-    def load_vod_entry_from_library(self, entry: LocalVodEntry) -> None:
+    def load_vod_entry_from_library(self, entry: LocalVodEntry, *, silent: bool = False) -> None:
         from media_ops import has_unmerged_recording_files
 
         folder = Path(__file__).resolve().parent / "downloads" / entry.folder_name
@@ -10373,7 +10381,8 @@ class ClipperApp(tk.Tk):
         if has_unmerged_recording_files(folder):
             message = t("recording.unmerged_warning")
             self.log(message)
-            messagebox.showwarning(t("app.title"), message, parent=self)
+            if not silent:
+                messagebox.showwarning(t("app.title"), message, parent=self)
         """從本機直播庫一鍵載入舊直播原片、配對彈幕／字幕，並自動載入該直播所有已切好的精華至清單"""
         self._current_vod_url = ""
         self._bridge_live_record_context = None
@@ -10434,7 +10443,7 @@ class ClipperApp(tk.Tk):
                 tr_log(f"[本機直播庫] 偵測到「{entry.title}」尚缺本機原片（.mp4），已自動將原始網址填入主頁輸入框！"
                 "（取消勾選「免載完整直播檔」即可直接補下載原片）")
             )
-        if restored_url:
+        if restored_url and not silent:
             self.after_idle(lambda url=restored_url: self._maybe_offer_bridge_markers(url))
 
         loaded_clips = [clip for _, clip in load_clips_from_mp4_batch(entry.clip_files) if clip is not None]
@@ -11867,6 +11876,551 @@ class ClipperApp(tk.Tk):
             limit=limit,
         )
 
+    def _bridge_is_tab1_busy(self) -> bool:
+        """執行緒安全檢查分頁 1 是否正在進行下載、Step 1 分析、Step 2 切片或批次佇列。"""
+        return bool(
+            getattr(self, "_step1_running", False)
+            or getattr(self, "_step2_running", False)
+            or getattr(self, "_batch_running", False)
+            or getattr(self, "_vod_cancel_token", None) is not None
+            or getattr(self, "_bridge_stream_running", False)
+        )
+
+    def _bridge_scan_library_entries(self) -> List[LocalVodEntry]:
+        """於背景執行緒安全掃描本機直播庫（不碰任何 Tkinter 變數）。"""
+        root = Path(__file__).resolve().parent
+        downloads_dir = root / "downloads"
+        clips_raw = str(self._bridge_snapshot.get("clips_dir") or "").strip()
+        clips_base = Path(clips_raw) if clips_raw else (root / "clips")
+        ext_records = dict(getattr(self, "external_vod_records", {}) or {})
+        overrides = dict(getattr(self, "vod_library_overrides", {}) or {})
+        return scan_local_vod_library(
+            downloads_dir,
+            clips_base,
+            external_records=ext_records,
+            entry_overrides=overrides,
+        )
+
+    def _bridge_search_transcripts(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀跨場搜尋本機字幕與聊天室彈幕（複用 keyword_search.py，絕不洩漏實體路徑）。"""
+        from keyword_search import search_library_transcripts
+
+        entries = self._bridge_scan_library_entries()
+        tr_cache = dict(getattr(self, "transcript_cache", {}) or {})
+        return search_library_transcripts(
+            query=str((params or {}).get("query") or ""),
+            entries=entries,
+            stream_key=str((params or {}).get("stream_key") or ""),
+            source=str((params or {}).get("source") or "all"),
+            limit=int((params or {}).get("limit", 20) or 20),
+            transcript_cache=tr_cache,
+        )
+
+    def _bridge_get_transcript(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀依 stream_key 讀取該場次字幕／逐字稿片段（支援區間與分頁，絕不洩漏實體路徑）。"""
+        from keyword_search import find_library_entry_by_stream_key, get_entry_transcript_segments
+
+        sk = str((params or {}).get("stream_key") or "").strip()
+        entries = self._bridge_scan_library_entries()
+        entry = find_library_entry_by_stream_key(entries, sk)
+        if entry is None:
+            return {
+                "ok": False,
+                "not_found": True,
+                "http_status": 404,
+                "error": t("mcp_pipeline.err_stream_not_found"),
+            }
+        tr_cache = dict(getattr(self, "transcript_cache", {}) or {})
+        return get_entry_transcript_segments(
+            entry,
+            stream_key=sk,
+            start_sec=(params or {}).get("start_sec"),
+            end_sec=(params or {}).get("end_sec"),
+            offset=int((params or {}).get("offset", 0) or 0),
+            limit=int((params or {}).get("limit", 80) or 80),
+            transcript_cache=tr_cache,
+        )
+
+    def _bridge_load_vod(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """依 stream_key 從本機直播庫載入場次至分頁 1（透過 after(0, ...) 於主執行緒安全執行）。"""
+        from keyword_search import (
+            _clean_transcript_text,
+            collect_entry_sub_files,
+            find_library_entry_by_stream_key,
+            resolve_entry_stream_key,
+        )
+
+        sk = str((payload or {}).get("stream_key") or "").strip()
+        if self._bridge_is_tab1_busy():
+            return {
+                "ok": False,
+                "busy": True,
+                "http_status": 409,
+                "error": t("mcp_pipeline.err_tab1_busy"),
+            }
+        entries = self._bridge_scan_library_entries()
+        entry = find_library_entry_by_stream_key(entries, sk)
+        if entry is None:
+            return {
+                "ok": False,
+                "not_found": True,
+                "http_status": 404,
+                "error": t("mcp_pipeline.err_stream_not_found"),
+            }
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _do_load() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if self._bridge_is_tab1_busy():
+                    result_box["res"] = {
+                        "ok": False,
+                        "busy": True,
+                        "http_status": 409,
+                        "error": t("mcp_pipeline.err_tab1_busy"),
+                    }
+                    return
+                self.load_vod_entry_from_library(entry, silent=True)
+                self._refresh_bridge_snapshot(schedule_next=False)
+                resolved_sk = resolve_entry_stream_key(entry) or sk
+                result_box["res"] = {
+                    "ok": True,
+                    "stream_key": _clean_transcript_text(resolved_sk, 200),
+                    "title": _clean_transcript_text(entry.title or entry.folder_name, 200),
+                    "streamer": _clean_transcript_text(entry.uploader, 100),
+                    "has_video": bool(entry.video_path and entry.video_path.is_file()),
+                    "has_chat": bool(entry.chat_path and entry.chat_path.is_file()),
+                    "has_subtitle": bool(collect_entry_sub_files(entry)),
+                    "clips_count": len(self.clips) if isinstance(getattr(self, "clips", None), list) else 0,
+                }
+            except Exception as exc:
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_pipeline.err_load_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _do_load)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_pipeline.err_load_failed")}
+
+    def _bridge_edit_highlights(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """統一新增／更新／移除分頁 1 候選精華列（絕不刪除任何磁碟檔案，透過 after(0, ...) 刷新 Treeview）。"""
+        from keyword_search import _clean_transcript_text
+
+        action = str((payload or {}).get("action") or "").strip().lower()
+        if action not in ("add", "update", "remove"):
+            return {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_action")}
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _do_edit() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if not isinstance(getattr(self, "clips", None), list):
+                    self.clips = []
+
+                if action == "add":
+                    s_sec = float(payload["start_sec"])
+                    e_sec = float(payload["end_sec"])
+                    if not (math.isfinite(s_sec) and math.isfinite(e_sec)) or s_sec < 0.0 or e_sec <= s_sec:
+                        result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_range")}
+                        return
+                    title_clean = _clean_transcript_text(payload.get("title"), 200)
+                    if not title_clean:
+                        result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_title_required")}
+                        return
+                    reason_clean = _clean_transcript_text(payload.get("reason"), 500)
+                    sel_flag = True if payload.get("selected") is None else bool(payload.get("selected"))
+                    if hasattr(self, "_push_clip_undo"):
+                        self._push_clip_undo()
+                    new_clip = HighlightClip(
+                        is_highlight=True,
+                        start_time=round(s_sec, 2),
+                        end_time=round(e_sec, 2),
+                        title=title_clean,
+                        reason=reason_clean,
+                        peak_sec=int((s_sec + e_sec) // 2),
+                        selected=sel_flag,
+                        manual_trimmed=True,
+                    )
+                    self.clips.append(new_clip)
+                elif action == "update":
+                    idx = int(payload.get("index") or 0)
+                    if idx < 1 or idx > len(self.clips):
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_pipeline.err_index_out_of_range", index=idx, count=len(self.clips)),
+                        }
+                        return
+                    clip = self.clips[idx - 1]
+                    cur_s = float(getattr(clip, "start_time", 0.0) or 0.0)
+                    cur_e = float(getattr(clip, "end_time", 0.0) or 0.0)
+                    new_s = float(payload["start_sec"]) if "start_sec" in payload else cur_s
+                    new_e = float(payload["end_sec"]) if "end_sec" in payload else cur_e
+                    if not (math.isfinite(new_s) and math.isfinite(new_e)) or new_s < 0.0 or new_e <= new_s:
+                        result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_range")}
+                        return
+                    if hasattr(self, "_push_clip_undo"):
+                        self._push_clip_undo()
+                    if "start_sec" in payload or "end_sec" in payload:
+                        clip.start_time = round(new_s, 2)
+                        clip.end_time = round(new_e, 2)
+                        clip.peak_sec = int((new_s + new_e) // 2)
+                        clip.manual_trimmed = True
+                    if "title" in payload:
+                        t_clean = _clean_transcript_text(payload.get("title"), 200)
+                        if not t_clean:
+                            result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_title_required")}
+                            return
+                        clip.title = t_clean
+                    if "reason" in payload:
+                        clip.reason = _clean_transcript_text(payload.get("reason"), 500)
+                        clip.setup = ""
+                        clip.punchline = ""
+                    if "selected" in payload:
+                        clip.selected = bool(payload.get("selected"))
+                else:
+                    # remove：僅從候選清單移除列，絕不刪除任何硬碟實體檔案
+                    idx = int(payload.get("index") or 0)
+                    if idx < 1 or idx > len(self.clips):
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_pipeline.err_index_out_of_range", index=idx, count=len(self.clips)),
+                        }
+                        return
+                    if hasattr(self, "_push_clip_undo"):
+                        self._push_clip_undo()
+                    self.clips.pop(idx - 1)
+                    if getattr(self, "_selected_clip_idx", None) is not None and self._selected_clip_idx >= len(self.clips):
+                        self._selected_clip_idx = (len(self.clips) - 1) if self.clips else None
+
+                if hasattr(self, "_refresh_clip_tree"):
+                    self._refresh_clip_tree(sync_sheet=False)
+                if hasattr(self, "_sync_ui_button_states"):
+                    self._sync_ui_button_states()
+                snap = self._get_bridge_highlights_snapshot()
+                result_box["res"] = {
+                    "ok": True,
+                    "action": action,
+                    "count": len(snap.get("highlights") or []),
+                    "highlights": snap.get("highlights") or [],
+                }
+            except Exception as exc:
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_pipeline.err_edit_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _do_edit)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_pipeline.err_edit_failed")}
+
+    def _bridge_run_analysis(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """非同步啟動分頁 1 Step 1 分析（嚴守僅本機模式護欄與忙碌攔截，不阻塞橋接伺服器）。"""
+        from keyword_search import _clean_transcript_text
+
+        mode = str((payload or {}).get("mode") or "default").strip().lower() or "default"
+        if mode not in ("default", "hotspot_only", "songs_only", "songs_and_highlights"):
+            return {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_mode")}
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _prepare_and_start() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if self._bridge_is_tab1_busy():
+                    result_box["res"] = {
+                        "ok": False,
+                        "busy": True,
+                        "http_status": 409,
+                        "error": t("mcp_pipeline.err_tab1_busy"),
+                    }
+                    return
+                video_str = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+                chat_str = self.chat_var.get().strip() if hasattr(self, "chat_var") else ""
+                has_video = bool(video_str and Path(video_str).is_file())
+                has_chat = bool(chat_str and Path(chat_str).is_file())
+                has_heatmap = bool(getattr(self, "_current_heatmap", None))
+                if not has_video and not has_chat and not has_heatmap:
+                    result_box["res"] = {
+                        "ok": False,
+                        "http_status": 400,
+                        "error": t("mcp_pipeline.err_no_media_loaded"),
+                    }
+                    return
+
+                run_params = self._snapshot_pipeline_params()
+                is_local_only = bool(run_params.get("local_only")) or (
+                    os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+                )
+                run_params["local_only"] = is_local_only
+                if is_local_only:
+                    run_params["song_lyrics_fallback"] = False
+
+                effective_mode = mode
+                fallback_reason = ""
+                if mode == "hotspot_only":
+                    run_params["split_singing_songs"] = False
+                    run_params["songs_only_mode"] = False
+                    run_params["hotspot_only_mode"] = True
+                    run_params["hotspot_only_reason"] = "mcp_requested"
+                elif mode == "songs_only":
+                    run_params["split_singing_songs"] = True
+                    run_params["songs_only_mode"] = True
+                else:
+                    if mode == "songs_and_highlights":
+                        run_params["split_singing_songs"] = True
+                        run_params["songs_only_mode"] = False
+                    else:
+                        run_params["split_singing_songs"] = False
+                        run_params["songs_only_mode"] = False
+                    llm_ready, llm_reason = self._check_llm_availability(params_override=run_params)
+                    if not llm_ready:
+                        run_params["hotspot_only_mode"] = True
+                        run_params["hotspot_only_reason"] = llm_reason
+                        fallback_reason = llm_reason
+                        effective_mode = "hotspot_only" if mode == "default" else "songs_and_hotspot_only"
+
+                if hasattr(self, "_step1_cancel_event"):
+                    self._step1_cancel_event.clear()
+                self._set_step1_running(True)
+
+                def _work() -> None:
+                    try:
+                        if not self._prepare_duplicate_clip_policy(background=True, params_override=run_params):
+                            return
+                        if hasattr(self, "_step1_cancel_event") and self._step1_cancel_event.is_set():
+                            return
+                        if not self._do_rust_scan(params_override=run_params):
+                            return
+                        if hasattr(self, "_step1_cancel_event") and self._step1_cancel_event.is_set():
+                            return
+                        self._do_gemini_analysis(params_override=run_params, allow_hotspot_fallback=True)
+                    finally:
+                        self._set_step1_running(False)
+
+                self._run_in_thread(_work)
+                msg = (
+                    t("mcp_pipeline.analysis_queued_local_fallback")
+                    if fallback_reason == "local_only_blocked"
+                    else t("mcp_pipeline.analysis_queued", mode=effective_mode)
+                )
+                result_box["res"] = {
+                    "ok": True,
+                    "queued": True,
+                    "mode": mode,
+                    "effective_mode": effective_mode,
+                    "local_only": is_local_only,
+                    "fallback_reason": fallback_reason,
+                    "message": msg,
+                }
+            except Exception as exc:
+                self._set_step1_running(False)
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_pipeline.err_analysis_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _prepare_and_start)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_pipeline.err_analysis_failed")}
+
+    def _bridge_export_clips(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """觸發分頁 1 Step 2 切片或匯出 NLE 時間軸（嚴禁自訂輸出路徑，僅回傳邏輯檔名）。"""
+        from keyword_search import _clean_transcript_text
+
+        fmt = str((payload or {}).get("format") or "clips").strip().lower() or "clips"
+        if fmt not in ("clips", "fcpxml", "edl"):
+            return {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_format")}
+
+        done = threading.Event()
+        prep_box: dict[str, Any] = {}
+
+        def _prepare() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    prep_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if self._bridge_is_tab1_busy():
+                    prep_box["res"] = {
+                        "ok": False,
+                        "busy": True,
+                        "http_status": 409,
+                        "error": t("mcp_pipeline.err_tab1_busy"),
+                    }
+                    return
+                clips_list = list(self.clips) if isinstance(getattr(self, "clips", None), list) else []
+                selected_clips = [c for c in clips_list if getattr(c, "selected", False)]
+                if not selected_clips:
+                    prep_box["res"] = {
+                        "ok": False,
+                        "http_status": 400,
+                        "error": t("mcp_pipeline.err_no_selected_clips"),
+                    }
+                    return
+
+                cut_params = self._snapshot_pipeline_params()
+                video_str = str(cut_params.get("video_path") or "").strip()
+                video_path = Path(video_str) if video_str else Path()
+                has_local_video = bool(
+                    video_path.is_file()
+                    and video_path.suffix.lower()
+                    in {".mp4", ".mkv", ".mov", ".flv", ".ts", ".webm", ".m4v", ".avi", ".mpg", ".mpeg", ".m2ts"}
+                )
+                has_local_audio = bool(
+                    video_path.is_file()
+                    and video_path.suffix.lower() in {".mp3", ".m4a", ".wav", ".opus", ".m4b", ".aac", ".flac"}
+                )
+
+                if fmt in ("fcpxml", "edl"):
+                    if not video_path.is_file():
+                        prep_box["res"] = {
+                            "ok": False,
+                            "http_status": 400,
+                            "error": t("mcp_pipeline.err_timeline_needs_video"),
+                        }
+                        return
+                    out_dir = self._get_target_clip_dir(params_override=cut_params)
+                    proj_title = str(cut_params.get("vod_title") or "").strip() or video_path.stem
+                    safe_name = sanitize_filename(proj_title) or "timeline"
+                    prep_box["nle_job"] = {
+                        "fmt": fmt,
+                        "video_path": video_path,
+                        "selected_clips": selected_clips,
+                        "out_path": out_dir / f"{safe_name}.{fmt}",
+                        "offset": float(cut_params.get("offset", 0.0) or 0.0),
+                        "padding": float(cut_params.get("padding", 3.0) or 0.0),
+                        "proj_title": proj_title,
+                    }
+                    return
+
+                # fmt == "clips"
+                if not has_local_video and not has_local_audio and not str(cut_params.get("vod_url") or "").strip():
+                    prep_box["res"] = {
+                        "ok": False,
+                        "http_status": 400,
+                        "error": t("mcp_pipeline.err_no_media_loaded"),
+                    }
+                    return
+                self._step2_running = True
+
+                def _cut_worker() -> None:
+                    try:
+                        self._do_ffmpeg_cut(params_override=cut_params, background=True)
+                    finally:
+                        try:
+                            self.after(0, lambda: setattr(self, "_step2_running", False))
+                        except (tk.TclError, RuntimeError):
+                            self._step2_running = False
+
+                self._run_in_thread(_cut_worker)
+                prep_box["res"] = {
+                    "ok": True,
+                    "queued": True,
+                    "format": "clips",
+                    "status": "running",
+                    "selected_count": len(selected_clips),
+                    "filename": "",
+                    "message": t("mcp_pipeline.clips_export_queued", count=len(selected_clips)),
+                }
+            except Exception as exc:
+                prep_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_pipeline.err_export_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _prepare)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        if "res" in prep_box:
+            return prep_box["res"]
+
+        job = prep_box.get("nle_job")
+        if not isinstance(job, dict):
+            return {"ok": False, "error": t("mcp_pipeline.err_export_failed")}
+
+        out_path: Path = job["out_path"]
+        try:
+            if job["fmt"] == "edl":
+                export_clips_to_edl(
+                    video_path=job["video_path"],
+                    clips=job["selected_clips"],
+                    output_path=out_path,
+                    global_offset_sec=job["offset"],
+                    padding_sec=job["padding"],
+                    title=job["proj_title"],
+                )
+            else:
+                export_clips_to_fcpxml(
+                    video_path=job["video_path"],
+                    clips=job["selected_clips"],
+                    output_path=out_path,
+                    global_offset_sec=job["offset"],
+                    padding_sec=job["padding"],
+                    project_name=job["proj_title"],
+                )
+            log_line = tr_log(f"[MCP 匯出時間軸] 已匯出 {len(job['selected_clips'])} 支精華：{out_path.name}")
+            try:
+                self.after(0, lambda m=log_line: self.log(m))
+            except (tk.TclError, RuntimeError):
+                pass
+            return {
+                "ok": True,
+                "queued": False,
+                "format": job["fmt"],
+                "status": "exported",
+                "exported_count": len(job["selected_clips"]),
+                "filename": _clean_transcript_text(out_path.name, 200),
+                "message": t("mcp_pipeline.timeline_exported", count=len(job["selected_clips"]), filename=out_path.name),
+            }
+        except Exception as exc:
+            return {
+                "ok": False,
+                "http_status": 500,
+                "error": _clean_transcript_text(str(exc), 240) or t("mcp_pipeline.err_export_failed"),
+            }
+
     def _bridge_check_env(self) -> dict[str, Any]:
         """唯讀環境健檢摘要（供 GET /api/env_status 與 MCP vtpulse_check_env 使用，不碰 Tkinter 元件）。"""
         from env_check import build_env_status_summary
@@ -12237,6 +12791,12 @@ class ClipperApp(tk.Tk):
             on_list_library=self._bridge_list_library,
             on_check_env=self._bridge_check_env,
             on_install_env_component=self._bridge_install_env_component,
+            on_search_transcripts=self._bridge_search_transcripts,
+            on_get_transcript=self._bridge_get_transcript,
+            on_load_vod=self._bridge_load_vod,
+            on_edit_highlights=self._bridge_edit_highlights,
+            on_run_analysis=self._bridge_run_analysis,
+            on_export_clips=self._bridge_export_clips,
         )
         project_root = Path(__file__).resolve().parent
         def _bg_launcher_setup() -> None:

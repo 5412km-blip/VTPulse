@@ -19638,6 +19638,663 @@ class TestInAppAutoUpdater(unittest.TestCase):
             self.assertEqual(banners3, [])
             self.assertEqual(statuses3, [])
 
+    def test_mcp_phase1_transcript_search_read_and_pipeline_gate(self) -> None:
+        """離線驗證 MCP 第一階段擴充：跨場搜尋、逐字稿讀取、--allow-pipeline 分級閘道與分頁 1 剪輯閉環"""
+        import os
+        import socket
+        import subprocess
+        import sys
+        import tempfile
+        import keyword_search
+        import local_bridge
+        import media_ops
+        import models
+        import nle_export
+        import vtpulse_mcp_server as mcp
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        port = _free_port()
+        secret_tok = "vtp_phase1_secret_tok_55667788"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            downloads_dir = td_path / "downloads"
+            clips_dir = td_path / "clips"
+            tmp_db = td_path / "search_index.db"
+
+            # 建立兩場假直播素材（含控制字元與刻意植入的假磁碟路徑文字）
+            f1 = downloads_dir / "20261228_stream_a"
+            f1.mkdir(parents=True, exist_ok=True)
+            v1 = f1 / "20261228_stream_a.mp4"
+            v1.write_bytes(b"fake-mp4-a")
+            (f1 / "20261228_stream_a.info.json").write_text(
+                json.dumps(
+                    {
+                        "id": "StreamA1111",
+                        "title": "雜談神回\x00\n測試",
+                        "uploader": "星街\x07測試",
+                        "webpage_url": "https://www.youtube.com/watch?v=StreamA1111",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (f1 / "20261228_stream_a.srt").write_text(
+                "1\n00:00:05,000 --> 00:00:09,500\n今天來唱一首爆笑神曲\x00 C:\\Secret\\leak.txt\n\n"
+                "2\n00:00:12,000 --> 00:00:16,250\n這段破音超好笑\n\n"
+                "3\n00:01:00,000 --> 00:01:05,000\n晚安收尾段落\n",
+                encoding="utf-8",
+            )
+            (f1 / "20261228_stream_a.live_chat.json").write_text(
+                json.dumps(
+                    {
+                        "replayChatItemAction": {
+                            "videoOffsetTimeMsec": "15000",
+                            "actions": [
+                                {
+                                    "addChatItemAction": {
+                                        "item": {
+                                            "liveChatTextMessageRenderer": {
+                                                "authorName": {"simpleText": "觀眾A"},
+                                                "message": {"runs": [{"text": "爆笑破音草草草"}]},
+                                            }
+                                        }
+                                    }
+                                }
+                            ],
+                        }
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+
+            f2 = downloads_dir / "20261228_stream_b"
+            f2.mkdir(parents=True, exist_ok=True)
+            v2 = f2 / "20261228_stream_b.mp4"
+            v2.write_bytes(b"fake-mp4-b")
+            (f2 / "20261228_stream_b.info.json").write_text(
+                json.dumps(
+                    {
+                        "id": "StreamB2222",
+                        "title": "第二場歌回",
+                        "uploader": "櫻巫女",
+                        "webpage_url": "https://www.youtube.com/watch?v=StreamB2222",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            (f2 / "20261228_stream_b.srt").write_text(
+                "1\n00:00:20,000 --> 00:00:25,000\n第二場也有爆笑橋段\n",
+                encoding="utf-8",
+            )
+
+            # 建立一個假已存在切片檔，確認 remove 絕不刪磁碟檔
+            keep_clip_file = clips_dir / "20261228_stream_a" / "01_(000010-000020)existing.mp4"
+            keep_clip_file.parent.mkdir(parents=True, exist_ok=True)
+            keep_clip_file.write_bytes(b"keep-me-forever")
+
+            class _FakeVar:
+                def __init__(self, val: Any) -> None:
+                    self._v = val
+
+                def get(self) -> Any:
+                    return self._v
+
+                def set(self, val: Any) -> None:
+                    self._v = val
+
+            # 建立完全隔離的假 ClipperApp 實例，直接複用真實 ClipperApp._bridge_* 邏輯
+            app = mock.MagicMock()
+            app._shutdown_started = False
+            app._step1_running = False
+            app._step2_running = False
+            app._batch_running = False
+            app._vod_cancel_token = None
+            app._bridge_stream_running = False
+            app._current_heatmap = None
+            app._current_vod_url = ""
+            app._current_vod_folder = ""
+            app._current_vod_uploader = ""
+            app._selected_clip_idx = None
+            app._step1_cancel_event = threading.Event()
+            app.transcript_cache = {}
+            app.external_vod_records = {}
+            app.vod_library_overrides = {}
+            app.clips = []
+            app.video_var = _FakeVar("")
+            app.chat_var = _FakeVar("")
+            app.sub_var = _FakeVar("")
+            app.vod_title_var = _FakeVar("")
+            app.out_dir_var = _FakeVar(str(clips_dir))
+            app.local_only_privacy_var = _FakeVar(False)
+            app.llm_provider_var = _FakeVar("gemini")
+            app.llm_base_url_var = _FakeVar("https://api.openai.com/v1")
+            app.model_var = _FakeVar("gemini-3.5-flash-lite")
+            app._bridge_snapshot = {"title": "", "clips_dir": str(clips_dir), "local_only": False}
+            app.after.side_effect = lambda _ms, cb: cb()
+            app._refresh_bridge_snapshot.side_effect = lambda schedule_next=False: app._bridge_snapshot.update(
+                {"title": app.vod_title_var.get()}
+            )
+            tree_refreshes: list[int] = []
+            app._refresh_clip_tree.side_effect = lambda sync_sheet=False: tree_refreshes.append(len(app.clips))
+            app._sync_ui_button_states.side_effect = lambda: None
+            app._push_clip_undo.side_effect = lambda: None
+            app._bridge_is_tab1_busy = lambda: converter.ClipperApp._bridge_is_tab1_busy(app)
+            app._bridge_scan_library_entries = lambda: media_ops.scan_local_vod_library(downloads_dir, clips_dir)
+            app._get_bridge_highlights_snapshot = lambda: converter.ClipperApp._get_bridge_highlights_snapshot(app)
+            app._set_step1_running.side_effect = lambda running: setattr(app, "_step1_running", bool(running))
+            app._get_target_clip_dir.side_effect = lambda params_override=None: clips_dir / (
+                app._current_vod_folder or "default"
+            )
+            analysis_calls: list[dict] = []
+            cut_calls: list[dict] = []
+
+            def _fake_load_entry(entry: Any, *, silent: bool = False) -> None:
+                app.video_var.set(str(entry.video_path or ""))
+                app.chat_var.set(str(entry.chat_path or ""))
+                app.vod_title_var.set(str(entry.title or entry.folder_name))
+                app._current_vod_folder = entry.folder_name
+                app._current_vod_url = entry.source_url
+                app.clips = [
+                    models.HighlightClip(
+                        is_highlight=True,
+                        start_time=10.0,
+                        end_time=20.0,
+                        title="既有片段",
+                        reason="初始理由",
+                        peak_sec=15,
+                        selected=True,
+                        source_clip_path=keep_clip_file,
+                    )
+                ]
+
+            app.load_vod_entry_from_library.side_effect = _fake_load_entry
+            app._snapshot_pipeline_params.side_effect = lambda: {
+                "video_path": app.video_var.get(),
+                "chat_path": app.chat_var.get(),
+                "vod_title": app.vod_title_var.get(),
+                "vod_url": app._current_vod_url,
+                "vod_folder": app._current_vod_folder,
+                "clips_base_dir": str(clips_dir),
+                "local_only": bool(app.local_only_privacy_var.get()),
+                "provider": app.llm_provider_var.get(),
+                "base_url": app.llm_base_url_var.get(),
+                "model_name": app.model_var.get(),
+                "offset": 0.0,
+                "padding": 0.0,
+            }
+            app._check_llm_availability.side_effect = lambda params_override=None: (
+                (False, "local_only_blocked")
+                if bool((params_override or {}).get("local_only"))
+                else (True, "")
+            )
+            app._prepare_duplicate_clip_policy.return_value = True
+            app._do_rust_scan.return_value = True
+
+            def _fake_gemini(params_override=None, allow_hotspot_fallback=False) -> bool:
+                analysis_calls.append(dict(params_override or {}))
+                return True
+
+            app._do_gemini_analysis.side_effect = _fake_gemini
+            app._do_ffmpeg_cut.side_effect = lambda params_override=None, background=False: (
+                cut_calls.append({"background": background, "params": dict(params_override or {})}),
+                True,
+            )[-1]
+            spawned_threads: list[threading.Thread] = []
+
+            def _fake_run_in_thread(fn: Any) -> None:
+                th = threading.Thread(target=fn, daemon=True)
+                spawned_threads.append(th)
+                th.start()
+
+            app._run_in_thread.side_effect = _fake_run_in_thread
+
+            def _on_search_transcripts(params: dict) -> dict:
+                return keyword_search.search_library_transcripts(
+                    query=str(params.get("query") or ""),
+                    entries=app._bridge_scan_library_entries(),
+                    stream_key=str(params.get("stream_key") or ""),
+                    source=str(params.get("source") or "all"),
+                    limit=int(params.get("limit", 20) or 20),
+                    transcript_cache={},
+                    db_path=tmp_db,
+                )
+
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=secret_tok,
+                get_status=lambda: {"connected": True, "version": "test", "busy": False},
+                on_send_url=lambda _p: "ok",
+                on_add_marker=lambda _p: None,
+                get_highlights=app._get_bridge_highlights_snapshot,
+                on_search_transcripts=_on_search_transcripts,
+                on_get_transcript=lambda p: converter.ClipperApp._bridge_get_transcript(app, p),
+                on_load_vod=lambda p: converter.ClipperApp._bridge_load_vod(app, p),
+                on_edit_highlights=lambda p: converter.ClipperApp._bridge_edit_highlights(app, p),
+                on_run_analysis=lambda p: converter.ClipperApp._bridge_run_analysis(app, p),
+                on_export_clips=lambda p: converter.ClipperApp._bridge_export_clips(app, p),
+            )
+            self.assertTrue(bridge.start())
+            try:
+                cfg_path = td_path / "bridge_config.json"
+                cfg_path.write_text(
+                    json.dumps({"port": port, "token": secret_tok, "ui_language": "zh-TW"}),
+                    encoding="utf-8",
+                )
+                client = mcp.BridgeClient(config_path=cfg_path, timeout_sec=5.0)
+                srv_readonly = mcp.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=False)
+
+                # 1. 預設模式：暴露 2 支唯讀新工具，拒絕 4 支進階管線工具
+                t_ro = [t_def["name"] for t_def in srv_readonly.get_tool_definitions()]
+                self.assertIn("vtpulse_search_transcripts", t_ro)
+                self.assertIn("vtpulse_get_transcript", t_ro)
+                for gated in mcp.PIPELINE_TOOL_NAMES:
+                    self.assertNotIn(gated, t_ro)
+                    r_deny = srv_readonly.handle_message({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": gated, "arguments": {}},
+                    })
+                    self.assertTrue(r_deny["result"]["isError"], f"未開 --allow-pipeline 應拒絕 {gated}")
+                    self.assertIn("--allow-pipeline", r_deny["result"]["content"][0]["text"])
+
+                # 2. vtpulse_search_transcripts：跨場、來源篩選、單場篩選、清洗控制字元與零本機路徑
+                r_all = srv_readonly.handle_message({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "vtpulse_search_transcripts", "arguments": {"query": "爆笑", "source": "all", "limit": 10}},
+                })
+                self.assertFalse(r_all["result"]["isError"], r_all)
+                raw_all_txt = r_all["result"]["content"][0]["text"]
+                self.assertNotIn(str(td_path), raw_all_txt)
+                self.assertNotRegex(raw_all_txt, r"[A-Za-z]:\\")
+                self.assertNotIn("\x00", raw_all_txt)
+                self.assertNotIn(secret_tok, raw_all_txt)
+                d_all = json.loads(raw_all_txt)
+                self.assertGreaterEqual(d_all["count"], 3)
+                self.assertEqual({it["source"] for it in d_all["items"]}, {"subtitle", "chat"})
+
+                r_chat = srv_readonly.handle_message({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "vtpulse_search_transcripts", "arguments": {"query": "爆笑", "source": "chat", "stream_key": "yt:StreamA1111"}},
+                })
+                self.assertFalse(r_chat["result"]["isError"], r_chat)
+                d_chat = json.loads(r_chat["result"]["content"][0]["text"])
+                self.assertEqual(d_chat["count"], 1)
+                self.assertEqual(d_chat["items"][0]["source"], "chat")
+                self.assertEqual(d_chat["items"][0]["stream_key"], "yt:StreamA1111")
+
+                # 拒絕磁碟路徑當作 stream_key
+                r_bad_sk = srv_readonly.handle_message({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "vtpulse_search_transcripts", "arguments": {"query": "爆笑", "stream_key": r"D:\vtuber_clipper\downloads\x"}},
+                })
+                self.assertTrue(r_bad_sk["result"]["isError"])
+
+                # 3. vtpulse_get_transcript：時間篩選、分頁、清洗與 404
+                r_tr = srv_readonly.handle_message({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_transcript", "arguments": {"stream_key": "yt:StreamA1111", "offset": 0, "limit": 2}},
+                })
+                self.assertFalse(r_tr["result"]["isError"], r_tr)
+                raw_tr_txt = r_tr["result"]["content"][0]["text"]
+                self.assertNotIn(str(td_path), raw_tr_txt)
+                self.assertNotRegex(raw_tr_txt, r"[A-Za-z]:\\")
+                d_tr = json.loads(raw_tr_txt)
+                self.assertEqual(d_tr["total_segments"], 3)
+                self.assertEqual(d_tr["returned_count"], 2)
+                self.assertTrue(d_tr["has_more"])
+                self.assertEqual(d_tr["segments"][0]["start_sec"], 5.0)
+                self.assertEqual(d_tr["segments"][0]["end_sec"], 9.5)
+
+                r_tr_win = srv_readonly.handle_message({
+                    "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_transcript", "arguments": {"stream_key": "yt:StreamA1111", "start_sec": 50.0, "end_sec": 70.0}},
+                })
+                d_tr_win = json.loads(r_tr_win["result"]["content"][0]["text"])
+                self.assertEqual(d_tr_win["total_segments"], 1)
+                self.assertFalse(d_tr_win["has_more"])
+                self.assertIn("晚安收尾段落", d_tr_win["segments"][0]["text"])
+
+                r_tr_404 = srv_readonly.handle_message({
+                    "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_transcript", "arguments": {"stream_key": "yt:NotExist999"}},
+                })
+                self.assertTrue(r_tr_404["result"]["isError"])
+
+                # 4. 開啟 --allow-pipeline 後：驗證 4 支進階創作工具完整閉環
+                srv_pipe = mcp.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=True)
+                t_pipe = [t_def["name"] for t_def in srv_pipe.get_tool_definitions()]
+                for gated in mcp.PIPELINE_TOOL_NAMES:
+                    self.assertIn(gated, t_pipe)
+
+                # 4a. vtpulse_load_vod：404、忙碌拒絕、合法載入且零路徑
+                r_load_404 = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                    "params": {"name": "vtpulse_load_vod", "arguments": {"stream_key": "yt:Missing000"}},
+                })
+                self.assertTrue(r_load_404["result"]["isError"])
+
+                app._step1_running = True
+                r_load_busy = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                    "params": {"name": "vtpulse_load_vod", "arguments": {"stream_key": "yt:StreamA1111"}},
+                })
+                self.assertTrue(r_load_busy["result"]["isError"])
+                app._step1_running = False
+
+                r_load_ok = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                    "params": {"name": "vtpulse_load_vod", "arguments": {"stream_key": "yt:StreamA1111"}},
+                })
+                self.assertFalse(r_load_ok["result"]["isError"], r_load_ok)
+                raw_load_txt = r_load_ok["result"]["content"][0]["text"]
+                self.assertNotIn(str(td_path), raw_load_txt)
+                self.assertNotRegex(raw_load_txt, r"[A-Za-z]:\\")
+                d_load = json.loads(raw_load_txt)
+                self.assertEqual(d_load["stream_key"], "yt:StreamA1111")
+                self.assertTrue(d_load["has_video"])
+                self.assertEqual(d_load["clips_count"], 1)
+
+                # 4b. vtpulse_edit_highlights：無效區間攔截、新增、更新、移除且絕不刪磁碟檔
+                r_edit_bad = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                    "params": {"name": "vtpulse_edit_highlights", "arguments": {"action": "add", "start_sec": 30, "end_sec": 20, "title": "倒轉"}},
+                })
+                self.assertTrue(r_edit_bad["result"]["isError"])
+
+                r_edit_add = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_edit_highlights",
+                        "arguments": {"action": "add", "start_sec": 40, "end_sec": 75, "title": "新爆點\x00\n標題", "reason": "超好笑\x07"},
+                    },
+                })
+                self.assertFalse(r_edit_add["result"]["isError"], r_edit_add)
+                d_add = json.loads(r_edit_add["result"]["content"][0]["text"])
+                self.assertEqual(d_add["count"], 2)
+                self.assertEqual(d_add["highlights"][1]["title"], "新爆點標題")
+
+                r_edit_upd = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_edit_highlights",
+                        "arguments": {"action": "update", "index": 2, "start_sec": 42, "end_sec": 80, "title": "精修爆點", "selected": False},
+                    },
+                })
+                self.assertFalse(r_edit_upd["result"]["isError"], r_edit_upd)
+                d_upd = json.loads(r_edit_upd["result"]["content"][0]["text"])
+                self.assertEqual(d_upd["highlights"][1]["title"], "精修爆點")
+                self.assertEqual(d_upd["highlights"][1]["start_sec"], 42.0)
+                self.assertFalse(d_upd["highlights"][1]["selected"])
+
+                # 移除第 1 列（含實體檔案指標），確認只移清單絕不刪實體檔
+                r_edit_rm = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 16, "method": "tools/call",
+                    "params": {"name": "vtpulse_edit_highlights", "arguments": {"action": "remove", "index": 1}},
+                })
+                self.assertFalse(r_edit_rm["result"]["isError"], r_edit_rm)
+                self.assertEqual(len(app.clips), 1)
+                self.assertTrue(keep_clip_file.is_file(), "remove 絕不可刪除實體磁碟檔案！")
+                self.assertGreaterEqual(len(tree_refreshes), 3)
+
+                # 4c. vtpulse_run_analysis：busy 攔截 + local_only 自動降級純熱點（不連雲端）
+                app._step2_running = True
+                r_ana_busy = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 17, "method": "tools/call",
+                    "params": {"name": "vtpulse_run_analysis", "arguments": {"mode": "default"}},
+                })
+                self.assertTrue(r_ana_busy["result"]["isError"])
+                app._step2_running = False
+
+                app.local_only_privacy_var.set(True)
+                r_ana_local = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 18, "method": "tools/call",
+                    "params": {"name": "vtpulse_run_analysis", "arguments": {"mode": "default"}},
+                })
+                self.assertFalse(r_ana_local["result"]["isError"], r_ana_local)
+                d_ana = json.loads(r_ana_local["result"]["content"][0]["text"])
+                self.assertTrue(d_ana["queued"])
+                self.assertTrue(d_ana["local_only"])
+                self.assertEqual(d_ana["effective_mode"], "hotspot_only")
+                self.assertEqual(d_ana["fallback_reason"], "local_only_blocked")
+                for th in spawned_threads:
+                    th.join(timeout=3.0)
+                self.assertTrue(analysis_calls and analysis_calls[-1].get("hotspot_only_mode"))
+                app.local_only_privacy_var.set(False)
+
+                # 4d. vtpulse_export_clips：無勾選攔截、禁止自訂路徑、FCPXML/EDL/clips 輸出且零磁碟路徑
+                r_exp_none = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 19, "method": "tools/call",
+                    "params": {"name": "vtpulse_export_clips", "arguments": {"format": "clips"}},
+                })
+                self.assertTrue(r_exp_none["result"]["isError"], "無已勾選精華應被拒絕")
+
+                # 重新勾選第 1 筆
+                srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                    "params": {"name": "vtpulse_edit_highlights", "arguments": {"action": "update", "index": 1, "selected": True}},
+                })
+
+                r_exp_bad_path = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                    "params": {"name": "vtpulse_export_clips", "arguments": {"format": "fcpxml", "output_path": r"C:\evil.fcpxml"}},
+                })
+                self.assertTrue(r_exp_bad_path["result"]["isError"])
+
+                with mock.patch.object(
+                    nle_export,
+                    "probe_video_stream_info",
+                    return_value={"duration": 180.0, "width": 1920, "height": 1080, "fps_num": 30, "fps_den": 1},
+                ):
+                    r_exp_fcp = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                        "params": {"name": "vtpulse_export_clips", "arguments": {"format": "fcpxml"}},
+                    })
+                    self.assertFalse(r_exp_fcp["result"]["isError"], r_exp_fcp)
+                    raw_fcp_txt = r_exp_fcp["result"]["content"][0]["text"]
+                    self.assertNotIn(str(td_path), raw_fcp_txt)
+                    self.assertNotRegex(raw_fcp_txt, r"[A-Za-z]:\\")
+                    d_fcp = json.loads(raw_fcp_txt)
+                    self.assertTrue(d_fcp["filename"].endswith(".fcpxml"))
+                    self.assertTrue((clips_dir / app._current_vod_folder / d_fcp["filename"]).is_file())
+
+                    r_exp_edl = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                        "params": {"name": "vtpulse_export_clips", "arguments": {"format": "edl"}},
+                    })
+                    self.assertFalse(r_exp_edl["result"]["isError"], r_exp_edl)
+                    d_edl = json.loads(r_exp_edl["result"]["content"][0]["text"])
+                    self.assertTrue(d_edl["filename"].endswith(".edl"))
+                    self.assertTrue((clips_dir / app._current_vod_folder / d_edl["filename"]).is_file())
+
+                r_exp_clips = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                    "params": {"name": "vtpulse_export_clips", "arguments": {"format": "clips"}},
+                })
+                self.assertFalse(r_exp_clips["result"]["isError"], r_exp_clips)
+                raw_clips_txt = r_exp_clips["result"]["content"][0]["text"]
+                self.assertNotIn(str(td_path), raw_clips_txt)
+                self.assertNotRegex(raw_clips_txt, r"[A-Za-z]:\\")
+                d_clips = json.loads(raw_clips_txt)
+                self.assertTrue(d_clips["queued"])
+                for th in spawned_threads:
+                    th.join(timeout=3.0)
+                self.assertEqual(len(cut_calls), 1)
+
+                # 5. CLI 旗標 --allow-pipeline 真實子行程驗證
+                sub_env = os.environ.copy()
+                sub_env["PYTHONUTF8"] = "1"
+                sub_env["PYTHONIOENCODING"] = "utf-8"
+                sub_env.pop("VTPULSE_MCP_ALLOW_PIPELINE", None)
+                c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+                req_line = json.dumps({"jsonrpc": "2.0", "id": 99, "method": "tools/list"}) + "\n"
+                proc_off = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "vtpulse_mcp_server.py"), "--config", str(cfg_path)],
+                    input=req_line.encode("utf-8"),
+                    capture_output=True,
+                    timeout=15,
+                    env=sub_env,
+                    creationflags=c_flags,
+                )
+                self.assertEqual(proc_off.returncode, 0)
+                names_off = [x["name"] for x in json.loads(proc_off.stdout.decode("utf-8").strip())["result"]["tools"]]
+                self.assertNotIn("vtpulse_load_vod", names_off)
+                self.assertIn("vtpulse_search_transcripts", names_off)
+
+                proc_on = subprocess.run(
+                    [sys.executable, str(PROJECT_ROOT / "vtpulse_mcp_server.py"), "--config", str(cfg_path), "--allow-pipeline"],
+                    input=req_line.encode("utf-8"),
+                    capture_output=True,
+                    timeout=15,
+                    env=sub_env,
+                    creationflags=c_flags,
+                )
+                self.assertEqual(proc_on.returncode, 0)
+                names_on = [x["name"] for x in json.loads(proc_on.stdout.decode("utf-8").strip())["result"]["tools"]]
+                for gated in mcp.PIPELINE_TOOL_NAMES:
+                    self.assertIn(gated, names_on)
+            finally:
+                bridge.stop()
+
+    def test_mcp_phase1_advanced_dialog_allow_pipeline_dirty_and_800x600(self) -> None:
+        """離線驗證 AdvancedMcpDialog --allow-pipeline 持久化、Dirty State（disabled->normal->disabled）、三鍵防呆與四語 800x600 零裁切"""
+        import tempfile
+        import tkinter as tk
+        import i18n
+        import ui_dialogs
+
+        # 1. 設定產生器與檔案寫入同步帶入 --allow-pipeline（JSON + TOML）
+        with tempfile.TemporaryDirectory() as td:
+            root_dir = Path(td)
+            claude_cfg = root_dir / "Claude" / "claude_desktop_config.json"
+            codex_cfg = root_dir / ".codex" / "config.toml"
+
+            ok_c, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CLAUDE,
+                allow_stop=False,
+                allow_pipeline=True,
+                config_path=claude_cfg,
+                project_root=root_dir,
+            )
+            self.assertTrue(ok_c)
+            info_c = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CLAUDE, config_path=claude_cfg)
+            self.assertTrue(info_c["registered"])
+            self.assertTrue(info_c["allow_pipeline"])
+            self.assertFalse(info_c["allow_stop"])
+
+            ok_x, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX,
+                allow_stop=True,
+                allow_pipeline=True,
+                config_path=codex_cfg,
+                project_root=root_dir,
+            )
+            self.assertTrue(ok_x)
+            info_x = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CODEX, config_path=codex_cfg)
+            self.assertTrue(info_x["registered"])
+            self.assertTrue(info_x["allow_pipeline"])
+            self.assertTrue(info_x["allow_stop"])
+
+        # 2. AdvancedMcpDialog Dirty State + 三鍵未儲存防呆 + 四語 800x600 零裁切
+        orig_lang = i18n.get_language()
+        fake_detected = [
+            {
+                "target_id": ui_dialogs.MCP_TARGET_CLAUDE,
+                "label": "Claude Desktop",
+                "path": "mock_claude.json",
+                "dir_exists": True,
+                "installed": True,
+                "file_exists": True,
+                "registered": True,
+                "needs_update": False,
+                "invalid_json": False,
+                "allow_stop": False,
+                "allow_pipeline": False,
+            }
+        ]
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            saves: list[bool] = []
+            root.mcp_enabled_var = tk.BooleanVar(value=False)
+            root.mcp_allow_pipeline_var = tk.BooleanVar(value=False)
+            root.mcp_transport_var = tk.StringVar(value="http")
+            root.mcp_endpoint_var = tk.StringVar(value="http://127.0.0.1:8000/mcp")
+            root._bridge_server = None
+            root._advanced_mcp_window = None
+            root.log = lambda *_a, **_kw: None
+            root._save_config = lambda: saves.append(bool(root.mcp_allow_pipeline_var.get()))
+
+            def _fit_800x600(win: tk.Toplevel, **_kw: Any) -> None:
+                win.update_idletasks()
+                w = min(780, max(640, win.winfo_reqwidth() + 24))
+                h = min(560, max(440, win.winfo_reqheight() + 24))
+                win.geometry(f"{w}x{h}+10+10")
+
+            root._fit_dialog_to_content = _fit_800x600
+
+            with mock.patch.object(
+                ui_dialogs, "detect_all_mcp_clients", return_value=fake_detected
+            ), mock.patch.object(
+                ui_dialogs, "inspect_mcp_client_registration", return_value=fake_detected[0]
+            ):
+                # 2a. Dirty State 往復（disabled -> normal -> disabled）與提醒訊息
+                dlg = ui_dialogs.AdvancedMcpDialog(root)
+                root.update()
+                self.assertEqual(str(dlg.save_btn.cget("state")), "disabled")
+                dlg.allow_pipeline_var.set(True)
+                dlg._on_allow_pipeline_toggled()
+                root.update()
+                self.assertEqual(str(dlg.save_btn.cget("state")), "normal")
+                self.assertTrue(dlg.allow_pipeline_notice_var.get().strip())
+                self.assertIn("--allow-pipeline", dlg.config_preview.get("1.0", "end"))
+
+                # 改回原值應恢復 disabled
+                dlg.allow_pipeline_var.set(False)
+                dlg._on_allow_pipeline_toggled()
+                root.update()
+                self.assertEqual(str(dlg.save_btn.cget("state")), "disabled")
+
+                # 變更後測試三鍵未儲存防呆（Cancel 留窗 → Save 持久化並關閉）
+                dlg.allow_pipeline_var.set(True)
+                root.update()
+                with mock.patch("tkinter.messagebox.askyesnocancel", return_value=None):
+                    dlg._request_close()
+                self.assertTrue(dlg.winfo_exists())
+                self.assertEqual(saves, [])
+
+                with mock.patch("tkinter.messagebox.askyesnocancel", return_value=True):
+                    dlg._request_close()
+                self.assertFalse(dlg.winfo_exists())
+                self.assertTrue(bool(root.mcp_allow_pipeline_var.get()))
+                self.assertEqual(saves, [True])
+
+                # 2b. 四語 800x600 零裁切驗證（視窗與底部儲存／關閉按鈕皆在 800x600 視界內）
+                for lang in ("zh-TW", "en", "ja", "ko"):
+                    i18n.set_language(lang)
+                    d_lang = ui_dialogs.AdvancedMcpDialog(root)
+                    root.update()
+                    dw = d_lang.winfo_width()
+                    dh = d_lang.winfo_height()
+                    self.assertLessEqual(dw, 800, f"[{lang}] AdvancedMcpDialog 寬度超過 800: {dw}")
+                    self.assertLessEqual(dh, 600, f"[{lang}] AdvancedMcpDialog 高度超過 600: {dh}")
+                    sb_x = d_lang.save_btn.winfo_x() + d_lang.save_btn.winfo_width()
+                    cb_x = d_lang.close_btn.winfo_x() + d_lang.close_btn.winfo_width()
+                    self.assertLessEqual(sb_x, dw, f"[{lang}] save_btn 右緣裁切")
+                    self.assertLessEqual(cb_x, dw, f"[{lang}] close_btn 右緣裁切")
+                    self.assertLessEqual(d_lang._footer.winfo_y() + d_lang._footer.winfo_height(), dh + 2, f"[{lang}] footer 底部裁切")
+                    d_lang._on_close()
+                    root.update()
+        finally:
+            i18n.set_language(orig_lang)
+            root.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()

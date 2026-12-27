@@ -8,6 +8,7 @@ import re
 import sqlite3
 import threading
 from dataclasses import dataclass
+from i18n import tr_log
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -574,6 +575,7 @@ def search_vod_source(
     search_clips: bool = True,
     only_with_clip: bool = False,
     max_hits: int = 800,
+    db_path: Optional[Path] = None,
 ) -> Tuple[List[SearchHit], int]:
     """
     對單場直播（含原片、彈幕、字幕、逐字稿快取與既切切片）執行關鍵字搜尋。
@@ -762,7 +764,7 @@ def search_vod_source(
     if indexed_targets:
         seen_sub_keys: set[Tuple[int, str]] = set()
         with _DB_LOCK:
-            conn = _open_search_db()
+            conn = _open_search_db(db_path)
             try:
                 use_fts = _check_fts5_trigram(conn)
                 file_keys = [
@@ -802,3 +804,430 @@ def search_vod_source(
             )
 
     return hits, total_found
+
+
+_KS_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
+_KS_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|;,)\]]+")
+_KS_UNIX_HOME_RE = re.compile(r"(?i)/(?:Users|home)/[^\s\"'<>|;,)\]]+")
+
+
+def _clean_transcript_text(value: Any, max_len: int = 500) -> str:
+    """移除控制字元與任何意外夾帶的本機實體路徑，並截斷長度。"""
+    if value is None:
+        return ""
+    s = "".join(ch for ch in str(value) if ord(ch) >= 32 and ord(ch) != 127)
+    s = _KS_WIN_PATH_RE.sub("", s)
+    s = _KS_UNC_PATH_RE.sub("", s)
+    s = _KS_UNIX_HOME_RE.sub("", s)
+    return s.strip()[:max_len]
+
+
+def is_safe_logical_stream_key(value: Any, max_len: int = 200) -> bool:
+    """驗證 stream_key 僅為邏輯識別鍵（允許 yt:abc 等冒號命名空間，嚴禁任何磁碟路徑、反斜線、斜線或 ..）。"""
+    if not isinstance(value, str):
+        return False
+    s = value.strip()
+    if not s or len(s) > max_len:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False
+    if "\\" in s or "/" in s or ".." in s:
+        return False
+    if _KS_WIN_PATH_RE.search(s) or _KS_UNC_PATH_RE.search(s) or _KS_UNIX_HOME_RE.search(s):
+        return False
+    # 拒絕單純磁碟機代號（如 C:）
+    if re.match(r"^[A-Za-z]:$", s):
+        return False
+    return True
+
+
+def _parse_ts_ms_to_sec(h: Optional[str], m: str, s: str, ms: str) -> float:
+    frac = int((ms or "0").ljust(3, "0")[:3]) / 1000.0
+    return int(h or 0) * 3600.0 + int(m) * 60.0 + int(s) + frac
+
+
+def parse_subtitle_segments(sub_path: Path) -> List[Tuple[float, float, str]]:
+    """解析 .vtt / .srt 字幕為 (start_sec, end_sec, clean_text) 清單，保留起訖時間並去重滾動行。"""
+    if not sub_path or not sub_path.is_file():
+        return []
+    try:
+        raw = sub_path.read_text(encoding="utf-8", errors="ignore")
+    except Exception:
+        return []
+
+    segments: List[Tuple[float, float, str]] = []
+    lines = raw.splitlines()
+    i = 0
+    n = len(lines)
+    last_text = ""
+    last_start = -99.0
+
+    while i < n:
+        m = _TS_SRT_VTT_RE.search(lines[i])
+        if not m:
+            i += 1
+            continue
+        start_sec = _parse_ts_ms_to_sec(m.group(1), m.group(2), m.group(3), m.group(4))
+        end_sec = _parse_ts_ms_to_sec(m.group(5), m.group(6), m.group(7), m.group(8))
+        if end_sec < start_sec:
+            end_sec = start_sec
+        i += 1
+        buf: List[str] = []
+        while i < n and lines[i].strip():
+            clean = _HTML_TAG_RE.sub("", lines[i]).strip()
+            if clean and not clean.isdigit():
+                buf.append(clean)
+            i += 1
+        text = " ".join(buf).strip()
+        if not text:
+            continue
+        if text == last_text and abs(start_sec - last_start) <= 3.0:
+            continue
+        segments.append((round(start_sec, 2), round(end_sec, 2), text))
+        last_text = text
+        last_start = start_sec
+    return segments
+
+
+def collect_entry_sub_files(entry: Any) -> List[Path]:
+    """收集單場直播庫條目的所有字幕檔（優先順序：顯式 subtitle_path → .srt → .vtt）。"""
+    found: List[Path] = []
+    seen: set[str] = set()
+
+    def _add(p: Optional[Path]) -> None:
+        if p is None:
+            return
+        try:
+            if not p.is_file():
+                return
+            key = os.path.normcase(str(p.resolve()))
+        except OSError:
+            return
+        if key not in seen:
+            seen.add(key)
+            found.append(p)
+
+    _add(getattr(entry, "subtitle_path", None))
+    ref_dirs: List[Path] = []
+    for attr in ("video_path", "chat_path", "info_path", "subtitle_path"):
+        p = getattr(entry, attr, None)
+        if p is not None:
+            try:
+                parent = Path(p).parent
+                if parent.is_dir() and parent not in ref_dirs:
+                    ref_dirs.append(parent)
+            except OSError:
+                pass
+    for folder in ref_dirs:
+        for pat in ("*.srt", "*.vtt"):
+            for sp in sorted(folder.glob(pat)):
+                _add(sp)
+    return found
+
+
+def resolve_entry_stream_key(entry: Any) -> str:
+    """以與 vtpulse_list_library 相同的邏輯取得單場直播的正規化 stream_key（嚴禁暴露磁碟路徑）。"""
+    from media_ops import compute_stream_key
+
+    raw_sk = _clean_transcript_text(getattr(entry, "stream_key", ""), 200)
+    if raw_sk and is_safe_logical_stream_key(raw_sk):
+        return raw_sk
+    src_url = str(getattr(entry, "source_url", "") or "").strip()
+    if src_url:
+        computed = _clean_transcript_text(compute_stream_key(src_url), 200)
+        if computed and is_safe_logical_stream_key(computed):
+            return computed
+    return ""
+
+
+def find_library_entry_by_stream_key(entries: Sequence[Any], stream_key: str) -> Optional[Any]:
+    """依邏輯 stream_key 於本機直播庫清單中尋找對應場次（拒絕實體路徑）。"""
+    if not is_safe_logical_stream_key(stream_key):
+        return None
+    target = stream_key.strip().casefold()
+    for ent in entries:
+        ent_sk = resolve_entry_stream_key(ent)
+        if ent_sk and ent_sk.casefold() == target:
+            return ent
+    return None
+
+
+def _extract_transcript_cache_segments_for_entry(
+    entry: Any,
+    transcript_cache: Optional[Dict[str, Any]],
+) -> List[Tuple[float, float, str]]:
+    """從 transcript_cache 中萃取屬於指定場次的 (start_sec, end_sec, text) 片段清單。"""
+    if not transcript_cache:
+        return []
+
+    def _strip_media_suffix(s: str) -> str:
+        low = (s or "").lower()
+        for suf in ("_audio.mp3", "_audio.wav", ".mp4", ".mkv", ".webm", ".mp3", ".m4a", ".wav"):
+            if low.endswith(suf):
+                return low[: -len(suf)]
+        return low
+
+    def _norm_key(s: str) -> str:
+        return _NORM_KEY_RE.sub("", _strip_media_suffix(s))
+
+    raw_targets: List[str] = []
+    video_path = getattr(entry, "video_path", None)
+    if video_path:
+        vp = Path(video_path)
+        raw_targets.extend([str(vp).lower(), vp.name.lower(), vp.stem.lower(), vp.parent.name.lower()])
+    title = str(getattr(entry, "title", "") or "").strip()
+    folder_name = str(getattr(entry, "folder_name", "") or "").strip()
+    if title:
+        raw_targets.append(title.lower())
+    if folder_name:
+        raw_targets.append(folder_name.lower())
+
+    norm_targets: List[str] = []
+    for rt in raw_targets:
+        nt = _norm_key(rt)
+        if len(nt) >= 3 and nt not in norm_targets:
+            norm_targets.append(nt)
+
+    match_keys: List[str] = []
+    for k in transcript_cache.keys():
+        kl = str(k).lower()
+        k_head = kl.split("|", 1)[0].rsplit(":", 1)[0]
+        k_norm = _norm_key(k_head)
+        if any(rt and rt in kl for rt in raw_targets if len(rt) >= 3) or any(
+            nt in k_norm or k_norm in nt for nt in norm_targets if k_norm
+        ):
+            match_keys.append(k)
+
+    raw_items: List[Tuple[float, float, str]] = []
+    seen: set[Tuple[int, str]] = set()
+    for mk in match_keys:
+        raw_val = transcript_cache.get(mk)
+        if not raw_val:
+            continue
+        raw_lines: List[str] = []
+        if isinstance(raw_val, str):
+            raw_lines = raw_val.splitlines()
+        elif isinstance(raw_val, (list, tuple)):
+            if (
+                len(raw_val) == 2
+                and isinstance(raw_val[0], str)
+                and isinstance(raw_val[1], str)
+                and raw_val[0].strip().lower() in ("whisper", "subtitle", "cc", "vtt", "srt", "asr", "cache")
+            ):
+                raw_lines = raw_val[1].splitlines()
+            else:
+                for elem in raw_val:
+                    if isinstance(elem, str):
+                        raw_lines.extend(elem.splitlines())
+
+        fallback_sec = 0.0
+        km = _CACHE_KEY_WIN_RE.search(str(mk))
+        if km:
+            try:
+                fallback_sec = float(km.group(1))
+            except ValueError:
+                fallback_sec = 0.0
+        last_sec = fallback_sec
+
+        for raw_line in raw_lines:
+            s_line = raw_line.strip()
+            if not s_line:
+                continue
+            m_sec = _TRANSCRIPT_SEC_LINE_RE.match(s_line)
+            if m_sec:
+                t_sec = float(m_sec.group(1))
+                txt = m_sec.group(2).strip()
+                last_sec = t_sec
+            else:
+                m = _TRANSCRIPT_LINE_RE.match(s_line)
+                if m:
+                    t_sec = float(_parse_ts_to_sec(m.group(1), m.group(2), m.group(3)))
+                    txt = m.group(4).strip()
+                    last_sec = t_sec
+                else:
+                    t_sec = last_sec
+                    txt = s_line
+            if not txt:
+                continue
+            dk = (int(t_sec // 2), txt)
+            if dk in seen:
+                continue
+            seen.add(dk)
+            raw_items.append((round(max(0.0, t_sec), 2), round(max(0.0, t_sec) + 3.0, 2), txt))
+
+    raw_items.sort(key=lambda x: (x[0], x[1]))
+    return raw_items
+
+
+def search_library_transcripts(
+    *,
+    query: str,
+    entries: Sequence[Any],
+    stream_key: str = "",
+    source: str = "all",
+    limit: int = 20,
+    transcript_cache: Optional[Dict[str, Any]] = None,
+    db_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    跨場關鍵字搜尋（複用 search_vod_source 與 search_index.db SQLite FTS 索引）：
+    - 嚴格只回傳去路徑化摘要清單（stream_key, title, streamer, start_sec, end_sec, source, text）。
+    """
+    clean_query = _clean_transcript_text(query, 200)
+    if not clean_query:
+        raise ValueError(tr_log("query 不可為空。"))
+    eff_source = str(source or "all").strip().lower()
+    if eff_source not in ("all", "subtitle", "chat"):
+        raise ValueError(tr_log("source 僅允許 all、subtitle 或 chat。"))
+    try:
+        eff_limit = int(limit)
+    except (TypeError, ValueError):
+        eff_limit = 20
+    eff_limit = max(1, min(eff_limit, 100))
+
+    target_entries: List[Any] = list(entries)
+    clean_sk_filter = str(stream_key or "").strip()
+    if clean_sk_filter:
+        if not is_safe_logical_stream_key(clean_sk_filter):
+            raise ValueError(tr_log("stream_key 格式無效（不可包含本機路徑或控制字元）。"))
+        matched_ent = find_library_entry_by_stream_key(target_entries, clean_sk_filter)
+        target_entries = [matched_ent] if matched_ent is not None else []
+
+    s_content = eff_source in ("all", "subtitle")
+    s_chat = eff_source in ("all", "chat")
+
+    results: List[Dict[str, Any]] = []
+    total_found = 0
+
+    for ent in target_entries:
+        sub_files = collect_entry_sub_files(ent) if s_content else []
+        chat_p = getattr(ent, "chat_path", None) if s_chat else None
+        if chat_p is not None and not Path(chat_p).is_file():
+            chat_p = None
+        if not sub_files and chat_p is None and not (s_content and transcript_cache):
+            continue
+
+        vod_title = str(getattr(ent, "title", "") or getattr(ent, "folder_name", "") or "").strip()
+        hits, cnt = search_vod_source(
+            query=clean_query,
+            vod_title=vod_title,
+            video_path=getattr(ent, "video_path", None),
+            chat_path=chat_p,
+            sub_paths=sub_files,
+            clip_files=(),
+            clip_dir=None,
+            vod_url=str(getattr(ent, "source_url", "") or ""),
+            transcript_cache=transcript_cache if s_content else None,
+            search_content=s_content,
+            search_chat=s_chat,
+            search_clips=False,
+            only_with_clip=False,
+            max_hits=max(eff_limit * 2, 100),
+            db_path=db_path,
+        )
+        total_found += cnt
+        if not hits or len(results) >= eff_limit:
+            continue
+
+        # 若命中字幕，補查對應 cue 的 end_sec（惰性解析，僅針對有命中的場次）
+        sub_end_lookup: Dict[Tuple[int, str], float] = {}
+        if any(h.source_type == "影片字幕" for h in hits) and sub_files:
+            for sp in sub_files:
+                for s_sec, e_sec, txt in parse_subtitle_segments(sp):
+                    key = (int(s_sec), txt[:300])
+                    if key not in sub_end_lookup:
+                        sub_end_lookup[key] = e_sec
+
+        ent_sk = resolve_entry_stream_key(ent)
+        clean_title = _clean_transcript_text(vod_title, 200)
+        clean_streamer = _clean_transcript_text(getattr(ent, "uploader", ""), 100)
+
+        for h in hits:
+            if len(results) >= eff_limit:
+                break
+            start_val = round(max(0.0, float(h.time_sec)), 2)
+            norm_src = "chat" if h.source_type == "觀眾留言" else "subtitle"
+            if norm_src == "chat":
+                end_val = start_val
+            else:
+                end_val = sub_end_lookup.get((int(start_val), h.text[:300]), round(start_val + 3.0, 2))
+                if end_val < start_val:
+                    end_val = start_val
+            results.append(
+                {
+                    "stream_key": ent_sk,
+                    "title": clean_title,
+                    "streamer": clean_streamer,
+                    "start_sec": start_val,
+                    "end_sec": round(end_val, 2),
+                    "source": norm_src,
+                    "text": _clean_transcript_text(h.text, 300),
+                }
+            )
+
+    return {
+        "ok": True,
+        "query": clean_query,
+        "count": len(results),
+        "total": max(len(results), total_found),
+        "items": results,
+    }
+
+
+def get_entry_transcript_segments(
+    entry: Any,
+    *,
+    stream_key: str = "",
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    offset: int = 0,
+    limit: int = 80,
+    transcript_cache: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    依指定直播庫條目讀取字幕／逐字稿分段（支援時間區間篩選與分頁，嚴禁洩漏本機磁碟路徑）。
+    """
+    eff_offset = max(0, int(offset))
+    eff_limit = max(1, min(int(limit), 200))
+
+    raw_segments: List[Tuple[float, float, str]] = []
+    for sp in collect_entry_sub_files(entry):
+        parsed = parse_subtitle_segments(sp)
+        if parsed:
+            raw_segments = parsed
+            break
+    if not raw_segments and transcript_cache:
+        raw_segments = _extract_transcript_cache_segments_for_entry(entry, transcript_cache)
+
+    filtered: List[Tuple[float, float, str]] = []
+    for s_sec, e_sec, txt in raw_segments:
+        if start_sec is not None and e_sec < float(start_sec):
+            continue
+        if end_sec is not None and s_sec > float(end_sec):
+            continue
+        clean_txt = _clean_transcript_text(txt, 500)
+        if not clean_txt:
+            continue
+        s_clean = round(max(0.0, float(s_sec)), 2)
+        e_clean = round(max(s_clean, float(e_sec)), 2)
+        filtered.append((s_clean, e_clean, clean_txt))
+
+    total_segments = len(filtered)
+    page = filtered[eff_offset : eff_offset + eff_limit]
+    returned_count = len(page)
+    resolved_sk = _clean_transcript_text(stream_key or resolve_entry_stream_key(entry), 200)
+    return {
+        "ok": True,
+        "stream_key": resolved_sk,
+        "total_segments": total_segments,
+        "returned_count": returned_count,
+        "has_more": (eff_offset + returned_count) < total_segments,
+        "segments": [
+            {
+                "start_sec": s_c,
+                "end_sec": e_c,
+                "text": txt_c,
+            }
+            for s_c, e_c, txt_c in page
+        ],
+    }

@@ -8,6 +8,9 @@ Claude Desktop、Cursor 等支援 MCP（Model Context Protocol）的外部 AI �
   且所有回傳與錯誤日誌皆經過 Token 遮罩。
 - vtpulse_stop 預設停用，僅於顯式指定 --allow-stop 或 VTPULSE_MCP_ALLOW_STOP=1 時啟用，
   且強制要求單一明確 stream_key（拒絕 all／萬用字元）。
+- 寫入／觸發型剪輯與分析管線工具（vtpulse_load_vod、vtpulse_edit_highlights、
+  vtpulse_run_analysis、vtpulse_export_clips）預設停用，僅於顯式指定 --allow-pipeline
+  或 VTPULSE_MCP_ALLOW_PIPELINE=1 時啟用，且嚴禁刪除實體檔案或指定任意輸出路徑。
 """
 
 from __future__ import annotations
@@ -144,11 +147,27 @@ MAX_CHANNEL_LIST_ITEMS = 200
 MAX_PROBE_ITEMS = 20
 MAX_LIBRARY_LIMIT = 200
 DEFAULT_LIBRARY_LIMIT = 50
+MAX_SEARCH_TRANSCRIPTS_LIMIT = 100
+DEFAULT_SEARCH_TRANSCRIPTS_LIMIT = 20
+MAX_TRANSCRIPT_LIMIT = 200
+DEFAULT_TRANSCRIPT_LIMIT = 80
+MAX_TRANSCRIPT_TEXT_LEN = 500
+MAX_SEARCH_TEXT_LEN = 300
 MAX_STREAMER_LEN = 100
 MAX_SOURCE_URL_LEN = 300
 VALID_LIVE_QUALITIES = ("best", "1080p", "720p", "480p", "audio_only")
 VALID_ENV_INSTALL_COMPONENTS = ("yt_dlp", "streamlink", "ffmpeg", "deno", "cuda_runtime")
 VALID_LIBRARY_KINDS = ("live_recording", "vod", "range", "external")
+VALID_TRANSCRIPT_SOURCES = ("all", "subtitle", "chat")
+VALID_HIGHLIGHT_EDIT_ACTIONS = ("add", "update", "remove")
+VALID_ANALYSIS_MODES = ("default", "hotspot_only", "songs_only", "songs_and_highlights")
+VALID_EXPORT_FORMATS = ("clips", "fcpxml", "edl")
+PIPELINE_TOOL_NAMES = (
+    "vtpulse_load_vod",
+    "vtpulse_edit_highlights",
+    "vtpulse_run_analysis",
+    "vtpulse_export_clips",
+)
 
 _MCP_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
 _MCP_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|;,)\]]+")
@@ -187,6 +206,167 @@ def _sanitize_no_sensitive_or_path(value: Any, max_len: int, *, replace_path_wit
     s = _MCP_UNC_PATH_RE.sub(replace_path_with, s)
     s = _MCP_UNIX_HOME_RE.sub(replace_path_with, s)
     return s.strip()[:max_len]
+
+
+def _validate_logical_stream_key(raw_key: Any, *, field_name: str = "stream_key") -> Tuple[bool, str]:
+    """嚴格驗證邏輯 stream_key（允許 yt:abc 等平台命名空間，拒絕任何本機路徑、斜線、.. 或控制字元）。"""
+    if not isinstance(raw_key, str):
+        return False, f"{field_name} 必須為非空字串。"
+    s = raw_key.strip()
+    if not s or len(s) > MAX_STREAM_KEY_LEN:
+        return False, f"{field_name} 不可為空或超過長度上限（{MAX_STREAM_KEY_LEN} 字元）。"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False, f"{field_name} 不可包含控制字元。"
+    if "\\" in s or "/" in s or ".." in s:
+        return False, f"基於安全護欄，{field_name} 僅接受邏輯識別碼，禁止傳入本機磁碟路徑或目錄符號。"
+    if _MCP_WIN_PATH_RE.search(s) or _MCP_UNC_PATH_RE.search(s) or _MCP_UNIX_HOME_RE.search(s):
+        return False, f"基於安全護欄，{field_name} 禁止包含任何本機磁碟路徑。"
+    if re.match(r"^[A-Za-z]:$", s):
+        return False, f"基於安全護欄，{field_name} 禁止包含磁碟機代號。"
+    return True, s
+
+
+def _sanitize_search_transcripts_payload(data: Any, max_items: int = MAX_SEARCH_TRANSCRIPTS_LIMIT) -> Dict[str, Any]:
+    """清洗 /api/search_transcripts 回傳：嚴格白名單欄位、清除控制字元與本機路徑。"""
+    src = data if isinstance(data, dict) else {}
+    raw_items = src.get("items")
+    cleaned: List[Dict[str, Any]] = []
+    cap = max(1, min(int(max_items), MAX_SEARCH_TRANSCRIPTS_LIMIT))
+    if isinstance(raw_items, list):
+        for it in raw_items[:cap]:
+            if not isinstance(it, dict):
+                continue
+            try:
+                s_val = round(max(0.0, float(it.get("start_sec") or 0.0)), 2)
+            except (TypeError, ValueError):
+                s_val = 0.0
+            try:
+                e_val = round(max(s_val, float(it.get("end_sec") if it.get("end_sec") is not None else s_val)), 2)
+            except (TypeError, ValueError):
+                e_val = s_val
+            raw_src = _clean_text_strict(it.get("source"), 20).lower()
+            norm_src = "chat" if raw_src == "chat" else "subtitle"
+            cleaned.append(
+                {
+                    "stream_key": _sanitize_no_sensitive_or_path(it.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+                    "title": _sanitize_no_sensitive_or_path(it.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+                    "streamer": _sanitize_no_sensitive_or_path(it.get("streamer"), MAX_STREAMER_LEN, replace_path_with=""),
+                    "start_sec": s_val,
+                    "end_sec": e_val,
+                    "source": norm_src,
+                    "text": _sanitize_no_sensitive_or_path(it.get("text"), MAX_SEARCH_TEXT_LEN, replace_path_with=""),
+                }
+            )
+    try:
+        total = max(len(cleaned), int(src.get("total", len(cleaned)) or len(cleaned)))
+    except (TypeError, ValueError):
+        total = len(cleaned)
+    return {
+        "ok": True,
+        "query": _sanitize_no_sensitive_or_path(src.get("query"), MAX_TITLE_LEN, replace_path_with=""),
+        "count": len(cleaned),
+        "total": total,
+        "items": cleaned,
+    }
+
+
+def _sanitize_transcript_payload(data: Any, max_items: int = MAX_TRANSCRIPT_LIMIT) -> Dict[str, Any]:
+    """清洗 /api/transcript 回傳：嚴格白名單欄位、清除控制字元與任何本機實體路徑。"""
+    src = data if isinstance(data, dict) else {}
+    raw_segs = src.get("segments")
+    cleaned: List[Dict[str, Any]] = []
+    cap = max(1, min(int(max_items), MAX_TRANSCRIPT_LIMIT))
+    if isinstance(raw_segs, list):
+        for seg in raw_segs[:cap]:
+            if not isinstance(seg, dict):
+                continue
+            try:
+                s_val = round(max(0.0, float(seg.get("start_sec") or 0.0)), 2)
+            except (TypeError, ValueError):
+                s_val = 0.0
+            try:
+                e_val = round(max(s_val, float(seg.get("end_sec") if seg.get("end_sec") is not None else s_val)), 2)
+            except (TypeError, ValueError):
+                e_val = s_val
+            cleaned.append(
+                {
+                    "start_sec": s_val,
+                    "end_sec": e_val,
+                    "text": _sanitize_no_sensitive_or_path(seg.get("text"), MAX_TRANSCRIPT_TEXT_LEN, replace_path_with=""),
+                }
+            )
+    try:
+        total_segs = max(len(cleaned), int(src.get("total_segments", len(cleaned)) or len(cleaned)))
+    except (TypeError, ValueError):
+        total_segs = len(cleaned)
+    return {
+        "ok": True,
+        "stream_key": _sanitize_no_sensitive_or_path(src.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+        "total_segments": total_segs,
+        "returned_count": len(cleaned),
+        "has_more": bool(src.get("has_more", False)),
+        "segments": cleaned,
+    }
+
+
+def _sanitize_load_vod_payload(data: Any) -> Dict[str, Any]:
+    """清洗 /api/load_vod 回傳摘要（絕不含本機硬碟路徑）。"""
+    src = data if isinstance(data, dict) else {}
+    try:
+        clips_cnt = max(0, int(src.get("clips_count") or 0))
+    except (TypeError, ValueError):
+        clips_cnt = 0
+    return {
+        "ok": bool(src.get("ok", True)),
+        "stream_key": _sanitize_no_sensitive_or_path(src.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+        "title": _sanitize_no_sensitive_or_path(src.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+        "streamer": _sanitize_no_sensitive_or_path(src.get("streamer"), MAX_STREAMER_LEN, replace_path_with=""),
+        "has_video": bool(src.get("has_video", False)),
+        "has_chat": bool(src.get("has_chat", False)),
+        "has_subtitle": bool(src.get("has_subtitle", False)),
+        "clips_count": clips_cnt,
+    }
+
+
+def _sanitize_run_analysis_payload(data: Any) -> Dict[str, Any]:
+    """清洗 /api/run_analysis 回傳摘要（絕不含本機路徑或金鑰）。"""
+    src = data if isinstance(data, dict) else {}
+    return {
+        "ok": bool(src.get("ok", True)),
+        "queued": bool(src.get("queued", True)),
+        "mode": _clean_text_strict(src.get("mode"), 40),
+        "effective_mode": _clean_text_strict(src.get("effective_mode"), 40),
+        "local_only": bool(src.get("local_only", False)),
+        "fallback_reason": _clean_text_strict(src.get("fallback_reason"), 60),
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+
+
+def _sanitize_export_clips_payload(data: Any) -> Dict[str, Any]:
+    """清洗 /api/export_clips 回傳摘要（僅保留邏輯檔名，嚴禁任何硬碟路徑）。"""
+    src = data if isinstance(data, dict) else {}
+    raw_fn = _sanitize_no_sensitive_or_path(src.get("filename"), MAX_TITLE_LEN, replace_path_with="")
+    if raw_fn:
+        raw_fn = os.path.basename(raw_fn.replace("\\", "/"))
+    out: Dict[str, Any] = {
+        "ok": bool(src.get("ok", True)),
+        "queued": bool(src.get("queued", False)),
+        "format": _clean_text_strict(src.get("format"), 20),
+        "status": _clean_text_strict(src.get("status"), 40),
+        "filename": raw_fn,
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+    if "selected_count" in src:
+        try:
+            out["selected_count"] = max(0, int(src.get("selected_count") or 0))
+        except (TypeError, ValueError):
+            out["selected_count"] = 0
+    if "exported_count" in src:
+        try:
+            out["exported_count"] = max(0, int(src.get("exported_count") or 0))
+        except (TypeError, ValueError):
+            out["exported_count"] = 0
+    return out
 
 
 def _sanitize_library_payload(data: Any, max_items: int = MAX_LIBRARY_LIMIT) -> Dict[str, Any]:
@@ -530,9 +710,11 @@ class VTPulseMCPServer:
         bridge_client: BridgeClient,
         *,
         allow_stop: bool = False,
+        allow_pipeline: bool = False,
     ) -> None:
         self.bridge = bridge_client
         self.allow_stop = bool(allow_stop)
+        self.allow_pipeline = bool(allow_pipeline)
 
     def get_tool_definitions(self) -> List[Dict[str, Any]]:
         tools: List[Dict[str, Any]] = [
@@ -823,6 +1005,80 @@ class VTPulseMCPServer:
                 },
             },
             {
+                "name": "vtpulse_search_transcripts",
+                "description": "唯讀跨場關鍵字搜尋本機直播庫的字幕與聊天室彈幕（複用 search_index.db 全文索引，可選限定單場 stream_key 與來源類型，不含任何本機磁碟路徑）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_TITLE_LEN,
+                            "description": "必填搜尋關鍵字（支援空白 AND、| OR 與繁簡互通）。",
+                        },
+                        "stream_key": {
+                            "type": ["string", "null"],
+                            "description": "選填邏輯 stream_key（限定搜尋單場直播；嚴禁傳入磁碟路徑）。",
+                        },
+                        "source": {
+                            "type": ["string", "null"],
+                            "enum": ["all", "subtitle", "chat", None],
+                            "default": "all",
+                            "description": "選填搜尋來源：all（字幕＋彈幕，預設）、subtitle（僅字幕／逐字稿）、chat（僅聊天室彈幕）。",
+                        },
+                        "limit": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "maximum": MAX_SEARCH_TRANSCRIPTS_LIMIT,
+                            "default": DEFAULT_SEARCH_TRANSCRIPTS_LIMIT,
+                            "description": f"選填回傳筆數上限（預設 {DEFAULT_SEARCH_TRANSCRIPTS_LIMIT}，上限 {MAX_SEARCH_TRANSCRIPTS_LIMIT}）。",
+                        },
+                    },
+                    "required": ["query"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "vtpulse_get_transcript",
+                "description": "唯讀依邏輯 stream_key 讀取該場次的字幕／逐字稿分段（支援時間區間篩選與 offset/limit 分頁，不含任何本機磁碟路徑）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "stream_key": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": MAX_STREAM_KEY_LEN,
+                            "description": "必填邏輯 stream_key（可由 vtpulse_list_library 或 vtpulse_search_transcripts 取得；嚴禁傳入磁碟路徑）。",
+                        },
+                        "start_sec": {
+                            "type": ["number", "null"],
+                            "minimum": 0,
+                            "description": "選填起始秒數（非負數）。",
+                        },
+                        "end_sec": {
+                            "type": ["number", "null"],
+                            "exclusiveMinimum": 0,
+                            "description": "選填結束秒數（若與 start_sec 並用須嚴格大於 start_sec）。",
+                        },
+                        "offset": {
+                            "type": ["integer", "null"],
+                            "minimum": 0,
+                            "default": 0,
+                            "description": "選填分頁起始偏移量（預設 0）。",
+                        },
+                        "limit": {
+                            "type": ["integer", "null"],
+                            "minimum": 1,
+                            "maximum": MAX_TRANSCRIPT_LIMIT,
+                            "default": DEFAULT_TRANSCRIPT_LIMIT,
+                            "description": f"選填單頁筆數上限（預設 {DEFAULT_TRANSCRIPT_LIMIT}，上限 {MAX_TRANSCRIPT_LIMIT}）。",
+                        },
+                    },
+                    "required": ["stream_key"],
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "vtpulse_install_env_component",
                 "description": f"透過官方白名單單鍵補齊缺失環境元件（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}；嚴禁自訂網址、路徑或任意指令；受僅本機模式與安裝互斥鎖保護）。",
                 "inputSchema": {
@@ -839,6 +1095,105 @@ class VTPulseMCPServer:
                 },
             },
         ]
+        if self.allow_pipeline:
+            tools.extend(
+                [
+                    {
+                        "name": "vtpulse_load_vod",
+                        "description": "依邏輯 stream_key 將本機直播庫對應場次的影片與配對素材安全載入至分頁 1（若分頁 1 正在下載／分析／切片則拒絕並回報忙碌；需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "stream_key": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": MAX_STREAM_KEY_LEN,
+                                    "description": "欲載入之邏輯 stream_key（嚴禁傳入本機磁碟路徑）。",
+                                },
+                            },
+                            "required": ["stream_key"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_edit_highlights",
+                        "description": "新增、更新或從清單移除分頁 1 候選精華列（action: add/update/remove，1-based index，絕不刪除任何磁碟實體檔案；需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "action": {
+                                    "type": "string",
+                                    "enum": list(VALID_HIGHLIGHT_EDIT_ACTIONS),
+                                    "description": "編輯動作：add（新增）、update（依 index 修改）、remove（僅從清單移除該列，不刪磁碟檔）。",
+                                },
+                                "index": {
+                                    "type": ["integer", "null"],
+                                    "minimum": 1,
+                                    "description": "1-based 精華索引（action 為 update 或 remove 時必填）。",
+                                },
+                                "start_sec": {
+                                    "type": ["number", "null"],
+                                    "minimum": 0,
+                                    "description": "起始秒數（add 時必填；update 時選填）。",
+                                },
+                                "end_sec": {
+                                    "type": ["number", "null"],
+                                    "exclusiveMinimum": 0,
+                                    "description": "結束秒數（必須嚴格大於 start_sec；add 時必填；update 時選填）。",
+                                },
+                                "title": {
+                                    "type": ["string", "null"],
+                                    "maxLength": MAX_TITLE_LEN,
+                                    "description": "候選精華標題（add 時必填；update 時選填）。",
+                                },
+                                "reason": {
+                                    "type": ["string", "null"],
+                                    "maxLength": MAX_HIGHLIGHT_REASON_LEN,
+                                    "description": "選填精華摘要／理由。",
+                                },
+                                "selected": {
+                                    "type": ["boolean", "null"],
+                                    "description": "是否勾選輸出（add 預設 true；update 選填）。",
+                                },
+                            },
+                            "required": ["action"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_run_analysis",
+                        "description": "非同步啟動分頁 1 Step 1 分析（支援 default／hotspot_only／songs_only／songs_and_highlights；嚴格遵守「🔒 僅本機模式」護欄；需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_ANALYSIS_MODES) + [None],
+                                    "default": "default",
+                                    "description": "分析模式：default（預設）、hotspot_only（免 AI 純熱點）、songs_only（僅拆歌曲）、songs_and_highlights（歌曲＋雜談精華）。",
+                                },
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_export_clips",
+                        "description": "觸發分頁 1 Step 2 輸出：clips（已勾選候選精華切片）、fcpxml 或 edl（NLE 時間軸匯出至系統預設目錄，不接受自訂輸出路徑，僅回傳邏輯檔名；需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "format": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_EXPORT_FORMATS) + [None],
+                                    "default": "clips",
+                                    "description": "輸出格式：clips（預設，背景執行切片）、fcpxml（DaVinci Resolve / FCP 時間軸）、edl（Premiere / 通用 EDL）。",
+                                },
+                            },
+                            "additionalProperties": False,
+                        },
+                    },
+                ]
+            )
         if self.allow_stop:
             tools.append(
                 {
@@ -1243,6 +1598,228 @@ class VTPulseMCPServer:
                 return self._tool_err(str(data.get("error") or f"查詢環境健檢失敗（HTTP {status}）。"))
             return self._tool_ok(_sanitize_env_status_payload(data))
 
+        if name == "vtpulse_search_transcripts":
+            raw_q = arguments.get("query")
+            if not isinstance(raw_q, str) or not raw_q.strip():
+                return self._tool_err("query 必須為非空字串。")
+            query_str = _clean_text_strict(raw_q, MAX_TITLE_LEN)
+            if not query_str:
+                return self._tool_err("query 不可為空或僅包含控制字元。")
+            raw_sk = arguments.get("stream_key")
+            sk_str = ""
+            if raw_sk is not None and str(raw_sk).strip() != "":
+                ok_sk, sk_or_err = _validate_logical_stream_key(raw_sk)
+                if not ok_sk:
+                    return self._tool_err(sk_or_err)
+                sk_str = sk_or_err
+            raw_src = arguments.get("source")
+            source_str = str(raw_src).strip().lower() if (raw_src is not None and str(raw_src).strip()) else "all"
+            if source_str not in VALID_TRANSCRIPT_SOURCES:
+                return self._tool_err(
+                    f"不支援的 source 參數（僅允許 {', '.join(VALID_TRANSCRIPT_SOURCES)}）。"
+                )
+            raw_limit = arguments.get("limit")
+            if raw_limit is None:
+                limit_val = DEFAULT_SEARCH_TRANSCRIPTS_LIMIT
+            elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                return self._tool_err(f"limit 必須為介於 1 至 {MAX_SEARCH_TRANSCRIPTS_LIMIT} 的整數。")
+            elif raw_limit < 1 or raw_limit > MAX_SEARCH_TRANSCRIPTS_LIMIT:
+                return self._tool_err(f"limit 必須介於 1 至 {MAX_SEARCH_TRANSCRIPTS_LIMIT}。")
+            else:
+                limit_val = raw_limit
+            qs_parts = [
+                f"query={urllib.parse.quote(query_str, safe='')}",
+                f"source={urllib.parse.quote(source_str, safe='')}",
+                f"limit={limit_val}",
+            ]
+            if sk_str:
+                qs_parts.append(f"stream_key={urllib.parse.quote(sk_str, safe='')}")
+            path = f"/api/search_transcripts?{'&'.join(qs_parts)}"
+            try:
+                status, data = self.bridge.request_json(
+                    "GET",
+                    path,
+                    timeout_sec=max(self.bridge.timeout_sec, 20.0),
+                )
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"跨場關鍵字搜尋失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_search_transcripts_payload(data, max_items=limit_val))
+
+        if name == "vtpulse_get_transcript":
+            ok_sk, sk_or_err = _validate_logical_stream_key(arguments.get("stream_key"))
+            if not ok_sk:
+                return self._tool_err(sk_or_err)
+            start_val: Optional[float] = None
+            end_val: Optional[float] = None
+            if arguments.get("start_sec") is not None:
+                ok_s, s_num, err_s = _parse_finite_non_neg_float(arguments.get("start_sec"), "start_sec")
+                if not ok_s:
+                    return self._tool_err(err_s)
+                start_val = s_num
+            if arguments.get("end_sec") is not None:
+                ok_e, e_num, err_e = _parse_finite_non_neg_float(arguments.get("end_sec"), "end_sec")
+                if not ok_e:
+                    return self._tool_err(err_e)
+                if e_num <= 0.0:
+                    return self._tool_err("end_sec 必須大於 0。")
+                end_val = e_num
+            if start_val is not None and end_val is not None and end_val <= start_val:
+                return self._tool_err("end_sec 必須嚴格大於 start_sec。")
+            raw_offset = arguments.get("offset")
+            if raw_offset is None:
+                offset_val = 0
+            elif isinstance(raw_offset, bool) or not isinstance(raw_offset, int) or raw_offset < 0:
+                return self._tool_err("offset 必須為大於或等於 0 的整數。")
+            else:
+                offset_val = raw_offset
+            raw_limit = arguments.get("limit")
+            if raw_limit is None:
+                limit_val = DEFAULT_TRANSCRIPT_LIMIT
+            elif isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                return self._tool_err(f"limit 必須為介於 1 至 {MAX_TRANSCRIPT_LIMIT} 的整數。")
+            elif raw_limit < 1 or raw_limit > MAX_TRANSCRIPT_LIMIT:
+                return self._tool_err(f"limit 必須介於 1 至 {MAX_TRANSCRIPT_LIMIT}。")
+            else:
+                limit_val = raw_limit
+            qs_parts = [
+                f"stream_key={urllib.parse.quote(sk_or_err, safe='')}",
+                f"offset={offset_val}",
+                f"limit={limit_val}",
+            ]
+            if start_val is not None:
+                qs_parts.append(f"start_sec={start_val}")
+            if end_val is not None:
+                qs_parts.append(f"end_sec={end_val}")
+            path = f"/api/transcript?{'&'.join(qs_parts)}"
+            try:
+                status, data = self.bridge.request_json("GET", path)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"讀取逐字稿失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_transcript_payload(data, max_items=limit_val))
+
+        if name in PIPELINE_TOOL_NAMES and not self.allow_pipeline:
+            return self._tool_err(
+                f"已拒絕呼叫 {name}：寫入／觸發型剪輯與分析管線工具預設關閉。"
+                "請至 VTPulse「系統設定 → 進階 MCP」勾選「允許外部 AI 操控剪輯與分析管線（--allow-pipeline）」並重新寫入設定檔後再使用。"
+            )
+
+        if name == "vtpulse_load_vod":
+            ok_sk, sk_or_err = _validate_logical_stream_key(arguments.get("stream_key"))
+            if not ok_sk:
+                return self._tool_err(sk_or_err)
+            try:
+                status, data = self.bridge.request_json("POST", "/api/load_vod", {"stream_key": sk_or_err})
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"載入直播場次失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_load_vod_payload(data))
+
+        if name == "vtpulse_edit_highlights":
+            raw_act = arguments.get("action")
+            act = str(raw_act or "").strip().lower()
+            if act not in VALID_HIGHLIGHT_EDIT_ACTIONS:
+                return self._tool_err(
+                    f"不支援的 action 參數（僅允許 {', '.join(VALID_HIGHLIGHT_EDIT_ACTIONS)}）。"
+                )
+            payload: Dict[str, Any] = {"action": act}
+            if act in ("update", "remove"):
+                raw_idx = arguments.get("index")
+                if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 1:
+                    return self._tool_err("index 必須為大於或等於 1 的整數（1-based）。")
+                payload["index"] = raw_idx
+            if act in ("add", "update"):
+                if arguments.get("start_sec") is not None:
+                    ok_s, s_num, err_s = _parse_finite_non_neg_float(arguments.get("start_sec"), "start_sec")
+                    if not ok_s:
+                        return self._tool_err(err_s)
+                    payload["start_sec"] = s_num
+                if arguments.get("end_sec") is not None:
+                    ok_e, e_num, err_e = _parse_finite_non_neg_float(arguments.get("end_sec"), "end_sec")
+                    if not ok_e:
+                        return self._tool_err(err_e)
+                    if e_num <= 0.0:
+                        return self._tool_err("end_sec 必須大於 0。")
+                    payload["end_sec"] = e_num
+                if (
+                    "start_sec" in payload
+                    and "end_sec" in payload
+                    and payload["end_sec"] <= payload["start_sec"]
+                ):
+                    return self._tool_err("end_sec 必須嚴格大於 start_sec。")
+                if act == "add":
+                    if "start_sec" not in payload or "end_sec" not in payload:
+                        return self._tool_err("新增候選精華時必須同時提供 start_sec 與 end_sec。")
+                    clean_title = _clean_text_strict(arguments.get("title"), MAX_TITLE_LEN)
+                    if not clean_title:
+                        return self._tool_err("新增候選精華時必須提供非空 title。")
+                    payload["title"] = clean_title
+                    payload["reason"] = _clean_text_strict(arguments.get("reason"), MAX_HIGHLIGHT_REASON_LEN)
+                    payload["selected"] = True if arguments.get("selected") is None else bool(arguments.get("selected"))
+                else:
+                    if arguments.get("title") is not None:
+                        clean_title = _clean_text_strict(arguments.get("title"), MAX_TITLE_LEN)
+                        if not clean_title:
+                            return self._tool_err("更新候選精華時 title 不可為空。")
+                        payload["title"] = clean_title
+                    if arguments.get("reason") is not None:
+                        payload["reason"] = _clean_text_strict(arguments.get("reason"), MAX_HIGHLIGHT_REASON_LEN)
+                    if arguments.get("selected") is not None:
+                        if not isinstance(arguments.get("selected"), bool):
+                            return self._tool_err("selected 必須為布林值。")
+                        payload["selected"] = bool(arguments.get("selected"))
+            try:
+                status, data = self.bridge.request_json("POST", "/api/highlights/edit", payload)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"編輯候選精華清單失敗（HTTP {status}）。"))
+            sanitized = _sanitize_highlights_payload(data)
+            sanitized["action"] = act
+            return self._tool_ok(sanitized)
+
+        if name == "vtpulse_run_analysis":
+            raw_mode = arguments.get("mode")
+            mode_str = str(raw_mode).strip().lower() if (raw_mode is not None and str(raw_mode).strip()) else "default"
+            if mode_str not in VALID_ANALYSIS_MODES:
+                return self._tool_err(
+                    f"不支援的 mode 參數（僅允許 {', '.join(VALID_ANALYSIS_MODES)}）。"
+                )
+            try:
+                status, data = self.bridge.request_json("POST", "/api/run_analysis", {"mode": mode_str})
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"啟動 Step 1 分析失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_run_analysis_payload(data))
+
+        if name == "vtpulse_export_clips":
+            for forbidden_k in ("output_path", "output_dir", "path", "dir", "dest", "destination"):
+                if forbidden_k in arguments and arguments[forbidden_k] is not None:
+                    return self._tool_err("基於安全護欄，vtpulse_export_clips 不接受自訂輸出路徑參數。")
+            raw_fmt = arguments.get("format")
+            fmt_str = str(raw_fmt).strip().lower() if (raw_fmt is not None and str(raw_fmt).strip()) else "clips"
+            if fmt_str not in VALID_EXPORT_FORMATS:
+                return self._tool_err(
+                    f"不支援的 format 參數（僅允許 {', '.join(VALID_EXPORT_FORMATS)}）。"
+                )
+            try:
+                status, data = self.bridge.request_json(
+                    "POST",
+                    "/api/export_clips",
+                    {"format": fmt_str},
+                    timeout_sec=max(self.bridge.timeout_sec, 30.0),
+                )
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"匯出切片或時間軸失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_export_clips_payload(data))
+
         if name == "vtpulse_install_env_component":
             raw_comp = arguments.get("component")
             if not isinstance(raw_comp, str) or not raw_comp.strip():
@@ -1445,6 +2022,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         help="顯式啟用 vtpulse_stop 工具（預設停用，啟用後亦僅允許指定單一 stream_key）。",
     )
     parser.add_argument(
+        "--allow-pipeline",
+        action="store_true",
+        default=False,
+        help="顯式啟用分頁 1 剪輯與分析管線工具（vtpulse_load_vod、vtpulse_edit_highlights、vtpulse_run_analysis、vtpulse_export_clips，預設停用）。",
+    )
+    parser.add_argument(
         "--timeout",
         type=float,
         default=BRIDGE_TIMEOUT_SEC,
@@ -1453,11 +2036,13 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     env_allow_stop = os.environ.get("VTPULSE_MCP_ALLOW_STOP", "").strip().lower() in ("1", "true", "yes")
+    env_allow_pipeline = os.environ.get("VTPULSE_MCP_ALLOW_PIPELINE", "").strip().lower() in ("1", "true", "yes")
     allow_stop = bool(args.allow_stop or env_allow_stop)
+    allow_pipeline = bool(args.allow_pipeline or env_allow_pipeline)
     cfg_path = Path(args.config) if str(args.config or "").strip() else _default_bridge_config_path()
 
     client = BridgeClient(config_path=cfg_path, timeout_sec=max(1.0, float(args.timeout)))
-    server = VTPulseMCPServer(client, allow_stop=allow_stop)
+    server = VTPulseMCPServer(client, allow_stop=allow_stop, allow_pipeline=allow_pipeline)
     return serve_stdio(server)
 
 

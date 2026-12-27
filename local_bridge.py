@@ -110,6 +110,24 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "env_component_invalid": "不允許的環境元件名稱（僅接受官方白名單）。",
         "env_local_only_blocked": "🔒 目前已啟用「僅本機模式」，已攔截並拒絕所有網路環境下載請求。",
         "env_install_busy": "目前已有另一個環境元件安裝作業正在進行中，請稍候完成後再重試。",
+        "transcript_not_enabled": "主程式尚未啟用跨場搜尋與逐字稿讀取橋接功能。",
+        "transcript_search_failed": "執行跨場關鍵字搜尋時發生錯誤。",
+        "transcript_read_failed": "讀取該場次字幕／逐字稿時發生錯誤。",
+        "query_required": "請提供非空的搜尋關鍵字。",
+        "invalid_transcript_source": "不支援的搜尋來源（僅允許 all、subtitle、chat）。",
+        "invalid_stream_key": "無效的 stream_key（不可包含本機磁碟路徑、斜線或控制字元）。",
+        "stream_not_found": "本機直播庫中找不到對應的 stream_key 場次。",
+        "pipeline_not_enabled": "主程式尚未啟用分頁 1 剪輯與分析管線橋接功能。",
+        "load_vod_failed": "載入直播場次至分頁 1 時發生錯誤。",
+        "highlights_edit_failed": "更新分頁 1 候選精華清單時發生錯誤。",
+        "invalid_edit_action": "不支援的編輯動作（僅允許 add、update、remove）。",
+        "invalid_highlight_index": "index 必須為大於或等於 1 的整數。",
+        "highlight_title_required": "新增候選精華時必須提供非空標題。",
+        "run_analysis_failed": "啟動 Step 1 分析時發生錯誤。",
+        "invalid_analysis_mode": "不支援的分析模式（僅允許 default、hotspot_only、songs_only、songs_and_highlights）。",
+        "export_clips_failed": "執行 Step 2 切片或匯出時間軸時發生錯誤。",
+        "invalid_export_format": "不支援的輸出格式（僅允許 clips、fcpxml、edl）。",
+        "custom_output_path_forbidden": "基於安全規範，不接受自訂輸出路徑參數。",
     },
     "en": {
         "live_range_blocked": (
@@ -187,6 +205,24 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "env_component_invalid": "Invalid environment component name (only official whitelist targets are allowed).",
         "env_local_only_blocked": "🔒 Blocked: Local-Only Privacy Mode is enabled; all network environment downloads are rejected.",
         "env_install_busy": "Another environment component installation is already in progress. Please wait and retry.",
+        "transcript_not_enabled": "Transcript search and read bridge endpoints are not enabled in the main app.",
+        "transcript_search_failed": "Failed to search transcripts across local streams.",
+        "transcript_read_failed": "Failed to read transcript segments for this stream.",
+        "query_required": "Please provide a non-empty search query.",
+        "invalid_transcript_source": "Unsupported search source (allowed: all, subtitle, chat).",
+        "invalid_stream_key": "Invalid stream_key (local disk paths, slashes, and control characters are forbidden).",
+        "stream_not_found": "No matching stream found in the local library for the given stream_key.",
+        "pipeline_not_enabled": "Tab 1 editing and analysis pipeline bridge endpoints are not enabled in the main app.",
+        "load_vod_failed": "Failed to load the stream into Tab 1.",
+        "highlights_edit_failed": "Failed to update Tab 1 highlight candidates.",
+        "invalid_edit_action": "Unsupported edit action (allowed: add, update, remove).",
+        "invalid_highlight_index": "index must be an integer >= 1.",
+        "highlight_title_required": "A non-empty title is required when adding a highlight.",
+        "run_analysis_failed": "Failed to start Step 1 analysis.",
+        "invalid_analysis_mode": "Unsupported analysis mode (allowed: default, hotspot_only, songs_only, songs_and_highlights).",
+        "export_clips_failed": "Failed to export clips or NLE timeline.",
+        "invalid_export_format": "Unsupported export format (allowed: clips, fcpxml, edl).",
+        "custom_output_path_forbidden": "Custom output paths are not allowed for security reasons.",
     },
     "ja": {
         "live_range_blocked": (
@@ -264,6 +300,24 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "env_component_invalid": "許可されていない環境コンポーネント名です（公式ホワイトリストのみ対応）。",
         "env_local_only_blocked": "🔒 ブロック済み：ローカル専用モードが有効なため、ネットワーク経由の環境ダウンロードを拒否しました。",
         "env_install_busy": "別の環境コンポーネント導入が進行中です。完了後に再試行してください。",
+        "transcript_not_enabled": "メインアプリで文字起こし検索・取得ブリッジ機能が有効になっていません。",
+        "transcript_search_failed": "文字起こし・コメントの横断検索中にエラーが発生しました。",
+        "transcript_read_failed": "字幕・文字起こしの読み込み中にエラーが発生しました。",
+        "query_required": "検索キーワードを指定してください。",
+        "invalid_transcript_source": "未対応の検索対象です（all、subtitle、chat のみ対応）。",
+        "invalid_stream_key": "stream_key の形式が無効です（ローカルパスや制御文字は指定できません）。",
+        "stream_not_found": "指定された stream_key に一致する配信が見つかりません。",
+        "pipeline_not_enabled": "メインアプリで編集・解析パイプラインのブリッジ機能が有効になっていません。",
+        "load_vod_failed": "配信アーカイブの読み込み中にエラーが発生しました。",
+        "highlights_edit_failed": "ハイライト候補リストの編集に失敗しました。",
+        "invalid_edit_action": "未対応の編集操作です（add、update、remove のみ対応）。",
+        "invalid_highlight_index": "index は 1 以上の整数で指定してください。",
+        "highlight_title_required": "ハイライトのタイトルを入力してください。",
+        "run_analysis_failed": "Step 1 解析の開始中にエラーが発生しました。",
+        "invalid_analysis_mode": "未対応の解析モードです（default、hotspot_only、songs_only、songs_and_highlights のみ対応）。",
+        "export_clips_failed": "クリップまたはタイムラインの出力中にエラーが発生しました。",
+        "invalid_export_format": "未対応の出力形式です（clips、fcpxml、edl のみ対応）。",
+        "custom_output_path_forbidden": "セキュリティ保護のため、カスタム出力パスの指定は許可されていません。",
     },
     "ko": {
         "live_range_blocked": (
@@ -341,6 +395,24 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "env_component_invalid": "허용되지 않은 환경 구성 요소 이름입니다 (공식 화이트리스트만 허용).",
         "env_local_only_blocked": "🔒 차단됨: 로컬 전용 모드가 활성화되어 네트워크 환경 다운로드 요청을 거부했습니다.",
         "env_install_busy": "다른 환경 구성 요소 설치가 이미 진행 중입니다. 완료 후 다시 시도하세요.",
+        "transcript_not_enabled": "메인 앱에서 자막 검색 및 조회 브리지 기능이 활성화되어 있지 않습니다.",
+        "transcript_search_failed": "로컬 방송 자막·채팅 검색 중 오류가 발생했습니다.",
+        "transcript_read_failed": "해당 방송의 자막·대본을 읽는 중 오류가 발생했습니다.",
+        "query_required": "검색어를 입력하세요.",
+        "invalid_transcript_source": "지원하지 않는 검색 대상입니다 (all, subtitle, chat만 허용).",
+        "invalid_stream_key": "올바르지 않은 stream_key입니다 (로컬 경로, 슬래시 및 제어 문자는 허용되지 않습니다).",
+        "stream_not_found": "로컬 라이브러리에서 해당 stream_key 방송을 찾을 수 없습니다.",
+        "pipeline_not_enabled": "메인 앱에서 탭 1 편집·분석 파이프라인 브리지 기능이 활성화되어 있지 않습니다.",
+        "load_vod_failed": "방송 항목을 탭 1에 불러오는 중 오류가 발생했습니다.",
+        "highlights_edit_failed": "탭 1 하이라이트 후보 목록을 수정하는 중 오류가 발생했습니다.",
+        "invalid_edit_action": "지원하지 않는 편집 작업입니다 (add, update, remove만 허용).",
+        "invalid_highlight_index": "index는 1 이상의 정수여야 합니다.",
+        "highlight_title_required": "하이라이트를 추가할 때는 비어 있지 않은 제목이 필요합니다.",
+        "run_analysis_failed": "Step 1 분석을 시작하는 중 오류가 발생했습니다.",
+        "invalid_analysis_mode": "지원하지 않는 분석 모드입니다 (default, hotspot_only, songs_only, songs_and_highlights만 허용).",
+        "export_clips_failed": "클립 또는 NLE 타임라인 내보내기 중 오류가 발생했습니다.",
+        "invalid_export_format": "지원하지 않는 내보내기 형식입니다 (clips, fcpxml, edl만 허용).",
+        "custom_output_path_forbidden": "보안 정책상 사용자 지정 출력 경로는 허용되지 않습니다.",
     },
 }
 
@@ -1643,6 +1715,12 @@ class LocalBridgeServer:
         on_list_library: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_check_env: Optional[Callable[[], Mapping[str, Any]]] = None,
         on_install_env_component: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_search_transcripts: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_get_transcript: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_load_vod: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_edit_highlights: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_run_analysis: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_export_clips: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.token = str(token)
@@ -1664,6 +1742,12 @@ class LocalBridgeServer:
         self.on_list_library = on_list_library
         self.on_check_env = on_check_env
         self.on_install_env_component = on_install_env_component
+        self.on_search_transcripts = on_search_transcripts
+        self.on_get_transcript = on_get_transcript
+        self.on_load_vod = on_load_vod
+        self.on_edit_highlights = on_edit_highlights
+        self.on_run_analysis = on_run_analysis
+        self.on_export_clips = on_export_clips
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -2072,6 +2156,162 @@ class LocalBridgeServer:
                     self._send_json(200 if res["ok"] else 500, res)
                     return
 
+                if path == "/api/search_transcripts":
+                    if not self._authorized():
+                        return
+                    if bridge.on_search_transcripts is None:
+                        self._send_json(501, {"ok": False, "error": _bt("transcript_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    query_str = str((qs.get("query") or [""])[0] or "").strip()
+                    if not query_str:
+                        self._send_json(400, {"ok": False, "error": _bt("query_required")})
+                        return
+                    stream_key_str = str((qs.get("stream_key") or [""])[0] or "").strip()
+                    if stream_key_str and (
+                        "\\" in stream_key_str
+                        or "/" in stream_key_str
+                        or ".." in stream_key_str
+                        or any(ord(c) < 32 or ord(c) == 127 for c in stream_key_str)
+                        or re.match(r"^[A-Za-z]:$", stream_key_str)
+                    ):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                        return
+                    source_str = str((qs.get("source") or ["all"])[0] or "all").strip().lower()
+                    if source_str not in ("all", "subtitle", "chat"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_transcript_source")})
+                        return
+                    raw_limit = (qs.get("limit") or ["20"])[0]
+                    try:
+                        limit_val = int(raw_limit)
+                    except (TypeError, ValueError):
+                        limit_val = 20
+                    limit_val = max(1, min(limit_val, 100))
+                    try:
+                        res = dict(
+                            bridge.on_search_transcripts(
+                                {
+                                    "query": query_str,
+                                    "stream_key": stream_key_str,
+                                    "source": source_str,
+                                    "limit": limit_val,
+                                }
+                            )
+                        )
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("transcript_search_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("transcript_search_failed")})
+                        return
+                    raw_items = res.get("items")
+                    if not isinstance(raw_items, list):
+                        raw_items = []
+                    sliced = raw_items[:limit_val]
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "query": str(res.get("query") or query_str),
+                            "count": len(sliced),
+                            "total": int(res.get("total", len(raw_items)) or len(sliced)),
+                            "items": sliced,
+                        },
+                    )
+                    return
+
+                if path == "/api/transcript":
+                    if not self._authorized():
+                        return
+                    if bridge.on_get_transcript is None:
+                        self._send_json(501, {"ok": False, "error": _bt("transcript_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    stream_key_str = str((qs.get("stream_key") or [""])[0] or "").strip()
+                    if (
+                        not stream_key_str
+                        or len(stream_key_str) > 200
+                        or "\\" in stream_key_str
+                        or "/" in stream_key_str
+                        or ".." in stream_key_str
+                        or any(ord(c) < 32 or ord(c) == 127 for c in stream_key_str)
+                        or re.match(r"^[A-Za-z]:$", stream_key_str)
+                    ):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                        return
+                    raw_start = (qs.get("start_sec") or [None])[0]
+                    raw_end = (qs.get("end_sec") or [None])[0]
+                    start_val: Optional[float] = None
+                    end_val: Optional[float] = None
+                    try:
+                        if raw_start is not None and str(raw_start).strip() != "":
+                            start_val = float(raw_start)
+                            if not math.isfinite(start_val) or start_val < 0.0:
+                                raise ValueError(_bt("start_lt_zero"))
+                        if raw_end is not None and str(raw_end).strip() != "":
+                            end_val = float(raw_end)
+                            if not math.isfinite(end_val) or end_val <= 0.0:
+                                raise ValueError(_bt("end_le_zero"))
+                        if start_val is not None and end_val is not None and end_val <= start_val:
+                            raise ValueError(_bt("end_le_start"))
+                    except ValueError as exc:
+                        self._send_json(400, {"ok": False, "error": str(exc)})
+                        return
+                    raw_offset = (qs.get("offset") or ["0"])[0]
+                    try:
+                        offset_val = max(0, int(raw_offset))
+                    except (TypeError, ValueError):
+                        offset_val = 0
+                    raw_limit = (qs.get("limit") or ["80"])[0]
+                    try:
+                        limit_val = int(raw_limit)
+                    except (TypeError, ValueError):
+                        limit_val = 80
+                    limit_val = max(1, min(limit_val, 200))
+                    try:
+                        res = dict(
+                            bridge.on_get_transcript(
+                                {
+                                    "stream_key": stream_key_str,
+                                    "start_sec": start_val,
+                                    "end_sec": end_val,
+                                    "offset": offset_val,
+                                    "limit": limit_val,
+                                }
+                            )
+                        )
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("transcript_read_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("transcript_read_failed")})
+                        return
+                    if res.get("not_found") or res.get("http_status") == 404:
+                        self._send_json(404, {"ok": False, "error": str(res.get("error") or _bt("stream_not_found"))})
+                        return
+                    if res.get("ok") is False:
+                        self._send_json(400, {"ok": False, "error": str(res.get("error") or _bt("transcript_read_failed"))})
+                        return
+                    raw_segs = res.get("segments")
+                    if not isinstance(raw_segs, list):
+                        raw_segs = []
+                    self._send_json(
+                        200,
+                        {
+                            "ok": True,
+                            "stream_key": str(res.get("stream_key") or stream_key_str),
+                            "total_segments": int(res.get("total_segments", len(raw_segs)) or 0),
+                            "returned_count": int(res.get("returned_count", len(raw_segs)) or 0),
+                            "has_more": bool(res.get("has_more", False)),
+                            "segments": raw_segs[:limit_val],
+                        },
+                    )
+                    return
+
                 self._send_json(404, {"ok": False, "error": _bt("not_found")})
 
             def do_POST(self) -> None:
@@ -2091,6 +2331,10 @@ class LocalBridgeServer:
                     "/api/probe_channel",
                     "/api/schedule_live",
                     "/api/env_install",
+                    "/api/load_vod",
+                    "/api/highlights/edit",
+                    "/api/run_analysis",
+                    "/api/export_clips",
                 ):
                     self._send_json(404, {"ok": False, "error": _bt("not_found")})
                     return
@@ -2161,6 +2405,182 @@ class LocalBridgeServer:
                         http_code = 200 if ok_flag else 500
                     if not ok_flag and not res.get("error"):
                         res["error"] = str(res.get("message") or _bt("env_install_failed"))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/load_vod":
+                    if bridge.on_load_vod is None:
+                        self._send_json(501, {"ok": False, "error": _bt("pipeline_not_enabled")})
+                        return
+                    raw_sk = body.get("stream_key")
+                    sk_str = str(raw_sk).strip() if isinstance(raw_sk, str) else ""
+                    if (
+                        not sk_str
+                        or len(sk_str) > 200
+                        or "\\" in sk_str
+                        or "/" in sk_str
+                        or ".." in sk_str
+                        or any(ord(c) < 32 or ord(c) == 127 for c in sk_str)
+                        or re.match(r"^[A-Za-z]:$", sk_str)
+                    ):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                        return
+                    try:
+                        res = dict(bridge.on_load_vod({"stream_key": sk_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("load_vod_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("load_vod_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    elif res.get("busy"):
+                        http_code = 409
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/highlights/edit":
+                    if bridge.on_edit_highlights is None:
+                        self._send_json(501, {"ok": False, "error": _bt("pipeline_not_enabled")})
+                        return
+                    act = str(body.get("action") or "").strip().lower()
+                    if act not in ("add", "update", "remove"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_edit_action")})
+                        return
+                    clean_payload: dict[str, Any] = {"action": act}
+                    if act in ("update", "remove"):
+                        raw_idx = body.get("index")
+                        if isinstance(raw_idx, bool) or not isinstance(raw_idx, int) or raw_idx < 1:
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_highlight_index")})
+                            return
+                        clean_payload["index"] = raw_idx
+                    if act in ("add", "update"):
+                        if "start_sec" in body and body["start_sec"] is not None:
+                            if not _is_finite_number(body["start_sec"]) or float(body["start_sec"]) < 0.0:
+                                self._send_json(400, {"ok": False, "error": _bt("start_lt_zero")})
+                                return
+                            clean_payload["start_sec"] = float(body["start_sec"])
+                        if "end_sec" in body and body["end_sec"] is not None:
+                            if not _is_finite_number(body["end_sec"]) or float(body["end_sec"]) <= 0.0:
+                                self._send_json(400, {"ok": False, "error": _bt("end_le_zero")})
+                                return
+                            clean_payload["end_sec"] = float(body["end_sec"])
+                        if (
+                            "start_sec" in clean_payload
+                            and "end_sec" in clean_payload
+                            and clean_payload["end_sec"] <= clean_payload["start_sec"]
+                        ):
+                            self._send_json(400, {"ok": False, "error": _bt("end_le_start")})
+                            return
+                        if act == "add":
+                            if "start_sec" not in clean_payload or "end_sec" not in clean_payload:
+                                self._send_json(400, {"ok": False, "error": _bt("range_required")})
+                                return
+                            raw_t = _sanitize_bridge_header_str(body.get("title"), max_len=200)
+                            if not raw_t:
+                                self._send_json(400, {"ok": False, "error": _bt("highlight_title_required")})
+                                return
+                            clean_payload["title"] = raw_t
+                            clean_payload["reason"] = _sanitize_bridge_header_str(body.get("reason"), max_len=500)
+                            clean_payload["selected"] = True if body.get("selected") is None else bool(body.get("selected"))
+                        else:
+                            if "title" in body and body["title"] is not None:
+                                raw_t = _sanitize_bridge_header_str(body.get("title"), max_len=200)
+                                if not raw_t:
+                                    self._send_json(400, {"ok": False, "error": _bt("highlight_title_required")})
+                                    return
+                                clean_payload["title"] = raw_t
+                            if "reason" in body and body["reason"] is not None:
+                                clean_payload["reason"] = _sanitize_bridge_header_str(body.get("reason"), max_len=500)
+                            if "selected" in body and body["selected"] is not None:
+                                clean_payload["selected"] = bool(body["selected"])
+                    try:
+                        res = dict(bridge.on_edit_highlights(clean_payload))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("highlights_edit_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("highlights_edit_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/run_analysis":
+                    if bridge.on_run_analysis is None:
+                        self._send_json(501, {"ok": False, "error": _bt("pipeline_not_enabled")})
+                        return
+                    mode_str = str(body.get("mode") or "default").strip().lower() or "default"
+                    if mode_str not in ("default", "hotspot_only", "songs_only", "songs_and_highlights"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_analysis_mode")})
+                        return
+                    try:
+                        res = dict(bridge.on_run_analysis({"mode": mode_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("run_analysis_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("run_analysis_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("busy"):
+                        http_code = 409
+                    else:
+                        http_code = 202 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/export_clips":
+                    if bridge.on_export_clips is None:
+                        self._send_json(501, {"ok": False, "error": _bt("pipeline_not_enabled")})
+                        return
+                    for forbidden_k in ("output_path", "output_dir", "path", "dir", "dest", "destination"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    fmt_str = str(body.get("format") or "clips").strip().lower() or "clips"
+                    if fmt_str not in ("clips", "fcpxml", "edl"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_export_format")})
+                        return
+                    try:
+                        res = dict(bridge.on_export_clips({"format": fmt_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("export_clips_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("export_clips_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("busy"):
+                        http_code = 409
+                    elif res.get("ok", True):
+                        http_code = 202 if res.get("queued") else 200
+                    else:
+                        http_code = 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
                     self._send_json(http_code, res)
                     return
                 if path == "/api/channels":
