@@ -11886,10 +11886,13 @@ class ClipperApp(tk.Tk):
             or getattr(self, "_bridge_stream_running", False)
         )
 
+    def _bridge_get_downloads_dir(self) -> Path:
+        return Path(__file__).resolve().parent / "downloads"
+
     def _bridge_scan_library_entries(self) -> List[LocalVodEntry]:
         """於背景執行緒安全掃描本機直播庫（不碰任何 Tkinter 變數）。"""
         root = Path(__file__).resolve().parent
-        downloads_dir = root / "downloads"
+        downloads_dir = self._bridge_get_downloads_dir()
         clips_raw = str(self._bridge_snapshot.get("clips_dir") or "").strip()
         clips_base = Path(clips_raw) if clips_raw else (root / "clips")
         ext_records = dict(getattr(self, "external_vod_records", {}) or {})
@@ -12421,6 +12424,824 @@ class ClipperApp(tk.Tk):
                 "error": _clean_transcript_text(str(exc), 240) or t("mcp_pipeline.err_export_failed"),
             }
 
+    def _bridge_separate_vocals(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """依 stream_key（或分頁 2 邏輯佇列索引 queue:<N>）安全排入人聲／背景分離佇列。"""
+        from keyword_search import (
+            _clean_transcript_text,
+            find_library_entry_by_stream_key,
+            resolve_entry_stream_key,
+        )
+        import vocal_separator as _vsep_mod
+
+        sk = str((payload or {}).get("stream_key") or "").strip()
+        vtab = getattr(self, "vocal_sep_tab", None)
+        if vtab is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_p2.err_vsep_unavailable")}
+
+        snap_local = bool(self._bridge_snapshot.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        if not _vsep_mod.is_separator_installed():
+            err_key = "mcp_p2.err_vsep_not_installed_local_only" if snap_local else "mcp_p2.err_vsep_not_installed"
+            return {
+                "ok": False,
+                "local_only_blocked": snap_local,
+                "http_status": 403 if snap_local else 400,
+                "error": t(err_key),
+            }
+
+        is_queue_ref = sk.lower().startswith("queue:")
+        lib_entry: Optional[LocalVodEntry] = None
+        if not is_queue_ref:
+            entries = self._bridge_scan_library_entries()
+            lib_entry = find_library_entry_by_stream_key(entries, sk)
+            if lib_entry is None or lib_entry.video_path is None or not lib_entry.video_path.is_file():
+                return {
+                    "ok": False,
+                    "not_found": True,
+                    "http_status": 404,
+                    "error": t("mcp_pipeline.err_stream_not_found"),
+                }
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _do_vsep() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if bool(getattr(vtab, "_running", False)) or bool(getattr(vtab, "_installing", False)):
+                    result_box["res"] = {
+                        "ok": False,
+                        "busy": True,
+                        "http_status": 409,
+                        "error": t("mcp_p2.err_vsep_busy"),
+                    }
+                    return
+
+                is_local_only = bool(
+                    getattr(self, "local_only_privacy_var", None) and self.local_only_privacy_var.get()
+                ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+
+                target_path: Optional[Path] = None
+                resolved_sk = sk
+                if is_queue_ref:
+                    raw_idx = sk.split(":", 1)[1].strip()
+                    q_items = list(getattr(vtab, "_items", []) or [])
+                    if not raw_idx.isdigit():
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_pipeline.err_stream_not_found"),
+                        }
+                        return
+                    q_idx = int(raw_idx)
+                    if q_idx < 1 or q_idx > len(q_items):
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_pipeline.err_stream_not_found"),
+                        }
+                        return
+                    target_path = Path(q_items[q_idx - 1].path)
+                    if not target_path.is_file():
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_pipeline.err_stream_not_found"),
+                        }
+                        return
+                else:
+                    assert lib_entry is not None and lib_entry.video_path is not None
+                    target_path = Path(lib_entry.video_path)
+                    resolved_sk = resolve_entry_stream_key(lib_entry) or sk
+
+                if "stem_mode" in payload and hasattr(vtab, "stem_mode_var"):
+                    vtab.stem_mode_var.set(str(payload["stem_mode"]).lower())
+                if "output_format" in payload and hasattr(vtab, "output_format_var"):
+                    vtab.output_format_var.set(str(payload["output_format"]).upper())
+                if "dereverb" in payload and hasattr(vtab, "chain_deverb_var"):
+                    vtab.chain_deverb_var.set(bool(payload["dereverb"]))
+
+                if not is_queue_ref:
+                    vtab.add_paths([target_path], source_label="MCP")
+                vtab._start_run()
+
+                eff_stem = str(vtab.stem_mode_var.get() if hasattr(vtab, "stem_mode_var") else "both").lower()
+                eff_fmt = str(vtab.output_format_var.get() if hasattr(vtab, "output_format_var") else "WAV").lower()
+                eff_deverb = bool(vtab.chain_deverb_var.get()) if hasattr(vtab, "chain_deverb_var") else False
+                fname = _clean_transcript_text(target_path.name, 200)
+                result_box["res"] = {
+                    "ok": True,
+                    "queued": True,
+                    "stream_key": _clean_transcript_text(resolved_sk, 200),
+                    "filename": fname,
+                    "stem_mode": eff_stem,
+                    "output_format": eff_fmt,
+                    "dereverb": eff_deverb,
+                    "local_only": is_local_only,
+                    "message": t("mcp_p2.vsep_queued", filename=fname),
+                }
+            except Exception as exc:
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_p2.err_vsep_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _do_vsep)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_p2.err_vsep_failed")}
+
+    def _bridge_transcribe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """依 stream_key 安全排入分頁 3 轉 SRT 字幕／語者分離佇列（嚴守僅本機模式與離線語者引擎檢查）。"""
+        from keyword_search import (
+            _clean_transcript_text,
+            find_library_entry_by_stream_key,
+            resolve_entry_stream_key,
+        )
+
+        sk = str((payload or {}).get("stream_key") or "").strip()
+        entries = self._bridge_scan_library_entries()
+        entry = find_library_entry_by_stream_key(entries, sk)
+        if entry is None or entry.video_path is None or not entry.video_path.is_file():
+            return {
+                "ok": False,
+                "not_found": True,
+                "http_status": 404,
+                "error": t("mcp_pipeline.err_stream_not_found"),
+            }
+        media_path = Path(entry.video_path)
+        resolved_sk = resolve_entry_stream_key(entry) or sk
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _do_transcribe() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if bool(getattr(self, "_srt_running", False)):
+                    result_box["res"] = {
+                        "ok": False,
+                        "busy": True,
+                        "http_status": 409,
+                        "error": t("mcp_p2.err_srt_busy"),
+                    }
+                    return
+
+                is_local_only = bool(
+                    getattr(self, "local_only_privacy_var", None) and self.local_only_privacy_var.get()
+                ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+
+                translate_target = str(payload.get("translate_target") or "").strip()
+                glossary_category = str(payload.get("glossary_category") or "").strip()
+                req_diarize = payload.get("diarize_enabled")
+                req_speakers = payload.get("speakers")
+                req_diar_mode = str(payload.get("diarize_output_mode") or "").strip().lower()
+
+                # 驗證詞庫分類存在性（若有指定）
+                matched_glossary_key = ""
+                if glossary_category:
+                    target_cf = glossary_category.casefold()
+                    for g in list(getattr(self, "whisper_glossary_groups", []) or []):
+                        if not isinstance(g, dict):
+                            continue
+                        gkey = format_vod_group_key(g)
+                        gname = str(g.get("name") or "").strip()
+                        if gkey.casefold() == target_cf or gname.casefold() == target_cf:
+                            matched_glossary_key = gkey
+                            break
+                    if not matched_glossary_key:
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_p2.err_glossary_not_found", category=glossary_category),
+                        }
+                        return
+
+                # 檢查翻譯／AI 校對與僅本機模式護欄（絕不彈出阻斷式視窗或偷連雲端）
+                llm_params = {
+                    "local_only": is_local_only,
+                    "provider": self.llm_provider_var.get().strip() if hasattr(self, "llm_provider_var") else LLM_PROVIDER_GEMINI,
+                    "base_url": self.llm_base_url_var.get().strip() if hasattr(self, "llm_base_url_var") else DEFAULT_OPENAI_BASE_URL,
+                    "model_name": self.model_var.get().strip() if hasattr(self, "model_var") else "gemini-3.5-flash-lite",
+                }
+                if translate_target:
+                    llm_ready, llm_reason = self._check_llm_availability(params_override=llm_params)
+                    if not llm_ready:
+                        if llm_reason == "local_only_blocked":
+                            result_box["res"] = {
+                                "ok": False,
+                                "local_only_blocked": True,
+                                "http_status": 403,
+                                "error": t("mcp_p2.err_transcribe_local_only_translate"),
+                            }
+                            return
+                        result_box["res"] = {
+                            "ok": False,
+                            "http_status": 400,
+                            "error": t("mcp_p2.err_transcribe_llm_not_ready"),
+                        }
+                        return
+                else:
+                    # 未指定翻譯且開啟僅本機模式時，避免既有的遠端 AI 校對／其他遠端翻譯勾選阻斷或外洩
+                    if is_local_only:
+                        llm_ready, _r = self._check_llm_availability(params_override=llm_params)
+                        if not llm_ready:
+                            if hasattr(self, "srt_ai_proofread_var"):
+                                self.srt_ai_proofread_var.set(False)
+                            if hasattr(self, "srt_out_lang_vars"):
+                                for code, var in self.srt_out_lang_vars.items():
+                                    var.set(code == TARGET_LANG_NONE)
+
+                # 套用輸出語言設定
+                if hasattr(self, "srt_out_lang_vars"):
+                    if translate_target:
+                        for code, var in self.srt_out_lang_vars.items():
+                            var.set(code in (TARGET_LANG_NONE, translate_target))
+                    else:
+                        if not any(bool(v.get()) for v in self.srt_out_lang_vars.values()):
+                            if TARGET_LANG_NONE in self.srt_out_lang_vars:
+                                self.srt_out_lang_vars[TARGET_LANG_NONE].set(True)
+
+                # 套用詞庫分類覆寫
+                if matched_glossary_key:
+                    if hasattr(self, "srt_use_glossary_var"):
+                        self.srt_use_glossary_var.set(True)
+                    self.srt_glossary_group_override = matched_glossary_key
+                    if hasattr(self, "_refresh_srt_glossary_choices"):
+                        self._refresh_srt_glossary_choices()
+
+                # 語者分離檢查與安全降級
+                notice = ""
+                diarize_fallback = False
+                eff_diarize = (
+                    bool(self.srt_diarize_enabled_var.get())
+                    if hasattr(self, "srt_diarize_enabled_var")
+                    else False
+                )
+                if req_diarize is not None:
+                    if bool(req_diarize):
+                        import speaker_diarization as _diar_mod
+
+                        if _diar_mod.is_diarization_installed():
+                            eff_diarize = True
+                        else:
+                            eff_diarize = False
+                            diarize_fallback = True
+                            notice = t("mcp_p2.diarize_fallback_not_installed")
+                    else:
+                        eff_diarize = False
+                    if hasattr(self, "srt_diarize_enabled_var"):
+                        self.srt_diarize_enabled_var.set(eff_diarize)
+
+                if req_speakers is not None:
+                    self.srt_diarize_speakers_key = str(int(req_speakers))
+                if req_diar_mode:
+                    internal_mode = "split" if req_diar_mode == "per_speaker" else req_diar_mode
+                    if internal_mode in ("merged", "split", "both"):
+                        self.srt_diarize_output_mode_key = internal_mode
+                if hasattr(self, "_refresh_srt_diarize_choices"):
+                    self._refresh_srt_diarize_choices()
+                if hasattr(self, "_sync_srt_diarize_ui_state"):
+                    self._sync_srt_diarize_ui_state()
+
+                self._srt_add_paths([media_path])
+                self._srt_start(resume_only=True)
+
+                eff_spk = int(str(getattr(self, "srt_diarize_speakers_key", "2") or "2"))
+                raw_out_mode = str(getattr(self, "srt_diarize_output_mode_key", "merged") or "merged")
+                pub_out_mode = "per_speaker" if raw_out_mode == "split" else raw_out_mode
+                fname = _clean_transcript_text(media_path.name, 200)
+                result_box["res"] = {
+                    "ok": True,
+                    "queued": True,
+                    "stream_key": _clean_transcript_text(resolved_sk, 200),
+                    "filename": fname,
+                    "glossary_category": _clean_transcript_text(
+                        matched_glossary_key or getattr(self, "srt_glossary_group_override", ""),
+                        120,
+                    ),
+                    "diarize_enabled": eff_diarize,
+                    "diarize_fallback": diarize_fallback,
+                    "speakers": eff_spk,
+                    "diarize_output_mode": pub_out_mode,
+                    "translate_target": translate_target,
+                    "local_only": is_local_only,
+                    "notice": notice,
+                    "message": t("mcp_p2.transcribe_queued", filename=fname),
+                }
+            except Exception as exc:
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_p2.err_transcribe_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _do_transcribe)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_p2.err_transcribe_failed")}
+
+    @staticmethod
+    def _split_glossary_terms_clean(raw_terms: str) -> List[str]:
+        from keyword_search import _clean_transcript_text
+
+        s = str(raw_terms or "").replace("\r", "\n").replace("，", ",").replace("、", ",").replace("\n", ",")
+        out: List[str] = []
+        seen: set[str] = set()
+        for part in s.split(","):
+            tok = _clean_transcript_text(part, 120)
+            if tok and tok.casefold() not in seen:
+                seen.add(tok.casefold())
+                out.append(tok)
+        return out
+
+    def _bridge_list_glossary(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀查詢專名詞庫分組與詞條（絕不暴露本機實體路徑）。"""
+        from keyword_search import _clean_transcript_text
+
+        cat_filter = _clean_transcript_text((params or {}).get("category"), 120).casefold()
+        groups_snap = list(getattr(self, "whisper_glossary_groups", []) or [])
+        items: List[dict[str, Any]] = []
+        for g in groups_snap:
+            if not isinstance(g, dict):
+                continue
+            gkey = _clean_transcript_text(format_vod_group_key(g), 120)
+            gname = _clean_transcript_text(g.get("name"), 100)
+            gparent = _clean_transcript_text(g.get("parent"), 100)
+            if not gkey and not gname:
+                continue
+            if cat_filter and (cat_filter not in gkey.casefold()) and (cat_filter not in gname.casefold()):
+                continue
+            entries = self._split_glossary_terms_clean(str(g.get("terms") or ""))
+            items.append(
+                {
+                    "category": gkey or gname,
+                    "name": gname,
+                    "parent": gparent,
+                    "scope": _clean_transcript_text(g.get("scope") or GLOSSARY_SCOPE_DAILY, 32),
+                    "enabled": bool(g.get("enabled", True)),
+                    "entry_count": len(entries),
+                    "entries": entries[:200],
+                }
+            )
+        return {
+            "ok": True,
+            "count": len(items),
+            "groups": items,
+        }
+
+    def _bridge_edit_glossary(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """新增詞庫分組或補充詞條，並透過 after(0, ...) 同步刷新分頁 3 詞庫下拉選單。"""
+        from keyword_search import _clean_transcript_text
+
+        action = str((payload or {}).get("action") or "").strip().lower()
+        cat_clean = _clean_transcript_text((payload or {}).get("category"), 120)
+        raw_entries = list((payload or {}).get("entries") or [])
+        clean_entries: List[str] = []
+        seen_new: set[str] = set()
+        for e in raw_entries[:200]:
+            ce = _clean_transcript_text(e, 120)
+            if ce and ce.casefold() not in seen_new:
+                seen_new.add(ce.casefold())
+                clean_entries.append(ce)
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _do_edit() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if not isinstance(getattr(self, "whisper_glossary_groups", None), list):
+                    self.whisper_glossary_groups = []
+                groups = self.whisper_glossary_groups
+                cat_cf = cat_clean.casefold()
+
+                if action == "add_group":
+                    for g in groups:
+                        if isinstance(g, dict) and format_vod_group_key(g).casefold() == cat_cf:
+                            result_box["res"] = {
+                                "ok": False,
+                                "conflict": True,
+                                "http_status": 409,
+                                "error": t("mcp_p2.err_glossary_exists", category=cat_clean),
+                            }
+                            return
+                    if VOD_GROUP_SEP in cat_clean:
+                        parent_part, name_part = cat_clean.rsplit(VOD_GROUP_SEP, 1)
+                        parent_clean = parent_part.strip()
+                        name_clean = name_part.strip()
+                    else:
+                        parent_clean = ""
+                        name_clean = cat_clean
+                    if not name_clean:
+                        result_box["res"] = {
+                            "ok": False,
+                            "http_status": 400,
+                            "error": t("mcp_p2.err_glossary_invalid_category"),
+                        }
+                        return
+                    new_grp: dict[str, Any] = {
+                        "name": name_clean,
+                        "color": "",
+                        "scope": GLOSSARY_SCOPE_DAILY,
+                        "match_hint": "",
+                        "enabled": True,
+                        "terms": ", ".join(clean_entries),
+                    }
+                    if parent_clean:
+                        new_grp["parent"] = parent_clean
+                    groups.append(new_grp)
+                    final_key = format_vod_group_key(new_grp)
+                    added_cnt = len(clean_entries)
+                    final_entries = list(clean_entries)
+                elif action == "add_entries":
+                    target_g: Optional[dict[str, Any]] = None
+                    for g in groups:
+                        if not isinstance(g, dict):
+                            continue
+                        gkey = format_vod_group_key(g)
+                        gname = str(g.get("name") or "").strip()
+                        if gkey.casefold() == cat_cf or gname.casefold() == cat_cf:
+                            target_g = g
+                            break
+                    if target_g is None:
+                        result_box["res"] = {
+                            "ok": False,
+                            "not_found": True,
+                            "http_status": 404,
+                            "error": t("mcp_p2.err_glossary_not_found", category=cat_clean),
+                        }
+                        return
+                    existing = self._split_glossary_terms_clean(str(target_g.get("terms") or ""))
+                    existing_cf = {x.casefold() for x in existing}
+                    added_cnt = 0
+                    for ce in clean_entries:
+                        if ce.casefold() not in existing_cf:
+                            existing.append(ce)
+                            existing_cf.add(ce.casefold())
+                            added_cnt += 1
+                    target_g["terms"] = ", ".join(existing)
+                    final_key = format_vod_group_key(target_g)
+                    final_entries = existing
+                else:
+                    result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_action")}
+                    return
+
+                if hasattr(self, "_refresh_srt_glossary_choices"):
+                    self._refresh_srt_glossary_choices()
+                if hasattr(self, "_save_config"):
+                    self._save_config()
+                result_box["res"] = {
+                    "ok": True,
+                    "action": action,
+                    "category": _clean_transcript_text(final_key, 120),
+                    "added_count": added_cnt,
+                    "total_entries": len(final_entries),
+                    "entries": final_entries[:200],
+                }
+            except Exception as exc:
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_p2.err_glossary_edit_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _do_edit)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_p2.err_glossary_edit_failed")}
+
+    def _format_bridge_streamer_profile(self, prof: Any) -> dict[str, Any]:
+        from keyword_search import _clean_transcript_text
+
+        name_clean = _clean_transcript_text(getattr(prof, "name", ""), 100)
+        cal = self.streamer_memory.get_trim_calibration(name_clean) if hasattr(self, "streamer_memory") else None
+        cal_obj = (
+            {"start_delta": float(cal[0]), "end_delta": float(cal[1]), "sample_count": int(cal[2])}
+            if cal is not None
+            else None
+        )
+        raw_memes = dict(getattr(prof, "meme_counts", {}) or {})
+        ranked_memes = sorted(raw_memes.items(), key=lambda kv: (-int(kv[1]), str(kv[0])))[:40]
+        top_terms = [_clean_transcript_text(k, 60) for k, v in ranked_memes if int(v) >= 2 and _clean_transcript_text(k, 60)]
+        term_counts = {_clean_transcript_text(k, 60): int(v) for k, v in ranked_memes if _clean_transcript_text(k, 60)}
+        pos_clips = [
+            {
+                "title": _clean_transcript_text(x.get("title"), 100),
+                "summary": _clean_transcript_text(x.get("summary"), 160),
+                "duration": max(0, int(x.get("duration", 0) or 0)),
+            }
+            for x in list(getattr(prof, "positive_clips", []) or [])[-14:]
+            if isinstance(x, dict)
+        ]
+        neg_clips = [
+            {
+                "title": _clean_transcript_text(x.get("title"), 100),
+                "summary": _clean_transcript_text(x.get("summary"), 160),
+            }
+            for x in list(getattr(prof, "negative_clips", []) or [])[-12:]
+            if isinstance(x, dict)
+        ]
+        return {
+            "ok": True,
+            "streamer": name_clean,
+            "custom_notes": _clean_transcript_text(getattr(prof, "custom_notes", ""), 2000),
+            "top_terms": top_terms[:20],
+            "term_counts": term_counts,
+            "positive_clips": pos_clips,
+            "negative_clips": neg_clips,
+            "trim_sample_count": len(list(getattr(prof, "trim_samples", []) or [])),
+            "trim_calibration": cal_obj,
+        }
+
+    def _bridge_get_streamer_memory(self, params: dict[str, Any]) -> dict[str, Any]:
+        """唯讀查詢主播記憶（省略 streamer 回傳已知主播列表；指定時回傳該主播記憶摘要，絕不洩漏路徑）。"""
+        from keyword_search import _clean_transcript_text
+
+        store = getattr(self, "streamer_memory", None)
+        if store is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_p2.err_memory_unavailable")}
+        streamer_q = _clean_transcript_text((params or {}).get("streamer"), 100)
+        if not streamer_q:
+            names = [_clean_transcript_text(n, 100) for n in store.list_streamers() if _clean_transcript_text(n, 100)]
+            return {"ok": True, "count": len(names), "streamers": names}
+        prof = store.get_profile(streamer_q)
+        if prof is None:
+            q_cf = streamer_q.casefold()
+            for k, p in list(getattr(store, "profiles", {}).items()):
+                if str(k).casefold() == q_cf:
+                    prof = p
+                    break
+        if prof is None:
+            return {
+                "ok": False,
+                "not_found": True,
+                "http_status": 404,
+                "error": t("mcp_p2.err_streamer_not_found", streamer=streamer_q),
+            }
+        return self._format_bridge_streamer_profile(prof)
+
+    def _bridge_update_streamer_memory(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """補充主播備註（append_notes）或常見梗詞（add_terms），經 after(0, ...) 安全寫入並同步記憶視窗。"""
+        from keyword_search import _clean_transcript_text
+
+        store = getattr(self, "streamer_memory", None)
+        if store is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_p2.err_memory_unavailable")}
+
+        action = str((payload or {}).get("action") or "").strip().lower()
+        streamer_clean = _clean_transcript_text((payload or {}).get("streamer"), 100)
+
+        done = threading.Event()
+        result_box: dict[str, Any] = {}
+
+        def _do_update() -> None:
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                # 若已有大小寫不同的主播鍵，優先沿用既有名稱
+                target_name = streamer_clean
+                if store.get_profile(target_name) is None:
+                    s_cf = target_name.casefold()
+                    for k in list(getattr(store, "profiles", {}).keys()):
+                        if str(k).casefold() == s_cf:
+                            target_name = str(k)
+                            break
+                prof = store._get_or_create(target_name)
+                if prof is None:
+                    result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_p2.err_memory_update_failed")}
+                    return
+
+                if action == "append_notes":
+                    note_clean = _clean_transcript_text(payload.get("notes"), 1000)
+                    if not note_clean:
+                        result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_p2.err_memory_notes_empty")}
+                        return
+                    cur = str(prof.custom_notes or "").strip()
+                    combined = f"{cur}\n{note_clean}" if cur else note_clean
+                    prof.custom_notes = combined[:2000].strip()
+                    store.save()
+                elif action == "add_terms":
+                    raw_terms = list(payload.get("terms") or [])
+                    added_terms = 0
+                    for tm in raw_terms[:100]:
+                        ct = _clean_transcript_text(tm, 60)
+                        if not ct:
+                            continue
+                        cur_cnt = int(prof.meme_counts.get(ct, 0) or 0)
+                        prof.meme_counts[ct] = max(2, cur_cnt + 1)
+                        added_terms += 1
+                    if added_terms == 0:
+                        result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_p2.err_memory_terms_empty")}
+                        return
+                    if len(prof.meme_counts) > 60:
+                        top_kv = sorted(prof.meme_counts.items(), key=lambda kv: kv[1], reverse=True)[:60]
+                        prof.meme_counts = dict(top_kv)
+                    store.save()
+                else:
+                    result_box["res"] = {"ok": False, "http_status": 400, "error": t("mcp_pipeline.err_invalid_action")}
+                    return
+
+                mem_win = getattr(self, "_memory_window", None)
+                if mem_win is not None and hasattr(mem_win, "winfo_exists"):
+                    try:
+                        if mem_win.winfo_exists() and hasattr(mem_win, "_refresh_streamer_list"):
+                            mem_win._refresh_streamer_list(select_name=prof.name)
+                    except Exception:
+                        pass
+
+                out = self._format_bridge_streamer_profile(prof)
+                out["action"] = action
+                result_box["res"] = out
+            except Exception as exc:
+                result_box["res"] = {
+                    "ok": False,
+                    "http_status": 500,
+                    "error": _clean_transcript_text(str(exc), 240) or t("mcp_p2.err_memory_update_failed"),
+                }
+            finally:
+                done.set()
+
+        try:
+            self.after(0, _do_update)
+        except (tk.TclError, RuntimeError):
+            return {"ok": False, "http_status": 500, "error": t("mcp_pipeline.err_app_closing")}
+        if not done.wait(timeout=5.0):
+            return {"ok": False, "http_status": 504, "error": t("mcp_pipeline.err_ui_timeout")}
+        return result_box.get("res") or {"ok": False, "error": t("mcp_p2.err_memory_update_failed")}
+
+    def _bridge_create_relay_or_collab(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """批次建立接力企劃排程或連動多視角企劃（複用 live_scheduler.py 與 collab_manifest.json，絕不洩漏磁碟路徑）。"""
+        from keyword_search import _clean_transcript_text
+        from live_scheduler import (
+            PROJECT_TYPE_COLLAB,
+            PROJECT_TYPE_RELAY,
+            ensure_collab_dir,
+            write_collab_manifest,
+        )
+
+        mgr = getattr(self, "live_scheduler", None)
+        if mgr is None:
+            return {"ok": False, "http_status": 501, "error": t("mcp_p2.err_scheduler_unavailable")}
+
+        mode = str((payload or {}).get("mode") or "").strip().lower()
+        if mode not in ("relay", "collab"):
+            return {"ok": False, "http_status": 400, "error": t("mcp_p2.err_invalid_project_mode")}
+        title = _clean_transcript_text((payload or {}).get("title"), 120)
+        if not title:
+            return {"ok": False, "http_status": 400, "error": t("mcp_p2.err_project_title_required")}
+        raw_members = list((payload or {}).get("members") or [])
+        if not raw_members:
+            return {"ok": False, "http_status": 400, "error": t("mcp_p2.err_project_members_required")}
+
+        parsed_rows: List[dict[str, Any]] = []
+        has_explicit_order = False
+        for idx, mem in enumerate(raw_members[:50], start=1):
+            m_name = _clean_transcript_text(mem.get("name"), 100)
+            m_url = str(mem.get("url") or "").strip()
+            start_ts = 0.0
+            if mem.get("start_utc") is not None and str(mem.get("start_utc")).strip() != "":
+                start_ts = parse_schedule_time_input(mem.get("start_utc"))
+            m_role = _clean_transcript_text(mem.get("role"), 40)
+            m_order = int(mem["order"]) if mem.get("order") is not None else 0
+            if m_order > 0:
+                has_explicit_order = True
+            parsed_rows.append(
+                {
+                    "name": m_name,
+                    "url": m_url,
+                    "title": m_name,
+                    "streamer": m_name,
+                    "scheduled_start_ts": start_ts,
+                    "actual_start_utc": start_ts if mode == "collab" else 0.0,
+                    "role": m_role,
+                    "order": m_order if m_order > 0 else idx,
+                }
+            )
+
+        if mode == "relay" and has_explicit_order:
+            parsed_rows.sort(key=lambda r: int(r["order"]))
+
+        snap_dict = self._bridge_snapshot if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
+        is_local_only = bool(snap_dict.get("local_only")) or (
+            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        )
+        default_q = normalize_live_quality_preset(str(snap_dict.get("default_live_quality") or "best"))
+
+        proj_type = PROJECT_TYPE_RELAY if mode == "relay" else PROJECT_TYPE_COLLAB
+        proj = mgr.create_project(title, project_type=proj_type, default_quality=default_q)
+
+        if mode == "relay":
+            created = mgr.add_relay_legs(
+                proj.id,
+                parsed_rows,
+                sort_by_schedule=(not has_explicit_order),
+            )
+            final_items = mgr.list_project_items(proj.id)
+        else:
+            created = mgr.add_collab_members(proj.id, parsed_rows)
+            # 若成員顯式指定 role="anchor"，同步更新主視角與各成員 role
+            anchor_idx = next(
+                (i for i, r in enumerate(parsed_rows) if str(r.get("role") or "").strip().lower() == "anchor"),
+                None,
+            )
+            if anchor_idx is not None and anchor_idx < len(created):
+                anchor_id = created[anchor_idx].id
+                mgr.update_collab_project(proj.id, anchor_item_id=anchor_id)
+                for m_item in mgr.list_project_items(proj.id):
+                    mgr.update_collab_item(
+                        m_item.id,
+                        role="anchor" if m_item.id == anchor_id else "companion",
+                    )
+                proj = mgr.get_project(proj.id) or proj
+            final_items = mgr.list_project_items(proj.id)
+            collab_dir = ensure_collab_dir(proj, self._bridge_get_downloads_dir())
+            write_collab_manifest(collab_dir, proj, final_items)
+
+        try:
+            self.after(0, self._start_live_scheduler_if_allowed)
+        except (tk.TclError, RuntimeError):
+            pass
+
+        def _refresh_planner() -> None:
+            win = getattr(self, "_event_planner_window", None)
+            if win is not None and hasattr(win, "winfo_exists"):
+                try:
+                    if win.winfo_exists():
+                        if hasattr(win, "_refresh_all"):
+                            win._refresh_all()
+                        elif hasattr(win, "_collab_refresh"):
+                            win._collab_refresh()
+                except Exception:
+                    pass
+
+        try:
+            self.after(0, _refresh_planner)
+        except (tk.TclError, RuntimeError):
+            pass
+
+        member_summaries = [
+            {
+                "id": _clean_transcript_text(it.id, 64),
+                "name": _clean_transcript_text(it.streamer or it.title, 100),
+                "url": _clean_transcript_text(it.url, 300),
+                "order": int(it.order_index or 0),
+                "role": _clean_transcript_text(it.role, 40),
+                "start_time": _sched_format_iso(it.scheduled_start_ts) if it.scheduled_start_ts > 0.0 else "",
+                "status": _clean_transcript_text(it.status, 40),
+            }
+            for it in final_items
+        ]
+        proj_summary: dict[str, Any] = {
+            "id": _clean_transcript_text(proj.id, 64),
+            "title": _clean_transcript_text(proj.name, 120),
+            "project_type": proj.project_type,
+            "member_count": len(member_summaries),
+            "members": member_summaries,
+        }
+        if mode == "collab":
+            proj_summary["anchor_item_id"] = _clean_transcript_text(proj.anchor_item_id, 64)
+            proj_summary["folder_name"] = _clean_transcript_text(proj.collab_folder_name, 100)
+
+        resp: dict[str, Any] = {
+            "ok": True,
+            "mode": mode,
+            "project": proj_summary,
+            "message": t("mcp_p2.project_created", title=proj_summary["title"], count=len(member_summaries)),
+        }
+        if is_local_only:
+            resp["local_only"] = True
+            resp["local_only_warning"] = t("planner.local_only_banner")
+        return resp
+
     def _bridge_check_env(self) -> dict[str, Any]:
         """唯讀環境健檢摘要（供 GET /api/env_status 與 MCP vtpulse_check_env 使用，不碰 Tkinter 元件）。"""
         from env_check import build_env_status_summary
@@ -12797,6 +13618,13 @@ class ClipperApp(tk.Tk):
             on_edit_highlights=self._bridge_edit_highlights,
             on_run_analysis=self._bridge_run_analysis,
             on_export_clips=self._bridge_export_clips,
+            on_separate_vocals=self._bridge_separate_vocals,
+            on_transcribe=self._bridge_transcribe,
+            on_list_glossary=self._bridge_list_glossary,
+            on_edit_glossary=self._bridge_edit_glossary,
+            on_get_streamer_memory=self._bridge_get_streamer_memory,
+            on_update_streamer_memory=self._bridge_update_streamer_memory,
+            on_create_relay_or_collab=self._bridge_create_relay_or_collab,
         )
         project_root = Path(__file__).resolve().parent
         def _bg_launcher_setup() -> None:

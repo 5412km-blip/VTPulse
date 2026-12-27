@@ -162,11 +162,26 @@ VALID_TRANSCRIPT_SOURCES = ("all", "subtitle", "chat")
 VALID_HIGHLIGHT_EDIT_ACTIONS = ("add", "update", "remove")
 VALID_ANALYSIS_MODES = ("default", "hotspot_only", "songs_only", "songs_and_highlights")
 VALID_EXPORT_FORMATS = ("clips", "fcpxml", "edl")
+VALID_STEM_MODES = ("both", "vocals", "instrumental")
+VALID_AUDIO_OUTPUT_FORMATS = ("wav", "flac", "mp3")
+VALID_DIARIZE_OUTPUT_MODES = ("merged", "per_speaker", "both")
+VALID_TRANSLATE_TARGETS = ("zh-TW", "zh-CN", "ja", "en", "ko", "yue", "id", "de", "fr", "none")
+VALID_GLOSSARY_ACTIONS = ("list", "add_group", "add_entries")
+VALID_MEMORY_ACTIONS = ("get", "append_notes", "add_terms")
+VALID_PROJECT_MODES = ("relay", "collab")
+MAX_GLOSSARY_ENTRIES_BATCH = 200
+MAX_GLOSSARY_ENTRY_LEN = 120
+MAX_MEMORY_NOTES_LEN = 1000
+MAX_MEMORY_TERMS_BATCH = 100
+MAX_PROJECT_MEMBERS = 50
 PIPELINE_TOOL_NAMES = (
     "vtpulse_load_vod",
     "vtpulse_edit_highlights",
     "vtpulse_run_analysis",
     "vtpulse_export_clips",
+    "vtpulse_separate_vocals",
+    "vtpulse_transcribe",
+    "vtpulse_create_relay_or_collab",
 )
 
 _MCP_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
@@ -366,6 +381,235 @@ def _sanitize_export_clips_payload(data: Any) -> Dict[str, Any]:
             out["exported_count"] = max(0, int(src.get("exported_count") or 0))
         except (TypeError, ValueError):
             out["exported_count"] = 0
+    return out
+
+
+def _sanitize_separate_vocals_payload(data: Any) -> Dict[str, Any]:
+    """清洗 /api/separate_vocals 回傳摘要（僅保留邏輯檔名，絕不含硬碟路徑）。"""
+    src = data if isinstance(data, dict) else {}
+    raw_fn = _sanitize_no_sensitive_or_path(src.get("filename"), MAX_TITLE_LEN, replace_path_with="")
+    if raw_fn:
+        raw_fn = os.path.basename(raw_fn.replace("\\", "/"))
+    return {
+        "ok": bool(src.get("ok", True)),
+        "queued": bool(src.get("queued", True)),
+        "stream_key": _sanitize_no_sensitive_or_path(src.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+        "filename": raw_fn,
+        "stem_mode": _clean_text_strict(src.get("stem_mode"), 20),
+        "output_format": _clean_text_strict(src.get("output_format"), 10),
+        "dereverb": bool(src.get("dereverb", False)),
+        "local_only": bool(src.get("local_only", False)),
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+
+
+def _sanitize_transcribe_payload(data: Any) -> Dict[str, Any]:
+    """清洗 /api/transcribe 回傳摘要（僅保留邏輯檔名與設定，絕不含硬碟路徑）。"""
+    src = data if isinstance(data, dict) else {}
+    raw_fn = _sanitize_no_sensitive_or_path(src.get("filename"), MAX_TITLE_LEN, replace_path_with="")
+    if raw_fn:
+        raw_fn = os.path.basename(raw_fn.replace("\\", "/"))
+    try:
+        spk = max(2, min(6, int(src.get("speakers") or 2)))
+    except (TypeError, ValueError):
+        spk = 2
+    out: Dict[str, Any] = {
+        "ok": bool(src.get("ok", True)),
+        "queued": bool(src.get("queued", True)),
+        "stream_key": _sanitize_no_sensitive_or_path(src.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+        "filename": raw_fn,
+        "glossary_category": _sanitize_no_sensitive_or_path(src.get("glossary_category"), 120, replace_path_with=""),
+        "diarize_enabled": bool(src.get("diarize_enabled", False)),
+        "diarize_fallback": bool(src.get("diarize_fallback", False)),
+        "speakers": spk,
+        "diarize_output_mode": _clean_text_strict(src.get("diarize_output_mode"), 20) or "merged",
+        "translate_target": _clean_text_strict(src.get("translate_target"), 20),
+        "local_only": bool(src.get("local_only", False)),
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+    notice = _sanitize_no_sensitive_or_path(src.get("notice"), 300, replace_path_with="")
+    if notice:
+        out["notice"] = notice
+    return out
+
+
+def _sanitize_glossary_list_payload(data: Any) -> Dict[str, Any]:
+    """清洗 GET /api/glossary 回傳：嚴格白名單欄位、移除控制字元與任何路徑。"""
+    src = data if isinstance(data, dict) else {}
+    raw_groups = src.get("groups")
+    cleaned: List[Dict[str, Any]] = []
+    if isinstance(raw_groups, list):
+        for g in raw_groups[:200]:
+            if not isinstance(g, dict):
+                continue
+            raw_entries = g.get("entries")
+            entries_clean: List[str] = []
+            if isinstance(raw_entries, list):
+                for e in raw_entries[:MAX_GLOSSARY_ENTRIES_BATCH]:
+                    ce = _sanitize_no_sensitive_or_path(e, MAX_GLOSSARY_ENTRY_LEN, replace_path_with="")
+                    if ce:
+                        entries_clean.append(ce)
+            try:
+                cnt = max(len(entries_clean), int(g.get("entry_count", len(entries_clean)) or 0))
+            except (TypeError, ValueError):
+                cnt = len(entries_clean)
+            cleaned.append(
+                {
+                    "category": _sanitize_no_sensitive_or_path(g.get("category"), 120, replace_path_with=""),
+                    "name": _sanitize_no_sensitive_or_path(g.get("name"), 100, replace_path_with=""),
+                    "parent": _sanitize_no_sensitive_or_path(g.get("parent"), 100, replace_path_with=""),
+                    "scope": _clean_text_strict(g.get("scope"), 32),
+                    "enabled": bool(g.get("enabled", True)),
+                    "entry_count": cnt,
+                    "entries": entries_clean,
+                }
+            )
+    return {
+        "ok": True,
+        "count": len(cleaned),
+        "groups": cleaned,
+    }
+
+
+def _sanitize_glossary_edit_payload(data: Any) -> Dict[str, Any]:
+    """清洗 POST /api/glossary/edit 回傳摘要。"""
+    src = data if isinstance(data, dict) else {}
+    raw_entries = src.get("entries")
+    entries_clean: List[str] = []
+    if isinstance(raw_entries, list):
+        for e in raw_entries[:MAX_GLOSSARY_ENTRIES_BATCH]:
+            ce = _sanitize_no_sensitive_or_path(e, MAX_GLOSSARY_ENTRY_LEN, replace_path_with="")
+            if ce:
+                entries_clean.append(ce)
+    return {
+        "ok": bool(src.get("ok", True)),
+        "action": _clean_text_strict(src.get("action"), 20),
+        "category": _sanitize_no_sensitive_or_path(src.get("category"), 120, replace_path_with=""),
+        "added_count": max(0, int(src.get("added_count") or 0)),
+        "total_entries": max(len(entries_clean), int(src.get("total_entries") or len(entries_clean))),
+        "entries": entries_clean,
+    }
+
+
+def _sanitize_streamer_memory_payload(data: Any) -> Dict[str, Any]:
+    """清洗 GET /api/streamer_memory 與 POST /api/streamer_memory/update 回傳（零磁碟路徑）。"""
+    src = data if isinstance(data, dict) else {}
+    if "streamers" in src and isinstance(src.get("streamers"), list) and "streamer" not in src:
+        names = [
+            _sanitize_no_sensitive_or_path(n, MAX_STREAMER_LEN, replace_path_with="")
+            for n in src["streamers"][:200]
+            if _sanitize_no_sensitive_or_path(n, MAX_STREAMER_LEN, replace_path_with="")
+        ]
+        return {"ok": True, "count": len(names), "streamers": names}
+
+    raw_top = src.get("top_terms")
+    top_terms = [
+        _sanitize_no_sensitive_or_path(t_item, 60, replace_path_with="")
+        for t_item in (raw_top if isinstance(raw_top, list) else [])[:40]
+        if _sanitize_no_sensitive_or_path(t_item, 60, replace_path_with="")
+    ]
+    raw_counts = src.get("term_counts")
+    term_counts: Dict[str, int] = {}
+    if isinstance(raw_counts, dict):
+        for k, v in list(raw_counts.items())[:60]:
+            ck = _sanitize_no_sensitive_or_path(k, 60, replace_path_with="")
+            if ck:
+                try:
+                    term_counts[ck] = max(0, int(v))
+                except (TypeError, ValueError):
+                    pass
+    pos_clips: List[Dict[str, Any]] = []
+    if isinstance(src.get("positive_clips"), list):
+        for c in src["positive_clips"][:20]:
+            if isinstance(c, dict):
+                pos_clips.append(
+                    {
+                        "title": _sanitize_no_sensitive_or_path(c.get("title"), 100, replace_path_with=""),
+                        "summary": _sanitize_no_sensitive_or_path(c.get("summary"), 160, replace_path_with=""),
+                        "duration": max(0, int(c.get("duration") or 0)),
+                    }
+                )
+    neg_clips: List[Dict[str, Any]] = []
+    if isinstance(src.get("negative_clips"), list):
+        for c in src["negative_clips"][:20]:
+            if isinstance(c, dict):
+                neg_clips.append(
+                    {
+                        "title": _sanitize_no_sensitive_or_path(c.get("title"), 100, replace_path_with=""),
+                        "summary": _sanitize_no_sensitive_or_path(c.get("summary"), 160, replace_path_with=""),
+                    }
+                )
+    cal_raw = src.get("trim_calibration")
+    cal_clean: Optional[Dict[str, Any]] = None
+    if isinstance(cal_raw, dict):
+        cal_clean = {
+            "start_delta": float(cal_raw.get("start_delta") or 0.0),
+            "end_delta": float(cal_raw.get("end_delta") or 0.0),
+            "sample_count": max(0, int(cal_raw.get("sample_count") or 0)),
+        }
+    out: Dict[str, Any] = {
+        "ok": bool(src.get("ok", True)),
+        "streamer": _sanitize_no_sensitive_or_path(src.get("streamer"), MAX_STREAMER_LEN, replace_path_with=""),
+        "custom_notes": _sanitize_no_sensitive_or_path(src.get("custom_notes"), 2000, replace_path_with=""),
+        "top_terms": top_terms,
+        "term_counts": term_counts,
+        "positive_clips": pos_clips,
+        "negative_clips": neg_clips,
+        "trim_sample_count": max(0, int(src.get("trim_sample_count") or 0)),
+        "trim_calibration": cal_clean,
+    }
+    if src.get("action"):
+        out["action"] = _clean_text_strict(src.get("action"), 20)
+    return out
+
+
+def _sanitize_relay_or_collab_payload(data: Any) -> Dict[str, Any]:
+    """清洗 POST /api/schedules/relay_or_collab 回傳摘要（絕不含實體磁碟路徑）。"""
+    src = data if isinstance(data, dict) else {}
+    proj = src.get("project") if isinstance(src.get("project"), dict) else {}
+    raw_members = proj.get("members") if isinstance(proj.get("members"), list) else []
+    cleaned_members: List[Dict[str, Any]] = []
+    for m in raw_members[:MAX_PROJECT_MEMBERS]:
+        if not isinstance(m, dict):
+            continue
+        m_url = _clean_text_strict(m.get("url"), MAX_SOURCE_URL_LEN)
+        if m_url and not m_url.lower().startswith(("http://", "https://")):
+            m_url = ""
+        cleaned_members.append(
+            {
+                "id": _clean_text_strict(m.get("id"), 64),
+                "name": _sanitize_no_sensitive_or_path(m.get("name"), MAX_STREAMER_LEN, replace_path_with=""),
+                "url": m_url,
+                "order": max(0, int(m.get("order") or 0)),
+                "role": _clean_text_strict(m.get("role"), 40),
+                "start_time": _clean_text_strict(m.get("start_time"), 64),
+                "status": _clean_text_strict(m.get("status"), 40),
+            }
+        )
+    proj_out: Dict[str, Any] = {
+        "id": _clean_text_strict(proj.get("id"), 64),
+        "title": _sanitize_no_sensitive_or_path(proj.get("title"), 120, replace_path_with=""),
+        "project_type": _clean_text_strict(proj.get("project_type"), 20),
+        "member_count": len(cleaned_members),
+        "members": cleaned_members,
+    }
+    if proj.get("anchor_item_id"):
+        proj_out["anchor_item_id"] = _clean_text_strict(proj.get("anchor_item_id"), 64)
+    if proj.get("folder_name"):
+        fn = _sanitize_no_sensitive_or_path(proj.get("folder_name"), 100, replace_path_with="")
+        proj_out["folder_name"] = os.path.basename(fn.replace("\\", "/")) if fn else ""
+
+    out: Dict[str, Any] = {
+        "ok": bool(src.get("ok", True)),
+        "mode": _clean_text_strict(src.get("mode"), 20),
+        "project": proj_out,
+        "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
+    }
+    if src.get("local_only"):
+        out["local_only"] = True
+    warn = _sanitize_no_sensitive_or_path(src.get("local_only_warning"), 300, replace_path_with="")
+    if warn:
+        out["local_only_warning"] = warn
     return out
 
 
@@ -1079,6 +1323,65 @@ class VTPulseMCPServer:
                 },
             },
             {
+                "name": "vtpulse_glossary",
+                "description": "查詢或新增 Whisper 專名詞庫分組與詞條（action='list' 唯讀查詢預設開啟；'add_group'／'add_entries' 寫入需啟用 --allow-pipeline；不接受任意檔案路徑匯入，單次上限 200 筆）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": list(VALID_GLOSSARY_ACTIONS),
+                            "description": "操作類型：list（唯讀查詢分組與詞條）、add_group（新增分組，需 --allow-pipeline）、add_entries（追加詞條至既有分組，需 --allow-pipeline）。",
+                        },
+                        "category": {
+                            "type": ["string", "null"],
+                            "maxLength": 120,
+                            "description": "詞庫分類名稱（list 選填篩選；add_group／add_entries 必填；支援以 ' / ' 指定母子階層）。",
+                        },
+                        "entries": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "maxItems": MAX_GLOSSARY_ENTRIES_BATCH,
+                            "description": f"詞條字串清單（add_entries 必填、add_group 選填，單次上限 {MAX_GLOSSARY_ENTRIES_BATCH} 筆）。",
+                        },
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            },
+            {
+                "name": "vtpulse_streamer_memory",
+                "description": "查詢或補充主播專屬記憶（常見梗詞、剪裁偏好與備註；action='get' 唯讀查詢預設開啟，'append_notes'／'add_terms' 寫入需啟用 --allow-pipeline；不暴露實體路徑）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": list(VALID_MEMORY_ACTIONS),
+                            "description": "操作類型：get（唯讀查詢，省略 streamer 則回傳主播名單）、append_notes（追加備註，需 --allow-pipeline）、add_terms（補充常見梗詞，需 --allow-pipeline）。",
+                        },
+                        "streamer": {
+                            "type": ["string", "null"],
+                            "maxLength": MAX_STREAMER_LEN,
+                            "description": "主播名稱（get 時選填；append_notes／add_terms 時必填）。",
+                        },
+                        "notes": {
+                            "type": ["string", "null"],
+                            "maxLength": MAX_MEMORY_NOTES_LEN,
+                            "description": "要追加的備註文字（append_notes 時必填，最多 1000 字元）。",
+                        },
+                        "terms": {
+                            "type": ["array", "null"],
+                            "items": {"type": "string"},
+                            "maxItems": MAX_MEMORY_TERMS_BATCH,
+                            "description": f"要補充的主播專屬梗詞陣列（add_terms 時必填，上限 {MAX_MEMORY_TERMS_BATCH} 筆）。",
+                        },
+                    },
+                    "required": ["action"],
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "vtpulse_install_env_component",
                 "description": f"透過官方白名單單鍵補齊缺失環境元件（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}；嚴禁自訂網址、路徑或任意指令；受僅本機模式與安裝互斥鎖保護）。",
                 "inputSchema": {
@@ -1189,6 +1492,138 @@ class VTPulseMCPServer:
                                     "description": "輸出格式：clips（預設，背景執行切片）、fcpxml（DaVinci Resolve / FCP 時間軸）、edl（Premiere / 通用 EDL）。",
                                 },
                             },
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_separate_vocals",
+                        "description": "依邏輯 stream_key（或分頁 2 既有邏輯佇列索引 queue:1..N）排入分頁 2 人聲／背景分離佇列（需啟用 --allow-pipeline；已安裝本機隔離引擎時可於僅本機模式離線執行，絕不偷連網路安裝引擎）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "stream_key": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": MAX_STREAM_KEY_LEN,
+                                    "description": "邏輯 stream_key 或分頁 2 邏輯佇列索引（如 yt:abc 或 queue:1；嚴禁磁碟路徑）。",
+                                },
+                                "stem_mode": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_STEM_MODES) + [None],
+                                    "description": "選填輸出音軌：both（人聲＋背景）、vocals（僅人聲）、instrumental（僅背景／伴奏）。",
+                                },
+                                "output_format": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_AUDIO_OUTPUT_FORMATS) + [None],
+                                    "description": "選填音訊格式：wav、flac、mp3。",
+                                },
+                                "dereverb": {
+                                    "type": ["boolean", "null"],
+                                    "description": "選填是否啟用二階段串接去混響（De-Reverb）。",
+                                },
+                            },
+                            "required": ["stream_key"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_transcribe",
+                        "description": "依邏輯 stream_key 排入分頁 3 影片轉 SRT 字幕／離線語者分離佇列（需啟用 --allow-pipeline；語者引擎未安裝時安全降級並提示；僅本機模式禁止遠端 LLM 挑詞庫或遠端翻譯）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "stream_key": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": MAX_STREAM_KEY_LEN,
+                                    "description": "必填邏輯 stream_key（嚴禁傳入本機磁碟路徑）。",
+                                },
+                                "glossary_category": {
+                                    "type": ["string", "null"],
+                                    "maxLength": 120,
+                                    "description": "選填專名詞庫分類名稱（省略則依既有自動／覆寫邏輯）。",
+                                },
+                                "diarize_enabled": {
+                                    "type": ["boolean", "null"],
+                                    "description": "選填是否啟用離線語者分離。",
+                                },
+                                "speakers": {
+                                    "type": ["integer", "null"],
+                                    "minimum": 2,
+                                    "maximum": 6,
+                                    "description": "選填講者人數（2～6）。",
+                                },
+                                "diarize_output_mode": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_DIARIZE_OUTPUT_MODES) + [None],
+                                    "description": "選填語者分離輸出模式：merged（合併單檔）、per_speaker（分軌獨立檔）、both（兩者皆輸出）。",
+                                },
+                                "translate_target": {
+                                    "type": ["string", "null"],
+                                    "enum": list(VALID_TRANSLATE_TARGETS) + [None],
+                                    "description": "選填目標翻譯語言代碼（如 zh-TW、en、ja、ko 等；僅本機模式下遠端翻譯會被阻擋）。",
+                                },
+                            },
+                            "required": ["stream_key"],
+                            "additionalProperties": False,
+                        },
+                    },
+                    {
+                        "name": "vtpulse_create_relay_or_collab",
+                        "description": "批次建立接力企劃排程（relay）或連動多視角企劃（collab，自動寫入受管目錄 collab_manifest.json）；僅允許公開 http(s):// 網址，不接受自訂磁碟路徑（需啟用 --allow-pipeline）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "mode": {
+                                    "type": "string",
+                                    "enum": list(VALID_PROJECT_MODES),
+                                    "description": "企劃模式：relay（接力企劃）或 collab（連動多視角企劃）。",
+                                },
+                                "title": {
+                                    "type": "string",
+                                    "minLength": 1,
+                                    "maxLength": 120,
+                                    "description": "企劃標題（必填）。",
+                                },
+                                "members": {
+                                    "type": "array",
+                                    "minItems": 1,
+                                    "maxItems": MAX_PROJECT_MEMBERS,
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "name": {
+                                                "type": "string",
+                                                "minLength": 1,
+                                                "maxLength": MAX_STREAMER_LEN,
+                                                "description": "成員／主播名稱（必填）。",
+                                            },
+                                            "url": {
+                                                "type": "string",
+                                                "description": "公開 http:// 或 https:// 待機室／直播網址（必填，拒絕內網 IP 與 file://）。",
+                                            },
+                                            "start_utc": {
+                                                "type": ["string", "number", "null"],
+                                                "description": "選填預定開播 UTC／ISO-8601 時間或 Unix 秒數。",
+                                            },
+                                            "role": {
+                                                "type": ["string", "null"],
+                                                "maxLength": 40,
+                                                "description": "選填角色（collab 支援 anchor 主視角／companion 副視角）。",
+                                            },
+                                            "order": {
+                                                "type": ["integer", "null"],
+                                                "minimum": 1,
+                                                "description": "選填棒次順序（1-based，relay 接力用）。",
+                                            },
+                                        },
+                                        "required": ["name", "url"],
+                                        "additionalProperties": False,
+                                    },
+                                    "description": f"企劃成員陣列（1～{MAX_PROJECT_MEMBERS} 筆）。",
+                                },
+                            },
+                            "required": ["mode", "title", "members"],
                             "additionalProperties": False,
                         },
                     },
@@ -1819,6 +2254,255 @@ class VTPulseMCPServer:
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"匯出切片或時間軸失敗（HTTP {status}）。"))
             return self._tool_ok(_sanitize_export_clips_payload(data))
+
+        if name == "vtpulse_glossary":
+            for forbidden_k in ("file", "file_path", "import_path", "path", "dir"):
+                if forbidden_k in arguments and arguments[forbidden_k] is not None:
+                    return self._tool_err("基於安全護欄，vtpulse_glossary 不接受任意檔案匯入路徑。")
+            g_act = str(arguments.get("action") or "").strip().lower()
+            if g_act not in VALID_GLOSSARY_ACTIONS:
+                return self._tool_err(
+                    f"不支援的 action 參數（僅允許 {', '.join(VALID_GLOSSARY_ACTIONS)}）。"
+                )
+            if g_act == "list":
+                raw_cat = arguments.get("category")
+                cat_q = _clean_text_strict(raw_cat, 120) if raw_cat is not None else ""
+                path = "/api/glossary"
+                if cat_q:
+                    path = f"/api/glossary?category={urllib.parse.quote(cat_q, safe='')}"
+                try:
+                    status, data = self.bridge.request_json("GET", path)
+                except RuntimeError as exc:
+                    return self._tool_err(str(exc))
+                if status >= 400 or data.get("ok") is False:
+                    return self._tool_err(str(data.get("error") or f"查詢專名詞庫失敗（HTTP {status}）。"))
+                return self._tool_ok(_sanitize_glossary_list_payload(data))
+
+            if not self.allow_pipeline:
+                return self._tool_err(
+                    f"已拒絕呼叫 vtpulse_glossary (action={g_act})：詞庫寫入操作預設關閉。"
+                    "請至 VTPulse「系統設定 → 進階 MCP」勾選「允許外部 AI 操控剪輯與分析管線（--allow-pipeline）」並重新寫入設定檔後再使用。"
+                )
+            raw_cat = arguments.get("category")
+            if not isinstance(raw_cat, str) or not raw_cat.strip():
+                return self._tool_err("category 必須為非空字串。")
+            cat_clean = _clean_text_strict(raw_cat, 120)
+            if not cat_clean or "\\" in cat_clean or ".." in cat_clean or re.match(r"^[A-Za-z]:", cat_clean):
+                return self._tool_err("category 格式無效（不可包含磁碟路徑或目錄穿越符號）。")
+            raw_entries = arguments.get("entries")
+            clean_entries: List[str] = []
+            if raw_entries is not None:
+                if not isinstance(raw_entries, list):
+                    return self._tool_err("entries 必須為字串陣列。")
+                if len(raw_entries) > MAX_GLOSSARY_ENTRIES_BATCH:
+                    return self._tool_err(f"單次最多僅允許新增 {MAX_GLOSSARY_ENTRIES_BATCH} 筆詞條。")
+                for idx, item in enumerate(raw_entries, start=1):
+                    if not isinstance(item, str):
+                        return self._tool_err(f"entries 第 {idx} 項必須為字串。")
+                    ce = _sanitize_no_sensitive_or_path(item, MAX_GLOSSARY_ENTRY_LEN, replace_path_with="")
+                    if ce:
+                        clean_entries.append(ce)
+            if g_act == "add_entries" and not clean_entries:
+                return self._tool_err("add_entries 必須提供至少 1 筆有效詞條。")
+            try:
+                status, data = self.bridge.request_json(
+                    "POST",
+                    "/api/glossary/edit",
+                    {"action": g_act, "category": cat_clean, "entries": clean_entries},
+                )
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"更新專名詞庫失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_glossary_edit_payload(data))
+
+        if name == "vtpulse_streamer_memory":
+            m_act = str(arguments.get("action") or "").strip().lower()
+            if m_act not in VALID_MEMORY_ACTIONS:
+                return self._tool_err(
+                    f"不支援的 action 參數（僅允許 {', '.join(VALID_MEMORY_ACTIONS)}）。"
+                )
+            raw_st = arguments.get("streamer")
+            st_clean = _clean_text_strict(raw_st, MAX_STREAMER_LEN) if raw_st is not None else ""
+            if st_clean and ("\\" in st_clean or "/" in st_clean or ".." in st_clean):
+                return self._tool_err("streamer 不可包含磁碟路徑或斜線。")
+
+            if m_act == "get":
+                path = "/api/streamer_memory"
+                if st_clean:
+                    path = f"/api/streamer_memory?streamer={urllib.parse.quote(st_clean, safe='')}"
+                try:
+                    status, data = self.bridge.request_json("GET", path)
+                except RuntimeError as exc:
+                    return self._tool_err(str(exc))
+                if status >= 400 or data.get("ok") is False:
+                    return self._tool_err(str(data.get("error") or f"查詢主播記憶失敗（HTTP {status}）。"))
+                return self._tool_ok(_sanitize_streamer_memory_payload(data))
+
+            if not self.allow_pipeline:
+                return self._tool_err(
+                    f"已拒絕呼叫 vtpulse_streamer_memory (action={m_act})：主播記憶寫入操作預設關閉。"
+                    "請至 VTPulse「系統設定 → 進階 MCP」勾選「允許外部 AI 操控剪輯與分析管線（--allow-pipeline）」並重新寫入設定檔後再使用。"
+                )
+            if not st_clean:
+                return self._tool_err("streamer 必須為非空字串。")
+            payload = {"action": m_act, "streamer": st_clean}
+            if m_act == "append_notes":
+                raw_notes = arguments.get("notes")
+                if not isinstance(raw_notes, str):
+                    return self._tool_err("append_notes 必須提供非空字串 notes。")
+                clean_notes = _sanitize_no_sensitive_or_path(raw_notes, MAX_MEMORY_NOTES_LEN, replace_path_with="")
+                if not clean_notes:
+                    return self._tool_err("notes 不可為空或僅包含控制字元。")
+                payload["notes"] = clean_notes
+            else:
+                raw_terms = arguments.get("terms")
+                if not isinstance(raw_terms, list) or not raw_terms or len(raw_terms) > MAX_MEMORY_TERMS_BATCH:
+                    return self._tool_err(f"add_terms 必須提供 1～{MAX_MEMORY_TERMS_BATCH} 筆詞條陣列。")
+                clean_terms: List[str] = []
+                for idx, item in enumerate(raw_terms, start=1):
+                    if not isinstance(item, str):
+                        return self._tool_err(f"terms 第 {idx} 項必須為字串。")
+                    ct = _sanitize_no_sensitive_or_path(item, 60, replace_path_with="")
+                    if ct:
+                        clean_terms.append(ct)
+                if not clean_terms:
+                    return self._tool_err("terms 必須包含至少 1 筆有效詞條。")
+                payload["terms"] = clean_terms
+            try:
+                status, data = self.bridge.request_json("POST", "/api/streamer_memory/update", payload)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"更新主播記憶失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_streamer_memory_payload(data))
+
+        if name == "vtpulse_separate_vocals":
+            for forbidden_k in ("output_path", "output_dir", "input_path", "file_path", "path", "dir"):
+                if forbidden_k in arguments and arguments[forbidden_k] is not None:
+                    return self._tool_err("基於安全護欄，vtpulse_separate_vocals 不接受本機磁碟路徑參數。")
+            ok_sk, sk_or_err = _validate_logical_stream_key(arguments.get("stream_key"))
+            if not ok_sk:
+                return self._tool_err(sk_or_err)
+            payload = {"stream_key": sk_or_err}
+            if arguments.get("stem_mode") is not None and str(arguments.get("stem_mode")).strip() != "":
+                sm = str(arguments.get("stem_mode")).strip().lower()
+                if sm not in VALID_STEM_MODES:
+                    return self._tool_err(f"不支援的 stem_mode 參數（僅允許 {', '.join(VALID_STEM_MODES)}）。")
+                payload["stem_mode"] = sm
+            if arguments.get("output_format") is not None and str(arguments.get("output_format")).strip() != "":
+                of = str(arguments.get("output_format")).strip().lower()
+                if of not in VALID_AUDIO_OUTPUT_FORMATS:
+                    return self._tool_err(
+                        f"不支援的 output_format 參數（僅允許 {', '.join(VALID_AUDIO_OUTPUT_FORMATS)}）。"
+                    )
+                payload["output_format"] = of
+            if arguments.get("dereverb") is not None:
+                if not isinstance(arguments.get("dereverb"), bool):
+                    return self._tool_err("dereverb 必須為布林值。")
+                payload["dereverb"] = bool(arguments.get("dereverb"))
+            try:
+                status, data = self.bridge.request_json("POST", "/api/separate_vocals", payload)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"排入人聲分離失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_separate_vocals_payload(data))
+
+        if name == "vtpulse_transcribe":
+            for forbidden_k in ("output_path", "output_dir", "input_path", "file_path", "path", "dir"):
+                if forbidden_k in arguments and arguments[forbidden_k] is not None:
+                    return self._tool_err("基於安全護欄，vtpulse_transcribe 不接受本機磁碟路徑參數。")
+            ok_sk, sk_or_err = _validate_logical_stream_key(arguments.get("stream_key"))
+            if not ok_sk:
+                return self._tool_err(sk_or_err)
+            payload = {"stream_key": sk_or_err}
+            if arguments.get("glossary_category") is not None and str(arguments.get("glossary_category")).strip() != "":
+                gc = _clean_text_strict(arguments.get("glossary_category"), 120)
+                if gc:
+                    payload["glossary_category"] = gc
+            if arguments.get("diarize_enabled") is not None:
+                if not isinstance(arguments.get("diarize_enabled"), bool):
+                    return self._tool_err("diarize_enabled 必須為布林值。")
+                payload["diarize_enabled"] = bool(arguments.get("diarize_enabled"))
+            if arguments.get("speakers") is not None:
+                raw_spk = arguments.get("speakers")
+                if isinstance(raw_spk, bool) or not isinstance(raw_spk, int) or not (2 <= raw_spk <= 6):
+                    return self._tool_err("speakers 必須為 2 至 6 之間的整數。")
+                payload["speakers"] = raw_spk
+            if arguments.get("diarize_output_mode") is not None and str(arguments.get("diarize_output_mode")).strip() != "":
+                dom = str(arguments.get("diarize_output_mode")).strip().lower()
+                if dom not in VALID_DIARIZE_OUTPUT_MODES:
+                    return self._tool_err(
+                        f"不支援的 diarize_output_mode 參數（僅允許 {', '.join(VALID_DIARIZE_OUTPUT_MODES)}）。"
+                    )
+                payload["diarize_output_mode"] = dom
+            if arguments.get("translate_target") is not None and str(arguments.get("translate_target")).strip() != "":
+                tt = _clean_text_strict(arguments.get("translate_target"), 20)
+                if tt not in VALID_TRANSLATE_TARGETS:
+                    return self._tool_err(
+                        f"不支援的 translate_target 語言代碼（允許：{', '.join(VALID_TRANSLATE_TARGETS)}）。"
+                    )
+                if tt != "none":
+                    payload["translate_target"] = tt
+            try:
+                status, data = self.bridge.request_json("POST", "/api/transcribe", payload)
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"排入轉 SRT 字幕失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_transcribe_payload(data))
+
+        if name == "vtpulse_create_relay_or_collab":
+            for forbidden_k in ("output_path", "output_dir", "folder_path", "path", "dir", "dest"):
+                if forbidden_k in arguments and arguments[forbidden_k] is not None:
+                    return self._tool_err("基於安全護欄，vtpulse_create_relay_or_collab 不接受自訂磁碟路徑參數。")
+            p_mode = str(arguments.get("mode") or "").strip().lower()
+            if p_mode not in VALID_PROJECT_MODES:
+                return self._tool_err(f"不支援的 mode 參數（僅允許 {', '.join(VALID_PROJECT_MODES)}）。")
+            raw_title = arguments.get("title")
+            if not isinstance(raw_title, str) or not raw_title.strip():
+                return self._tool_err("title 必須為非空字串。")
+            clean_title = _sanitize_no_sensitive_or_path(raw_title, 120, replace_path_with="")
+            if not clean_title or ".." in clean_title:
+                return self._tool_err("title 不可為空或包含不合法目錄符號。")
+            raw_members = arguments.get("members")
+            if not isinstance(raw_members, list) or not raw_members:
+                return self._tool_err("members 必須為非空陣列。")
+            if len(raw_members) > MAX_PROJECT_MEMBERS:
+                return self._tool_err(f"members 單次上限為 {MAX_PROJECT_MEMBERS} 筆。")
+            clean_members: List[Dict[str, Any]] = []
+            for idx, mem in enumerate(raw_members, start=1):
+                if not isinstance(mem, dict):
+                    return self._tool_err(f"members 第 {idx} 項必須為物件。")
+                m_name = _sanitize_no_sensitive_or_path(mem.get("name"), MAX_STREAMER_LEN, replace_path_with="")
+                if not m_name:
+                    return self._tool_err(f"members 第 {idx} 項缺少有效 name。")
+                ok_u, u_or_err = _validate_public_http_url(mem.get("url"))
+                if not ok_u:
+                    return self._tool_err(f"members 第 {idx} 項網址無效：{u_or_err}")
+                row: Dict[str, Any] = {"name": m_name, "url": u_or_err}
+                if mem.get("start_utc") is not None and str(mem.get("start_utc")).strip() != "":
+                    row["start_utc"] = _clean_text_strict(mem.get("start_utc"), 64)
+                if mem.get("role") is not None and str(mem.get("role")).strip() != "":
+                    row["role"] = _clean_text_strict(mem.get("role"), 40)
+                if mem.get("order") is not None:
+                    raw_ord = mem.get("order")
+                    if isinstance(raw_ord, bool) or not isinstance(raw_ord, int) or raw_ord < 1:
+                        return self._tool_err(f"members 第 {idx} 項的 order 必須為大於或等於 1 的整數。")
+                    row["order"] = raw_ord
+                clean_members.append(row)
+            try:
+                status, data = self.bridge.request_json(
+                    "POST",
+                    "/api/schedules/relay_or_collab",
+                    {"mode": p_mode, "title": clean_title, "members": clean_members},
+                )
+            except RuntimeError as exc:
+                return self._tool_err(str(exc))
+            if status >= 400 or data.get("ok") is False:
+                return self._tool_err(str(data.get("error") or f"建立企劃排程失敗（HTTP {status}）。"))
+            return self._tool_ok(_sanitize_relay_or_collab_payload(data))
 
         if name == "vtpulse_install_env_component":
             raw_comp = arguments.get("component")

@@ -20295,6 +20295,493 @@ class TestInAppAutoUpdater(unittest.TestCase):
             i18n.set_language(orig_lang)
             root.destroy()
 
+    def test_mcp_phase2_vsep_transcribe_glossary_memory_and_projects(self) -> None:
+        """離線驗證 MCP 第二階段擴充：人聲分離、轉字幕／語者分離、專名詞庫、主播記憶、接力與連動企劃批次建立"""
+        import socket
+        import tempfile
+        import live_scheduler
+        import local_bridge
+        import media_ops
+        import speaker_diarization
+        import streamer_memory
+        import vocal_separator
+        import vtpulse_mcp_server as mcp
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        port = _free_port()
+        secret_tok = "vtp_phase2_secret_tok_11223344"
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            downloads_dir = td_path / "downloads"
+            clips_dir = td_path / "clips"
+            mem_path = td_path / "streamer_memory.json"
+            sched_path = td_path / "live_schedules.json"
+
+            f1 = downloads_dir / "20261228_p2_stream"
+            f1.mkdir(parents=True, exist_ok=True)
+            v1 = f1 / "20261228_p2_stream.mp4"
+            v1.write_bytes(b"fake-mp4-phase2")
+            (f1 / "20261228_p2_stream.info.json").write_text(
+                json.dumps(
+                    {
+                        "id": "Phase2Vid88",
+                        "title": "第二階段測試直播",
+                        "uploader": "星街彗星",
+                        "webpage_url": "https://www.youtube.com/watch?v=Phase2Vid88",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            class _FakeVar:
+                def __init__(self, val: Any) -> None:
+                    self._v = val
+
+                def get(self) -> Any:
+                    return self._v
+
+                def set(self, val: Any) -> None:
+                    self._v = val
+
+            class _FakeQueueItem:
+                def __init__(self, path: Path) -> None:
+                    self.path = path
+
+            # 假分頁 2 人聲分離實例
+            vtab = mock.MagicMock()
+            vtab._running = False
+            vtab._installing = False
+            vtab._items = []
+            vtab.stem_mode_var = _FakeVar("both")
+            vtab.output_format_var = _FakeVar("WAV")
+            vtab.chain_deverb_var = _FakeVar(False)
+            vsep_starts: list[dict] = []
+
+            def _vtab_add_paths(paths: Any, source_label: str = "") -> int:
+                for p in paths:
+                    vtab._items.append(_FakeQueueItem(Path(p)))
+                return len(paths)
+
+            def _vtab_start() -> None:
+                vsep_starts.append(
+                    {
+                        "items": [it.path.name for it in vtab._items],
+                        "stem_mode": vtab.stem_mode_var.get(),
+                        "output_format": vtab.output_format_var.get(),
+                        "dereverb": vtab.chain_deverb_var.get(),
+                    }
+                )
+
+            vtab.add_paths.side_effect = _vtab_add_paths
+            vtab._start_run.side_effect = _vtab_start
+
+            # 完全隔離的假 ClipperApp
+            app = mock.MagicMock()
+            app._shutdown_started = False
+            app._srt_running = False
+            app._srt_items = []
+            app.vocal_sep_tab = vtab
+            app.local_only_privacy_var = _FakeVar(False)
+            app.llm_provider_var = _FakeVar("gemini")
+            app.llm_base_url_var = _FakeVar("https://api.openai.com/v1")
+            app.model_var = _FakeVar("gemini-3.5-flash-lite")
+            app.srt_ai_proofread_var = _FakeVar(False)
+            app.srt_use_glossary_var = _FakeVar(True)
+            app.srt_glossary_group_override = ""
+            app.srt_diarize_enabled_var = _FakeVar(False)
+            app.srt_diarize_speakers_key = "2"
+            app.srt_diarize_output_mode_key = "merged"
+            app.srt_out_lang_vars = {
+                "none": _FakeVar(True),
+                "zh-TW": _FakeVar(False),
+                "en": _FakeVar(False),
+                "ja": _FakeVar(False),
+            }
+            app.whisper_glossary_groups = [
+                {"name": "日常詞庫", "color": "", "scope": "daily", "match_hint": "", "enabled": True, "terms": "星街, 歌回"},
+            ]
+            app.streamer_memory = streamer_memory.StreamerMemoryStore(path=mem_path)
+            app.live_scheduler = live_scheduler.LiveScheduleManager(
+                storage_path=sched_path,
+                is_local_only=lambda: bool(app.local_only_privacy_var.get()),
+            )
+            app._bridge_snapshot = {"clips_dir": str(clips_dir), "local_only": False, "default_live_quality": "best"}
+            app.after.side_effect = lambda _ms, cb: cb()
+            app._save_config = mock.Mock()
+            glossary_refreshes: list[int] = []
+            app._refresh_srt_glossary_choices.side_effect = lambda: glossary_refreshes.append(len(app.whisper_glossary_groups))
+            app._refresh_srt_diarize_choices.side_effect = lambda: None
+            app._sync_srt_diarize_ui_state.side_effect = lambda: None
+            app._start_live_scheduler_if_allowed.side_effect = lambda: None
+            app._bridge_get_downloads_dir = lambda: downloads_dir
+            app._bridge_scan_library_entries = lambda: media_ops.scan_local_vod_library(downloads_dir, clips_dir)
+            app._split_glossary_terms_clean = converter.ClipperApp._split_glossary_terms_clean
+            app._format_bridge_streamer_profile = lambda prof: converter.ClipperApp._format_bridge_streamer_profile(app, prof)
+            app._check_llm_availability.side_effect = lambda params_override=None: (
+                (False, "local_only_blocked")
+                if bool((params_override or {}).get("local_only"))
+                else (True, "")
+            )
+            srt_added: list[str] = []
+            srt_starts: list[dict] = []
+
+            def _fake_srt_add(paths: Any) -> None:
+                for p in paths:
+                    srt_added.append(Path(p).name)
+
+            def _fake_srt_start(resume_only: bool = False) -> None:
+                srt_starts.append(
+                    {
+                        "resume_only": resume_only,
+                        "diarize": app.srt_diarize_enabled_var.get(),
+                        "speakers": app.srt_diarize_speakers_key,
+                        "out_mode": app.srt_diarize_output_mode_key,
+                        "glossary": app.srt_glossary_group_override,
+                    }
+                )
+
+            app._srt_add_paths.side_effect = _fake_srt_add
+            app._srt_start.side_effect = _fake_srt_start
+
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=secret_tok,
+                get_status=lambda: {"connected": True, "version": "test", "busy": False},
+                on_send_url=lambda _p: "ok",
+                on_add_marker=lambda _p: None,
+                on_separate_vocals=lambda p: converter.ClipperApp._bridge_separate_vocals(app, p),
+                on_transcribe=lambda p: converter.ClipperApp._bridge_transcribe(app, p),
+                on_list_glossary=lambda p: converter.ClipperApp._bridge_list_glossary(app, p),
+                on_edit_glossary=lambda p: converter.ClipperApp._bridge_edit_glossary(app, p),
+                on_get_streamer_memory=lambda p: converter.ClipperApp._bridge_get_streamer_memory(app, p),
+                on_update_streamer_memory=lambda p: converter.ClipperApp._bridge_update_streamer_memory(app, p),
+                on_create_relay_or_collab=lambda p: converter.ClipperApp._bridge_create_relay_or_collab(app, p),
+            )
+            self.assertTrue(bridge.start())
+            try:
+                cfg_path = td_path / "bridge_config.json"
+                cfg_path.write_text(
+                    json.dumps({"port": port, "token": secret_tok, "ui_language": "zh-TW"}),
+                    encoding="utf-8",
+                )
+                client = mcp.BridgeClient(config_path=cfg_path, timeout_sec=5.0)
+                srv_ro = mcp.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=False)
+                srv_pipe = mcp.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=True)
+
+                # 1. --allow-pipeline 權限閘道檢查
+                ro_names = [x["name"] for x in srv_ro.get_tool_definitions()]
+                self.assertIn("vtpulse_glossary", ro_names)
+                self.assertIn("vtpulse_streamer_memory", ro_names)
+                for gated in ("vtpulse_separate_vocals", "vtpulse_transcribe", "vtpulse_create_relay_or_collab"):
+                    self.assertNotIn(gated, ro_names)
+                    r_deny = srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                        "params": {"name": gated, "arguments": {}},
+                    })
+                    self.assertTrue(r_deny["result"]["isError"])
+                    self.assertIn("--allow-pipeline", r_deny["result"]["content"][0]["text"])
+
+                # 詞庫與主播記憶：唯讀預設放行、寫入未開 --allow-pipeline 必拒
+                r_gl_ro = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "list"}},
+                })
+                self.assertFalse(r_gl_ro["result"]["isError"], r_gl_ro)
+                self.assertEqual(json.loads(r_gl_ro["result"]["content"][0]["text"])["count"], 1)
+
+                r_gl_w_deny = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_group", "category": "測試組"}},
+                })
+                self.assertTrue(r_gl_w_deny["result"]["isError"])
+                self.assertIn("--allow-pipeline", r_gl_w_deny["result"]["content"][0]["text"])
+
+                r_mem_ro = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "vtpulse_streamer_memory", "arguments": {"action": "get"}},
+                })
+                self.assertFalse(r_mem_ro["result"]["isError"], r_mem_ro)
+
+                r_mem_w_deny = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                    "params": {"name": "vtpulse_streamer_memory", "arguments": {"action": "append_notes", "streamer": "星街彗星", "notes": "愛唱歌"}},
+                })
+                self.assertTrue(r_mem_w_deny["result"]["isError"])
+                self.assertIn("--allow-pipeline", r_mem_w_deny["result"]["content"][0]["text"])
+
+                # 2. vtpulse_separate_vocals：未裝引擎、忙碌、404、磁碟路徑攔截、已裝引擎於 local_only 正常排入
+                with mock.patch.object(vocal_separator, "is_separator_installed", return_value=False):
+                    r_vsep_no = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+                        "params": {"name": "vtpulse_separate_vocals", "arguments": {"stream_key": "yt:Phase2Vid88"}},
+                    })
+                    self.assertTrue(r_vsep_no["result"]["isError"])
+
+                with mock.patch.object(vocal_separator, "is_separator_installed", return_value=True):
+                    r_vsep_404 = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+                        "params": {"name": "vtpulse_separate_vocals", "arguments": {"stream_key": "yt:NotFound999"}},
+                    })
+                    self.assertTrue(r_vsep_404["result"]["isError"])
+
+                    r_vsep_path = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+                        "params": {"name": "vtpulse_separate_vocals", "arguments": {"stream_key": r"D:\vtuber_clipper\x.mp4"}},
+                    })
+                    self.assertTrue(r_vsep_path["result"]["isError"])
+
+                    vtab._running = True
+                    r_vsep_busy = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 13, "method": "tools/call",
+                        "params": {"name": "vtpulse_separate_vocals", "arguments": {"stream_key": "yt:Phase2Vid88"}},
+                    })
+                    self.assertTrue(r_vsep_busy["result"]["isError"])
+                    vtab._running = False
+
+                    # 已安裝引擎時，即使開啟僅本機模式也能正常排入本機分離
+                    app.local_only_privacy_var.set(True)
+                    app._bridge_snapshot["local_only"] = True
+                    r_vsep_ok = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 14, "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_separate_vocals",
+                            "arguments": {"stream_key": "yt:Phase2Vid88", "stem_mode": "vocals", "output_format": "flac", "dereverb": True},
+                        },
+                    })
+                    self.assertFalse(r_vsep_ok["result"]["isError"], r_vsep_ok)
+                    raw_vsep = r_vsep_ok["result"]["content"][0]["text"]
+                    self.assertNotIn(str(td_path), raw_vsep)
+                    self.assertNotRegex(raw_vsep, r"[A-Za-z]:\\")
+                    self.assertNotIn(secret_tok, raw_vsep)
+                    d_vsep = json.loads(raw_vsep)
+                    self.assertEqual(d_vsep["filename"], "20261228_p2_stream.mp4")
+                    self.assertEqual(d_vsep["stem_mode"], "vocals")
+                    self.assertEqual(d_vsep["output_format"], "flac")
+                    self.assertTrue(d_vsep["dereverb"])
+                    self.assertTrue(d_vsep["local_only"])
+                    self.assertEqual(len(vsep_starts), 1)
+
+                    # 邏輯佇列索引 queue:1 亦可用
+                    r_vsep_q = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 15, "method": "tools/call",
+                        "params": {"name": "vtpulse_separate_vocals", "arguments": {"stream_key": "queue:1"}},
+                    })
+                    self.assertFalse(r_vsep_q["result"]["isError"], r_vsep_q)
+                    app.local_only_privacy_var.set(False)
+                    app._bridge_snapshot["local_only"] = False
+
+                # 3. vtpulse_transcribe：404、busy、local_only 阻擋遠端翻譯、語者引擎未裝降級、已裝正常排入
+                r_tr_404 = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                    "params": {"name": "vtpulse_transcribe", "arguments": {"stream_key": "yt:NoSuch99"}},
+                })
+                self.assertTrue(r_tr_404["result"]["isError"])
+
+                app._srt_running = True
+                r_tr_busy = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                    "params": {"name": "vtpulse_transcribe", "arguments": {"stream_key": "yt:Phase2Vid88"}},
+                })
+                self.assertTrue(r_tr_busy["result"]["isError"])
+                app._srt_running = False
+
+                app.local_only_privacy_var.set(True)
+                r_tr_local_block = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                    "params": {"name": "vtpulse_transcribe", "arguments": {"stream_key": "yt:Phase2Vid88", "translate_target": "en"}},
+                })
+                self.assertTrue(r_tr_local_block["result"]["isError"], "僅本機模式應阻擋遠端翻譯")
+                app.local_only_privacy_var.set(False)
+
+                with mock.patch.object(speaker_diarization, "is_diarization_installed", return_value=False):
+                    r_tr_fb = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_transcribe",
+                            "arguments": {"stream_key": "yt:Phase2Vid88", "diarize_enabled": True, "speakers": 3, "diarize_output_mode": "per_speaker"},
+                        },
+                    })
+                    self.assertFalse(r_tr_fb["result"]["isError"], r_tr_fb)
+                    d_fb = json.loads(r_tr_fb["result"]["content"][0]["text"])
+                    self.assertFalse(d_fb["diarize_enabled"])
+                    self.assertTrue(d_fb["diarize_fallback"])
+                    self.assertTrue(d_fb.get("notice"))
+
+                with mock.patch.object(speaker_diarization, "is_diarization_installed", return_value=True):
+                    r_tr_ok = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 24, "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_transcribe",
+                            "arguments": {
+                                "stream_key": "yt:Phase2Vid88",
+                                "glossary_category": "日常詞庫",
+                                "diarize_enabled": True,
+                                "speakers": 4,
+                                "diarize_output_mode": "per_speaker",
+                                "translate_target": "ja",
+                            },
+                        },
+                    })
+                    self.assertFalse(r_tr_ok["result"]["isError"], r_tr_ok)
+                    raw_tr = r_tr_ok["result"]["content"][0]["text"]
+                    self.assertNotIn(str(td_path), raw_tr)
+                    self.assertNotRegex(raw_tr, r"[A-Za-z]:\\")
+                    d_tr = json.loads(raw_tr)
+                    self.assertTrue(d_tr["diarize_enabled"])
+                    self.assertEqual(d_tr["speakers"], 4)
+                    self.assertEqual(d_tr["diarize_output_mode"], "per_speaker")
+                    self.assertEqual(srt_starts[-1]["out_mode"], "split")
+
+                # 4. vtpulse_glossary：新增分組、追加詞條、拒絕檔案路徑與超額、刷新分頁 3 下拉
+                r_gl_bad = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_entries", "category": "日常詞庫", "file_path": r"C:\evil.txt"}},
+                })
+                self.assertTrue(r_gl_bad["result"]["isError"])
+
+                r_gl_over = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_entries", "category": "日常詞庫", "entries": [f"詞{i}" for i in range(201)]}},
+                })
+                self.assertTrue(r_gl_over["result"]["isError"])
+
+                r_gl_grp = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_group", "category": "遊戲詞庫\x00", "entries": ["法環\x07", "大樹守衛 C:\\leak\\a.txt"]}},
+                })
+                self.assertFalse(r_gl_grp["result"]["isError"], r_gl_grp)
+                raw_gl = r_gl_grp["result"]["content"][0]["text"]
+                self.assertNotRegex(raw_gl, r"[A-Za-z]:\\")
+                d_gl = json.loads(raw_gl)
+                self.assertEqual(d_gl["category"], "遊戲詞庫")
+                self.assertEqual(d_gl["total_entries"], 2)
+
+                r_gl_add = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_entries", "category": "遊戲詞庫", "entries": ["法環", "瑪蓮妮亞"]}},
+                })
+                self.assertFalse(r_gl_add["result"]["isError"], r_gl_add)
+                d_gl_add = json.loads(r_gl_add["result"]["content"][0]["text"])
+                self.assertEqual(d_gl_add["added_count"], 1)
+                self.assertEqual(d_gl_add["total_entries"], 3)
+                self.assertGreaterEqual(len(glossary_refreshes), 2)
+
+                # 5. vtpulse_streamer_memory：新增備註與梗詞、查詢、清洗控制字元與零路徑
+                r_mem_n = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                    "params": {"name": "vtpulse_streamer_memory", "arguments": {"action": "append_notes", "streamer": "星街彗星", "notes": "歌回必剪清唱\x00 D:\\secret\\x.txt"}},
+                })
+                self.assertFalse(r_mem_n["result"]["isError"], r_mem_n)
+                raw_mem_n = r_mem_n["result"]["content"][0]["text"]
+                self.assertNotRegex(raw_mem_n, r"[A-Za-z]:\\")
+                self.assertNotIn("\x00", raw_mem_n)
+
+                r_mem_t = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                    "params": {"name": "vtpulse_streamer_memory", "arguments": {"action": "add_terms", "streamer": "星街彗星", "terms": ["彗星列車\x07", "大斧頭"]}},
+                })
+                self.assertFalse(r_mem_t["result"]["isError"], r_mem_t)
+                d_mem_t = json.loads(r_mem_t["result"]["content"][0]["text"])
+                self.assertIn("彗星列車", d_mem_t["top_terms"])
+                self.assertIn("大斧頭", d_mem_t["top_terms"])
+
+                r_mem_get = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                    "params": {"name": "vtpulse_streamer_memory", "arguments": {"action": "get", "streamer": "星街彗星"}},
+                })
+                self.assertFalse(r_mem_get["result"]["isError"], r_mem_get)
+                d_mem_get = json.loads(r_mem_get["result"]["content"][0]["text"])
+                self.assertIn("歌回必剪清唱", d_mem_get["custom_notes"])
+                self.assertTrue(mem_path.is_file())
+
+                # 6. vtpulse_create_relay_or_collab：SSRF／file://／自訂路徑攔截、接力與連動企劃建立＋manifest 驗證
+                for bad_url in ("file:///C:/Windows/win.ini", "http://127.0.0.1:8080/live", "http://192.168.1.5/stream"):
+                    r_ssrf = srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 50, "method": "tools/call",
+                        "params": {
+                            "name": "vtpulse_create_relay_or_collab",
+                            "arguments": {"mode": "relay", "title": "壞網址", "members": [{"name": "A", "url": bad_url}]},
+                        },
+                    })
+                    self.assertTrue(r_ssrf["result"]["isError"], f"應攔截非公開網址：{bad_url}")
+
+                r_bad_dir = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 51, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_create_relay_or_collab",
+                        "arguments": {
+                            "mode": "collab",
+                            "title": "自訂路徑測試",
+                            "output_dir": r"C:\evil",
+                            "members": [{"name": "A", "url": "https://www.youtube.com/watch?v=RelayVid001"}],
+                        },
+                    },
+                })
+                self.assertTrue(r_bad_dir["result"]["isError"])
+
+                app.local_only_privacy_var.set(True)
+                app._bridge_snapshot["local_only"] = True
+                r_relay = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 52, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_create_relay_or_collab",
+                        "arguments": {
+                            "mode": "relay",
+                            "title": "歲末歌回接力\x00",
+                            "members": [
+                                {"name": "第二棒", "url": "https://www.youtube.com/watch?v=RelayLeg002", "order": 2, "start_utc": "2026-12-31T13:00:00Z"},
+                                {"name": "第一棒", "url": "https://www.youtube.com/watch?v=RelayLeg001", "order": 1, "start_utc": "2026-12-31T12:00:00Z"},
+                            ],
+                        },
+                    },
+                })
+                self.assertFalse(r_relay["result"]["isError"], r_relay)
+                raw_relay = r_relay["result"]["content"][0]["text"]
+                self.assertNotIn(str(td_path), raw_relay)
+                self.assertNotRegex(raw_relay, r"[A-Za-z]:\\")
+                d_relay = json.loads(raw_relay)
+                self.assertTrue(d_relay["local_only"])
+                self.assertTrue(d_relay.get("local_only_warning"))
+                self.assertEqual(d_relay["project"]["member_count"], 2)
+                self.assertEqual(d_relay["project"]["members"][0]["name"], "第一棒")
+                app.local_only_privacy_var.set(False)
+                app._bridge_snapshot["local_only"] = False
+
+                r_collab = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 53, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_create_relay_or_collab",
+                        "arguments": {
+                            "mode": "collab",
+                            "title": "四人麥塊連動",
+                            "members": [
+                                {"name": "副視角A", "url": "https://www.youtube.com/watch?v=CollabSub01", "role": "companion"},
+                                {"name": "主視角B", "url": "https://www.youtube.com/watch?v=CollabMain1", "role": "anchor", "start_utc": "2026-12-31T14:00:00Z"},
+                            ],
+                        },
+                    },
+                })
+                self.assertFalse(r_collab["result"]["isError"], r_collab)
+                raw_collab = r_collab["result"]["content"][0]["text"]
+                self.assertNotIn(str(td_path), raw_collab)
+                self.assertNotRegex(raw_collab, r"[A-Za-z]:\\")
+                d_collab = json.loads(raw_collab)
+                self.assertEqual(d_collab["project"]["member_count"], 2)
+                self.assertEqual(d_collab["project"]["folder_name"], "四人麥塊連動")
+                anchor_id = d_collab["project"]["anchor_item_id"]
+                anchor_mem = next(m for m in d_collab["project"]["members"] if m["id"] == anchor_id)
+                self.assertEqual(anchor_mem["name"], "主視角B")
+                manifest_file = downloads_dir / "collabs" / "四人麥塊連動" / "collab_manifest.json"
+                self.assertTrue(manifest_file.is_file())
+            finally:
+                bridge.stop()
+
 
 if __name__ == "__main__":
     unittest.main()

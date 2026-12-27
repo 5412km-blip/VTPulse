@@ -128,6 +128,35 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "export_clips_failed": "執行 Step 2 切片或匯出時間軸時發生錯誤。",
         "invalid_export_format": "不支援的輸出格式（僅允許 clips、fcpxml、edl）。",
         "custom_output_path_forbidden": "基於安全規範，不接受自訂輸出路徑參數。",
+        "vsep_not_enabled": "主程式尚未啟用人聲／背景分離橋接功能。",
+        "vsep_failed": "排入人聲／背景分離佇列時發生錯誤。",
+        "invalid_stem_mode": "不支援的輸出音軌模式（僅允許 both、vocals、instrumental）。",
+        "invalid_output_format": "不支援的音訊輸出格式（僅允許 wav、flac、mp3）。",
+        "transcribe_not_enabled": "主程式尚未啟用轉 SRT 字幕與語者分離橋接功能。",
+        "transcribe_failed": "排入轉 SRT 字幕佇列時發生錯誤。",
+        "invalid_speakers_count": "speakers 必須為 2 至 6 之間的整數。",
+        "invalid_diarize_output_mode": "不支援的語者分離輸出模式（僅允許 merged、per_speaker、both）。",
+        "invalid_translate_target": "不支援的目標翻譯語言代碼。",
+        "glossary_not_enabled": "主程式尚未啟用專名詞庫橋接功能。",
+        "glossary_read_failed": "讀取專名詞庫清單時發生錯誤。",
+        "glossary_edit_failed": "更新專名詞庫時發生錯誤。",
+        "invalid_glossary_action": "不支援的詞庫操作（僅允許 add_group、add_entries）。",
+        "glossary_category_required": "請提供有效的詞庫分類名稱。",
+        "glossary_entries_invalid": "entries 必須為非空字串陣列。",
+        "glossary_entries_too_many": "單次最多僅允許新增 200 筆詞條。",
+        "memory_not_enabled": "主程式尚未啟用主播記憶橋接功能。",
+        "memory_read_failed": "讀取主播記憶資料時發生錯誤。",
+        "memory_update_failed": "更新主播記憶資料時發生錯誤。",
+        "invalid_memory_action": "不支援的主播記憶操作（僅允許 append_notes、add_terms）。",
+        "streamer_required": "請提供有效的主播名稱。",
+        "memory_notes_required": "append_notes 操作必須提供非空備註文字。",
+        "memory_terms_invalid": "add_terms 操作必須提供非空詞條陣列（單次上限 100 筆）。",
+        "relay_collab_not_enabled": "主程式尚未啟用接力／連動企劃建立橋接功能。",
+        "relay_collab_failed": "建立接力或連動企劃時發生錯誤。",
+        "invalid_project_mode": "不支援的企劃模式（僅允許 relay 或 collab）。",
+        "project_title_required": "請提供非空的企劃標題。",
+        "project_members_required": "請提供至少 1 筆有效的成員資料（上限 50 筆）。",
+        "project_member_invalid": "成員資料格式錯誤（每項皆須具備非空 name 與公開 http(s):// url）。",
     },
     "en": {
         "live_range_blocked": (
@@ -223,6 +252,35 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "export_clips_failed": "Failed to export clips or NLE timeline.",
         "invalid_export_format": "Unsupported export format (allowed: clips, fcpxml, edl).",
         "custom_output_path_forbidden": "Custom output paths are not allowed for security reasons.",
+        "vsep_not_enabled": "Vocal separation bridge endpoint is not enabled in the main app.",
+        "vsep_failed": "Failed to queue vocal separation task.",
+        "invalid_stem_mode": "Unsupported stem_mode (allowed: both, vocals, instrumental).",
+        "invalid_output_format": "Unsupported output_format (allowed: wav, flac, mp3).",
+        "transcribe_not_enabled": "Transcription and speaker diarization bridge endpoint is not enabled in the main app.",
+        "transcribe_failed": "Failed to queue SRT transcription task.",
+        "invalid_speakers_count": "speakers must be an integer between 2 and 6.",
+        "invalid_diarize_output_mode": "Unsupported diarize_output_mode (allowed: merged, per_speaker, both).",
+        "invalid_translate_target": "Unsupported translate_target language code.",
+        "glossary_not_enabled": "Glossary bridge endpoints are not enabled in the main app.",
+        "glossary_read_failed": "Failed to read glossary groups.",
+        "glossary_edit_failed": "Failed to update glossary.",
+        "invalid_glossary_action": "Unsupported glossary action (allowed: add_group, add_entries).",
+        "glossary_category_required": "Please provide a valid glossary category name.",
+        "glossary_entries_invalid": "entries must be a non-empty array of strings.",
+        "glossary_entries_too_many": "At most 200 glossary entries are allowed per request.",
+        "memory_not_enabled": "Streamer memory bridge endpoints are not enabled in the main app.",
+        "memory_read_failed": "Failed to read streamer memory.",
+        "memory_update_failed": "Failed to update streamer memory.",
+        "invalid_memory_action": "Unsupported streamer memory action (allowed: append_notes, add_terms).",
+        "streamer_required": "Please provide a valid streamer name.",
+        "memory_notes_required": "append_notes requires non-empty notes text.",
+        "memory_terms_invalid": "add_terms requires a non-empty array of terms (max 100).",
+        "relay_collab_not_enabled": "Relay/collab project creation bridge endpoint is not enabled in the main app.",
+        "relay_collab_failed": "Failed to create relay or collab project.",
+        "invalid_project_mode": "Unsupported project mode (allowed: relay, collab).",
+        "project_title_required": "Please provide a non-empty project title.",
+        "project_members_required": "Please provide 1 to 50 valid member entries.",
+        "project_member_invalid": "Invalid member entry (each member requires non-empty name and a public http(s):// url).",
     },
     "ja": {
         "live_range_blocked": (
@@ -318,6 +376,35 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "export_clips_failed": "クリップまたはタイムラインの出力中にエラーが発生しました。",
         "invalid_export_format": "未対応の出力形式です（clips、fcpxml、edl のみ対応）。",
         "custom_output_path_forbidden": "セキュリティ保護のため、カスタム出力パスの指定は許可されていません。",
+        "vsep_not_enabled": "メインアプリでボーカル分離ブリッジ機能が有効になっていません。",
+        "vsep_failed": "ボーカル分離キューへの登録中にエラーが発生しました。",
+        "invalid_stem_mode": "未対応の出力トラック指定です（both、vocals、instrumental のみ対応）。",
+        "invalid_output_format": "未対応の音声出力形式です（wav、flac、mp3 のみ対応）。",
+        "transcribe_not_enabled": "メインアプリで SRT 文字起こし・話者分離ブリッジ機能が有効になっていません。",
+        "transcribe_failed": "SRT 文字起こしキューへの登録中にエラーが発生しました。",
+        "invalid_speakers_count": "speakers は 2〜6 の整数で指定してください。",
+        "invalid_diarize_output_mode": "未対応の話者分離出力モードです（merged、per_speaker、both のみ対応）。",
+        "invalid_translate_target": "未対応の翻訳先言語コードです。",
+        "glossary_not_enabled": "メインアプリで専門用語辞書ブリッジ機能が有効になっていません。",
+        "glossary_read_failed": "専門用語辞書の読み込み中にエラーが発生しました。",
+        "glossary_edit_failed": "専門用語辞書の更新中にエラーが発生しました。",
+        "invalid_glossary_action": "未対応の辞書操作です（add_group、add_entries のみ対応）。",
+        "glossary_category_required": "有効な辞書カテゴリ名を指定してください。",
+        "glossary_entries_invalid": "entries は空でない文字列配列で指定してください。",
+        "glossary_entries_too_many": "1 回に追加できる語句は最大 200 件までです。",
+        "memory_not_enabled": "メインアプリで配信者メモリブリッジ機能が有効になっていません。",
+        "memory_read_failed": "配信者メモリの読み込み中にエラーが発生しました。",
+        "memory_update_failed": "配信者メモリの更新中にエラーが発生しました。",
+        "invalid_memory_action": "未対応の配信者メモリ操作です（append_notes、add_terms のみ対応）。",
+        "streamer_required": "有効な配信者名を指定してください。",
+        "memory_notes_required": "append_notes では空でないメモ文字列が必要です。",
+        "memory_terms_invalid": "add_terms では空でない語句配列が必要です（最大 100 件）。",
+        "relay_collab_not_enabled": "メインアプリでリレー／コラボ企画作成ブリッジ機能が有効になっていません。",
+        "relay_collab_failed": "リレーまたはコラボ企画の作成中にエラーが発生しました。",
+        "invalid_project_mode": "未対応の企画モードです（relay または collab のみ対応）。",
+        "project_title_required": "空でない企画タイトルを指定してください。",
+        "project_members_required": "有効なメンバーを 1〜50 件指定してください。",
+        "project_member_invalid": "メンバー情報の形式が無効です（各項目に空でない name と公開 http(s):// url が必要です）。",
     },
     "ko": {
         "live_range_blocked": (
@@ -413,6 +500,35 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "export_clips_failed": "클립 또는 NLE 타임라인 내보내기 중 오류가 발생했습니다.",
         "invalid_export_format": "지원하지 않는 내보내기 형식입니다 (clips, fcpxml, edl만 허용).",
         "custom_output_path_forbidden": "보안 정책상 사용자 지정 출력 경로는 허용되지 않습니다.",
+        "vsep_not_enabled": "메인 앱에서 보컬 분리 브리지 기능이 활성화되어 있지 않습니다.",
+        "vsep_failed": "보컬 분리 대기열에 등록하는 중 오류가 발생했습니다.",
+        "invalid_stem_mode": "지원하지 않는 스템 모드입니다 (both, vocals, instrumental만 허용).",
+        "invalid_output_format": "지원하지 않는 오디오 출력 형식입니다 (wav, flac, mp3만 허용).",
+        "transcribe_not_enabled": "메인 앱에서 SRT 자막 변환·화자 분리 브리지 기능이 활성화되어 있지 않습니다.",
+        "transcribe_failed": "SRT 자막 변환 대기열에 등록하는 중 오류가 발생했습니다.",
+        "invalid_speakers_count": "speakers는 2에서 6 사이의 정수여야 합니다.",
+        "invalid_diarize_output_mode": "지원하지 않는 화자 분리 출력 모드입니다 (merged, per_speaker, both만 허용).",
+        "invalid_translate_target": "지원하지 않는 번역 대상 언어 코드입니다.",
+        "glossary_not_enabled": "메인 앱에서 전문 용어집 브리지 기능이 활성화되어 있지 않습니다.",
+        "glossary_read_failed": "전문 용어집 목록을 읽는 중 오류가 발생했습니다.",
+        "glossary_edit_failed": "전문 용어집을 수정하는 중 오류가 발생했습니다.",
+        "invalid_glossary_action": "지원하지 않는 용어집 작업입니다 (add_group, add_entries만 허용).",
+        "glossary_category_required": "유효한 용어집 분류 이름을 입력하세요.",
+        "glossary_entries_invalid": "entries는 비어 있지 않은 문자열 배열이어야 합니다.",
+        "glossary_entries_too_many": "한 번에 최대 200개의 용어만 추가할 수 있습니다.",
+        "memory_not_enabled": "메인 앱에서 스트리머 메모리 브리지 기능이 활성화되어 있지 않습니다.",
+        "memory_read_failed": "스트리머 메모리를 읽는 중 오류가 발생했습니다.",
+        "memory_update_failed": "스트리머 메모리를 업데이트하는 중 오류가 발생했습니다.",
+        "invalid_memory_action": "지원하지 않는 스트리머 메모리 작업입니다 (append_notes, add_terms만 허용).",
+        "streamer_required": "유효한 스트리머 이름을 입력하세요.",
+        "memory_notes_required": "append_notes 작업에는 비어 있지 않은 메모 텍스트가 필요합니다.",
+        "memory_terms_invalid": "add_terms 작업에는 비어 있지 않은 용어 배열이 필요합니다 (최대 100개).",
+        "relay_collab_not_enabled": "메인 앱에서 릴레이/합방 기획 생성 브리지 기능이 활성화되어 있지 않습니다.",
+        "relay_collab_failed": "릴레이 또는 합방 기획을 생성하는 중 오류가 발생했습니다.",
+        "invalid_project_mode": "지원하지 않는 기획 모드입니다 (relay 또는 collab만 허용).",
+        "project_title_required": "비어 있지 않은 기획 제목을 입력하세요.",
+        "project_members_required": "유효한 멤버 항목을 1~50개 입력하세요.",
+        "project_member_invalid": "멤버 항목 형식이 올바르지 않습니다 (각 항목에 비어 있지 않은 name과 공개 http(s):// url 필요).",
     },
 }
 
@@ -1721,6 +1837,13 @@ class LocalBridgeServer:
         on_edit_highlights: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_run_analysis: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_export_clips: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_separate_vocals: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_transcribe: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_list_glossary: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_edit_glossary: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_get_streamer_memory: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_update_streamer_memory: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_create_relay_or_collab: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port)
         self.token = str(token)
@@ -1748,6 +1871,13 @@ class LocalBridgeServer:
         self.on_edit_highlights = on_edit_highlights
         self.on_run_analysis = on_run_analysis
         self.on_export_clips = on_export_clips
+        self.on_separate_vocals = on_separate_vocals
+        self.on_transcribe = on_transcribe
+        self.on_list_glossary = on_list_glossary
+        self.on_edit_glossary = on_edit_glossary
+        self.on_get_streamer_memory = on_get_streamer_memory
+        self.on_update_streamer_memory = on_update_streamer_memory
+        self.on_create_relay_or_collab = on_create_relay_or_collab
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -2312,6 +2442,57 @@ class LocalBridgeServer:
                     )
                     return
 
+                if path == "/api/glossary":
+                    if not self._authorized():
+                        return
+                    if bridge.on_list_glossary is None:
+                        self._send_json(501, {"ok": False, "error": _bt("glossary_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    cat_str = _sanitize_bridge_header_str((qs.get("category") or [""])[0], max_len=120)
+                    try:
+                        res = dict(bridge.on_list_glossary({"category": cat_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("glossary_read_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("glossary_read_failed")})
+                        return
+                    res["ok"] = bool(res.get("ok", True))
+                    self._send_json(200 if res["ok"] else 400, res)
+                    return
+
+                if path == "/api/streamer_memory":
+                    if not self._authorized():
+                        return
+                    if bridge.on_get_streamer_memory is None:
+                        self._send_json(501, {"ok": False, "error": _bt("memory_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    streamer_str = _sanitize_bridge_header_str((qs.get("streamer") or [""])[0], max_len=100)
+                    try:
+                        res = dict(bridge.on_get_streamer_memory({"streamer": streamer_str}))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("memory_read_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("memory_read_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+
                 self._send_json(404, {"ok": False, "error": _bt("not_found")})
 
             def do_POST(self) -> None:
@@ -2335,6 +2516,11 @@ class LocalBridgeServer:
                     "/api/highlights/edit",
                     "/api/run_analysis",
                     "/api/export_clips",
+                    "/api/separate_vocals",
+                    "/api/transcribe",
+                    "/api/glossary/edit",
+                    "/api/streamer_memory/update",
+                    "/api/schedules/relay_or_collab",
                 ):
                     self._send_json(404, {"ok": False, "error": _bt("not_found")})
                     return
@@ -2580,6 +2766,327 @@ class LocalBridgeServer:
                         http_code = 202 if res.get("queued") else 200
                     else:
                         http_code = 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/separate_vocals":
+                    if bridge.on_separate_vocals is None:
+                        self._send_json(501, {"ok": False, "error": _bt("vsep_not_enabled")})
+                        return
+                    for forbidden_k in ("output_path", "output_dir", "input_path", "file_path", "path", "dir"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    raw_sk = body.get("stream_key")
+                    sk_str = str(raw_sk).strip() if isinstance(raw_sk, str) else ""
+                    if (
+                        not sk_str
+                        or len(sk_str) > 200
+                        or "\\" in sk_str
+                        or "/" in sk_str
+                        or ".." in sk_str
+                        or any(ord(c) < 32 or ord(c) == 127 for c in sk_str)
+                        or re.match(r"^[A-Za-z]:$", sk_str)
+                    ):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                        return
+                    clean_vsep: dict[str, Any] = {"stream_key": sk_str}
+                    if body.get("stem_mode") is not None and str(body.get("stem_mode")).strip() != "":
+                        sm = str(body.get("stem_mode")).strip().lower()
+                        if sm not in ("both", "vocals", "instrumental"):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_stem_mode")})
+                            return
+                        clean_vsep["stem_mode"] = sm
+                    if body.get("output_format") is not None and str(body.get("output_format")).strip() != "":
+                        of = str(body.get("output_format")).strip().lower()
+                        if of not in ("wav", "flac", "mp3"):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_output_format")})
+                            return
+                        clean_vsep["output_format"] = of
+                    if body.get("dereverb") is not None:
+                        if not isinstance(body.get("dereverb"), bool):
+                            self._send_json(400, {"ok": False, "error": _bt("vsep_failed")})
+                            return
+                        clean_vsep["dereverb"] = bool(body.get("dereverb"))
+                    try:
+                        res = dict(bridge.on_separate_vocals(clean_vsep))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("vsep_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("vsep_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    elif res.get("busy"):
+                        http_code = 409
+                    elif res.get("local_only_blocked"):
+                        http_code = 403
+                    else:
+                        http_code = 202 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/transcribe":
+                    if bridge.on_transcribe is None:
+                        self._send_json(501, {"ok": False, "error": _bt("transcribe_not_enabled")})
+                        return
+                    for forbidden_k in ("output_path", "output_dir", "input_path", "file_path", "path", "dir"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    raw_sk = body.get("stream_key")
+                    sk_str = str(raw_sk).strip() if isinstance(raw_sk, str) else ""
+                    if (
+                        not sk_str
+                        or len(sk_str) > 200
+                        or "\\" in sk_str
+                        or "/" in sk_str
+                        or ".." in sk_str
+                        or any(ord(c) < 32 or ord(c) == 127 for c in sk_str)
+                        or re.match(r"^[A-Za-z]:$", sk_str)
+                    ):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                        return
+                    clean_tr: dict[str, Any] = {"stream_key": sk_str}
+                    if body.get("glossary_category") is not None and str(body.get("glossary_category")).strip() != "":
+                        gc = _sanitize_bridge_header_str(body.get("glossary_category"), max_len=120)
+                        if gc:
+                            clean_tr["glossary_category"] = gc
+                    if body.get("diarize_enabled") is not None:
+                        if not isinstance(body.get("diarize_enabled"), bool):
+                            self._send_json(400, {"ok": False, "error": _bt("transcribe_failed")})
+                            return
+                        clean_tr["diarize_enabled"] = bool(body.get("diarize_enabled"))
+                    if body.get("speakers") is not None:
+                        raw_spk = body.get("speakers")
+                        if isinstance(raw_spk, bool) or not isinstance(raw_spk, int) or not (2 <= raw_spk <= 6):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_speakers_count")})
+                            return
+                        clean_tr["speakers"] = raw_spk
+                    if body.get("diarize_output_mode") is not None and str(body.get("diarize_output_mode")).strip() != "":
+                        dom = str(body.get("diarize_output_mode")).strip().lower()
+                        if dom not in ("merged", "per_speaker", "both"):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_diarize_output_mode")})
+                            return
+                        clean_tr["diarize_output_mode"] = dom
+                    if body.get("translate_target") is not None and str(body.get("translate_target")).strip() != "":
+                        tt = _sanitize_bridge_header_str(body.get("translate_target"), max_len=20)
+                        allowed_langs = {"zh-TW", "zh-CN", "ja", "en", "ko", "yue", "id", "de", "fr", "none"}
+                        if tt not in allowed_langs:
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_translate_target")})
+                            return
+                        if tt != "none":
+                            clean_tr["translate_target"] = tt
+                    try:
+                        res = dict(bridge.on_transcribe(clean_tr))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("transcribe_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("transcribe_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    elif res.get("busy"):
+                        http_code = 409
+                    elif res.get("local_only_blocked"):
+                        http_code = 403
+                    else:
+                        http_code = 202 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/glossary/edit":
+                    if bridge.on_edit_glossary is None:
+                        self._send_json(501, {"ok": False, "error": _bt("glossary_not_enabled")})
+                        return
+                    for forbidden_k in ("file", "file_path", "import_path", "path", "dir"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    g_act = str(body.get("action") or "").strip().lower()
+                    if g_act not in ("add_group", "add_entries"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_glossary_action")})
+                        return
+                    cat = _sanitize_bridge_header_str(body.get("category"), max_len=120)
+                    if not cat or "\\" in cat or ".." in cat or re.match(r"^[A-Za-z]:", cat):
+                        self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
+                        return
+                    raw_entries = body.get("entries")
+                    clean_entries: list[str] = []
+                    if raw_entries is not None:
+                        if not isinstance(raw_entries, list):
+                            self._send_json(400, {"ok": False, "error": _bt("glossary_entries_invalid")})
+                            return
+                        if len(raw_entries) > 200:
+                            self._send_json(400, {"ok": False, "error": _bt("glossary_entries_too_many")})
+                            return
+                        for it in raw_entries:
+                            if not isinstance(it, str):
+                                self._send_json(400, {"ok": False, "error": _bt("glossary_entries_invalid")})
+                                return
+                            c_it = _sanitize_bridge_header_str(it, max_len=120)
+                            if c_it:
+                                clean_entries.append(c_it)
+                    if g_act == "add_entries" and not clean_entries:
+                        self._send_json(400, {"ok": False, "error": _bt("glossary_entries_invalid")})
+                        return
+                    try:
+                        res = dict(
+                            bridge.on_edit_glossary(
+                                {"action": g_act, "category": cat, "entries": clean_entries}
+                            )
+                        )
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("glossary_edit_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("glossary_edit_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    elif res.get("not_found"):
+                        http_code = 404
+                    elif res.get("conflict"):
+                        http_code = 409
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/streamer_memory/update":
+                    if bridge.on_update_streamer_memory is None:
+                        self._send_json(501, {"ok": False, "error": _bt("memory_not_enabled")})
+                        return
+                    m_act = str(body.get("action") or "").strip().lower()
+                    if m_act not in ("append_notes", "add_terms"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_memory_action")})
+                        return
+                    streamer_name = _sanitize_bridge_header_str(body.get("streamer"), max_len=100)
+                    if not streamer_name or "\\" in streamer_name or "/" in streamer_name or ".." in streamer_name:
+                        self._send_json(400, {"ok": False, "error": _bt("streamer_required")})
+                        return
+                    clean_mem: dict[str, Any] = {"action": m_act, "streamer": streamer_name}
+                    if m_act == "append_notes":
+                        raw_notes = body.get("notes")
+                        if not isinstance(raw_notes, str):
+                            self._send_json(400, {"ok": False, "error": _bt("memory_notes_required")})
+                            return
+                        clean_notes = _sanitize_bridge_header_str(raw_notes, max_len=1000)
+                        if not clean_notes:
+                            self._send_json(400, {"ok": False, "error": _bt("memory_notes_required")})
+                            return
+                        clean_mem["notes"] = clean_notes
+                    else:
+                        raw_terms = body.get("terms")
+                        if not isinstance(raw_terms, list) or not raw_terms or len(raw_terms) > 100:
+                            self._send_json(400, {"ok": False, "error": _bt("memory_terms_invalid")})
+                            return
+                        clean_terms: list[str] = []
+                        for tm in raw_terms:
+                            if not isinstance(tm, str):
+                                self._send_json(400, {"ok": False, "error": _bt("memory_terms_invalid")})
+                                return
+                            c_tm = _sanitize_bridge_header_str(tm, max_len=60)
+                            if c_tm:
+                                clean_terms.append(c_tm)
+                        if not clean_terms:
+                            self._send_json(400, {"ok": False, "error": _bt("memory_terms_invalid")})
+                            return
+                        clean_mem["terms"] = clean_terms
+                    try:
+                        res = dict(bridge.on_update_streamer_memory(clean_mem))
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("memory_update_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("memory_update_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    else:
+                        http_code = 200 if res.get("ok", True) else 400
+                    res["ok"] = bool(res.get("ok", http_code < 400))
+                    self._send_json(http_code, res)
+                    return
+                if path == "/api/schedules/relay_or_collab":
+                    if bridge.on_create_relay_or_collab is None:
+                        self._send_json(501, {"ok": False, "error": _bt("relay_collab_not_enabled")})
+                        return
+                    for forbidden_k in ("output_path", "output_dir", "folder_path", "path", "dir", "dest"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    p_mode = str(body.get("mode") or "").strip().lower()
+                    if p_mode not in ("relay", "collab"):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_project_mode")})
+                        return
+                    p_title = _sanitize_bridge_header_str(body.get("title"), max_len=120)
+                    if not p_title or ".." in p_title:
+                        self._send_json(400, {"ok": False, "error": _bt("project_title_required")})
+                        return
+                    raw_members = body.get("members")
+                    if not isinstance(raw_members, list) or not raw_members or len(raw_members) > 50:
+                        self._send_json(400, {"ok": False, "error": _bt("project_members_required")})
+                        return
+                    clean_members: list[dict[str, Any]] = []
+                    for mem in raw_members:
+                        if not isinstance(mem, dict):
+                            self._send_json(400, {"ok": False, "error": _bt("project_member_invalid")})
+                            return
+                        m_name = _sanitize_bridge_header_str(mem.get("name"), max_len=100)
+                        m_url = str(mem.get("url") or "").strip()
+                        if not m_name or not m_url or len(m_url) > 2048 or not _is_valid_bridge_url_resolved(m_url):
+                            self._send_json(400, {"ok": False, "error": _bt("project_member_invalid")})
+                            return
+                        m_row: dict[str, Any] = {"name": m_name, "url": m_url}
+                        if mem.get("start_utc") is not None and str(mem.get("start_utc")).strip() != "":
+                            m_row["start_utc"] = _sanitize_bridge_header_str(mem.get("start_utc"), max_len=64)
+                        if mem.get("role") is not None and str(mem.get("role")).strip() != "":
+                            m_row["role"] = _sanitize_bridge_header_str(mem.get("role"), max_len=40)
+                        if mem.get("order") is not None:
+                            raw_ord = mem.get("order")
+                            if isinstance(raw_ord, bool) or not isinstance(raw_ord, int) or raw_ord < 1:
+                                self._send_json(400, {"ok": False, "error": _bt("project_member_invalid")})
+                                return
+                            m_row["order"] = raw_ord
+                        clean_members.append(m_row)
+                    try:
+                        res = dict(
+                            bridge.on_create_relay_or_collab(
+                                {"mode": p_mode, "title": p_title, "members": clean_members}
+                            )
+                        )
+                    except ValueError as exc:
+                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_collab_failed")})
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("relay_collab_failed")})
+                        return
+                    explicit_http = res.pop("http_status", None)
+                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
+                        http_code = explicit_http
+                    else:
+                        http_code = 201 if res.get("ok", True) else 400
                     res["ok"] = bool(res.get("ok", http_code < 400))
                     self._send_json(http_code, res)
                     return
