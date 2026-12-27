@@ -7474,9 +7474,10 @@ class ClipperApp(tk.Tk):
                                 device_state=whisper_device_state,
                             )
 
-                        # 若勾選「區分講者」且來源為音訊／影片，執行離線語者分離（失敗或未安裝則優雅退回一般輸出）
+                        # 若勾選「區分講者」且來源為音訊／影片，執行離線語者分離＋聲紋庫逐句複檢（失敗或未安裝則優雅退回一般輸出）
                         diar_segments: Optional[List[Dict[str, Any]]] = None
                         diar_speaker_names: Dict[str, str] = {}
+                        diar_rescored_base: Optional[List[Any]] = None
                         if diarize_enabled and not is_existing_srt and base_segs and not self._srt_stop_evt.is_set():
                             import speaker_diarization
 
@@ -7500,6 +7501,7 @@ class ClipperApp(tk.Tk):
                                     diar_res = speaker_diarization.run_speaker_diarization(
                                         media_p,
                                         num_speakers=diarize_num_speakers,
+                                        asr_segments=base_segs,
                                         cancel_event=self._srt_stop_evt,
                                         log=self._srt_log,
                                         progress_cb=_diar_pcb,
@@ -7516,11 +7518,17 @@ class ClipperApp(tk.Tk):
                                             if isinstance(diar_res, dict) and isinstance(diar_res.get("speaker_embeddings"), dict)
                                             else {}
                                         )
+                                        asr_seg_embs = (
+                                            diar_res.get("asr_segment_embeddings")
+                                            if isinstance(diar_res, dict) and isinstance(diar_res.get("asr_segment_embeddings"), list)
+                                            else None
+                                        )
                                         vp_store = speaker_diarization.load_voiceprint_store()
-                                        diar_speaker_names, _vp_matches = speaker_diarization.resolve_diarization_speaker_names(
+                                        diar_speaker_names, vp_matches = speaker_diarization.resolve_diarization_speaker_names(
                                             aligned_preview,
                                             cluster_embs,
                                             voiceprint_store=vp_store,
+                                            asr_segment_embeddings=asr_seg_embs,
                                             allow_ai_inference=bool(has_trans),
                                             ai_infer_fn=lambda rem_segs: speaker_diarization.infer_speaker_names_with_llm(
                                                 rem_segs,
@@ -7533,11 +7541,27 @@ class ClipperApp(tk.Tk):
                                             ),
                                             log=self._srt_log,
                                         )
+                                        aligned_named = speaker_diarization.assign_speakers_to_segments(
+                                            base_segs,
+                                            diar_segments,
+                                            speaker_names=diar_speaker_names,
+                                        )
+                                        diar_rescored_base, _corr_cnt, _rescore_stats = (
+                                            speaker_diarization.rescore_segments_with_voiceprints(
+                                                aligned_named,
+                                                asr_seg_embs,
+                                                voiceprint_store=vp_store,
+                                                matched_voiceprints=vp_matches,
+                                                cluster_embeddings=cluster_embs,
+                                                log=self._srt_log,
+                                            )
+                                        )
                                 except Exception as diar_exc:
                                     if self._srt_stop_evt.is_set():
                                         raise
                                     self._srt_log(t("diar.fallback_warn", reason=str(diar_exc)[:160]))
                                     diar_segments = None
+                                    diar_rescored_base = None
 
                         saved_srts: List[Path] = []
                         # 1. 若有勾選「原文」，若同時勾選「啟用 AI 校對」則先經 AI 抓同音錯字潤飾，否則 0 AI 直接輸出
@@ -7603,11 +7627,14 @@ class ClipperApp(tk.Tk):
                                 if diar_segments:
                                     import speaker_diarization
 
-                                    diar_orig = speaker_diarization.assign_speakers_to_segments(
-                                        orig_segs,
-                                        diar_segments,
-                                        speaker_names=diar_speaker_names,
-                                    )
+                                    if diar_rescored_base is not None and len(orig_segs) == len(diar_rescored_base):
+                                        diar_orig = speaker_diarization.apply_aligned_speakers(orig_segs, diar_rescored_base)
+                                    else:
+                                        diar_orig = speaker_diarization.assign_speakers_to_segments(
+                                            orig_segs,
+                                            diar_segments,
+                                            speaker_names=diar_speaker_names,
+                                        )
                                     out_paths = speaker_diarization.write_diarized_srt_outputs(
                                         diar_orig,
                                         orig_base_path,
@@ -7675,11 +7702,14 @@ class ClipperApp(tk.Tk):
                             if diar_segments:
                                 import speaker_diarization
 
-                                diar_t = speaker_diarization.assign_speakers_to_segments(
-                                    t_segs,
-                                    diar_segments,
-                                    speaker_names=diar_speaker_names,
-                                )
+                                if diar_rescored_base is not None and len(t_segs) == len(diar_rescored_base):
+                                    diar_t = speaker_diarization.apply_aligned_speakers(t_segs, diar_rescored_base)
+                                else:
+                                    diar_t = speaker_diarization.assign_speakers_to_segments(
+                                        t_segs,
+                                        diar_segments,
+                                        speaker_names=diar_speaker_names,
+                                    )
                                 out_paths = speaker_diarization.write_diarized_srt_outputs(
                                     diar_t,
                                     t_base_path,

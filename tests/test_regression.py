@@ -17922,6 +17922,398 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
         finally:
             i18n.set_language(orig_lang)
 
+    def test_diarize_worker_sherpa_onnx_api_contract_and_sync(self) -> None:
+        """契約檢查：diarize_worker.py 模板必須使用正確的 sherpa_onnx API 類別名並支援自動同步覆寫"""
+        import speaker_diarization as sd
+
+        src = sd._WORKER_SCRIPT_SOURCE
+        self.assertIn("OfflineSpeakerSegmentationModelConfig", src)
+        self.assertNotIn("OfflineSpeakerSegmentationConfig(", src)
+        self.assertIn("OfflineSpeakerSegmentationPyannoteModelConfig", src)
+        self.assertIn("SpeakerEmbeddingExtractorConfig", src)
+        self.assertIn("FastClusteringConfig", src)
+        self.assertIn("OfflineSpeakerDiarizationConfig", src)
+        self.assertIn("OfflineSpeakerDiarization(", src)
+        self.assertIn("SpeakerEmbeddingExtractor(", src)
+        self.assertIn("--asr-segments-json", src)
+        self.assertIn("min_duration_off=0.2", src)
+        self.assertIn("min_duration_on=0.2", src)
+        self.assertAlmostEqual(sd.DEFAULT_CLUSTERING_THRESHOLD, 0.72, places=2)
+        self.assertIn("default=0.72", src)
+
+        # 驗證 ensure_diar_worker_script 會在下次執行前自動覆寫舊版 diarize_worker.py
+        with tempfile.TemporaryDirectory() as td:
+            fake_root = Path(td)
+            old_worker = fake_root / "bin" / "diarization" / "diarize_worker.py"
+            old_worker.parent.mkdir(parents=True, exist_ok=True)
+            old_worker.write_text("# old broken OfflineSpeakerSegmentationConfig\n", encoding="utf-8")
+            synced = sd.ensure_diar_worker_script(project_root=fake_root)
+            self.assertEqual(synced, old_worker)
+            content = synced.read_text(encoding="utf-8")
+            self.assertIn("OfflineSpeakerSegmentationModelConfig", content)
+            self.assertNotIn("OfflineSpeakerSegmentationConfig(", content)
+
+    def test_voiceprint_visual_range_picker_flow_and_pick_range_only(self) -> None:
+        """聲紋庫先選檔→試聽剪裁選區間（apply/cancel）→自動擷取聲紋，以及 pick_range_only=True 隱藏單支輸出按鈕"""
+        import time as _t
+        import tkinter as tk
+        import types
+        import ui_trim_tk
+        import ui_voiceprints as uv
+        from models import HighlightClip
+        import speaker_diarization as sd
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                vp_path = td_p / "speaker_voiceprints.json"
+                fake_wav = td_p / "solo_talk.wav"
+                fake_wav.write_bytes(b"RIFF" + b"\x00" * 64)
+
+                # 建立一個含 1 位主播的初始隔離聲紋庫
+                init_store = sd.normalize_voiceprint_store({"threshold": 0.62})
+                sd.add_voiceprint_speaker(init_store, "幼妲")
+                sd.save_voiceprint_store(init_store, path=vp_path)
+
+                root.trim_shortcut_preset = "DaVinci Resolve"
+                root.trim_custom_shortcuts = {}
+                root.clips = []
+                root.video_var = tk.StringVar(value=str(fake_wav))
+                root.accurate_cut_var = tk.BooleanVar(value=False)
+                learned_calls: list[Any] = []
+                root._learn_from_clip_trim = lambda c: learned_calls.append(c)
+
+                dlg = uv.VoiceprintLibraryDialog(root, store_path=vp_path)
+                root.update()
+                try:
+                    # 1. 確認舊手動起訖輸入欄已移除
+                    self.assertFalse(hasattr(dlg, "start_entry"))
+                    self.assertFalse(hasattr(dlg, "end_entry"))
+                    self.assertEqual(str(dlg.save_btn.cget("state")), "disabled")
+
+                    # 2. 情境 A：剪裁視窗按取消 -> 不呼叫 extract_voiceprint_embedding、不新增樣本
+                    extract_calls: list[tuple[Path, float, float]] = []
+                    picker_seen: list[dict[str, Any]] = []
+
+                    def _fake_picker_cancel(media_p, **kw):
+                        picker_seen.append({"media": media_p, "init_start": kw["init_start"], "init_end": kw["init_end"]})
+                        kw["on_cancelled"]()
+
+                    with mock.patch.object(uv, "is_diarization_installed", return_value=True), \
+                         mock.patch.object(uv.filedialog, "askopenfilename", return_value=str(fake_wav)), \
+                         mock.patch.object(uv, "get_video_duration", return_value=42.0), \
+                         mock.patch.object(dlg, "_open_range_picker", side_effect=_fake_picker_cancel), \
+                         mock.patch.object(uv, "extract_voiceprint_embedding", side_effect=lambda p, **kw: (extract_calls.append((p, kw["start_sec"], kw["end_sec"])), [0.6, 0.8, 0.0])[1]):
+                        dlg._on_extract_sample()
+                        root.update()
+                    self.assertEqual(len(picker_seen), 1)
+                    self.assertEqual((picker_seen[0]["init_start"], picker_seen[0]["init_end"]), (0.0, 15.0))
+                    self.assertEqual(extract_calls, [])
+                    self.assertEqual(len(dlg._find_speaker_entry("幼妲")["samples"]), 0)
+
+                    # 3. 情境 B：剪裁視窗按套用 (6.5, 19.25) -> 背景自動擷取並透過 after(0, ...) 點亮 Dirty State
+                    def _fake_picker_apply(media_p, **kw):
+                        kw["on_range_picked"](6.5, 19.25)
+
+                    with mock.patch.object(uv, "is_diarization_installed", return_value=True), \
+                         mock.patch.object(uv.filedialog, "askopenfilename", return_value=str(fake_wav)), \
+                         mock.patch.object(uv, "get_video_duration", return_value=42.0), \
+                         mock.patch.object(dlg, "_open_range_picker", side_effect=_fake_picker_apply), \
+                         mock.patch.object(uv, "extract_voiceprint_embedding", side_effect=lambda p, **kw: (extract_calls.append((p, kw["start_sec"], kw["end_sec"])), [0.6, 0.8, 0.0])[1]):
+                        def _run_apply_in_loop() -> None:
+                            dlg._on_extract_sample()
+
+                        def _poll_done() -> None:
+                            if len(dlg._find_speaker_entry("幼妲")["samples"]) == 1:
+                                root.quit()
+                            else:
+                                root.after(30, _poll_done)
+
+                        timeout_id = root.after(4000, root.quit)
+                        root.after(10, _run_apply_in_loop)
+                        root.after(40, _poll_done)
+                        root.mainloop()
+                        try:
+                            root.after_cancel(timeout_id)
+                        except Exception:
+                            pass
+
+                    self.assertEqual(len(extract_calls), 1)
+                    self.assertEqual(extract_calls[0], (fake_wav, 6.5, 19.25))
+                    smps = dlg._find_speaker_entry("幼妲")["samples"]
+                    self.assertEqual(len(smps), 1)
+                    self.assertEqual((smps[0]["start_sec"], smps[0]["end_sec"]), (6.5, 19.25))
+                    self.assertEqual(str(dlg.save_btn.cget("state")), "normal")
+                finally:
+                    dlg.destroy()
+
+                # 4. 驗證 ClipTrimDialog(pick_range_only=True) 隱藏單支輸出按鈕、相容純音訊且不寫入主播記憶；預設模式維持顯示
+                applied_clips: list[HighlightClip] = []
+                sample_clip = HighlightClip(is_highlight=True, start_time=2.0, end_time=12.0, title="solo", reason="", peak_sec=2)
+                with mock.patch.object(ui_trim_tk, "get_video_duration", return_value=40.0), \
+                     mock.patch.object(ui_trim_tk, "extract_waveform_peaks", return_value=[0.2, 0.6, 0.4]), \
+                     mock.patch.object(ui_trim_tk, "grab_video_frame_ppm", return_value=None):
+                    pick_dlg = ui_trim_tk.ClipTrimDialog(
+                        root,
+                        0,
+                        initial_playhead_sec=2.0,
+                        clip_override=sample_clip,
+                        on_apply=lambda c: applied_clips.append(c),
+                        video_path=fake_wav,
+                        pick_range_only=True,
+                        window_title="Pick Range",
+                        range_tip="Pick 5-20s",
+                        apply_btn_text="✓ Extract",
+                    )
+                    root.update()
+                    self.assertTrue(pick_dlg._is_audio_only)
+                    self.assertFalse(bool(pick_dlg.btn_apply_export.winfo_manager()))
+                    self.assertEqual(str(pick_dlg.btn_apply_export.cget("state")), "disabled")
+                    self.assertEqual(str(pick_dlg.btn_apply_only.cget("text")), "✓ Extract")
+                    pick_dlg.start_sec = 4.0
+                    pick_dlg.end_sec = 16.5
+                    pick_dlg._apply_only()
+                    root.update()
+                    self.assertEqual(len(applied_clips), 1)
+                    self.assertEqual((applied_clips[0].start_time, applied_clips[0].end_time), (4.0, 16.5))
+                    self.assertEqual(learned_calls, [])
+
+                    # 預設模式（pick_range_only=False）仍正常顯示單支輸出按鈕
+                    norm_clip = HighlightClip(is_highlight=True, start_time=0.0, end_time=10.0, title="norm", reason="", peak_sec=0)
+                    norm_dlg = ui_trim_tk.ClipTrimDialog(
+                        root,
+                        0,
+                        initial_playhead_sec=0.0,
+                        clip_override=norm_clip,
+                        on_apply=lambda _c: None,
+                        video_path=fake_wav,
+                    )
+                    root.update()
+                    self.assertTrue(bool(norm_dlg.btn_apply_export.winfo_manager()))
+                    norm_dlg._on_close()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_rescore_segments_with_voiceprints_rules_and_diagnostics(self) -> None:
+        """逐句聲紋複檢：規則 A 互校、規則 B 誤拆回收＋新來賓保護、過短略過與診斷日誌"""
+        import i18n
+        import speaker_diarization as sd
+
+        orig_lang = i18n.get_language()
+        try:
+            i18n.set_language("zh-TW")
+            store = sd.normalize_voiceprint_store({"threshold": 0.62})
+            # 灰妲 = [1, 0, 0, 0], 洛可 = [0, 1, 0, 0]
+            sd.add_voiceprint_sample(store, "灰妲", [1.0, 0.0, 0.0, 0.0], label="hd.wav")
+            sd.add_voiceprint_sample(store, "洛可", [0.0, 1.0, 0.0, 0.0], label="rk.wav")
+
+            matched_vp = {
+                "speaker_0": ("灰妲", 0.88),
+                "speaker_1": ("洛可", 0.85),
+            }
+            # speaker_2 為真正的第 3 位新來賓群集質心 [0, 0, 1, 0]
+            cluster_embs = {
+                "speaker_0": [0.99, 0.14, 0.0, 0.0],
+                "speaker_1": [0.10, 0.99, 0.0, 0.0],
+                "speaker_2": [0.0, 0.0, 1.0, 0.0],
+            }
+
+            segs = [
+                # 0: 規則 A 應校正（原歸灰妲，實際高像洛可 0.85 vs 灰妲 0.41 -> 差距 0.44 >= 0.08）
+                sd.DiarizedSrtSegment(0.0, 2.0, "我是洛可悠", speaker="灰妲", speaker_id="speaker_0"),
+                # 1: 規則 A 差距不足 0.08（洛可 0.72 vs 灰妲 0.69 -> 差 0.03 < 0.08，保守維持灰妲）
+                sd.DiarizedSrtSegment(2.0, 4.0, "曖昧句維持原歸屬", speaker="灰妲", speaker_id="speaker_0"),
+                # 2: 規則 A 純雜音低分（洛可 0.40 < floor 0.48 -> 保守維持灰妲）
+                sd.DiarizedSrtSegment(4.0, 5.5, "純雜音不亂拉", speaker="灰妲", speaker_id="speaker_0"),
+                # 3: 規則 B 異常群集回收（歸在講者3，實際高度像洛可 0.90 >= 0.62 且大幅領先 speaker_2 質心）
+                sd.DiarizedSrtSegment(6.0, 8.0, "被拆散的洛可句", speaker="講者3", speaker_id="speaker_2"),
+                # 4: 規則 B 新來賓保護（分數遠低於 0.62 -> 維持講者3）
+                sd.DiarizedSrtSegment(8.0, 10.0, "真正第三位來賓", speaker="講者3", speaker_id="speaker_2"),
+                # 5: 規則 B 新來賓保護（即使略像灰妲 0.65 >= 0.62，但更像自身群集質心 0.76 -> 維持講者3）
+                sd.DiarizedSrtSegment(10.0, 12.0, "聲音略似灰妲的新來賓", speaker="講者3", speaker_id="speaker_2"),
+                # 6: 過短句（embedding=None -> 安全略過不崩潰）
+                sd.DiarizedSrtSegment(12.0, 12.3, "嗯", speaker="灰妲", speaker_id="speaker_0"),
+            ]
+            asr_embs = [
+                [0.41, 0.85, 0.0, 0.33],   # 0 -> 拉回洛可
+                [0.69, 0.72, 0.0, 0.0],    # 1 -> 維持灰妲
+                [0.20, 0.40, 0.0, 0.89],   # 2 -> 維持灰妲
+                [0.10, 0.90, 0.20, 0.37],  # 3 -> 救回洛可
+                [0.15, 0.15, 0.97, 0.0],   # 4 -> 保護講者3
+                [0.65, 0.0, 0.76, 0.0],    # 5 -> 保護講者3（自身群集 0.76 > 0.65）
+                None,                      # 6 -> 過短略過
+            ]
+
+            logs: list[str] = []
+            updated, corr_cnt, stats = sd.rescore_segments_with_voiceprints(
+                segs,
+                asr_embs,
+                voiceprint_store=store,
+                matched_voiceprints=matched_vp,
+                cluster_embeddings=cluster_embs,
+                log=logs.append,
+            )
+            self.assertEqual(corr_cnt, 2)
+            self.assertEqual(
+                [s.speaker for s in updated],
+                ["洛可", "灰妲", "灰妲", "洛可", "講者3", "講者3", "灰妲"],
+            )
+            self.assertTrue(any("聲紋複檢" in ln and "2" in ln for ln in logs))
+            self.assertEqual(stats["洛可"]["count"], 2)
+            self.assertEqual(stats["灰妲"]["count"], 3)
+            self.assertEqual(stats["講者3"]["count"], 2)
+
+            # 驗證講者分佈摘要與未配對候選診斷日誌
+            stats_str = sd.format_diarization_speaker_stats([
+                {"start": 0.0, "end": 5.5, "speaker": "speaker_0"},
+                {"start": 6.0, "end": 10.0, "speaker": "speaker_1"},
+            ])
+            self.assertIn("講者1: 1段/5.5s", stats_str)
+            self.assertIn("講者2: 1段/4.0s", stats_str)
+
+            diag_logs: list[str] = []
+            sd.resolve_diarization_speaker_names(
+                segs,
+                {"speaker_0": [0.99, 0.0, 0.0, 0.0], "speaker_2": [0.41, 0.10, 0.90, 0.0]},
+                voiceprint_store=store,
+                log=diag_logs.append,
+            )
+            self.assertTrue(any("未配對" in ln and "灰妲" in ln and "0.62" in ln for ln in diag_logs))
+        finally:
+            i18n.set_language(orig_lang)
+
+    def test_voiceprint_many_to_one_merge_and_sentence_rescue(self) -> None:
+        """同主播多群集合併（不輸出矛盾日誌與碎裂 SRT）＋句級高分補認並觸發雙人規則 A 互校＋新來賓保護"""
+        import i18n
+        import speaker_diarization as sd
+        import whisper_engine as we
+
+        orig_lang = i18n.get_language()
+        try:
+            i18n.set_language("zh-TW")
+            store = sd.normalize_voiceprint_store({"threshold": 0.62})
+            sd.add_voiceprint_sample(store, "灰妲", [1.0, 0.0, 0.0, 0.0], label="hd.wav")
+            sd.add_voiceprint_sample(store, "洛可", [0.0, 1.0, 0.0, 0.0], label="rk.wav")
+
+            # 1. 同主播多群集合併（講者1: 0.85 與 講者3: 0.82 皆併入灰妲，僅輸出 1 份 _[灰妲].srt；模糊群集不印 < 門檻）
+            srt_segs_m = [
+                we.SrtSegment(0.0, 2.0, "灰妲第一段"),
+                we.SrtSegment(2.5, 4.5, "洛可第一段"),
+                we.SrtSegment(5.0, 7.0, "灰妲碎片第二段"),
+                we.SrtSegment(7.5, 9.5, "雙人重疊模糊段"),
+            ]
+            diar_segs_m = [
+                {"start": 0.0, "end": 2.0, "speaker": "speaker_0"},
+                {"start": 2.5, "end": 4.5, "speaker": "speaker_1"},
+                {"start": 5.0, "end": 7.0, "speaker": "speaker_2"},
+                {"start": 7.5, "end": 9.5, "speaker": "speaker_3"},
+            ]
+            cluster_embs_m = {
+                "speaker_0": [0.85, 0.10, 0.52, 0.0],   # 灰妲 0.85
+                "speaker_1": [0.10, 0.88, 0.46, 0.0],   # 洛可 0.88
+                "speaker_2": [0.82, 0.10, 0.56, 0.0],   # 灰妲 0.82 -> 應歸併入灰妲
+                "speaker_3": [0.71, 0.69, 0.14, 0.0],   # 灰妲 0.71 vs 洛可 0.69 (差 0.02 < 0.06 -> 模糊保留，不印 < 門檻)
+            }
+            preview_m = sd.assign_speakers_to_segments(srt_segs_m, diar_segs_m)
+            logs_m: list[str] = []
+            names_m, vp_m = sd.resolve_diarization_speaker_names(
+                preview_m,
+                cluster_embs_m,
+                voiceprint_store=store,
+                log=logs_m.append,
+            )
+            self.assertEqual(names_m.get("speaker_0"), "灰妲")
+            self.assertEqual(names_m.get("speaker_1"), "洛可")
+            self.assertEqual(names_m.get("speaker_2"), "灰妲")
+            self.assertNotIn("speaker_3", names_m)
+            self.assertIn("speaker_2", vp_m)
+            self.assertTrue(any("聲紋歸併" in ln and "灰妲" in ln and "0.82" in ln for ln in logs_m))
+            self.assertFalse(any("0.82 <" in ln for ln in logs_m))
+            self.assertTrue(any("差距過小" in ln for ln in logs_m))
+            self.assertFalse(any("0.71 <" in ln for ln in logs_m))
+
+            aligned_m = sd.assign_speakers_to_segments(srt_segs_m, diar_segs_m, speaker_names=names_m)
+            with tempfile.TemporaryDirectory() as td:
+                split_files = sd.write_diarized_srt_outputs(
+                    aligned_m,
+                    Path(td) / "collab.srt",
+                    output_mode=sd.DIAR_OUTPUT_SPLIT,
+                )
+                names_out = [p.name for p in split_files]
+                self.assertEqual(names_out.count("collab_[灰妲].srt"), 1)
+                self.assertNotIn("collab_[講者3].srt", names_out)
+                hd_txt = (Path(td) / "collab_[灰妲].srt").read_text(encoding="utf-8-sig")
+                self.assertIn("灰妲第一段", hd_txt)
+                self.assertIn("灰妲碎片第二段", hd_txt)
+
+            # 2. 句級高分補認：speaker_1 整群平均 0.59 < 0.62，但內含 3 句 0.78 命中洛可 -> 補認並觸發規則 A 互校
+            #    同時 speaker_2 僅 1 句誤命中 -> 保守維持講者3（保護新來賓）
+            srt_segs_r = [
+                we.SrtSegment(0.0, 2.0, "灰妲正常句"),
+                we.SrtSegment(2.0, 4.0, "被歸錯在灰妲群的洛可句"),
+                we.SrtSegment(4.0, 6.0, "洛可說話1"),
+                we.SrtSegment(6.0, 8.0, "洛可說話2"),
+                we.SrtSegment(8.0, 10.0, "洛可說話3"),
+                we.SrtSegment(10.0, 12.0, "洛可唱歌段"),
+                we.SrtSegment(12.0, 14.0, "新來賓正常句"),
+                we.SrtSegment(14.0, 16.0, "新來賓雜音句"),
+            ]
+            diar_segs_r = [
+                {"start": 0.0, "end": 4.0, "speaker": "speaker_0"},
+                {"start": 4.0, "end": 12.0, "speaker": "speaker_1"},
+                {"start": 12.0, "end": 16.0, "speaker": "speaker_2"},
+            ]
+            cluster_embs_r = {
+                "speaker_0": [0.88, 0.10, 0.46, 0.0],   # 灰妲 0.88
+                "speaker_1": [0.10, 0.59, 0.80, 0.0],   # 洛可僅 0.59 (< 0.62，被唱歌拉低)
+                "speaker_2": [0.10, 0.15, 0.98, 0.0],   # 新來賓
+            }
+            asr_embs_r = [
+                [0.90, 0.10, 0.42, 0.0],   # 0: 灰妲
+                [0.35, 0.85, 0.39, 0.0],   # 1: 在 speaker_0 內但明顯像洛可 -> 規則 A 應校正為洛可
+                [0.10, 0.78, 0.62, 0.0],   # 2: 洛可高分命中 #1
+                [0.10, 0.80, 0.59, 0.0],   # 3: 洛可高分命中 #2
+                [0.10, 0.76, 0.64, 0.0],   # 4: 洛可高分命中 #3
+                [0.10, 0.35, 0.93, 0.0],   # 5: 唱歌段低分
+                [0.10, 0.10, 0.99, 0.0],   # 6: 新來賓
+                [0.10, 0.66, 0.74, 0.0],   # 7: 新來賓僅 1 句高分（不足 2 句且更像自身群集 -> 維持講者3）
+            ]
+            preview_r = sd.assign_speakers_to_segments(srt_segs_r, diar_segs_r)
+            logs_r: list[str] = []
+            names_r, vp_r = sd.resolve_diarization_speaker_names(
+                preview_r,
+                cluster_embs_r,
+                voiceprint_store=store,
+                asr_segment_embeddings=asr_embs_r,
+                log=logs_r.append,
+            )
+            self.assertEqual(names_r.get("speaker_0"), "灰妲")
+            self.assertEqual(names_r.get("speaker_1"), "洛可")
+            self.assertNotIn("speaker_2", names_r)
+            self.assertIn("speaker_1", vp_r)
+            self.assertTrue(any("聲紋補認" in ln and "洛可" in ln and "3" in ln for ln in logs_r))
+
+            aligned_r = sd.assign_speakers_to_segments(srt_segs_r, diar_segs_r, speaker_names=names_r)
+            rescored_r, corr_r, _stats_r = sd.rescore_segments_with_voiceprints(
+                aligned_r,
+                asr_embs_r,
+                voiceprint_store=store,
+                matched_voiceprints=vp_r,
+                cluster_embeddings=cluster_embs_r,
+                log=logs_r.append,
+            )
+            self.assertEqual(corr_r, 1)
+            self.assertEqual(rescored_r[1].speaker, "洛可")
+            self.assertEqual(rescored_r[6].speaker, "講者3")
+            self.assertEqual(rescored_r[7].speaker, "講者3")
+        finally:
+            i18n.set_language(orig_lang)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -492,6 +492,11 @@ class ShortcutConfigDialog(tk.Toplevel):
 
 
 
+_AUDIO_ONLY_EXTS = {
+    ".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".mka", ".m4b",
+}
+
+
 class ClipTrimDialog(tk.Toplevel):
 
     """互動式內嵌聲畫同步畫面預覽＋音訊波形時間軸剪裁視窗（零額外套件，拖曳把柄即時看幀）"""
@@ -506,18 +511,27 @@ class ClipTrimDialog(tk.Toplevel):
 
     def __init__(self, app: "ClipperApp", clip_idx: int, initial_playhead_sec: Optional[float] = None,
                  clip_override: Optional[HighlightClip] = None, on_apply: Optional[Callable[[HighlightClip], None]] = None,
-                 video_path: Optional[Path] = None) -> None:
+                 video_path: Optional[Path] = None, *, pick_range_only: bool = False,
+                 window_title: str = "", range_tip: str = "", apply_btn_text: str = "",
+                 on_cancel: Optional[Callable[[], None]] = None) -> None:
 
         super().__init__(app)
 
         self.app = app
 
         self._pending_apply = on_apply
+        self._on_cancel = on_cancel
+        self._applied = False
+        self._pick_range_only = bool(pick_range_only)
+        self._custom_window_title = str(window_title or "").strip()
+        self._range_tip = str(range_tip or "").strip()
+        self._apply_btn_text = str(apply_btn_text or "").strip()
         self._is_pending_preview = on_apply is not None
         self.clip_idx = max(0, len(app.clips)) if self._is_pending_preview else clip_idx
         self.clip = clip_override if clip_override is not None else app.clips[clip_idx]
 
         self.video_path = Path(video_path) if video_path is not None else Path(app.video_var.get().strip())
+        self._is_audio_only = self.video_path.suffix.lower() in _AUDIO_ONLY_EXTS
 
         self.video_dur = get_video_duration(self.video_path) or max(self.clip.end_time + 120.0, 300.0)
 
@@ -587,7 +601,9 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        if self._is_pending_preview:
+        if self._custom_window_title:
+            self.title(self._custom_window_title)
+        elif self._is_pending_preview:
             self.title(t("keyword_search.preview_title"))
         else:
             self.title(tr_text(f"聲畫同步預覽與剪裁 - 第 {clip_idx + 1:02d} 支精華"))
@@ -629,29 +645,34 @@ class ClipTrimDialog(tk.Toplevel):
 
         top = ttk.Frame(self)
 
-        top.pack(fill="x", padx=12, pady=(10, 4))
-
-
-
-        ttk.Label(top, text="片段標題：").pack(side="left")
-
         self.title_var = tk.StringVar(value=self.clip.title)
 
         self.title_entry = ttk.Entry(top, textvariable=self.title_var)
 
-        self.title_entry.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        if not self._pick_range_only:
+            top.pack(fill="x", padx=12, pady=(10, 4))
 
-        self.title_entry.bind("<FocusIn>", lambda _e: self._ime_guard.enable_ime(self))
+            ttk.Label(top, text="片段標題：").pack(side="left")
 
-        self.title_entry.bind("<FocusOut>", lambda _e: self._ime_guard.disable_ime(self))
+            self.title_entry.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
+            self.title_entry.bind("<FocusIn>", lambda _e: self._ime_guard.enable_ime(self))
+
+            self.title_entry.bind("<FocusOut>", lambda _e: self._ime_guard.disable_ime(self))
 
 
 
-        summary_txt = build_clip_comment(self.clip) or "（無摘要）"
+        summary_txt = self._range_tip if (self._pick_range_only and self._range_tip) else (build_clip_comment(self.clip) or "（無摘要）")
 
-        ttk.Label(self, text=summary_txt, foreground="#444", wraplength=880, justify="left").pack(
+        ttk.Label(
+            self,
+            text=summary_txt,
+            foreground="#0369a1" if self._pick_range_only else "#444",
+            wraplength=880,
+            justify="left",
+        ).pack(
 
-            anchor="w", padx=12, pady=(2, 4)
+            anchor="w", padx=12, pady=(10 if self._pick_range_only else 2, 4)
 
         )
 
@@ -903,15 +924,18 @@ class ClipTrimDialog(tk.Toplevel):
 
         # 快捷鍵提示列（依所選方案或自訂按鍵即時更新，並標註目前切片精度模式）
 
-        self._acc_tip = (
+        if self._pick_range_only:
+            self._acc_tip = ""
+        else:
+            self._acc_tip = (
 
-            " ｜ ✅ 已啟用精準影格切片（硬體加速）"
+                " ｜ ✅ 已啟用精準影格切片（硬體加速）"
 
-            if (hasattr(self.app, "accurate_cut_var") and bool(self.app.accurate_cut_var.get()))
+                if (hasattr(self.app, "accurate_cut_var") and bool(self.app.accurate_cut_var.get()))
 
-            else " ｜ 提示：無損模式實際起點可能受關鍵影格影響差 1~4 秒（需幀精準請勾選主頁「精準影格切片」）"
+                else " ｜ 提示：無損模式實際起點可能受關鍵影格影響差 1~4 秒（需幀精準請勾選主頁「精準影格切片」）"
 
-        )
+            )
 
         self.shortcut_hint_var = tk.StringVar(
 
@@ -991,13 +1015,18 @@ class ClipTrimDialog(tk.Toplevel):
 
         )
 
-        self.btn_apply_export.pack(side="right")
+        if self._pick_range_only:
+            self.btn_apply_export.configure(state="disabled")
+        else:
+            self.btn_apply_export.pack(side="right")
 
         self.btn_apply_only = ttk.Button(
 
             act,
 
-            text="套用回清單",
+            text=self._apply_btn_text if (self._pick_range_only and self._apply_btn_text) else "套用回清單",
+
+            style="Primary.TButton" if self._pick_range_only else "TButton",
 
             takefocus=False,
 
@@ -1005,7 +1034,7 @@ class ClipTrimDialog(tk.Toplevel):
 
         )
 
-        self.btn_apply_only.pack(side="right", padx=(0, 6))
+        self.btn_apply_only.pack(side="right", padx=(0, 6) if not self._pick_range_only else (0, 0))
 
         self.btn_cancel = ttk.Button(
 
@@ -1635,10 +1664,26 @@ class ClipTrimDialog(tk.Toplevel):
 
     def _request_static_frame(self, sec: float, immediate: bool = False) -> None:
 
-        """非播放狀態下防抖動擷取單幀畫面（拖曳把柄時約 90ms 更新一次，流暢不卡頓）"""
+        """非播放狀態下防抖動擷取單幀畫面（拖曳把柄時約 90ms 更新一次，流暢不卡頓；純音訊顯示安全佔位）"""
 
         if self._closed or self._playing:
 
+            return
+
+        if self._is_audio_only:
+            try:
+                mw = max(160, self.monitor_canvas.winfo_width())
+                mh = max(90, self.monitor_canvas.winfo_height())
+                self.monitor_canvas.delete("all")
+                self.monitor_canvas.create_text(
+                    mw // 2,
+                    mh // 2,
+                    text=f"🎵 {self.video_path.name}",
+                    fill="#cbd5e1",
+                    font=("Microsoft JhengHei UI", 12, "bold"),
+                )
+            except Exception:
+                pass
             return
 
         if self._scrub_job is not None:
@@ -2533,6 +2578,8 @@ class ClipTrimDialog(tk.Toplevel):
 
             "audio": bool(use_ffplay) or os.name == "nt",
 
+            "audio_only": bool(self._is_audio_only),
+
             "astarted": False,
 
             "a_t0": None,
@@ -2551,7 +2598,8 @@ class ClipTrimDialog(tk.Toplevel):
 
         self.play_status_var.set(tr_log(f"聲畫同步播放中：{self._fmt_ts(start_s)} ~ {self._fmt_ts(end_s)}"))
 
-        threading.Thread(target=self._pb_reader, args=(pb,), daemon=True).start()
+        if not self._is_audio_only:
+            threading.Thread(target=self._pb_reader, args=(pb,), daemon=True).start()
 
         self._pb_job = self.after(15, self._pb_tick)
 
@@ -2571,55 +2619,65 @@ class ClipTrimDialog(tk.Toplevel):
 
         frame: Optional[bytes] = None
 
-        while True:
+        if pb.get("audio_only"):
+            if pb["wall0"] is None:
+                if pb["audio"]:
+                    if not pb["astarted"]:
+                        self._start_pb_audio(pb)
+                    if pb["a_t0"] is not None:
+                        pb["wall0"] = pb["a_t0"] + (self.AUDIO_LAG if pb["ffplay"] else 0.0)
+                else:
+                    pb["wall0"] = now
+        else:
+            while True:
 
-            if pb["nxt"] is None:
+                if pb["nxt"] is None:
 
-                try:
+                    try:
 
-                    pb["nxt"] = pb["q"].get_nowait()
+                        pb["nxt"] = pb["q"].get_nowait()
 
-                except queue.Empty:
+                    except queue.Empty:
+
+                        break
+
+                if isinstance(pb["nxt"], str):
+
+                    pb["eof"] = True
+
+                    pb["nxt"] = None
 
                     break
 
-            if isinstance(pb["nxt"], str):
+                if pb["wall0"] is None:
 
-                pb["eof"] = True
+                    if pb["audio"]:
 
-                pb["nxt"] = None
+                        if not pb["astarted"]:
 
-                break
+                            self._start_pb_audio(pb)
 
-            if pb["wall0"] is None:
+                        if pb["a_t0"] is None:
 
-                if pb["audio"]:
+                            break  # 等聲音真正開始播，畫面才開始計時
 
-                    if not pb["astarted"]:
+                        pb["wall0"] = pb["a_t0"] + (self.AUDIO_LAG if pb["ffplay"] else 0.0)
 
-                        self._start_pb_audio(pb)
+                    else:
 
-                    if pb["a_t0"] is None:
+                        pb["wall0"] = now
 
-                        break  # 等聲音真正開始播，畫面才開始計時
+                idx, data = pb["nxt"]
 
-                    pb["wall0"] = pb["a_t0"] + (self.AUDIO_LAG if pb["ffplay"] else 0.0)
+                if pb["wall0"] + (idx / pb["fps"]) <= now:
+
+                    frame = data
+
+                    pb["nxt"] = None
 
                 else:
 
-                    pb["wall0"] = now
-
-            idx, data = pb["nxt"]
-
-            if pb["wall0"] + (idx / pb["fps"]) <= now:
-
-                frame = data
-
-                pb["nxt"] = None
-
-            else:
-
-                break
+                    break
 
 
 
@@ -2647,7 +2705,7 @@ class ClipTrimDialog(tk.Toplevel):
 
 
 
-        ended = pb["eof"] and pb["nxt"] is None and pb["q"].empty()
+        ended = (not pb.get("audio_only")) and pb["eof"] and pb["nxt"] is None and pb["q"].empty()
 
         stalled = pb["wall0"] is None and (now - pb["t0"]) > 30.0
 
@@ -2680,10 +2738,12 @@ class ClipTrimDialog(tk.Toplevel):
         self.clip.selected = True
 
         self.clip.manual_trimmed = True
+        self._applied = True
         if self._pending_apply is not None:
             callback, self._pending_apply = self._pending_apply, None
             callback(self.clip)
-            self.app._learn_from_clip_trim(self.clip)
+            if not self._pick_range_only:
+                self.app._learn_from_clip_trim(self.clip)
             return
 
         self.app._learn_from_clip_trim(self.clip)
@@ -2858,6 +2918,14 @@ class ClipTrimDialog(tk.Toplevel):
         if owner_app is not None and getattr(owner_app, "_active_tk_trim_dialog", None) is self:
             owner_app._active_tk_trim_dialog = None
             owner_app._active_tk_trim_key = None
+
+        if not getattr(self, "_applied", False) and getattr(self, "_on_cancel", None) is not None:
+            cb_cancel = self._on_cancel
+            self._on_cancel = None
+            try:
+                cb_cancel()
+            except Exception:
+                pass
 
         self.destroy()
 

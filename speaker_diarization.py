@@ -67,7 +67,10 @@ DIAR_OUTPUT_SPLIT = "split"
 DIAR_OUTPUT_BOTH = "both"
 VALID_DIAR_OUTPUT_MODES = (DIAR_OUTPUT_MERGED, DIAR_OUTPUT_SPLIT, DIAR_OUTPUT_BOTH)
 
-DEFAULT_CLUSTERING_THRESHOLD = 0.55
+# 經實機探測 sherpa_onnx (v2.0.4) FastClustering.__call__ 確認：
+# threshold 為餘弦距離上限（1 - cosine_similarity）；值越大合併越寬鬆、群數越少。
+# 由 0.55 上調至 0.72 可顯著減少含 BGM／唱歌／笑聲時雙人影片被過度切碎（例如誤切成 7 群）的問題。
+DEFAULT_CLUSTERING_THRESHOLD = 0.72
 
 _SENSITIVE_ENV_NAMES = {
     "GEMINI_API_KEY",
@@ -588,15 +591,42 @@ def _compute_cluster_embeddings(extractor, samples, sr: int, segments):
     return out_embeddings
 
 
+def _extract_asr_segment_embeddings(extractor, samples, sr: int, asr_segments, min_dur_sec: float = 0.45):
+    min_samples = max(1, int(round(sr * float(min_dur_sec))))
+    out = []
+    for seg in asr_segments or []:
+        try:
+            s_val = float(seg.get("start", 0.0))
+            e_val = float(seg.get("end", 0.0))
+        except Exception:
+            out.append(None)
+            continue
+        if (e_val - s_val) < float(min_dur_sec):
+            out.append(None)
+            continue
+        s_idx = max(0, int(round(s_val * sr)))
+        e_idx = min(len(samples), int(round(e_val * sr)))
+        if (e_idx - s_idx) < min_samples:
+            out.append(None)
+            continue
+        try:
+            vec = _extract_embedding_for_slice(extractor, samples[s_idx:e_idx], sr)
+            out.append(vec if vec else None)
+        except Exception:
+            out.append(None)
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description="VTPulse Offline Speaker Diarization Worker")
     parser.add_argument("--wav", required=True, help="16kHz mono WAV path")
     parser.add_argument("--seg-model", default="", help="pyannote segmentation onnx model path")
     parser.add_argument("--emb-model", required=True, help="speaker embedding onnx model path")
     parser.add_argument("--num-clusters", type=int, default=-1, help="fixed speaker count, or -1 for auto")
-    parser.add_argument("--threshold", type=float, default=0.55, help="clustering threshold when num-clusters == -1")
+    parser.add_argument("--threshold", type=float, default=0.72, help="cosine distance upper bound when num-clusters == -1")
     parser.add_argument("--num-threads", type=int, default=4, help="CPU threads for ONNX Runtime")
     parser.add_argument("--extract-embedding", action="store_true", help="only extract normalized speaker embedding")
+    parser.add_argument("--asr-segments-json", default="", help="optional JSON list of {start, end} for per-sentence embeddings")
     parser.add_argument("--output-json", required=True, help="path to write structured JSON output")
     args = parser.parse_args()
 
@@ -628,7 +658,7 @@ def main():
         raise RuntimeError("--seg-model is required for diarization mode")
 
     diar_cfg = sherpa_onnx.OfflineSpeakerDiarizationConfig(
-        segmentation=sherpa_onnx.OfflineSpeakerSegmentationConfig(
+        segmentation=sherpa_onnx.OfflineSpeakerSegmentationModelConfig(
             pyannote=sherpa_onnx.OfflineSpeakerSegmentationPyannoteModelConfig(
                 model=args.seg_model,
             ),
@@ -642,7 +672,7 @@ def main():
             threshold=float(args.threshold),
         ),
         min_duration_on=0.2,
-        min_duration_off=0.5,
+        min_duration_off=0.2,
     )
     if not diar_cfg.validate():
         raise RuntimeError("OfflineSpeakerDiarizationConfig validation failed")
@@ -670,12 +700,25 @@ def main():
         )
 
     speaker_embeddings = _compute_cluster_embeddings(extractor, samples, sr, segments)
+    asr_segment_embeddings = []
+    if args.asr_segments_json:
+        asr_p = Path(args.asr_segments_json)
+        if asr_p.is_file():
+            try:
+                asr_list = json.loads(asr_p.read_text(encoding="utf-8"))
+                if isinstance(asr_list, list):
+                    asr_segment_embeddings = _extract_asr_segment_embeddings(
+                        extractor, samples, sr, asr_list, min_dur_sec=0.45
+                    )
+            except Exception:
+                asr_segment_embeddings = []
     result = {
         "ok": True,
         "duration_sec": round(duration_sec, 3),
         "num_speakers": len(seen_speakers),
         "segments": segments,
         "speaker_embeddings": speaker_embeddings,
+        "asr_segment_embeddings": asr_segment_embeddings,
     }
     Path(args.output_json).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
     print("DIAR_PROGRESS:100.0", flush=True)
@@ -910,12 +953,43 @@ def _convert_media_to_16k_mono_wav(
     return out_wav
 
 
+def format_diarization_speaker_stats(
+    diar_segments: Sequence[Any],
+    speaker_names: Optional[Dict[str, str]] = None,
+) -> str:
+    """彙整各語者區間數與總時長，輸出精簡診斷摘要（如 `講者1: 12段/54.2s｜講者2: 10段/88.1s`）。"""
+    counts: Dict[str, int] = {}
+    durs: Dict[str, float] = {}
+    order: List[str] = []
+    name_map = {str(k).strip(): str(v).strip() for k, v in (speaker_names or {}).items() if str(k).strip() and str(v).strip()}
+    order_idx: Dict[str, int] = {}
+
+    for seg in diar_segments or []:
+        s_val, e_val, spk = _get_diar_fields(seg)
+        if not spk:
+            continue
+        if spk not in counts:
+            counts[spk] = 0
+            durs[spk] = 0.0
+            order.append(spk)
+            order_idx[spk] = len(order)
+        counts[spk] += 1
+        durs[spk] += max(0.0, e_val - s_val)
+
+    parts: List[str] = []
+    for spk in order:
+        lbl = name_map.get(spk) or format_default_speaker_label(spk, order_index=order_idx[spk])
+        parts.append(t("diar.speaker_stat_item", label=lbl, count=counts[spk], sec=f"{durs[spk]:.1f}"))
+    return "｜".join(parts)
+
+
 def run_speaker_diarization(
     media_path: Path,
     *,
     num_speakers: int = -1,
     threshold: float = DEFAULT_CLUSTERING_THRESHOLD,
     num_threads: int = 4,
+    asr_segments: Optional[Sequence[Any]] = None,
     cancel_event: Optional[threading.Event] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
@@ -923,7 +997,7 @@ def run_speaker_diarization(
 ) -> Dict[str, Any]:
     """
     對指定音訊／影片執行離線語者分離，回傳結構化字典：
-    `{"ok": True, "segments": [{"start", "end", "speaker"}], "speaker_embeddings": {"speaker_0": [...]}, "num_speakers": N}`
+    `{"ok": True, "segments": [...], "speaker_embeddings": {...}, "asr_segment_embeddings": [...], "num_speakers": N}`
     """
     if not is_diarization_installed(project_root):
         raise RuntimeError(t("diar.err_not_installed"))
@@ -939,6 +1013,7 @@ def run_speaker_diarization(
     tmp_dir = Path(tempfile.mkdtemp(prefix="vtp_diar_"))
     tmp_wav = tmp_dir / "input_16k.wav"
     out_json = tmp_dir / "diar_result.json"
+    asr_json = tmp_dir / "asr_segments.json"
     try:
         if progress_cb:
             progress_cb(5.0, t("diar.status_preparing_audio"))
@@ -965,6 +1040,14 @@ def run_speaker_diarization(
             "--output-json",
             str(out_json),
         ]
+        if asr_segments:
+            asr_payload = []
+            for seg in asr_segments:
+                s_v, e_v, _txt = _get_seg_fields(seg)
+                asr_payload.append({"start": round(s_v, 3), "end": round(max(s_v, e_v), 3)})
+            if asr_payload:
+                asr_json.write_text(json.dumps(asr_payload, ensure_ascii=False), encoding="utf-8")
+                cmd += ["--asr-segments-json", str(asr_json)]
         proc = subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -1014,13 +1097,17 @@ def run_speaker_diarization(
         if progress_cb:
             progress_cb(100.0, t("diar.status_done"))
         if log:
+            segs_list = data.get("segments") or []
             log(
                 t(
                     "diar.log_detected",
                     speakers=int(data.get("num_speakers", 0)),
-                    segments=len(data.get("segments") or []),
+                    segments=len(segs_list),
                 )
             )
+            stats_line = format_diarization_speaker_stats(segs_list)
+            if stats_line:
+                log(t("diar.log_speaker_stats", stats=stats_line))
         return data
     finally:
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
@@ -1455,26 +1542,9 @@ def score_embedding_against_voiceprints(
     return scored
 
 
-def match_clusters_to_voiceprints(
-    cluster_embeddings: Dict[str, Sequence[float]],
-    voiceprint_store: Dict[str, Any],
-    *,
-    threshold: Optional[float] = None,
-) -> Dict[str, Tuple[str, float]]:
-    """
-    確定性純 Python 貪婪一對一最佳配對（Greedy 1-to-1 assignment）：
-    - 計算所有語者群集與聲紋庫各主播質心之餘弦相似度。
-    - 僅保留 `score >= threshold` 之候選，由高到低貪婪配對，確保同一主播名絕不重複貼給兩位不同講者。
-    - 回傳 `{speaker_id: (主播名, 相似度分數)}`。
-    """
-    if not cluster_embeddings or not isinstance(voiceprint_store, dict):
-        return {}
-    eff_th = (
-        clamp_voiceprint_threshold(threshold)
-        if threshold is not None
-        else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
-    )
-
+def _collect_voiceprint_centroids(voiceprint_store: Optional[Dict[str, Any]]) -> List[Tuple[str, List[float]]]:
+    if not isinstance(voiceprint_store, dict):
+        return []
     spk_centroids: List[Tuple[str, List[float]]] = []
     for spk in voiceprint_store.get("speakers") or []:
         if not isinstance(spk, dict):
@@ -1490,21 +1560,52 @@ def match_clusters_to_voiceprints(
         norm_c = l2_normalize_vector(centroid)
         if norm_c:
             spk_centroids.append((name, norm_c))
+    return spk_centroids
 
+
+def match_clusters_to_voiceprints_detailed(
+    cluster_embeddings: Dict[str, Sequence[float]],
+    voiceprint_store: Dict[str, Any],
+    *,
+    threshold: Optional[float] = None,
+    merge_margin: float = 0.06,
+    allow_many_to_one: bool = True,
+) -> Tuple[Dict[str, Tuple[str, float]], set[str]]:
+    """
+    兩輪確定性聲紋群集配對：
+    - 第一輪（貪婪 1-to-1 主力配對）：由高到低確保每位已知主播優先綁定最像她的主力群集，避免兩人互搶名稱。
+    - 第二輪（同主播碎片群集合併，Many-to-1）：針對其餘尚未配對的碎片群集，若其對某位第一輪已配對主播 S
+      的相似度 >= threshold，且 S 為全庫最高分並領先第二高分 >= merge_margin（或庫內僅 1 人），
+      則併入同一主播 S，避免自動模式把同一位主播切碎成多份 SRT。
+    回傳 `(all_matches, merged_cluster_ids)`。
+    """
+    if not cluster_embeddings or not isinstance(voiceprint_store, dict):
+        return {}, set()
+    eff_th = (
+        clamp_voiceprint_threshold(threshold)
+        if threshold is not None
+        else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
+    )
+    eff_margin = max(0.0, float(merge_margin))
+
+    spk_centroids = _collect_voiceprint_centroids(voiceprint_store)
     if not spk_centroids:
-        return {}
+        return {}, set()
 
+    norm_clusters: Dict[str, List[float]] = {}
     candidates: List[Tuple[float, str, str]] = []
     for cid, raw_emb in cluster_embeddings.items():
         cid_s = str(cid or "").strip()
         norm_e = l2_normalize_vector(raw_emb or [])
         if not cid_s or not norm_e:
             continue
+        norm_clusters[cid_s] = norm_e
         for spk_name, centroid in spk_centroids:
             sim = cosine_similarity(norm_e, centroid)
             if sim >= eff_th:
                 candidates.append((sim, cid_s, spk_name))
 
+    # 第一輪：貪婪 1-to-1 主力配對
     candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
     assigned_clusters: set[str] = set()
     assigned_names: set[str] = set()
@@ -1515,7 +1616,125 @@ def match_clusters_to_voiceprints(
         assigned_clusters.add(cid_s)
         assigned_names.add(spk_name)
         matches[cid_s] = (spk_name, round(sim, 4))
+
+    # 第二輪：同主播碎片群集合併（Many-to-1）
+    merged_cids: set[str] = set()
+    if allow_many_to_one and assigned_names:
+        for cid_s, norm_e in sorted(norm_clusters.items()):
+            if cid_s in assigned_clusters:
+                continue
+            scored = sorted(
+                ((cosine_similarity(norm_e, centroid), spk_name) for spk_name, centroid in spk_centroids),
+                key=lambda x: (-x[0], x[1]),
+            )
+            if not scored:
+                continue
+            top_sim, top_name = scored[0]
+            second_sim = scored[1][0] if len(scored) >= 2 else -1.0
+            margin_ok = (len(scored) == 1) or ((top_sim - second_sim) >= eff_margin)
+            if top_name in assigned_names and top_sim >= eff_th and margin_ok:
+                assigned_clusters.add(cid_s)
+                merged_cids.add(cid_s)
+                matches[cid_s] = (top_name, round(top_sim, 4))
+
+    return matches, merged_cids
+
+
+def match_clusters_to_voiceprints(
+    cluster_embeddings: Dict[str, Sequence[float]],
+    voiceprint_store: Dict[str, Any],
+    *,
+    threshold: Optional[float] = None,
+    merge_margin: float = 0.06,
+    allow_many_to_one: bool = True,
+) -> Dict[str, Tuple[str, float]]:
+    """對外相容介面：回傳 `{speaker_id: (主播名, 相似度分數)}`（含第一輪 1-to-1 主力配對與第二輪同主播碎片合併）。"""
+    matches, _merged = match_clusters_to_voiceprints_detailed(
+        cluster_embeddings,
+        voiceprint_store,
+        threshold=threshold,
+        merge_margin=merge_margin,
+        allow_many_to_one=allow_many_to_one,
+    )
     return matches
+
+
+def rescue_unmatched_clusters_by_sentences(
+    diarized_preview: Sequence[DiarizedSrtSegment],
+    asr_segment_embeddings: Optional[Sequence[Optional[Sequence[float]]]],
+    *,
+    voiceprint_store: Optional[Dict[str, Any]],
+    already_matched: Dict[str, Tuple[str, float]],
+    threshold: Optional[float] = None,
+    margin: float = 0.06,
+    min_hits: int = 2,
+) -> Dict[str, Tuple[str, float, int]]:
+    """
+    句級高分補認被唱歌／BGM 拉低整群平均分的未配對群集：
+    - 僅考慮尚未配對的群集，與聲紋庫內尚未配對到任何群集的主播 U。
+    - 若某未配對群集內有至少 `min_hits` 句同時滿足 `score(U) >= threshold`、U 為全庫最高分且領先第二高分 `>= margin`，
+      且這些命中句的平均相似度 `>= threshold`，則貪婪補認該群集為 U。
+    回傳 `{speaker_id: (主播名, 命中句均分, 命中句數)}`。
+    """
+    if not diarized_preview or not asr_segment_embeddings or not isinstance(voiceprint_store, dict):
+        return {}
+    spk_centroids = _collect_voiceprint_centroids(voiceprint_store)
+    if not spk_centroids:
+        return {}
+    eff_th = (
+        clamp_voiceprint_threshold(threshold)
+        if threshold is not None
+        else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
+    )
+    eff_margin = max(0.0, float(margin))
+    eff_min_hits = max(2, int(min_hits))
+
+    matched_cids = set(already_matched.keys())
+    matched_names = {val[0] for val in already_matched.values() if isinstance(val, (tuple, list)) and val}
+    unmatched_names = {nm for nm, _c in spk_centroids if nm not in matched_names}
+    if not unmatched_names:
+        return {}
+
+    hits_by_pair: Dict[Tuple[str, str], List[float]] = {}
+    for idx, seg in enumerate(diarized_preview):
+        sid = str(seg.speaker_id or "").strip()
+        if not sid or sid in matched_cids:
+            continue
+        raw_emb = asr_segment_embeddings[idx] if idx < len(asr_segment_embeddings) else None
+        emb = l2_normalize_vector(raw_emb or []) if raw_emb is not None else []
+        if not emb:
+            continue
+        scored = sorted(
+            ((cosine_similarity(emb, cent), nm) for nm, cent in spk_centroids),
+            key=lambda x: (-x[0], x[1]),
+        )
+        if not scored:
+            continue
+        top_sim, top_name = scored[0]
+        second_sim = scored[1][0] if len(scored) >= 2 else -1.0
+        margin_ok = (len(scored) == 1) or ((top_sim - second_sim) >= eff_margin)
+        if top_name in unmatched_names and top_sim >= eff_th and margin_ok:
+            hits_by_pair.setdefault((sid, top_name), []).append(top_sim)
+
+    rescue_cands: List[Tuple[int, float, str, str]] = []
+    for (sid, spk_name), scores in hits_by_pair.items():
+        if len(scores) < eff_min_hits:
+            continue
+        avg_sim = sum(scores) / float(len(scores))
+        if avg_sim >= eff_th:
+            rescue_cands.append((len(scores), avg_sim, sid, spk_name))
+
+    rescue_cands.sort(key=lambda x: (-x[0], -x[1], x[2], x[3]))
+    used_cids: set[str] = set()
+    used_names: set[str] = set()
+    rescued: Dict[str, Tuple[str, float, int]] = {}
+    for hit_cnt, avg_sim, sid, spk_name in rescue_cands:
+        if sid in used_cids or spk_name in used_names:
+            continue
+        used_cids.add(sid)
+        used_names.add(spk_name)
+        rescued[sid] = (spk_name, round(avg_sim, 4), hit_cnt)
+    return rescued
 
 
 def identify_audio_against_voiceprints(
@@ -1544,6 +1763,7 @@ def resolve_diarization_speaker_names(
     cluster_embeddings: Optional[Dict[str, Sequence[float]]],
     *,
     voiceprint_store: Optional[Dict[str, Any]] = None,
+    asr_segment_embeddings: Optional[Sequence[Optional[Sequence[float]]]] = None,
     threshold: Optional[float] = None,
     allow_ai_inference: bool = False,
     ai_infer_fn: Optional[Callable[[Sequence[DiarizedSrtSegment]], Dict[str, str]]] = None,
@@ -1551,30 +1771,123 @@ def resolve_diarization_speaker_names(
 ) -> Tuple[Dict[str, str], Dict[str, Tuple[str, float]]]:
     """
     分頁 3 講者名稱決定優先序：
-    1. 聲紋庫高於門檻配對（最高優先、100% 離線確定性）
-    2. AI 自我介紹推斷（僅針對聲紋庫尚未配對到的剩餘群集，且僅在允許 AI 時執行）
-    3. 預設語系標籤（未出現在回傳對應表者由 assign_speakers_to_segments 填入 講者1/講者2）
+    1. 聲紋庫第一輪 1-to-1 主力配對＋第二輪同主播碎片群集歸併（Many-to-1）
+    2. 句級高分補認（針對被唱歌／BGM 拉低整群平均分之未配對群集，須 >=2 句高分明確命中同一未配對主播）
+    3. AI 自我介紹推斷（僅針對仍未配對到的剩餘群集，且僅在允許 AI 時執行）
+    4. 預設語系標籤（未出現在回傳對應表者由 assign_speakers_to_segments 填入 講者1/講者2）
     """
     final_names: Dict[str, str] = {}
     vp_matches: Dict[str, Tuple[str, float]] = {}
 
     if cluster_embeddings and voiceprint_store:
-        vp_matches = match_clusters_to_voiceprints(
+        eff_th = (
+            clamp_voiceprint_threshold(threshold)
+            if threshold is not None
+            else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
+        )
+        vp_matches, merged_cids = match_clusters_to_voiceprints_detailed(
             cluster_embeddings,
             voiceprint_store,
-            threshold=threshold,
+            threshold=eff_th,
         )
-        # 依首次出現順序建立預設編號供日誌可讀呈現（如 講者1 → 幼妲（相似度 0.81））
+        # 依首次出現順序建立預設編號供日誌可讀呈現（如 講者1 → 灰妲（相似度 0.85））
         seen_order: Dict[str, str] = {}
         for seg in diarized_preview:
             sid = str(seg.speaker_id or "").strip()
             if sid and sid not in seen_order:
                 seen_order[sid] = seg.speaker or format_default_speaker_label(sid)
+
         for sid, (spk_name, sim) in vp_matches.items():
             final_names[sid] = spk_name
             if log:
                 orig_lbl = seen_order.get(sid) or format_default_speaker_label(sid)
-                log(t("voiceprint.log_match", orig=orig_lbl, name=spk_name, score=f"{sim:.2f}"))
+                if sid in merged_cids:
+                    log(t("voiceprint.log_merged", orig=orig_lbl, name=spk_name, score=f"{sim:.2f}"))
+                else:
+                    log(t("voiceprint.log_match", orig=orig_lbl, name=spk_name, score=f"{sim:.2f}"))
+
+        # 句級高分補認（挽救被唱歌／BGM 拉低整群平均分的未配對群集）
+        if asr_segment_embeddings:
+            rescued = rescue_unmatched_clusters_by_sentences(
+                diarized_preview,
+                asr_segment_embeddings,
+                voiceprint_store=voiceprint_store,
+                already_matched=vp_matches,
+                threshold=eff_th,
+            )
+            for sid, (spk_name, avg_sim, hit_cnt) in rescued.items():
+                vp_matches[sid] = (spk_name, avg_sim)
+                final_names[sid] = spk_name
+                if log:
+                    orig_lbl = seen_order.get(sid) or format_default_speaker_label(sid)
+                    log(
+                        t(
+                            "voiceprint.log_sentence_rescue",
+                            orig=orig_lbl,
+                            name=spk_name,
+                            hits=hit_cnt,
+                            score=f"{avg_sim:.2f}",
+                        )
+                    )
+            # 若剛透過句級補認認出新主播，再做一次碎片歸併檢查其餘未配對群集
+            if rescued:
+                spk_centroids = _collect_voiceprint_centroids(voiceprint_store)
+                rescued_names = {v[0] for v in rescued.values()}
+                for sid_s, raw_emb in sorted(cluster_embeddings.items()):
+                    sid_c = str(sid_s or "").strip()
+                    if not sid_c or sid_c in vp_matches:
+                        continue
+                    norm_e = l2_normalize_vector(raw_emb or [])
+                    if not norm_e:
+                        continue
+                    scored = sorted(
+                        ((cosine_similarity(norm_e, cent), nm) for nm, cent in spk_centroids),
+                        key=lambda x: (-x[0], x[1]),
+                    )
+                    if not scored:
+                        continue
+                    top_sim, top_name = scored[0]
+                    second_sim = scored[1][0] if len(scored) >= 2 else -1.0
+                    margin_ok = (len(scored) == 1) or ((top_sim - second_sim) >= 0.06)
+                    if top_name in rescued_names and top_sim >= eff_th and margin_ok:
+                        vp_matches[sid_c] = (top_name, round(top_sim, 4))
+                        final_names[sid_c] = top_name
+                        if log:
+                            orig_lbl = seen_order.get(sid_c) or format_default_speaker_label(sid_c)
+                            log(t("voiceprint.log_merged", orig=orig_lbl, name=top_name, score=f"{top_sim:.2f}"))
+
+        # 針對最終仍未配對之群集輸出精準診斷原因（嚴格區分低於門檻 vs 分數過近保守保留）
+        if log:
+            for sid, emb in cluster_embeddings.items():
+                sid_s = str(sid or "").strip()
+                if not sid_s or sid_s in vp_matches:
+                    continue
+                ranked = score_embedding_against_voiceprints(emb, voiceprint_store, threshold=eff_th)
+                if ranked:
+                    top_name, top_score, passed = ranked[0]
+                    orig_lbl = seen_order.get(sid_s) or format_default_speaker_label(sid_s)
+                    if not passed or top_score < eff_th:
+                        log(
+                            t(
+                                "voiceprint.log_unmatched_hint",
+                                orig=orig_lbl,
+                                name=top_name,
+                                score=f"{top_score:.2f}",
+                                threshold=f"{eff_th:.2f}",
+                            )
+                        )
+                    elif len(ranked) >= 2:
+                        sec_name, sec_score, _ = ranked[1]
+                        log(
+                            t(
+                                "voiceprint.log_unmatched_ambiguous",
+                                orig=orig_lbl,
+                                name=top_name,
+                                score=f"{top_score:.2f}",
+                                second_name=sec_name,
+                                second_score=f"{sec_score:.2f}",
+                            )
+                        )
 
     if allow_ai_inference and ai_infer_fn is not None:
         unmatched_segs = [
@@ -1595,6 +1908,182 @@ def resolve_diarization_speaker_names(
                 claimed_lower.add(name_s.lower())
 
     return final_names, vp_matches
+
+
+def rescore_segments_with_voiceprints(
+    diarized_segments: Sequence[DiarizedSrtSegment],
+    asr_segment_embeddings: Optional[Sequence[Optional[Sequence[float]]]],
+    *,
+    voiceprint_store: Optional[Dict[str, Any]],
+    matched_voiceprints: Optional[Dict[str, Tuple[str, float]]] = None,
+    cluster_embeddings: Optional[Dict[str, Sequence[float]]] = None,
+    threshold: Optional[float] = None,
+    margin: float = 0.08,
+    log: Optional[Callable[[str], None]] = None,
+) -> Tuple[List[DiarizedSrtSegment], int, Dict[str, Dict[str, Any]]]:
+    """
+    純 Python 確定性「逐句聲紋複檢」演算法：
+    - 規則 A（已配對已知主播之間互校）：當本場已配對出 ≥ 2 位已知主播集合 K，針對歸在 A∈K 的有效句向量，
+      若另一位已知主播 B∈K 滿足 score(B) >= max(0.45, threshold - 0.14) 且 score(B) - score(A) >= 0.08，
+      改歸屬為 B。若僅配對出 1 位已知主播且聲紋庫共有 ≥ 2 位，則採嚴格門檻 score(B) >= threshold 才切換。
+    - 規則 B（未配對異常群集回收）：針對歸於未配對講者（如講者3）的句子，僅當某已知主播 B∈K
+      嚴格達標 score(B) >= threshold 且領先第二高分（含其他已知主播與該未配對群集自身質心）>= 0.08 時，
+      才拉回 B，絕不將真正的新來賓硬貼成已知主播。
+    回傳 `(updated_segments, corrected_count, per_speaker_stats)`。
+    """
+    segments_list = list(diarized_segments or [])
+
+    def _build_stats(segs: Sequence[DiarizedSrtSegment], corr: int) -> Dict[str, Dict[str, Any]]:
+        stats: Dict[str, Dict[str, Any]] = {}
+        for s in segs:
+            key = str(s.speaker or "").strip() or str(s.speaker_id or "").strip() or "unknown"
+            entry = stats.setdefault(key, {"count": 0, "duration_sec": 0.0})
+            entry["count"] += 1
+            entry["duration_sec"] = round(entry["duration_sec"] + max(0.0, float(s.end_sec) - float(s.start_sec)), 2)
+        return stats
+
+    if not segments_list or not asr_segment_embeddings or not isinstance(voiceprint_store, dict):
+        return segments_list, 0, _build_stats(segments_list, 0)
+
+    eff_th = (
+        clamp_voiceprint_threshold(threshold)
+        if threshold is not None
+        else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
+    )
+    eff_margin = max(0.0, float(margin))
+
+    vp_centroids: Dict[str, List[float]] = {}
+    for spk in voiceprint_store.get("speakers") or []:
+        if not isinstance(spk, dict):
+            continue
+        name = str(spk.get("name") or "").strip()
+        if not name:
+            continue
+        centroid = spk.get("centroid") or []
+        if not centroid and isinstance(spk.get("samples"), list):
+            centroid = compute_centroid_embedding(
+                [s.get("embedding") or [] for s in spk["samples"] if isinstance(s, dict)]
+            )
+        norm_c = l2_normalize_vector(centroid)
+        if norm_c:
+            vp_centroids[name] = norm_c
+
+    if not vp_centroids:
+        return segments_list, 0, _build_stats(segments_list, 0)
+
+    known_name_to_sid: Dict[str, str] = {}
+    for sid, val in (matched_voiceprints or {}).items():
+        if isinstance(val, (tuple, list)) and len(val) >= 1:
+            nm = str(val[0] or "").strip()
+        else:
+            nm = str(val or "").strip()
+        if nm in vp_centroids:
+            known_name_to_sid[nm] = str(sid or "").strip()
+
+    known_names = set(known_name_to_sid.keys())
+    if not known_names:
+        return segments_list, 0, _build_stats(segments_list, 0)
+
+    norm_cluster_embs: Dict[str, List[float]] = {}
+    for cid, raw_ce in (cluster_embeddings or {}).items():
+        nc = l2_normalize_vector(raw_ce or [])
+        if nc:
+            norm_cluster_embs[str(cid or "").strip()] = nc
+
+    rule_a_floor = max(0.45, round(eff_th - 0.14, 4))
+    updated: List[DiarizedSrtSegment] = []
+    corrected_count = 0
+
+    for idx, seg in enumerate(segments_list):
+        raw_emb = asr_segment_embeddings[idx] if idx < len(asr_segment_embeddings) else None
+        emb = l2_normalize_vector(raw_emb or []) if raw_emb is not None else []
+        if not emb:
+            updated.append(seg)
+            continue
+
+        cur_name = str(seg.speaker or "").strip()
+        cur_sid = str(seg.speaker_id or "").strip()
+        new_name = cur_name
+        new_sid = cur_sid
+
+        if cur_name in known_names:
+            # 規則 A：已配對已知主播之間互校
+            if len(known_names) >= 2:
+                scores_k = {nm: cosine_similarity(emb, vp_centroids[nm]) for nm in known_names}
+                best_b, best_score = max(scores_k.items(), key=lambda kv: (kv[1], kv[0]))
+                cur_score = scores_k[cur_name]
+                if best_b != cur_name and best_score >= rule_a_floor and (best_score - cur_score) >= eff_margin:
+                    new_name = best_b
+                    new_sid = known_name_to_sid.get(best_b, cur_sid)
+            elif len(vp_centroids) >= 2:
+                # 僅配對出 1 位已知主播時保守評估聲紋庫內其他已知主播（須嚴格 >= threshold 且領先 >= margin）
+                scores_all = {nm: cosine_similarity(emb, cent) for nm, cent in vp_centroids.items()}
+                best_b, best_score = max(scores_all.items(), key=lambda kv: (kv[1], kv[0]))
+                cur_score = scores_all[cur_name]
+                if best_b != cur_name and best_score >= eff_th and (best_score - cur_score) >= eff_margin:
+                    new_name = best_b
+                    new_sid = known_name_to_sid.get(best_b, cur_sid)
+        else:
+            # 規則 B：未配對異常群集回收（須嚴格 >= threshold 且領先第二高分（含其他已知主播與自身群集質心）>= margin）
+            scores_k = {nm: cosine_similarity(emb, vp_centroids[nm]) for nm in known_names}
+            best_b, best_score = max(scores_k.items(), key=lambda kv: (kv[1], kv[0]))
+            if best_score >= eff_th:
+                competitor_scores: List[float] = [
+                    cosine_similarity(emb, cent)
+                    for nm, cent in vp_centroids.items()
+                    if nm != best_b
+                ]
+                self_cluster_emb = norm_cluster_embs.get(cur_sid)
+                if self_cluster_emb is not None:
+                    # 若未配對群集質心本身就高度等同於 best_b（誤設過多講者導致同一主播被拆群），不將自身重複群集當成他者競爭
+                    cluster_sim_to_b = cosine_similarity(self_cluster_emb, vp_centroids[best_b])
+                    if cluster_sim_to_b < eff_th:
+                        competitor_scores.append(cosine_similarity(emb, self_cluster_emb))
+                second_best = max(competitor_scores) if competitor_scores else -1.0
+                if (best_score - second_best) >= eff_margin:
+                    new_name = best_b
+                    new_sid = known_name_to_sid.get(best_b, cur_sid)
+
+        if new_name != cur_name:
+            corrected_count += 1
+            updated.append(
+                DiarizedSrtSegment(
+                    start_sec=seg.start_sec,
+                    end_sec=seg.end_sec,
+                    text=seg.text,
+                    speaker=new_name,
+                    speaker_id=new_sid,
+                )
+            )
+        else:
+            updated.append(seg)
+
+    if log:
+        if corrected_count > 0:
+            log(t("voiceprint.log_rescore_corrected", count=corrected_count))
+        else:
+            log(t("voiceprint.log_rescore_clean"))
+    return updated, corrected_count, _build_stats(updated, corrected_count)
+
+
+def apply_aligned_speakers(
+    srt_segments: Sequence[Any],
+    reference_diarized: Sequence[DiarizedSrtSegment],
+) -> List[DiarizedSrtSegment]:
+    """將已完成逐句聲紋複檢的講者歸屬直接套用至同句數之校對／翻譯字幕片段。"""
+    out: List[DiarizedSrtSegment] = []
+    for seg, ref in zip(srt_segments, reference_diarized):
+        s_v, e_v, txt = _get_seg_fields(seg)
+        out.append(
+            DiarizedSrtSegment(
+                start_sec=s_v,
+                end_sec=e_v,
+                text=txt,
+                speaker=ref.speaker,
+                speaker_id=ref.speaker_id,
+            )
+        )
+    return out
 
 
 def format_default_speaker_label(speaker_id: str, *, order_index: Optional[int] = None) -> str:

@@ -796,6 +796,11 @@ class QtShortcutConfigDialog(QDialog):
         super().reject()
 
 
+_AUDIO_ONLY_EXTS = {
+    ".wav", ".mp3", ".flac", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".mka", ".m4b",
+}
+
+
 class QtTrimWindow(QMainWindow):
     """PySide6 60fps 硬體加速聲畫同步預覽與剪裁視窗"""
 
@@ -804,9 +809,11 @@ class QtTrimWindow(QMainWindow):
         self.job = job
         self.result_path = result_path
         self.result_payload: Dict[str, Any] = {"action": "cancel"}
+        self.pick_range_only: bool = bool(job.get("pick_range_only", False))
 
         self.clip_idx = int(job.get("clip_idx", 0))
         self.video_path = Path(str(job.get("video_path", "")))
+        self._is_audio_only: bool = self.video_path.suffix.lower() in _AUDIO_ONLY_EXTS
         self.video_dur = max(1.0, float(job.get("video_dur", 300.0) or 300.0))
         raw_ph = job.get("playhead_sec")
         self.start_sec, self.end_sec, self.initial_playhead_sec, _was_clamped = clamp_trim_range(
@@ -881,18 +888,27 @@ class QtTrimWindow(QMainWindow):
         root.setContentsMargins(12, 10, 12, 10)
         root.setSpacing(6)
 
-        # 1. 標題列
+        # 1. 標題列（pick_range_only 模式下隱藏片段標題編輯列，聚焦試聽與選取區間）
         top_row = QHBoxLayout()
-        top_row.addWidget(QLabel("片段標題："))
+        title_lbl = QLabel("片段標題：")
+        top_row.addWidget(title_lbl)
         self.title_edit = QLineEdit(str(self.job.get("title", "")))
         self.title_edit.installEventFilter(self)
         top_row.addWidget(self.title_edit, 1)
-        root.addLayout(top_row)
+        if self.pick_range_only:
+            title_lbl.hide()
+            self.title_edit.hide()
+        else:
+            root.addLayout(top_row)
 
         summary_txt = str(self.job.get("summary") or "（無摘要）")
         self.summary_lbl = QLabel(summary_txt)
         self.summary_lbl.setWordWrap(True)
-        self.summary_lbl.setStyleSheet("color: #94a3b8; font-size: 12px;")
+        self.summary_lbl.setStyleSheet(
+            "color: #38bdf8; font-size: 13px; font-weight: bold;"
+            if self.pick_range_only
+            else "color: #94a3b8; font-size: 12px;"
+        )
         root.addWidget(self.summary_lbl)
         warning_text = str(self.job.get("trim_range_warning") or "").strip()
         if warning_text:
@@ -901,10 +917,22 @@ class QtTrimWindow(QMainWindow):
             warning_lbl.setStyleSheet("color: #fbbf24; font-size: 12px; font-weight: bold;")
             root.addWidget(warning_lbl)
 
-        # 2. 60fps 硬體加速影片預覽區（使用 QGraphicsVideoItem 避免 Windows Modal 彈窗黑屏）
+        # 2. 60fps 硬體加速影片預覽區（純音訊時縮減高度並顯示音訊檔案提示，不報錯）
         self.video_widget = VideoPreviewView(self)
-        self.video_widget.setMinimumHeight(340)
-        root.addWidget(self.video_widget, 1)
+        if self._is_audio_only:
+            audio_banner = QLabel(f"🎵 {self.video_path.name}")
+            audio_banner.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            audio_banner.setStyleSheet(
+                "background-color: #141923; border: 1px solid #334155; border-radius: 6px; "
+                "color: #cbd5e1; font-size: 15px; font-weight: bold; padding: 18px;"
+            )
+            root.addWidget(audio_banner)
+            self.video_widget.setFixedHeight(1)
+            self.video_widget.hide()
+            root.addWidget(self.video_widget)
+        else:
+            self.video_widget.setMinimumHeight(340)
+            root.addWidget(self.video_widget, 1)
 
         # 3. 互動音訊波形時間軸
         self.timeline = WaveformTimelineWidget(self)
@@ -1017,17 +1045,27 @@ class QtTrimWindow(QMainWindow):
         bottom_row.addWidget(self.btn_custom_shortcuts)
 
         bottom_row.addStretch(1)
-        bottom_row.addWidget(self._mk_btn("取消", self.close))
-        bottom_row.addWidget(self._mk_btn("套用回清單", self._apply_only))
-        btn_export = self._mk_btn("★ 套用並立即輸出這支 Clip", self._apply_and_export, accent=True)
-        bottom_row.addWidget(btn_export)
+        cancel_txt = str(ui_labels.get("cancel_btn") or "取消")
+        apply_txt = str(ui_labels.get("apply_range_btn") or "套用回清單")
+        self.btn_cancel = self._mk_btn(cancel_txt, self.close)
+        bottom_row.addWidget(self.btn_cancel)
+        self.btn_apply_only = self._mk_btn(apply_txt, self._apply_only, accent=self.pick_range_only)
+        bottom_row.addWidget(self.btn_apply_only)
+        self.btn_export = self._mk_btn("★ 套用並立即輸出這支 Clip", self._apply_and_export, accent=True)
+        bottom_row.addWidget(self.btn_export)
+        if self.pick_range_only:
+            self.btn_export.setEnabled(False)
+            self.btn_export.hide()
         root.addLayout(bottom_row)
 
-        self._cut_mode_tip = (
-            " ｜ ✅ 已啟用精準影格切片（硬體加速）"
-            if bool(self.job.get("accurate_cut"))
-            else " ｜ ⚠️ 無損模式實際起點可能受關鍵影格影響差 1~4 秒（需精準請勾選主頁「精準影格切片」）"
-        )
+        if self.pick_range_only:
+            self._cut_mode_tip = ""
+        else:
+            self._cut_mode_tip = (
+                " ｜ ✅ 已啟用精準影格切片（硬體加速）"
+                if bool(self.job.get("accurate_cut"))
+                else " ｜ ⚠️ 無損模式實際起點可能受關鍵影格影響差 1~4 秒（需精準請勾選主頁「精準影格切片」）"
+            )
         self.hint_lbl = QLabel(self._format_bottom_hint_text())
         self.hint_lbl.setWordWrap(True)
         self.hint_lbl.setStyleSheet("color: #64748b; font-size: 11px;")

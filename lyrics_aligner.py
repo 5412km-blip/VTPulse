@@ -203,7 +203,7 @@ def run_forced_lyrics_alignment(
         ggml_model_path=ggml_model_path,
         language=language,
         initial_prompt=prompt_hint,
-        vad_filter=True,
+        vad_filter=False,
         cancel_event=cancel_event,
         log=log,
         progress_cb=progress_cb,

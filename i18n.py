@@ -269,12 +269,12 @@ def register_language_listener(callback: Callable[[str], None]) -> None:
             _LISTENERS.append(callback)
 
 
-def t(key: str, **kwargs: Any) -> str:
+def t(key: str, /, **kwargs: Any) -> str:
     """依目前語系回傳翻譯字串；若缺鍵則安全退回 zh-TW，再缺則回傳原 key。"""
     return t_for_lang(key, None, **kwargs)
 
 
-def t_for_lang(key: str, lang: Optional[str] = None, **kwargs: Any) -> str:
+def t_for_lang(key: str, /, lang: Optional[str] = None, **kwargs: Any) -> str:
     """依指定語系（None 時採目前作用中語系）回傳翻譯字串；若缺鍵則退回 zh-TW。"""
     target_lang = normalize_language_code(lang) if lang is not None else get_language()
     cur_cat = _load_catalog(target_lang)

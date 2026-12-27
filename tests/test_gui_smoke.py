@@ -1540,50 +1540,80 @@ def run_gui_smoke() -> int:
                     "; ".join(tab3_diar_fails),
                 )
 
-                # 驗證 VoiceprintLibraryDialog 四語 800x600 零裁切＋Dirty State 閉環（使用隔離暫存檔）
+                # 驗證 VoiceprintLibraryDialog 四語 800x600 與 1920x1080 全子元件（含 Canvas 內層）零右側裁切＋安心提示＋Dirty State 閉環
+                import ui_voiceprints as _vp_mod
+
                 vp_fails: List[str] = []
                 iso_vp_path = Path(isolated_tmp.name) / "speaker_voiceprints.json"
                 try:
-                    with mock.patch.object(converter, "get_screen_work_area", return_value=(0, 0, 800, 600)):
-                        for lang_c in ("zh-TW", "en", "ja", "ko"):
-                            app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[lang_c])
-                            app._apply_ui_language(save=False, force=True)
-                            vp_dlg = app.open_voiceprint_library_dialog(store_path=iso_vp_path)
-                            app.update_idletasks()
-                            app.update()
-                            dw, dh = vp_dlg.winfo_width(), vp_dlg.winfo_height()
-                            if dw > int(800 * 0.92) + 4 or dh > int(600 * 0.88) + 4:
-                                vp_fails.append(f"{lang_c} VoiceprintLibraryDialog 尺寸超出 800x600: {dw}x{dh}")
-                            dr = vp_dlg.winfo_rootx() + dw
-                            db = vp_dlg.winfo_rooty() + dh
-                            for b_name, b_obj in (("save_btn", vp_dlg.save_btn), ("cancel_btn", vp_dlg.cancel_btn)):
-                                bx2 = b_obj.winfo_rootx() + b_obj.winfo_width()
-                                by2 = b_obj.winfo_rooty() + b_obj.winfo_height()
-                                if bx2 > dr + 2 or by2 > db + 2 or b_obj.winfo_width() <= 1:
-                                    vp_fails.append(f"{lang_c} VoiceprintLibraryDialog.{b_name} 裁切")
-                            if lang_c == "zh-TW":
-                                _orig_th = vp_dlg.threshold_str_var.get()
-                                s0 = str(vp_dlg.save_btn.cget("state"))
-                                vp_dlg.threshold_str_var.set("0.72")
-                                vp_dlg._on_threshold_spin_changed()
+                    for wa_label, wa_rect in (("800x600", (0, 0, 800, 600)), ("1920x1080", (0, 0, 1920, 1080))):
+                        with mock.patch.object(converter, "get_screen_work_area", return_value=wa_rect), \
+                             mock.patch.object(_vp_mod, "get_screen_work_area", return_value=wa_rect):
+                            for lang_c in ("zh-TW", "en", "ja", "ko"):
+                                app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[lang_c])
+                                app._apply_ui_language(save=False, force=True)
+                                vp_dlg = app.open_voiceprint_library_dialog(store_path=iso_vp_path)
                                 app.update_idletasks()
-                                s1 = str(vp_dlg.save_btn.cget("state"))
-                                vp_dlg.threshold_str_var.set(_orig_th)
-                                vp_dlg._on_threshold_spin_changed()
-                                app.update_idletasks()
-                                s2 = str(vp_dlg.save_btn.cget("state"))
-                                if (s0, s1, s2) != ("disabled", "normal", "disabled"):
-                                    vp_fails.append(f"VoiceprintLibraryDialog Dirty State 異常: {(s0, s1, s2)}")
-                            vp_dlg.destroy()
-                            app.update()
+                                app.update()
+                                dw, dh = vp_dlg.winfo_width(), vp_dlg.winfo_height()
+                                if wa_label == "800x600":
+                                    if dw > int(800 * 0.92) + 4 or dh > int(600 * 0.88) + 4:
+                                        vp_fails.append(f"{lang_c} ({wa_label}) 尺寸超出夾限: {dw}x{dh}")
+                                dr = vp_dlg.winfo_rootx() + dw
+                                db = vp_dlg.winfo_rooty() + dh
+                                cv_r = vp_dlg._canvas.winfo_rootx() + vp_dlg._canvas.winfo_width()
+
+                                # 驗證安心提示文字已呈現且符合語系
+                                if str(vp_dlg.privacy_lbl.cget("text")) != _i18n_mod.t("voiceprint.privacy_notice"):
+                                    vp_fails.append(f"{lang_c} ({wa_label}) privacy_lbl 文案不符")
+
+                                # 驗證底部按鈕位於視窗可視範圍內
+                                for b_name, b_obj in (("save_btn", vp_dlg.save_btn), ("cancel_btn", vp_dlg.cancel_btn)):
+                                    bx2 = b_obj.winfo_rootx() + b_obj.winfo_width()
+                                    by2 = b_obj.winfo_rooty() + b_obj.winfo_height()
+                                    if bx2 > dr + 2 or by2 > db + 2 or b_obj.winfo_width() <= 1:
+                                        vp_fails.append(f"{lang_c} ({wa_label}) {b_name} 裁切")
+
+                                # 遞迴遍歷整個視窗與 Canvas 內層所有可見元件，嚴格驗證右緣零裁切
+                                checked_types = (ttk.Button, ttk.Entry, ttk.Spinbox, ttk.Scale, ttk.Label, ttk.Treeview)
+
+                                def _walk_vp_right_edge(parent_w: tk.Misc, right_limit: int, scope: str) -> None:
+                                    for ch in parent_w.winfo_children():
+                                        if ch.winfo_ismapped() and isinstance(ch, checked_types):
+                                            cw = ch.winfo_width()
+                                            cx2 = ch.winfo_rootx() + cw
+                                            if cw <= 1 or cx2 > right_limit + 2:
+                                                vp_fails.append(
+                                                    f"{lang_c} ({wa_label}) {scope}.{type(ch).__name__} 右緣裁切 (w={cw}, x2={cx2}>{right_limit})"
+                                                )
+                                        _walk_vp_right_edge(ch, right_limit, scope)
+
+                                _walk_vp_right_edge(vp_dlg._content, min(dr, cv_r), "canvas")
+                                _walk_vp_right_edge(vp_dlg._footer, dr, "footer")
+
+                                if wa_label == "800x600" and lang_c == "zh-TW":
+                                    _orig_th = vp_dlg.threshold_str_var.get()
+                                    s0 = str(vp_dlg.save_btn.cget("state"))
+                                    vp_dlg.threshold_str_var.set("0.72")
+                                    vp_dlg._on_threshold_spin_changed()
+                                    app.update_idletasks()
+                                    s1 = str(vp_dlg.save_btn.cget("state"))
+                                    vp_dlg.threshold_str_var.set(_orig_th)
+                                    vp_dlg._on_threshold_spin_changed()
+                                    app.update_idletasks()
+                                    s2 = str(vp_dlg.save_btn.cget("state"))
+                                    if (s0, s1, s2) != ("disabled", "normal", "disabled"):
+                                        vp_fails.append(f"VoiceprintLibraryDialog Dirty State 異常: {(s0, s1, s2)}")
+                                vp_dlg.destroy()
+                                app.update()
                 finally:
                     app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[orig_lang_t3])
                     app._apply_ui_language(save=False, force=True)
                     _close_extra_toplevels()
                 _check(
-                    "VoiceprintLibraryDialog 四語 800x600 夾限零裁切＋Dirty State 閉環",
+                    "VoiceprintLibraryDialog 四語 800x600／1920x1080 全子元件右緣零裁切＋安心提示＋Dirty State 閉環",
                     len(vp_fails) == 0,
-                    "; ".join(vp_fails),
+                    "; ".join(vp_fails[:8]),
                 )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")

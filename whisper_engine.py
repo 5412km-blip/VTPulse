@@ -693,12 +693,14 @@ def filter_hallucination_segments(
     segments: Sequence[SrtSegment],
     *,
     log: Optional[Callable[[str], None]] = None,
+    allow_song_repeats: bool = False,
 ) -> List[SrtSegment]:
     """清除已知幻覺句、異常空碎段與連續重複鬼打牆字幕"""
     cleaned: List[SrtSegment] = []
     removed = 0
     repeat_run = 0
     last_norm = ""
+    max_repeat_run = 5 if allow_song_repeats else 2
 
     for seg in segments:
         txt = (seg.text or "").strip()
@@ -712,8 +714,8 @@ def filter_hallucination_segments(
         norm = re.sub(r"[\s，。！？,.!?]+", "", txt).lower()
         if norm and norm == last_norm:
             repeat_run += 1
-            if repeat_run >= 2:
-                # 同一句連續鬼打牆出現第 3 次起自動濾除
+            if repeat_run >= max_repeat_run:
+                # 一般模式連續出現第 3 次起、含唱歌防漏句模式連續出現第 6 次起自動濾除
                 removed += 1
                 continue
         else:
@@ -939,6 +941,38 @@ def parse_glossary_entries(
     return asr_terms, trans_pairs
 
 
+_CJK_TEXT_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\u3400-\u4dbf]")
+_SUBTITLE_TRAILING_CJK_PUNCT_RE = re.compile(r"[，。、；]+$")
+_SUBTITLE_TRAILING_CJK_AND_COMMA_RE = re.compile(r"[，。、；,]+$")
+
+
+def strip_subtitle_trailing_punctuation(text: str) -> str:
+    """移除影片字幕每行行尾多餘的停頓標點（，。、；與中文行尾半形 ,），完整保留句中逗號、語氣標點、省略號、破折號、成對引號與英文小數點。"""
+    if not text:
+        return text
+    lines = str(text).splitlines()
+    cleaned_lines: List[str] = []
+    for raw_line in lines:
+        line = raw_line.rstrip()
+        if not line:
+            cleaned_lines.append("")
+            continue
+        pat = _SUBTITLE_TRAILING_CJK_AND_COMMA_RE if _CJK_TEXT_RE.search(line) else _SUBTITLE_TRAILING_CJK_PUNCT_RE
+        line = pat.sub("", line).rstrip()
+        cleaned_lines.append(line)
+    return "\n".join(cleaned_lines)
+
+
+def _strip_segments_trailing_punctuation(segments: Sequence[SrtSegment]) -> List[SrtSegment]:
+    """對轉錄產出之字幕片段套用確定性行尾停頓標點清理（不影響 lyrics_aligner 原始歌詞）。"""
+    out: List[SrtSegment] = []
+    for seg in segments:
+        txt = strip_subtitle_trailing_punctuation(seg.text)
+        if txt.strip():
+            out.append(SrtSegment(seg.start_sec, seg.end_sec, txt))
+    return out
+
+
 def apply_text_replacements(
     segments: Sequence[SrtSegment],
     pairs: Sequence[Tuple[str, str]],
@@ -1040,10 +1074,11 @@ def translate_srt_segments(
                 f"{glossary_block}"
                 "規則：\n"
                 "1. **嚴格保留每句原本的語言**（日文保持日文、英文保持英文、韓文保持韓文、中文保持繁體中文），絕對不可翻譯成其他語言。\n"
-                "2. 原文來自語音辨識（ASR），請結合前後文與專有名詞參考修正同音錯字、人名誤植與標點符號。\n"
-                "3. 若上方提供了「強制專有名詞譯文對照表」，僅於符合原句語系時套用指定寫法。\n"
-                "4. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
-                "5. 只輸出純 JSON 物件，不要加任何解釋文字。\n\n"
+                "2. 原文來自語音辨識（ASR），請結合前後文與專有名詞參考修正同音錯字、人名誤植與語意斷句。\n"
+                "3. 嚴格遵守影片字幕風格：每行句尾嚴禁加上逗號（、，）與句號（。），僅保留表達語氣所需的標點（如 ？、！、…、～）。\n"
+                "4. 若上方提供了「強制專有名詞譯文對照表」，僅於符合原句語系時套用指定寫法。\n"
+                "5. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
+                "6. 只輸出純 JSON 物件，不要加任何解釋文字。\n\n"
                 f"待校對字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
             )
         else:
@@ -1055,7 +1090,8 @@ def translate_srt_segments(
                 "2. 若上方提供了「強制專有名詞譯文對照表」，凡出現對應詞彙或其同音誤植，一律必須嚴格使用指定譯文，不可自行換字。\n"
                 "3. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
                 "4. 只輸出純 JSON 物件，不要加任何解釋文字。\n"
-                "5. 語氣自然口語、適合影片字幕閱讀；若原本已是目標語言，請修正同音錯字與標點即可。\n\n"
+                "5. 語氣自然口語、適合影片字幕閱讀；若原本已是目標語言，請修正同音錯字與語意即可。\n"
+                "6. 嚴格遵守影片字幕風格：每行句尾嚴禁加上逗號（、，）與句號（。），僅保留表達語氣所需的標點（如 ？、！、…、～）。\n\n"
                 f"待處理字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
             )
 
@@ -1138,6 +1174,9 @@ def translate_srt_segments(
                 translated = str(raw_val).strip()
             if target_lang in ("zh-TW", "zh-CN"):
                 translated = _convert_chinese_script(translated, target_lang)
+            cleaned_t = strip_subtitle_trailing_punctuation(translated)
+            if cleaned_t.strip():
+                translated = cleaned_t
             out.append(SrtSegment(seg.start_sec, seg.end_sec, translated))
         if missing_in_chunk > 0:
             total_untranslated += missing_in_chunk
@@ -2529,7 +2568,8 @@ def transcribe_media_to_segments(
                 )
                 for r in raw_list
             ]
-            segs = filter_hallucination_segments(segs, log=log)
+            segs = filter_hallucination_segments(segs, log=log, allow_song_repeats=not bool(vad_filter))
+            segs = _strip_segments_trailing_punctuation(segs)
             if progress_cb:
                 progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
             return segs
@@ -2573,8 +2613,8 @@ def transcribe_media_to_segments(
         chosen = ENGINE_FASTER_WHISPER if caps["has_faster_whisper"] else ENGINE_OPENAI_WHISPER
 
     eff_prompt = initial_prompt.strip()
-    if not eff_prompt and vad_filter and (language or "").strip().lower() in ("zh", "zh-tw"):
-        eff_prompt = "以下是繁體中文的實況對話字幕，中文請一律使用台灣繁體中文與適當標點符號。"
+    if not eff_prompt and (language or "").strip().lower() in ("zh", "zh-tw"):
+        eff_prompt = "以下是繁體中文的實況對話字幕，中文請一律使用台灣繁體中文，採影片字幕風格，每行句尾不加逗號與句號"
 
     if progress_cb:
         progress_cb(5.0, tr_log(f"正在抽取音訊：{media_path.name}"))
@@ -2603,7 +2643,8 @@ def transcribe_media_to_segments(
                     cancel_event=cancel_event,
                     log=log,
                 )
-                segs = filter_hallucination_segments(segs, log=log)
+                segs = filter_hallucination_segments(segs, log=log, allow_song_repeats=not bool(vad_filter))
+                segs = _strip_segments_trailing_punctuation(segs)
                 if progress_cb:
                     progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
                 return segs
@@ -2626,7 +2667,8 @@ def transcribe_media_to_segments(
                 cancel_event=cancel_event,
                 log=log,
             )
-            segs = filter_hallucination_segments(segs, log=log)
+            segs = filter_hallucination_segments(segs, log=log, allow_song_repeats=not bool(vad_filter))
+            segs = _strip_segments_trailing_punctuation(segs)
             if progress_cb:
                 progress_cb(100.0, tr_log(f"完成（共 {len(segs)} 句字幕）"))
             return segs
@@ -2638,14 +2680,14 @@ def transcribe_media_to_segments(
                 "word_timestamps": True,
                 "no_speech_threshold": 0.6 if vad_filter else 0.88,
                 "log_prob_threshold": -1.0 if vad_filter else -1.5,
-                "compression_ratio_threshold": 2.2 if vad_filter else 2.6,
+                "compression_ratio_threshold": 2.4 if vad_filter else 2.6,
                 "condition_on_previous_text": False,
             }
             if vad_filter:
-                kw["hallucination_silence_threshold"] = 2.0
                 kw["vad_parameters"] = {
-                    "min_silence_duration_ms": 450,
-                    "speech_pad_ms": 180,
+                    "threshold": 0.32,
+                    "min_silence_duration_ms": 600,
+                    "speech_pad_ms": 300,
                 }
             kw["language"] = language.strip() if (language and language.strip()) else None
             if eff_prompt:
@@ -2654,12 +2696,7 @@ def transcribe_media_to_segments(
                 if progress_cb:
                     progress_cb(15.0, tr_log(f"載入 faster-whisper ({model_size}) 中..."))
                 model = _get_cached_faster_whisper(model_size, log=log, device=active_device)
-                try:
-                    seg_iter, info = model.transcribe(str(wav_path), **kw)
-                except TypeError:
-                    retry_kw = dict(kw)
-                    retry_kw.pop("hallucination_silence_threshold", None)
-                    seg_iter, info = model.transcribe(str(wav_path), **retry_kw)
+                seg_iter, info = model.transcribe(str(wav_path), **kw)
                 total_dur = max(1.0, float(getattr(info, "duration", 0.0) or duration_sec or 1.0))
                 result: List[SrtSegment] = []
                 for seg in seg_iter:
@@ -2692,7 +2729,8 @@ def transcribe_media_to_segments(
                 if log:
                     log(t("whisper.cuda_fallback_retry"))
                 out = _run_fw("cpu")
-            out = filter_hallucination_segments(out, log=log)
+            out = filter_hallucination_segments(out, log=log, allow_song_repeats=not bool(vad_filter))
+            out = _strip_segments_trailing_punctuation(out)
             if progress_cb:
                 progress_cb(100.0, tr_log(f"完成（共 {len(out)} 句字幕）"))
             return out
@@ -2721,7 +2759,8 @@ def transcribe_media_to_segments(
                 for s in (res.get("segments") or [])
                 if str(s.get("text", "")).strip()
             ]
-            out = filter_hallucination_segments(out, log=log)
+            out = filter_hallucination_segments(out, log=log, allow_song_repeats=not bool(vad_filter))
+            out = _strip_segments_trailing_punctuation(out)
             if progress_cb:
                 progress_cb(100.0, tr_log(f"完成（共 {len(out)} 句字幕）"))
             return out
