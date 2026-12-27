@@ -17778,6 +17778,150 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
                             pass
                     app.destroy()
 
+    def test_voiceprint_centroid_cosine_and_greedy_matching(self) -> None:
+        """聲紋庫核心：多樣本 L2 質心平均、餘弦相似度與貪婪一對一最佳配對（防衝突重複貼名＋低於門檻不亂認）"""
+        import math
+        import speaker_diarization as sd
+
+        # 1. L2 質心平均與餘弦相似度
+        store = sd.normalize_voiceprint_store({})
+        s1 = sd.add_voiceprint_sample(store, "幼妲", [1.0, 0.0, 0.0, 0.0], label="talk.wav")
+        s2 = sd.add_voiceprint_sample(store, "幼妲", [0.8, 0.6, 0.0, 0.0], label="laugh.wav")
+        yoda = store["speakers"][0]
+        self.assertEqual(len(yoda["samples"]), 2)
+        c_norm = math.sqrt(sum(x * x for x in yoda["centroid"]))
+        self.assertAlmostEqual(c_norm, 1.0, places=5)
+        self.assertAlmostEqual(sd.cosine_similarity([1.0, 0.0], [1.0, 0.0]), 1.0, places=6)
+        self.assertAlmostEqual(sd.cosine_similarity([1.0, 0.0], [0.0, 1.0]), 0.0, places=6)
+        self.assertAlmostEqual(sd.cosine_similarity([1.0, 0.0], [-1.0, 0.0]), -1.0, places=6)
+
+        # 移除單一樣本應重算質心回 [1, 0, 0, 0]
+        self.assertTrue(sd.remove_voiceprint_sample(store, "幼妲", s2["id"]))
+        self.assertAlmostEqual(yoda["centroid"][0], 1.0, places=5)
+        self.assertAlmostEqual(yoda["centroid"][1], 0.0, places=5)
+        self.assertTrue(bool(s1["id"]))
+
+        # 2. 貪婪一對一配對（防止兩位講者被重複貼同一個人名，低於門檻維持未匹配）
+        sd.add_voiceprint_sample(store, "若可", [0.0, 1.0, 0.0, 0.0], label="ruoko.wav")
+        cluster_embs = {
+            "speaker_0": [0.99, 0.14, 0.0, 0.0],   # 幼妲 ~0.99
+            "speaker_1": [0.76, 0.65, 0.0, 0.0],   # 幼妲 ~0.76 (已被搶先), 若可 ~0.65 (>= 0.62)
+            "speaker_2": [0.20, 0.20, 0.96, 0.0],  # 兩者皆 ~0.20 (< 0.62 -> 不亂認)
+        }
+        matches = sd.match_clusters_to_voiceprints(cluster_embs, store, threshold=0.62)
+        self.assertIn("speaker_0", matches)
+        self.assertIn("speaker_1", matches)
+        self.assertNotIn("speaker_2", matches)
+        self.assertEqual(matches["speaker_0"][0], "幼妲")
+        self.assertEqual(matches["speaker_1"][0], "若可")
+        self.assertGreater(matches["speaker_0"][1], 0.95)
+        self.assertGreaterEqual(matches["speaker_1"][1], 0.62)
+
+    def test_voiceprint_store_atomic_io_and_release_exclusion(self) -> None:
+        """聲紋庫 JSON 原子讀寫、損毀備份，以及 .gitignore／pre_release_check.py 敏感排除驗證"""
+        import speaker_diarization as sd
+        from scripts import pre_release_check
+
+        # 1. .gitignore 與 pre_release_check 必須排除 speaker_voiceprints.json
+        proj_root = Path(__file__).resolve().parent.parent
+        gitignore_txt = (proj_root / ".gitignore").read_text(encoding="utf-8")
+        self.assertIn("speaker_voiceprints.json", gitignore_txt)
+        self.assertTrue(pre_release_check.is_excluded_from_release("speaker_voiceprints.json"))
+
+        # 2. TemporaryDirectory 原子讀寫與損毀復原
+        with tempfile.TemporaryDirectory() as td:
+            vp_path = Path(td) / "speaker_voiceprints.json"
+            store = sd.load_voiceprint_store(vp_path)
+            store["threshold"] = 0.68
+            sd.add_voiceprint_sample(store, "幼妲", [0.6, 0.8, 0.0], label="clip1.mp4", start_sec=5.0, end_sec=20.0)
+            sd.save_voiceprint_store(store, path=vp_path)
+            self.assertTrue(vp_path.is_file())
+            self.assertEqual(list(Path(td).glob("*.tmp.*")), [])
+
+            reloaded = sd.load_voiceprint_store(vp_path)
+            self.assertAlmostEqual(reloaded["threshold"], 0.68, places=3)
+            self.assertEqual(len(reloaded["speakers"]), 1)
+            self.assertEqual(reloaded["speakers"][0]["name"], "幼妲")
+            self.assertEqual(len(reloaded["speakers"][0]["samples"]), 1)
+            self.assertAlmostEqual(reloaded["speakers"][0]["centroid"][0], 0.6, places=5)
+
+            # 模擬損毀 JSON：自動備份 .corrupt 並安全退回空庫
+            vp_path.write_text("{corrupt json", encoding="utf-8")
+            recovered = sd.load_voiceprint_store(vp_path)
+            self.assertEqual(recovered["speakers"], [])
+            self.assertTrue((Path(td) / "speaker_voiceprints.json.corrupt").is_file())
+
+    def test_voiceprint_priority_over_ai_and_srt_output(self) -> None:
+        """名稱優先序驗證：聲紋庫配對 > AI 自我介紹推斷 > 預設講者標籤，且正確輸出合併與分軌 SRT"""
+        import i18n
+        import speaker_diarization as sd
+        import whisper_engine as we
+
+        orig_lang = i18n.get_language()
+        try:
+            i18n.set_language("zh-TW")
+            store = sd.normalize_voiceprint_store({"threshold": 0.62})
+            sd.add_voiceprint_sample(store, "幼妲", [1.0, 0.0, 0.0], label="yoda.wav")
+
+            srt_segs = [
+                we.SrtSegment(0.0, 2.0, "歡迎大家來到直播間"),
+                we.SrtSegment(2.5, 4.5, "大家好我是若可"),
+                we.SrtSegment(5.0, 7.0, "我是神秘來賓"),
+            ]
+            diar_segs = [
+                {"start": 0.0, "end": 2.2, "speaker": "speaker_0"},
+                {"start": 2.4, "end": 4.6, "speaker": "speaker_1"},
+                {"start": 4.9, "end": 7.1, "speaker": "speaker_2"},
+            ]
+            cluster_embs = {
+                "speaker_0": [0.98, 0.20, 0.0],  # 高於門檻 -> 聲紋命中「幼妲」
+                "speaker_1": [0.0, 1.0, 0.0],    # 未命中 -> 交由 AI 推斷「若可」
+                "speaker_2": [0.0, 0.0, 1.0],    # 未命中且 AI 無法確定 -> 預設「講者3」
+            }
+
+            preview = sd.assign_speakers_to_segments(srt_segs, diar_segs)
+            ai_seen_ids: list[str] = []
+            logs: list[str] = []
+
+            def _fake_ai(rem_segs: list[sd.DiarizedSrtSegment]) -> dict[str, str]:
+                ai_seen_ids.extend(s.speaker_id for s in rem_segs)
+                # 刻意回傳已被聲紋佔用的「幼妲」給 speaker_2，驗證防重複護欄
+                return {"speaker_1": "若可", "speaker_2": "幼妲"}
+
+            final_names, vp_matches = sd.resolve_diarization_speaker_names(
+                preview,
+                cluster_embs,
+                voiceprint_store=store,
+                allow_ai_inference=True,
+                ai_infer_fn=_fake_ai,
+                log=logs.append,
+            )
+            self.assertNotIn("speaker_0", ai_seen_ids)
+            self.assertEqual(set(ai_seen_ids), {"speaker_1", "speaker_2"})
+            self.assertEqual(final_names, {"speaker_0": "幼妲", "speaker_1": "若可"})
+            self.assertIn("speaker_0", vp_matches)
+            self.assertTrue(any("幼妲" in ln and "聲紋比對" in ln for ln in logs))
+
+            aligned = sd.assign_speakers_to_segments(srt_segs, diar_segs, speaker_names=final_names)
+            self.assertEqual([s.speaker for s in aligned], ["幼妲", "若可", "講者3"])
+
+            with tempfile.TemporaryDirectory() as td:
+                out_paths = sd.write_diarized_srt_outputs(
+                    aligned,
+                    Path(td) / "collab.srt",
+                    output_mode=sd.DIAR_OUTPUT_BOTH,
+                )
+                self.assertEqual(
+                    [p.name for p in out_paths],
+                    ["collab.srt", "collab_[幼妲].srt", "collab_[若可].srt", "collab_[講者3].srt"],
+                )
+                merged_txt = out_paths[0].read_text(encoding="utf-8-sig")
+                self.assertIn("[幼妲] 歡迎大家來到直播間", merged_txt)
+                self.assertIn("[若可] 大家好我是若可", merged_txt)
+                self.assertIn("[講者3] 我是神秘來賓", merged_txt)
+        finally:
+            i18n.set_language(orig_lang)
+
 
 if __name__ == "__main__":
     unittest.main()

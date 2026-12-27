@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import shutil
@@ -22,8 +23,10 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -35,6 +38,11 @@ DIAR_BASE_DIR = PROJECT_ROOT / "bin" / "diarization"
 DIAR_VENV_DIR = DIAR_BASE_DIR / ".venv"
 DIAR_MODELS_DIR = DIAR_BASE_DIR / "models"
 DIAR_WORKER_PATH = DIAR_BASE_DIR / "diarize_worker.py"
+DEFAULT_VOICEPRINTS_PATH = PROJECT_ROOT / "speaker_voiceprints.json"
+
+DEFAULT_VOICEPRINT_THRESHOLD = 0.62
+MIN_VOICEPRINT_THRESHOLD = 0.40
+MAX_VOICEPRINT_THRESHOLD = 0.90
 
 SEG_MODEL_ARCHIVE_URL = (
     "https://github.com/k2-fsa/sherpa-onnx/releases/download/"
@@ -841,19 +849,26 @@ def _convert_media_to_16k_mono_wav(
     media_path: Path,
     out_wav: Path,
     *,
+    start_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
     cancel_event: Optional[threading.Event] = None,
 ) -> Path:
     from bot import get_ffmpeg_bin
 
     ffmpeg_bin = get_ffmpeg_bin()
-    cmd = [
+    cmd: List[str] = [
         ffmpeg_bin,
         "-y",
         "-hide_banner",
         "-loglevel",
         "error",
-        "-i",
-        str(media_path),
+    ]
+    if start_sec is not None and float(start_sec) > 0.0:
+        cmd += ["-ss", f"{float(start_sec):.3f}"]
+    cmd += ["-i", str(media_path)]
+    if duration_sec is not None and float(duration_sec) > 0.0:
+        cmd += ["-t", f"{float(duration_sec):.3f}"]
+    cmd += [
         "-vn",
         "-ac",
         "1",
@@ -1014,11 +1029,13 @@ def run_speaker_diarization(
 def extract_speaker_embedding(
     media_path: Path,
     *,
+    start_sec: Optional[float] = None,
+    duration_sec: Optional[float] = None,
     num_threads: int = 4,
     cancel_event: Optional[threading.Event] = None,
     project_root: Optional[Path] = None,
 ) -> List[float]:
-    """預留給第二階段聲紋庫：對單一參考音訊抽取正規化 512 維聲紋向量。"""
+    """對指定音訊（可選起點與秒數）抽取正規化 512 維聲紋向量。"""
     if not is_diarization_installed(project_root):
         raise RuntimeError(t("diar.err_not_installed"))
     emb_model = find_embedding_model(project_root)
@@ -1030,7 +1047,13 @@ def extract_speaker_embedding(
     tmp_wav = tmp_dir / "ref_16k.wav"
     out_json = tmp_dir / "emb_result.json"
     try:
-        _convert_media_to_16k_mono_wav(Path(media_path), tmp_wav, cancel_event=cancel_event)
+        _convert_media_to_16k_mono_wav(
+            Path(media_path),
+            tmp_wav,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+            cancel_event=cancel_event,
+        )
         res = subprocess.run(
             [
                 str(py_exe),
@@ -1060,9 +1083,518 @@ def extract_speaker_embedding(
         emb = data.get("embedding")
         if not isinstance(emb, list) or not emb:
             raise RuntimeError(t("diar.err_emb_empty"))
-        return [float(x) for x in emb]
+        return l2_normalize_vector([float(x) for x in emb])
     finally:
         shutil.rmtree(str(tmp_dir), ignore_errors=True)
+
+
+def extract_voiceprint_embedding(
+    media_path: Path,
+    *,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    default_duration_sec: float = 30.0,
+    num_threads: int = 4,
+    cancel_event: Optional[threading.Event] = None,
+    project_root: Optional[Path] = None,
+) -> List[float]:
+    """
+    透過 FFmpeg 擷取指定區間（未指定則預設取前 30 秒有效音段）並抽出 L2 正規化聲紋向量。
+    暫存 16kHz WAV 與結果 JSON 於 finally 完整刪除。
+    """
+    eff_start: Optional[float] = None
+    eff_dur: Optional[float] = None
+    if start_sec is not None:
+        eff_start = max(0.0, float(start_sec))
+    if end_sec is not None:
+        end_v = max(0.0, float(end_sec))
+        s_v = eff_start if eff_start is not None else 0.0
+        if end_v <= s_v:
+            raise ValueError(t("voiceprint.err_invalid_range"))
+        eff_start = s_v
+        eff_dur = end_v - s_v
+    else:
+        eff_dur = max(1.0, float(default_duration_sec))
+    return extract_speaker_embedding(
+        Path(media_path),
+        start_sec=eff_start,
+        duration_sec=eff_dur,
+        num_threads=num_threads,
+        cancel_event=cancel_event,
+        project_root=project_root,
+    )
+
+
+def parse_optional_time_sec(raw_text: str) -> Optional[float]:
+    """解析選填時間字串（支援 SS、MM:SS、HH:MM:SS，留空回傳 None，格式不合法拋 ValueError）。"""
+    s = str(raw_text or "").strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    if len(parts) > 3:
+        raise ValueError(t("voiceprint.err_invalid_time", value=s))
+    try:
+        nums = [float(p.strip()) for p in parts]
+    except ValueError as exc:
+        raise ValueError(t("voiceprint.err_invalid_time", value=s)) from exc
+    if any(not math.isfinite(n) or n < 0.0 for n in nums):
+        raise ValueError(t("voiceprint.err_invalid_time", value=s))
+    if len(nums) == 1:
+        return nums[0]
+    if len(nums) == 2:
+        if nums[1] >= 60.0:
+            raise ValueError(t("voiceprint.err_invalid_time", value=s))
+        return nums[0] * 60.0 + nums[1]
+    if nums[1] >= 60.0 or nums[2] >= 60.0:
+        raise ValueError(t("voiceprint.err_invalid_time", value=s))
+    return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+
+
+def format_time_sec_short(sec: Optional[float]) -> str:
+    """將秒數格式化為 MM:SS 或 HH:MM:SS 精簡顯示。"""
+    if sec is None:
+        return ""
+    total = max(0, int(round(float(sec))))
+    h = total // 3600
+    m = (total % 3600) // 60
+    s = total % 60
+    if h > 0:
+        return f"{h:02d}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def l2_normalize_vector(vec: Sequence[float]) -> List[float]:
+    """將向量正規化為單位長度（L2 norm = 1.0）。"""
+    floats = [float(x) for x in (vec or []) if math.isfinite(float(x))]
+    if not floats:
+        return []
+    norm = math.sqrt(sum(x * x for x in floats))
+    if norm <= 1e-12:
+        return floats
+    return [x / norm for x in floats]
+
+
+def compute_centroid_embedding(embeddings: Sequence[Sequence[float]]) -> List[float]:
+    """計算多段樣本聲紋的平均 L2 正規化質心向量（自動忽略空向量或維度不符者）。"""
+    valid: List[List[float]] = []
+    dim = 0
+    for raw in embeddings or []:
+        normed = l2_normalize_vector(raw)
+        if not normed:
+            continue
+        if dim == 0:
+            dim = len(normed)
+        if len(normed) != dim:
+            continue
+        valid.append(normed)
+    if not valid or dim == 0:
+        return []
+    count = float(len(valid))
+    mean_vec = [sum(v[i] for v in valid) / count for i in range(dim)]
+    return l2_normalize_vector(mean_vec)
+
+
+def cosine_similarity(vec_a: Sequence[float], vec_b: Sequence[float]) -> float:
+    """計算兩支聲紋向量的餘弦相似度（範圍 -1.0～1.0）。"""
+    if not vec_a or not vec_b or len(vec_a) != len(vec_b):
+        return 0.0
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for a, b in zip(vec_a, vec_b):
+        fa = float(a)
+        fb = float(b)
+        dot += fa * fb
+        na += fa * fa
+        nb += fb * fb
+    denom = math.sqrt(na) * math.sqrt(nb)
+    if denom <= 1e-12:
+        return 0.0
+    val = dot / denom
+    return max(-1.0, min(1.0, val))
+
+
+def clamp_voiceprint_threshold(
+    value: Any,
+    default: float = DEFAULT_VOICEPRINT_THRESHOLD,
+) -> float:
+    try:
+        v = float(value)
+        if not math.isfinite(v):
+            return default
+        return round(max(MIN_VOICEPRINT_THRESHOLD, min(MAX_VOICEPRINT_THRESHOLD, v)), 3)
+    except (TypeError, ValueError):
+        return default
+
+
+def _empty_voiceprint_store() -> Dict[str, Any]:
+    return {
+        "version": 1,
+        "threshold": DEFAULT_VOICEPRINT_THRESHOLD,
+        "speakers": [],
+    }
+
+
+def _recompute_speaker_centroid(entry: Dict[str, Any]) -> None:
+    samples = entry.get("samples")
+    if not isinstance(samples, list):
+        entry["samples"] = []
+        entry["centroid"] = []
+        return
+    embs = [s.get("embedding") for s in samples if isinstance(s, dict) and isinstance(s.get("embedding"), list)]
+    entry["centroid"] = compute_centroid_embedding(embs)
+
+
+def normalize_voiceprint_store(raw: Any) -> Dict[str, Any]:
+    """正規化並驗證聲紋庫結構，自動重算每位主播的質心向量。"""
+    if not isinstance(raw, dict):
+        return _empty_voiceprint_store()
+    threshold = clamp_voiceprint_threshold(raw.get("threshold"), DEFAULT_VOICEPRINT_THRESHOLD)
+    speakers_out: List[Dict[str, Any]] = []
+    seen_names: set[str] = set()
+    raw_speakers = raw.get("speakers")
+    if isinstance(raw_speakers, list):
+        for item in raw_speakers:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "").strip()
+            if not name or name.lower() in seen_names:
+                continue
+            seen_names.add(name.lower())
+            norm_samples: List[Dict[str, Any]] = []
+            for s in (item.get("samples") or []):
+                if not isinstance(s, dict):
+                    continue
+                emb = l2_normalize_vector(s.get("embedding") or [])
+                if not emb:
+                    continue
+                norm_samples.append(
+                    {
+                        "id": str(s.get("id") or uuid.uuid4().hex[:12]),
+                        "label": str(s.get("label") or "").strip(),
+                        "start_sec": float(s["start_sec"]) if s.get("start_sec") is not None else None,
+                        "end_sec": float(s["end_sec"]) if s.get("end_sec") is not None else None,
+                        "created_at": str(s.get("created_at") or "").strip(),
+                        "embedding": emb,
+                    }
+                )
+            entry: Dict[str, Any] = {
+                "name": name,
+                "samples": norm_samples,
+                "centroid": compute_centroid_embedding([s["embedding"] for s in norm_samples]),
+            }
+            if not entry["centroid"] and isinstance(item.get("centroid"), list):
+                entry["centroid"] = l2_normalize_vector(item["centroid"])
+            speakers_out.append(entry)
+    return {
+        "version": 1,
+        "threshold": threshold,
+        "speakers": speakers_out,
+    }
+
+
+def load_voiceprint_store(path: Optional[Path] = None) -> Dict[str, Any]:
+    """讀取本機聲紋庫（預設 `speaker_voiceprints.json`）；檔案損毀時自動備份 `.corrupt` 並回傳空庫。"""
+    target = Path(path) if path is not None else DEFAULT_VOICEPRINTS_PATH
+    if not target.is_file():
+        return _empty_voiceprint_store()
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+        return normalize_voiceprint_store(raw)
+    except Exception:
+        try:
+            backup = target.with_name(target.name + ".corrupt")
+            shutil.copy2(str(target), str(backup))
+        except OSError:
+            pass
+        return _empty_voiceprint_store()
+
+
+def save_voiceprint_store(store: Dict[str, Any], path: Optional[Path] = None) -> Path:
+    """以原子寫入（暫存檔 + os.replace）保存聲紋庫至本機 JSON（僅存純數值向量與中繼資料）。"""
+    target = Path(path) if path is not None else DEFAULT_VOICEPRINTS_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    clean_store = normalize_voiceprint_store(store)
+    payload = json.dumps(clean_store, ensure_ascii=False, indent=2)
+    tmp_path = target.with_name(f".{target.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(str(tmp_path), str(target))
+    finally:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+    return target
+
+
+def add_voiceprint_speaker(store: Dict[str, Any], name: str) -> Dict[str, Any]:
+    clean = str(name or "").strip()
+    if not clean:
+        raise ValueError(t("voiceprint.err_empty_name"))
+    speakers = store.setdefault("speakers", [])
+    for spk in speakers:
+        if str(spk.get("name", "")).strip().lower() == clean.lower():
+            raise ValueError(t("voiceprint.err_duplicate_name", name=clean))
+    entry: Dict[str, Any] = {"name": clean, "samples": [], "centroid": []}
+    speakers.append(entry)
+    return entry
+
+
+def rename_voiceprint_speaker(store: Dict[str, Any], old_name: str, new_name: str) -> bool:
+    old_c = str(old_name or "").strip()
+    new_c = str(new_name or "").strip()
+    if not new_c:
+        raise ValueError(t("voiceprint.err_empty_name"))
+    speakers = store.get("speakers") or []
+    target_entry = None
+    for spk in speakers:
+        nm = str(spk.get("name", "")).strip()
+        if nm == old_c:
+            target_entry = spk
+        elif nm.lower() == new_c.lower():
+            raise ValueError(t("voiceprint.err_duplicate_name", name=new_c))
+    if target_entry is None:
+        return False
+    target_entry["name"] = new_c
+    return True
+
+
+def delete_voiceprint_speaker(store: Dict[str, Any], name: str) -> bool:
+    clean = str(name or "").strip()
+    speakers = store.get("speakers") or []
+    before = len(speakers)
+    store["speakers"] = [s for s in speakers if str(s.get("name", "")).strip() != clean]
+    return len(store["speakers"]) < before
+
+
+def add_voiceprint_sample(
+    store: Dict[str, Any],
+    speaker_name: str,
+    embedding: Sequence[float],
+    *,
+    label: str = "",
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    created_at: str = "",
+) -> Dict[str, Any]:
+    """為主播新增一筆正規化聲紋樣本並自動重算質心向量。"""
+    norm_emb = l2_normalize_vector(embedding)
+    if not norm_emb:
+        raise ValueError(t("diar.err_emb_empty"))
+    clean_name = str(speaker_name or "").strip()
+    target = None
+    for spk in store.setdefault("speakers", []):
+        if str(spk.get("name", "")).strip() == clean_name:
+            target = spk
+            break
+    if target is None:
+        target = add_voiceprint_speaker(store, clean_name)
+    sample = {
+        "id": uuid.uuid4().hex[:12],
+        "label": str(label or "").strip(),
+        "start_sec": float(start_sec) if start_sec is not None else None,
+        "end_sec": float(end_sec) if end_sec is not None else None,
+        "created_at": str(created_at or "").strip() or datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "embedding": norm_emb,
+    }
+    target.setdefault("samples", []).append(sample)
+    _recompute_speaker_centroid(target)
+    return sample
+
+
+def remove_voiceprint_sample(store: Dict[str, Any], speaker_name: str, sample_id: str) -> bool:
+    """移除指定主播的單筆樣本並自動重算質心向量。"""
+    clean_name = str(speaker_name or "").strip()
+    sid = str(sample_id or "").strip()
+    for spk in store.get("speakers") or []:
+        if str(spk.get("name", "")).strip() == clean_name:
+            samples = spk.get("samples") or []
+            before = len(samples)
+            spk["samples"] = [s for s in samples if str(s.get("id", "")) != sid]
+            if len(spk["samples"]) < before:
+                _recompute_speaker_centroid(spk)
+                return True
+            return False
+    return False
+
+
+def score_embedding_against_voiceprints(
+    embedding: Sequence[float],
+    voiceprint_store: Dict[str, Any],
+    *,
+    threshold: Optional[float] = None,
+) -> List[Tuple[str, float, bool]]:
+    """將單一聲紋向量與聲紋庫所有主播比對，回傳依相似度降冪排序的 `(主播名, 分數, 是否達標)` 清單。"""
+    norm_emb = l2_normalize_vector(embedding)
+    if not norm_emb or not isinstance(voiceprint_store, dict):
+        return []
+    eff_th = (
+        clamp_voiceprint_threshold(threshold)
+        if threshold is not None
+        else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
+    )
+    scored: List[Tuple[str, float, bool]] = []
+    for spk in voiceprint_store.get("speakers") or []:
+        if not isinstance(spk, dict):
+            continue
+        name = str(spk.get("name") or "").strip()
+        if not name:
+            continue
+        centroid = spk.get("centroid") or []
+        if not centroid and isinstance(spk.get("samples"), list):
+            centroid = compute_centroid_embedding(
+                [s.get("embedding") or [] for s in spk["samples"] if isinstance(s, dict)]
+            )
+        if not centroid:
+            continue
+        sim = cosine_similarity(norm_emb, centroid)
+        scored.append((name, round(sim, 4), sim >= eff_th))
+    scored.sort(key=lambda x: (-x[1], x[0]))
+    return scored
+
+
+def match_clusters_to_voiceprints(
+    cluster_embeddings: Dict[str, Sequence[float]],
+    voiceprint_store: Dict[str, Any],
+    *,
+    threshold: Optional[float] = None,
+) -> Dict[str, Tuple[str, float]]:
+    """
+    確定性純 Python 貪婪一對一最佳配對（Greedy 1-to-1 assignment）：
+    - 計算所有語者群集與聲紋庫各主播質心之餘弦相似度。
+    - 僅保留 `score >= threshold` 之候選，由高到低貪婪配對，確保同一主播名絕不重複貼給兩位不同講者。
+    - 回傳 `{speaker_id: (主播名, 相似度分數)}`。
+    """
+    if not cluster_embeddings or not isinstance(voiceprint_store, dict):
+        return {}
+    eff_th = (
+        clamp_voiceprint_threshold(threshold)
+        if threshold is not None
+        else clamp_voiceprint_threshold(voiceprint_store.get("threshold"))
+    )
+
+    spk_centroids: List[Tuple[str, List[float]]] = []
+    for spk in voiceprint_store.get("speakers") or []:
+        if not isinstance(spk, dict):
+            continue
+        name = str(spk.get("name") or "").strip()
+        if not name:
+            continue
+        centroid = spk.get("centroid") or []
+        if not centroid and isinstance(spk.get("samples"), list):
+            centroid = compute_centroid_embedding(
+                [s.get("embedding") or [] for s in spk["samples"] if isinstance(s, dict)]
+            )
+        norm_c = l2_normalize_vector(centroid)
+        if norm_c:
+            spk_centroids.append((name, norm_c))
+
+    if not spk_centroids:
+        return {}
+
+    candidates: List[Tuple[float, str, str]] = []
+    for cid, raw_emb in cluster_embeddings.items():
+        cid_s = str(cid or "").strip()
+        norm_e = l2_normalize_vector(raw_emb or [])
+        if not cid_s or not norm_e:
+            continue
+        for spk_name, centroid in spk_centroids:
+            sim = cosine_similarity(norm_e, centroid)
+            if sim >= eff_th:
+                candidates.append((sim, cid_s, spk_name))
+
+    candidates.sort(key=lambda item: (-item[0], item[1], item[2]))
+    assigned_clusters: set[str] = set()
+    assigned_names: set[str] = set()
+    matches: Dict[str, Tuple[str, float]] = {}
+    for sim, cid_s, spk_name in candidates:
+        if cid_s in assigned_clusters or spk_name in assigned_names:
+            continue
+        assigned_clusters.add(cid_s)
+        assigned_names.add(spk_name)
+        matches[cid_s] = (spk_name, round(sim, 4))
+    return matches
+
+
+def identify_audio_against_voiceprints(
+    media_path: Path,
+    voiceprint_store: Dict[str, Any],
+    *,
+    start_sec: Optional[float] = None,
+    end_sec: Optional[float] = None,
+    threshold: Optional[float] = None,
+    cancel_event: Optional[threading.Event] = None,
+    project_root: Optional[Path] = None,
+) -> List[Tuple[str, float, bool]]:
+    """單檔試比對函式：抽取指定音段聲紋並回傳排序後的 `(主播名, 相似度分數, 是否達標)` 清單。"""
+    emb = extract_voiceprint_embedding(
+        Path(media_path),
+        start_sec=start_sec,
+        end_sec=end_sec,
+        cancel_event=cancel_event,
+        project_root=project_root,
+    )
+    return score_embedding_against_voiceprints(emb, voiceprint_store, threshold=threshold)
+
+
+def resolve_diarization_speaker_names(
+    diarized_preview: Sequence[DiarizedSrtSegment],
+    cluster_embeddings: Optional[Dict[str, Sequence[float]]],
+    *,
+    voiceprint_store: Optional[Dict[str, Any]] = None,
+    threshold: Optional[float] = None,
+    allow_ai_inference: bool = False,
+    ai_infer_fn: Optional[Callable[[Sequence[DiarizedSrtSegment]], Dict[str, str]]] = None,
+    log: Optional[Callable[[str], None]] = None,
+) -> Tuple[Dict[str, str], Dict[str, Tuple[str, float]]]:
+    """
+    分頁 3 講者名稱決定優先序：
+    1. 聲紋庫高於門檻配對（最高優先、100% 離線確定性）
+    2. AI 自我介紹推斷（僅針對聲紋庫尚未配對到的剩餘群集，且僅在允許 AI 時執行）
+    3. 預設語系標籤（未出現在回傳對應表者由 assign_speakers_to_segments 填入 講者1/講者2）
+    """
+    final_names: Dict[str, str] = {}
+    vp_matches: Dict[str, Tuple[str, float]] = {}
+
+    if cluster_embeddings and voiceprint_store:
+        vp_matches = match_clusters_to_voiceprints(
+            cluster_embeddings,
+            voiceprint_store,
+            threshold=threshold,
+        )
+        # 依首次出現順序建立預設編號供日誌可讀呈現（如 講者1 → 幼妲（相似度 0.81））
+        seen_order: Dict[str, str] = {}
+        for seg in diarized_preview:
+            sid = str(seg.speaker_id or "").strip()
+            if sid and sid not in seen_order:
+                seen_order[sid] = seg.speaker or format_default_speaker_label(sid)
+        for sid, (spk_name, sim) in vp_matches.items():
+            final_names[sid] = spk_name
+            if log:
+                orig_lbl = seen_order.get(sid) or format_default_speaker_label(sid)
+                log(t("voiceprint.log_match", orig=orig_lbl, name=spk_name, score=f"{sim:.2f}"))
+
+    if allow_ai_inference and ai_infer_fn is not None:
+        unmatched_segs = [
+            seg for seg in diarized_preview
+            if str(seg.speaker_id or "").strip() and str(seg.speaker_id or "").strip() not in final_names
+        ]
+        if unmatched_segs:
+            ai_names = ai_infer_fn(unmatched_segs) or {}
+            claimed_lower = {v.strip().lower() for v in final_names.values() if v.strip()}
+            for sid, name in ai_names.items():
+                sid_s = str(sid or "").strip()
+                name_s = str(name or "").strip()
+                if not sid_s or not name_s or sid_s in final_names:
+                    continue
+                if name_s.lower() in claimed_lower:
+                    continue
+                final_names[sid_s] = name_s
+                claimed_lower.add(name_s.lower())
+
+    return final_names, vp_matches
 
 
 def format_default_speaker_label(speaker_id: str, *, order_index: Optional[int] = None) -> str:
@@ -1135,15 +1667,14 @@ def assign_speakers_to_segments(
     def _resolve_display(raw_spk: str) -> str:
         if not raw_spk:
             return ""
+        m = _SPEAKER_ID_RE.match(raw_spk)
+        if m and raw_spk not in order_map:
+            order_map[raw_spk] = len(order_map) + 1
         if raw_spk in name_map:
             return name_map[raw_spk]
-        if raw_spk not in order_map:
-            m = _SPEAKER_ID_RE.match(raw_spk)
-            if m:
-                order_map[raw_spk] = len(order_map) + 1
-            else:
-                return raw_spk
-        return format_default_speaker_label(raw_spk, order_index=order_map[raw_spk])
+        if m:
+            return format_default_speaker_label(raw_spk, order_index=order_map[raw_spk])
+        return raw_spk
 
     results: List[DiarizedSrtSegment] = []
     for seg in srt_segments or []:

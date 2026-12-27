@@ -5755,7 +5755,7 @@ class ClipperApp(tk.Tk):
         self.srt_diarize_speakers_cb = ttk.Combobox(
             r3_diar,
             textvariable=self.srt_diarize_speakers_var,
-            width=6,
+            width=5,
             state="disabled",
         )
         self.srt_diarize_speakers_cb._vtp_i18n_skip = True
@@ -5771,8 +5771,15 @@ class ClipperApp(tk.Tk):
             state="disabled",
         )
         self.srt_diarize_output_cb._vtp_i18n_skip = True
-        self.srt_diarize_output_cb.pack(side="left", padx=(0, 4))
+        self.srt_diarize_output_cb.pack(side="left", padx=(0, 6))
         self.srt_diarize_output_cb.bind("<<ComboboxSelected>>", self._on_srt_diarize_output_selected)
+        self.srt_voiceprint_btn = ttk.Button(
+            r3_diar,
+            text=t("tab3.voiceprint_lib_btn"),
+            command=self.open_voiceprint_library_dialog,
+        )
+        self.srt_voiceprint_btn._vtp_i18n_key = "tab3.voiceprint_lib_btn"
+        self.srt_voiceprint_btn.pack(side="left", padx=(0, 4))
         self._refresh_srt_diarize_choices()
         self._sync_srt_diarize_ui_state()
 
@@ -6422,6 +6429,23 @@ class ClipperApp(tk.Tk):
         except Exception:
             return
         self._open_diarize_install_dialog()
+
+    def open_voiceprint_library_dialog(self, *, store_path: Optional[Path] = None) -> Any:
+        win = getattr(self, "_voiceprint_window", None)
+        if win is not None and store_path is None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_force()
+                    return win
+            except Exception:
+                pass
+        from ui_voiceprints import VoiceprintLibraryDialog
+
+        dlg = VoiceprintLibraryDialog(self, store_path=store_path)
+        self._voiceprint_window = dlg
+        return dlg
 
     def _open_diarize_install_dialog(self) -> None:
         local_only_now = bool(
@@ -7483,20 +7507,32 @@ class ClipperApp(tk.Tk):
                                     raw_diar_segs = diar_res.get("segments") if isinstance(diar_res, dict) else None
                                     if isinstance(raw_diar_segs, list) and raw_diar_segs:
                                         diar_segments = raw_diar_segs
-                                        if has_trans:
-                                            aligned_preview = speaker_diarization.assign_speakers_to_segments(
-                                                base_segs,
-                                                diar_segments,
-                                            )
-                                            diar_speaker_names = speaker_diarization.infer_speaker_names_with_llm(
-                                                aligned_preview,
+                                        aligned_preview = speaker_diarization.assign_speakers_to_segments(
+                                            base_segs,
+                                            diar_segments,
+                                        )
+                                        cluster_embs = (
+                                            diar_res.get("speaker_embeddings")
+                                            if isinstance(diar_res, dict) and isinstance(diar_res.get("speaker_embeddings"), dict)
+                                            else {}
+                                        )
+                                        vp_store = speaker_diarization.load_voiceprint_store()
+                                        diar_speaker_names, _vp_matches = speaker_diarization.resolve_diarization_speaker_names(
+                                            aligned_preview,
+                                            cluster_embs,
+                                            voiceprint_store=vp_store,
+                                            allow_ai_inference=bool(has_trans),
+                                            ai_infer_fn=lambda rem_segs: speaker_diarization.infer_speaker_names_with_llm(
+                                                rem_segs,
                                                 provider=llm_provider,
                                                 model_name=llm_model,
                                                 api_key=llm_api_key,
                                                 base_url=llm_base_url,
                                                 local_only=srt_local_only,
                                                 log=self._srt_log,
-                                            )
+                                            ),
+                                            log=self._srt_log,
+                                        )
                                 except Exception as diar_exc:
                                     if self._srt_stop_evt.is_set():
                                         raise

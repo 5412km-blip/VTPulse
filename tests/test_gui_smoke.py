@@ -1507,6 +1507,7 @@ def run_gui_smoke() -> int:
                             ("srt_diarize_cb", app.srt_diarize_cb),
                             ("srt_diarize_speakers_cb", app.srt_diarize_speakers_cb),
                             ("srt_diarize_output_cb", app.srt_diarize_output_cb),
+                            ("srt_voiceprint_btn", app.srt_voiceprint_btn),
                         ):
                             wx2 = w_obj.winfo_rootx() + w_obj.winfo_width()
                             wy2 = w_obj.winfo_rooty() + w_obj.winfo_height()
@@ -1534,9 +1535,55 @@ def run_gui_smoke() -> int:
                     app.geometry(orig_geo)
                     app.update()
                 _check(
-                    "分頁 3 區分講者列與新版停用 VAD 文案四語 800x600 零裁切＋下拉連動",
+                    "分頁 3 區分講者列（含聲紋庫鈕）與新版停用 VAD 文案四語 800x600 零裁切＋下拉連動",
                     len(tab3_diar_fails) == 0,
                     "; ".join(tab3_diar_fails),
+                )
+
+                # 驗證 VoiceprintLibraryDialog 四語 800x600 零裁切＋Dirty State 閉環（使用隔離暫存檔）
+                vp_fails: List[str] = []
+                iso_vp_path = Path(isolated_tmp.name) / "speaker_voiceprints.json"
+                try:
+                    with mock.patch.object(converter, "get_screen_work_area", return_value=(0, 0, 800, 600)):
+                        for lang_c in ("zh-TW", "en", "ja", "ko"):
+                            app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[lang_c])
+                            app._apply_ui_language(save=False, force=True)
+                            vp_dlg = app.open_voiceprint_library_dialog(store_path=iso_vp_path)
+                            app.update_idletasks()
+                            app.update()
+                            dw, dh = vp_dlg.winfo_width(), vp_dlg.winfo_height()
+                            if dw > int(800 * 0.92) + 4 or dh > int(600 * 0.88) + 4:
+                                vp_fails.append(f"{lang_c} VoiceprintLibraryDialog 尺寸超出 800x600: {dw}x{dh}")
+                            dr = vp_dlg.winfo_rootx() + dw
+                            db = vp_dlg.winfo_rooty() + dh
+                            for b_name, b_obj in (("save_btn", vp_dlg.save_btn), ("cancel_btn", vp_dlg.cancel_btn)):
+                                bx2 = b_obj.winfo_rootx() + b_obj.winfo_width()
+                                by2 = b_obj.winfo_rooty() + b_obj.winfo_height()
+                                if bx2 > dr + 2 or by2 > db + 2 or b_obj.winfo_width() <= 1:
+                                    vp_fails.append(f"{lang_c} VoiceprintLibraryDialog.{b_name} 裁切")
+                            if lang_c == "zh-TW":
+                                _orig_th = vp_dlg.threshold_str_var.get()
+                                s0 = str(vp_dlg.save_btn.cget("state"))
+                                vp_dlg.threshold_str_var.set("0.72")
+                                vp_dlg._on_threshold_spin_changed()
+                                app.update_idletasks()
+                                s1 = str(vp_dlg.save_btn.cget("state"))
+                                vp_dlg.threshold_str_var.set(_orig_th)
+                                vp_dlg._on_threshold_spin_changed()
+                                app.update_idletasks()
+                                s2 = str(vp_dlg.save_btn.cget("state"))
+                                if (s0, s1, s2) != ("disabled", "normal", "disabled"):
+                                    vp_fails.append(f"VoiceprintLibraryDialog Dirty State 異常: {(s0, s1, s2)}")
+                            vp_dlg.destroy()
+                            app.update()
+                finally:
+                    app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[orig_lang_t3])
+                    app._apply_ui_language(save=False, force=True)
+                    _close_extra_toplevels()
+                _check(
+                    "VoiceprintLibraryDialog 四語 800x600 夾限零裁切＋Dirty State 閉環",
+                    len(vp_fails) == 0,
+                    "; ".join(vp_fails),
                 )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")

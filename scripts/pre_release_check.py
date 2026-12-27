@@ -34,6 +34,7 @@ FORBIDDEN_EXACT_PATHS = {
     "sheet_profiles.json",
     "sheet_batch_state.json",
     "streamer_memory.json",
+    "speaker_voiceprints.json",
     "clips_drafts.json",
     "last_clips_draft.json",
     "cookies.txt",

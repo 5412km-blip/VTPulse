@@ -18,6 +18,7 @@ sheet_batch_state.json
 sheet_batch_state_*.json
 sheet_profiles.json
 streamer_memory.json
+speaker_voiceprints.json
 clips_drafts.json
 last_clips_draft.json
 chrome_profile/
