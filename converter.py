@@ -13625,6 +13625,28 @@ class ClipperApp(tk.Tk):
         self._save_transcript_cache()
         self.destroy()
 
+    def _quit_for_auto_update(self) -> None:
+        """一鍵自動更新交棒專用優雅退出（強制結束系統匣、停止本機橋接與背景任務並退出 Tk 主迴圈）。"""
+        if getattr(self, "_shutdown_started", False):
+            return
+        try:
+            self.log(t("update_dlg.status_restarting"))
+        except Exception:
+            pass
+        upd_win = getattr(self, "_update_dialog_window", None)
+        if upd_win is not None:
+            try:
+                if upd_win.winfo_exists():
+                    upd_win.destroy()
+            except Exception:
+                pass
+            self._update_dialog_window = None
+        self._shutdown_and_exit()
+        try:
+            self.quit()
+        except Exception:
+            pass
+
     def _pick_video(self) -> None:
         p = filedialog.askopenfilename(
             filetypes=[

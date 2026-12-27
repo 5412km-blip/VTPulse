@@ -981,10 +981,19 @@ def run_gui_smoke() -> int:
                     "update_dlg.step4",
                     "update_dlg.app_dir_label",
                     "update_dlg.btn_open_app_dir",
+                    "update_dlg.btn_auto_update",
+                    "update_dlg.btn_cancel_update",
+                    "update_dlg.btn_manual_guide_show",
+                    "update_dlg.btn_manual_guide_hide",
                     "update_dlg.btn_download",
                     "update_dlg.btn_later",
                     "update_dlg.btn_skip",
                     "update_dlg.open_dir_error",
+                    "update_dlg.status_ready",
+                    "update_dlg.status_no_archive",
+                    "update_dlg.err_local_only",
+                    "update_dlg.confirm_busy_title",
+                    "update_dlg.confirm_git_title",
                     "settings.max_concurrent_live_label",
                     "settings.max_concurrent_live_hint",
                     "planner.toolbar_btn",
@@ -1171,7 +1180,7 @@ def run_gui_smoke() -> int:
                     app._selected_clip_idx = orig_sel_idx
                     app._set_trim_launch_busy(False)
 
-                # 驗證 AppUpdateDialog 四語與 800x600 低解析度夾限＋固定底列可視，以及測試模式啟動不連網
+                # 驗證 AppUpdateDialog 四語與 800x600／1920x1080 夾限＋一鍵自動更新／進度列／固定底列 100% 零裁切，以及測試模式啟動不連網
                 import version as _ver_mod
                 import ui_dialogs as _uid_mod
 
@@ -1181,34 +1190,54 @@ def run_gui_smoke() -> int:
                     latest_version="1.0.1",
                     release_url="https://github.com/5412km-blip/VTPulse/releases/tag/v1.0.1",
                     release_name="VTPulse v1.0.1 安全與體驗更新",
-                    release_notes="• 新增啟動背景靜默檢查更新\n• 新增新手友善 4 步驟覆蓋指引\n• 修復多項邊界問題",
+                    release_notes="• 新增 App 內一鍵自動更新\n• 新增下載進度條與安全回滾保護\n• 修復多項邊界問題",
+                    download_url="https://github.com/5412km-blip/VTPulse/releases/download/v1.0.1/VTPulse-1.0.1.zip",
+                    asset_name="VTPulse-1.0.1.zip",
+                    asset_size=4_500_000,
+                    tag_name="v1.0.1",
                 )
                 upd_lang_fails: list[str] = []
-                for lc in ("zh-TW", "en", "ja", "ko"):
-                    i18n.set_language(lc)
-                    with mock.patch.object(_uid_mod, "get_screen_work_area", return_value=(0, 0, 800, 600)):
-                        udlg = _uid_mod.AppUpdateDialog(app, sample_upd, parent=app)
-                        udlg.update_idletasks()
-                        udlg.update()
-                        dw = udlg.winfo_width()
-                        dh = udlg.winfo_height()
-                        dtop = udlg.winfo_rooty()
-                        dleft = udlg.winfo_rootx()
-                        btns = (udlg.download_btn, udlg.later_btn, udlg.skip_btn)
-                        btns_ok = all(
-                            b.winfo_ismapped()
-                            and (b.winfo_rooty() + b.winfo_height()) <= (dtop + dh + 2)
-                            and (b.winfo_rootx() + b.winfo_width()) <= (dleft + dw + 2)
-                            and b.winfo_width() >= b.winfo_reqwidth() - 2
-                            for b in btns
-                        )
-                        clamped_ok = dw <= int(800 * 0.92) + 2 and dh <= int(600 * 0.88) + 2
-                        if not (btns_ok and clamped_ok):
-                            upd_lang_fails.append(f"{lc}: dw={dw}, dh={dh}, btns_ok={btns_ok}, clamped={clamped_ok}")
-                        udlg._on_close()
+                for res_w, res_h in ((800, 600), (1920, 1080)):
+                    for lc in ("zh-TW", "en", "ja", "ko"):
+                        i18n.set_language(lc)
+                        with mock.patch.object(_uid_mod, "get_screen_work_area", return_value=(0, 0, res_w, res_h)):
+                            udlg = _uid_mod.AppUpdateDialog(app, sample_upd, parent=app)
+                            udlg.update_idletasks()
+                            udlg.update()
+                            dw = udlg.winfo_width()
+                            dh = udlg.winfo_height()
+                            dtop = udlg.winfo_rooty()
+                            dleft = udlg.winfo_rootx()
+                            btns = (
+                                udlg.auto_update_btn,
+                                udlg.download_btn,
+                                udlg.later_btn,
+                                udlg.skip_btn,
+                                udlg.cancel_update_btn,
+                            )
+                            btns_ok = all(
+                                b.winfo_ismapped()
+                                and (b.winfo_rooty() + b.winfo_height()) <= (dtop + dh + 2)
+                                and (b.winfo_rootx() + b.winfo_width()) <= (dleft + dw + 2)
+                                and b.winfo_width() >= b.winfo_reqwidth() - 2
+                                for b in btns
+                            )
+                            prog_ok = (
+                                udlg.progress_bar.winfo_ismapped()
+                                and udlg.status_lbl.winfo_ismapped()
+                                and udlg.progress_bar.winfo_width() >= 80
+                                and (udlg.progress_bar.winfo_rooty() + udlg.progress_bar.winfo_height()) <= (dtop + dh + 2)
+                            )
+                            clamped_ok = dw <= int(res_w * 0.92) + 2 and dh <= int(res_h * 0.88) + 2
+                            pix_issues = _audit_real_pixels(udlg, f"AppUpdateDialog-{lc}-{res_w}x{res_h}")
+                            if not (btns_ok and prog_ok and clamped_ok and len(pix_issues) == 0):
+                                upd_lang_fails.append(
+                                    f"{lc}@{res_w}x{res_h}: dw={dw}, dh={dh}, btns_ok={btns_ok}, prog_ok={prog_ok}, clamped={clamped_ok}, pix={pix_issues[:3]}"
+                                )
+                            udlg._on_close()
                 i18n.set_language("zh-TW")
                 _check(
-                    "AppUpdateDialog 四語與 800x600 低解析度夾限＋固定底列不裁切",
+                    "AppUpdateDialog 四語與 800x600／1920x1080 夾限＋一鍵更新與進度列零裁切",
                     len(upd_lang_fails) == 0,
                     "; ".join(upd_lang_fails),
                 )

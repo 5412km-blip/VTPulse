@@ -3698,7 +3698,7 @@ class AdvancedMcpDialog(tk.Toplevel):
 
 
 class AppUpdateDialog(tk.Toplevel):
-    """新手友善的「發現新版本與安全更新引導」視窗（固定底列優先＋可捲動更新說明與 4 步驟覆蓋指引）。"""
+    """新手友善的「發現新版本與一鍵自動更新」視窗（固定底列優先＋內嵌進度列＋可折疊手動退路）。"""
 
     def __init__(
         self,
@@ -3718,6 +3718,9 @@ class AppUpdateDialog(tk.Toplevel):
         self._on_skip = on_skip
         self._vtp_manual_show = True
         self._wrap_labels: List[ttk.Label] = []
+        self._updating = False
+        self._cancel_event: Optional[threading.Event] = None
+        self._manual_guide_expanded = False
 
         self.withdraw()
         self.title(t("update_dlg.title"))
@@ -3731,17 +3734,32 @@ class AppUpdateDialog(tk.Toplevel):
         self.bind("<Escape>", lambda _e: self._on_close())
         self._prepare_geometry_and_show()
 
+    def _has_download_archive(self) -> bool:
+        url = str(getattr(self.result, "download_url", "") or "").strip()
+        return url.lower().startswith("https://")
+
     def _build_ui(self) -> None:
-        # 固定底列優先（Fixed Footer First）
+        has_dl = self._has_download_archive()
+
+        # 1. 固定底列優先（Fixed Footer First）
         self.footer_frame = ttk.Frame(self)
         self.footer_frame.pack(side="bottom", fill="x", padx=14, pady=(6, 12))
+
+        self.auto_update_btn = ttk.Button(
+            self.footer_frame,
+            text=t("update_dlg.btn_auto_update"),
+            command=self._start_auto_update,
+            style="Primary.TButton",
+            state="normal" if has_dl else "disabled",
+        )
+        self.auto_update_btn.pack(side="left")
 
         self.download_btn = ttk.Button(
             self.footer_frame,
             text=t("update_dlg.btn_download"),
             command=self._open_release_page,
         )
-        self.download_btn.pack(side="left")
+        self.download_btn.pack(side="left", padx=(8, 0))
 
         self.skip_btn = ttk.Button(
             self.footer_frame,
@@ -3757,24 +3775,62 @@ class AppUpdateDialog(tk.Toplevel):
         )
         self.later_btn.pack(side="right")
 
-        # 中段可捲動主內容區
+        # 2. 固定於底列上方的自動更新進度與狀態區
+        self.progress_frame = ttk.Frame(self)
+        self.progress_frame.pack(side="bottom", fill="x", padx=14, pady=(4, 4))
+
+        self.status_var = tk.StringVar(
+            value=t("update_dlg.status_ready") if has_dl else t("update_dlg.status_no_archive")
+        )
+        self.status_lbl = ttk.Label(
+            self.progress_frame,
+            textvariable=self.status_var,
+            justify="left",
+            wraplength=580,
+        )
+        setattr(self.status_lbl, "_vtp_i18n_skip", True)
+        self.status_lbl.pack(anchor="w", fill="x", pady=(0, 4))
+
+        prog_row = ttk.Frame(self.progress_frame)
+        prog_row.pack(fill="x")
+        self.progress_bar = ttk.Progressbar(
+            prog_row,
+            orient="horizontal",
+            mode="determinate",
+            maximum=100,
+            value=0,
+        )
+        self.progress_bar.pack(side="left", fill="x", expand=True)
+        self.cancel_update_btn = ttk.Button(
+            prog_row,
+            text=t("update_dlg.btn_cancel_update"),
+            command=self._cancel_auto_update,
+            state="disabled",
+        )
+        self.cancel_update_btn.pack(side="right", padx=(8, 0))
+
+        # 3. 中段可捲動主內容區
         scroll_outer, body, canvas, _sb = create_scrollable_frame(self)
         scroll_outer.pack(side="top", fill="both", expand=True, padx=14, pady=(12, 4))
         self._scroll_canvas = canvas
         self._content_frame = body
 
-        # 1. 版本標題列
+        # 3a. 版本標題列
         cur_ver = str(getattr(self.result, "current_version", "") or "").lstrip("vV")
         lat_ver = str(getattr(self.result, "latest_version", "") or "").lstrip("vV")
         rel_name = str(getattr(self.result, "release_name", "") or "").strip()
 
         header_box = ttk.Frame(body)
         header_box.pack(fill="x", pady=(0, 8))
-        ttk.Label(
+        banner_lbl = ttk.Label(
             header_box,
             text=t("update_dlg.version_banner", current=cur_ver, latest=lat_ver),
             font=FONT_TITLE,
-        ).pack(anchor="w")
+            justify="left",
+            wraplength=580,
+        )
+        banner_lbl.pack(anchor="w", fill="x")
+        self._wrap_labels.append(banner_lbl)
         if rel_name and rel_name.lstrip("vV") != lat_ver:
             rel_lbl = ttk.Label(
                 header_box,
@@ -3785,7 +3841,7 @@ class AppUpdateDialog(tk.Toplevel):
             rel_lbl.pack(anchor="w", pady=(2, 0))
             self._wrap_labels.append(rel_lbl)
 
-        # 2. 本次更新重點（唯讀可捲動文字框）
+        # 3b. 本次更新重點（唯讀可捲動文字框）
         notes_lf = ttk.LabelFrame(body, text=t("update_dlg.notes_section"), padding=(10, 6))
         notes_lf.pack(fill="x", pady=(0, 8))
         raw_notes = str(getattr(self.result, "release_notes", "") or "").strip()
@@ -3794,34 +3850,44 @@ class AppUpdateDialog(tk.Toplevel):
             notes_lf,
             notes_text,
             min_lines=4,
-            max_lines=8,
+            max_lines=7,
             width=62,
             font=FONT_BODY,
         )
         notes_outer.pack(fill="both", expand=True)
         self._notes_text = notes_widget
 
-        # 3. 保留資料無痛更新步驟（4 步驟條列卡片）
-        guide_lf = ttk.LabelFrame(body, text=t("update_dlg.guide_section"), padding=(10, 6))
-        guide_lf.pack(fill="x", pady=(0, 8))
-        for key in ("update_dlg.step1", "update_dlg.step2", "update_dlg.step3", "update_dlg.step4"):
-            lbl = ttk.Label(guide_lf, text=t(key), justify="left", wraplength=580)
-            lbl.pack(anchor="w", fill="x", pady=(2, 4))
-            self._wrap_labels.append(lbl)
+        # 3c. 次要手動退路列（可展開手動覆蓋教學＋開啟程式資料夾）
+        fallback_row = ttk.Frame(body)
+        fallback_row.pack(fill="x", pady=(0, 6))
+        self.manual_guide_toggle_btn = ttk.Button(
+            fallback_row,
+            text=t("update_dlg.btn_manual_guide_show"),
+            command=self._toggle_manual_guide,
+        )
+        setattr(self.manual_guide_toggle_btn, "_vtp_i18n_skip", True)
+        self.manual_guide_toggle_btn.pack(side="left")
 
-        # 4. 目前程式資料夾快速定位列
-        dir_row = ttk.Frame(body)
-        dir_row.pack(fill="x", pady=(0, 6))
-        ttk.Label(dir_row, text=t("update_dlg.app_dir_label")).pack(side="left")
-        self.app_dir_var = tk.StringVar(value=str(self.app_dir))
-        self.app_dir_entry = ttk.Entry(dir_row, textvariable=self.app_dir_var, state="readonly")
-        self.app_dir_entry.pack(side="left", fill="x", expand=True, padx=(6, 8))
         self.open_dir_btn = ttk.Button(
-            dir_row,
+            fallback_row,
             text=t("update_dlg.btn_open_app_dir"),
             command=self._open_app_dir,
         )
         self.open_dir_btn.pack(side="right")
+
+        # 3d. 可折疊的手動 4 步驟覆蓋指引與程式路徑（預設收合以保持 800x600 清爽）
+        self._manual_guide_frame = ttk.LabelFrame(body, text=t("update_dlg.guide_section"), padding=(10, 6))
+        for key in ("update_dlg.step1", "update_dlg.step2", "update_dlg.step3", "update_dlg.step4"):
+            lbl = ttk.Label(self._manual_guide_frame, text=t(key), justify="left", wraplength=580)
+            lbl.pack(anchor="w", fill="x", pady=(2, 4))
+            self._wrap_labels.append(lbl)
+
+        dir_row = ttk.Frame(self._manual_guide_frame)
+        dir_row.pack(fill="x", pady=(4, 2))
+        ttk.Label(dir_row, text=t("update_dlg.app_dir_label")).pack(side="left")
+        self.app_dir_var = tk.StringVar(value=str(self.app_dir))
+        self.app_dir_entry = ttk.Entry(dir_row, textvariable=self.app_dir_var, state="readonly")
+        self.app_dir_entry.pack(side="left", fill="x", expand=True, padx=(6, 0))
 
         def _sync_wrap(_event: tk.Event) -> None:
             try:
@@ -3829,10 +3895,28 @@ class AppUpdateDialog(tk.Toplevel):
                 for wl in self._wrap_labels:
                     if wl.winfo_exists():
                         wl.configure(wraplength=avail)
+                if self.status_lbl.winfo_exists():
+                    status_avail = max(260, int(self.winfo_width()) - 36)
+                    self.status_lbl.configure(wraplength=status_avail)
             except Exception:
                 pass
 
         canvas.bind("<Configure>", _sync_wrap, add="+")
+        self.bind("<Configure>", _sync_wrap, add="+")
+
+    def _toggle_manual_guide(self) -> None:
+        self._manual_guide_expanded = not self._manual_guide_expanded
+        if self._manual_guide_expanded:
+            self._manual_guide_frame.pack(fill="x", pady=(0, 6))
+            self.manual_guide_toggle_btn.configure(text=t("update_dlg.btn_manual_guide_hide"))
+        else:
+            self._manual_guide_frame.pack_forget()
+            self.manual_guide_toggle_btn.configure(text=t("update_dlg.btn_manual_guide_show"))
+        try:
+            self.update_idletasks()
+            self._scroll_canvas.configure(scrollregion=self._scroll_canvas.bbox("all"))
+        except Exception:
+            pass
 
     def _prepare_geometry_and_show(self) -> None:
         try:
@@ -3849,12 +3933,17 @@ class AppUpdateDialog(tk.Toplevel):
             max_w = max(320, int(work_w * 0.92))
             max_h = max(240, int(work_h * 0.88))
 
-            content_w = max(self._content_frame.winfo_reqwidth(), self.footer_frame.winfo_reqwidth())
+            content_w = max(
+                self._content_frame.winfo_reqwidth(),
+                self.footer_frame.winfo_reqwidth(),
+                self.progress_frame.winfo_reqwidth(),
+            )
             content_h = self._content_frame.winfo_reqheight()
+            progress_h = self.progress_frame.winfo_reqheight() + 10
             footer_h = self.footer_frame.winfo_reqheight() + 24
 
             req_w = min(max(660, content_w + 48), max_w)
-            req_h = min(max(420, content_h + footer_h + 24), max_h)
+            req_h = min(max(430, content_h + progress_h + footer_h + 24), max_h)
 
             parent_bounds = None
             if self._owner is not None and self._owner.winfo_exists() and self._owner.winfo_viewable():
@@ -3869,6 +3958,12 @@ class AppUpdateDialog(tk.Toplevel):
             height = min(height, max_h)
             self.minsize(min(520, width), min(360, height))
             self.geometry(f"{width}x{height}+{x}+{y}")
+            self.update_idletasks()
+            if self.status_lbl.winfo_exists():
+                self.status_lbl.configure(wraplength=max(260, width - 36))
+            for wl in self._wrap_labels:
+                if wl.winfo_exists():
+                    wl.configure(wraplength=max(260, width - 74))
             self._vtp_prepared = True
         except Exception:
             pass
@@ -3878,6 +3973,243 @@ class AppUpdateDialog(tk.Toplevel):
             self.focus_set()
         except tk.TclError:
             pass
+
+    def _is_local_only_active(self) -> bool:
+        from version import is_local_only_privacy_enabled
+
+        var = getattr(self.app, "local_only_privacy_var", None)
+        if var is not None:
+            try:
+                if bool(var.get()):
+                    return True
+            except Exception:
+                pass
+        return is_local_only_privacy_enabled()
+
+    def _set_updating_ui_state(self, active: bool) -> None:
+        self._updating = bool(active)
+        if not self.winfo_exists():
+            return
+        if active:
+            self.auto_update_btn.configure(state="disabled")
+            self.skip_btn.configure(state="disabled")
+            self.later_btn.configure(state="disabled")
+            self.cancel_update_btn.configure(state="normal")
+        else:
+            try:
+                self.progress_bar.stop()
+            except Exception:
+                pass
+            self.progress_bar.configure(mode="determinate", value=0)
+            self.auto_update_btn.configure(state="normal" if self._has_download_archive() else "disabled")
+            self.skip_btn.configure(state="normal")
+            self.later_btn.configure(state="normal")
+            self.cancel_update_btn.configure(state="disabled")
+
+    def _start_auto_update(self) -> None:
+        if self._updating:
+            return
+        # 1. 僅本機模式立即攔截
+        if self._is_local_only_active():
+            messagebox.showinfo(
+                t("update_dlg.title"),
+                t("update_dlg.err_local_only"),
+                parent=self,
+            )
+            return
+
+        download_url = str(getattr(self.result, "download_url", "") or "").strip()
+        if not download_url.lower().startswith("https://"):
+            self._open_release_page()
+            return
+
+        # 2. 偵測活動背景任務（錄影／轉錄／下載／分析）時跳確認提醒
+        has_active_fn = getattr(self.app, "_has_active_background_tasks", None)
+        if callable(has_active_fn):
+            try:
+                if bool(has_active_fn()):
+                    if not messagebox.askyesno(
+                        t("update_dlg.confirm_busy_title"),
+                        t("update_dlg.confirm_busy_msg"),
+                        parent=self,
+                    ):
+                        return
+            except Exception:
+                pass
+
+        # 3. 偵測 .git 工作區時跳開發者防呆確認
+        import app_updater
+
+        if app_updater.is_git_checkout(self.app_dir):
+            if not messagebox.askyesno(
+                t("update_dlg.confirm_git_title"),
+                t("update_dlg.confirm_git_msg"),
+                parent=self,
+            ):
+                return
+
+        tag_raw = (
+            str(getattr(self.result, "tag_name", "") or "").strip()
+            or str(getattr(self.result, "latest_version", "") or "").strip()
+            or "latest"
+        )
+        asset_name = str(getattr(self.result, "asset_name", "") or "").strip() or "update.zip"
+        try:
+            asset_size = max(0, int(getattr(self.result, "asset_size", 0) or 0))
+        except (TypeError, ValueError):
+            asset_size = 0
+        sha256_url = str(getattr(self.result, "sha256_url", "") or "").strip()
+        staging_dir = self.app_dir / "cache" / "update_staging" / app_updater.sanitize_staging_tag(tag_raw)
+
+        cancel_evt = threading.Event()
+        self._cancel_event = cancel_evt
+        self._set_updating_ui_state(True)
+        self.progress_bar.configure(mode="determinate", maximum=100, value=0)
+        self.status_var.set(t("update_dlg.status_downloading_init"))
+
+        def _post_ui(fn: Callable[[], None]) -> None:
+            try:
+                if self.winfo_exists():
+                    self.after(0, fn)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        def _on_progress(downloaded: int, total: int) -> None:
+            dl_txt = app_updater.format_bytes_human(downloaded)
+            if total > 0:
+                pct = min(100, max(0, int(downloaded * 100 // total)))
+                tot_txt = app_updater.format_bytes_human(total)
+                msg = t("update_dlg.status_downloading_pct", downloaded=dl_txt, total=tot_txt, pct=pct)
+            else:
+                pct = -1
+                msg = t("update_dlg.status_downloading_mb", downloaded=dl_txt)
+
+            def _apply() -> None:
+                if not self.winfo_exists() or not self._updating:
+                    return
+                if pct >= 0:
+                    if str(self.progress_bar.cget("mode")) != "determinate":
+                        self.progress_bar.stop()
+                        self.progress_bar.configure(mode="determinate", maximum=100)
+                    self.progress_bar.configure(value=pct)
+                else:
+                    if str(self.progress_bar.cget("mode")) != "indeterminate":
+                        self.progress_bar.configure(mode="indeterminate")
+                        self.progress_bar.start(12)
+                self.status_var.set(msg)
+
+            _post_ui(_apply)
+
+        def _on_status(msg: str) -> None:
+            def _apply() -> None:
+                if not self.winfo_exists() or not self._updating:
+                    return
+                self.status_var.set(msg)
+
+            _post_ui(_apply)
+
+        def _enter_indeterminate(msg: str) -> None:
+            def _apply() -> None:
+                if not self.winfo_exists() or not self._updating:
+                    return
+                self.progress_bar.configure(mode="indeterminate")
+                self.progress_bar.start(12)
+                self.status_var.set(msg)
+
+            _post_ui(_apply)
+
+        def _worker() -> None:
+            try:
+                zip_path, sha_ok = app_updater.download_update_archive(
+                    download_url,
+                    staging_dir,
+                    asset_name=asset_name,
+                    expected_size=asset_size,
+                    sha256_url=sha256_url,
+                    local_only=False,
+                    cancel_event=cancel_evt,
+                    progress_cb=_on_progress,
+                    status_cb=_on_status,
+                )
+                _enter_indeterminate(t("update_dlg.status_extracting"))
+                staged = app_updater.stage_update_zip(
+                    zip_path,
+                    staging_dir / "payload",
+                    tag=tag_raw,
+                    sha256_verified=sha_ok,
+                    cancel_event=cancel_evt,
+                )
+                if cancel_evt.is_set():
+                    raise app_updater.UpdateCancelledError(t("update_dlg.status_cancelled"))
+
+                def _handoff() -> None:
+                    if not self.winfo_exists():
+                        return
+                    if cancel_evt.is_set():
+                        self._set_updating_ui_state(False)
+                        self.status_var.set(t("update_dlg.status_cancelled"))
+                        return
+                    self.status_var.set(t("update_dlg.status_restarting"))
+                    self.cancel_update_btn.configure(state="disabled")
+                    try:
+                        app_updater.launch_detached_updater(
+                            staged,
+                            app_dir=self.app_dir,
+                            parent_pid=os.getpid(),
+                        )
+                    except Exception as launch_exc:
+                        self._set_updating_ui_state(False)
+                        err_s = str(launch_exc)
+                        self.status_var.set(t("update_dlg.status_failed", error=err_s))
+                        messagebox.showwarning(
+                            t("update_dlg.title"),
+                            t("update_dlg.failed_msg", error=err_s),
+                            parent=self,
+                        )
+                        return
+                    quit_fn = getattr(self.app, "_quit_for_auto_update", None)
+                    if callable(quit_fn):
+                        quit_fn()
+                    else:
+                        fallback_quit = getattr(self.app, "_shutdown_and_exit", None)
+                        if callable(fallback_quit):
+                            fallback_quit()
+
+                _post_ui(_handoff)
+            except app_updater.UpdateCancelledError:
+                def _cancelled() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self._set_updating_ui_state(False)
+                    self.status_var.set(t("update_dlg.status_cancelled"))
+
+                _post_ui(_cancelled)
+            except Exception as exc:
+                err_text = str(exc) or exc.__class__.__name__
+
+                def _failed() -> None:
+                    if not self.winfo_exists():
+                        return
+                    self._set_updating_ui_state(False)
+                    self.status_var.set(t("update_dlg.status_failed", error=err_text))
+                    messagebox.showwarning(
+                        t("update_dlg.title"),
+                        t("update_dlg.failed_msg", error=err_text),
+                        parent=self,
+                    )
+
+                _post_ui(_failed)
+
+        threading.Thread(target=_worker, name="vtp-auto-updater", daemon=True).start()
+
+    def _cancel_auto_update(self) -> None:
+        if not self._updating:
+            return
+        if self._cancel_event is not None:
+            self._cancel_event.set()
+        if self.winfo_exists():
+            self.cancel_update_btn.configure(state="disabled")
+            self.status_var.set(t("update_dlg.status_cancelling"))
 
     def _open_release_page(self) -> None:
         url = str(getattr(self.result, "release_url", "") or "").strip()
@@ -3904,6 +4236,8 @@ class AppUpdateDialog(tk.Toplevel):
             )
 
     def _skip_this_version(self) -> None:
+        if self._updating:
+            return
         ver = str(getattr(self.result, "latest_version", "") or "").strip()
         if ver and callable(self._on_skip):
             try:
@@ -3913,6 +4247,9 @@ class AppUpdateDialog(tk.Toplevel):
         self._on_close()
 
     def _on_close(self) -> None:
+        if self._updating and self._cancel_event is not None:
+            self._cancel_event.set()
+            self._updating = False
         if getattr(self.app, "_update_dialog_window", None) is self:
             self.app._update_dialog_window = None
         if self.winfo_exists():

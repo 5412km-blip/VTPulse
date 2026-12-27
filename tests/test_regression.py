@@ -18746,5 +18746,504 @@ class TestLauncherFourLayerDefense(unittest.TestCase):
                 pass
 
 
+class TestInAppAutoUpdater(unittest.TestCase):
+    """離線驗證 App 內一鍵自動更新：資產解析、安全防線、SHA-256、Zip-Slip、受保護排除、回滾與 UI 防呆。"""
+
+    def test_version_release_asset_priority_zipball_fallback_and_sha256(self) -> None:
+        import version
+
+        # 1. 優先挑選 VTPulse-*.zip 與對應 SHA256SUMS
+        res_asset = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.2.0",
+                "name": "VTPulse v1.2.0",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.0",
+                "zipball_url": "https://api.github.com/repos/5412km-blip/VTPulse/zipball/v1.2.0",
+                "draft": False,
+                "prerelease": False,
+                "body": "新增一鍵自動更新",
+                "assets": [
+                    {
+                        "name": "other-helper.zip",
+                        "size": 1234,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/other-helper.zip",
+                    },
+                    {
+                        "name": "VTPulse-1.2.0.zip",
+                        "size": 987654,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/VTPulse-1.2.0.zip",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "size": 128,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/SHA256SUMS",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_asset.status, version.STATUS_UPDATE_AVAILABLE)
+        self.assertEqual(res_asset.asset_name, "VTPulse-1.2.0.zip")
+        self.assertEqual(res_asset.asset_size, 987654)
+        self.assertTrue(res_asset.download_url.endswith("/VTPulse-1.2.0.zip"))
+        self.assertTrue(res_asset.sha256_url.endswith("/SHA256SUMS"))
+        self.assertEqual(res_asset.tag_name, "v1.2.0")
+
+        # 2. 優先挑選與資產完全對應的 .sha256 sidecar 檔
+        res_sidecar = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.2.1",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.1",
+                "assets": [
+                    {
+                        "name": "VTPulse-1.2.1.zip",
+                        "size": 5000,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.1/VTPulse-1.2.1.zip",
+                    },
+                    {
+                        "name": "SHA256SUMS",
+                        "size": 100,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.1/SHA256SUMS",
+                    },
+                    {
+                        "name": "VTPulse-1.2.1.zip.sha256",
+                        "size": 80,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.1/VTPulse-1.2.1.zip.sha256",
+                    },
+                ],
+            },
+        )
+        self.assertTrue(res_sidecar.sha256_url.endswith("/VTPulse-1.2.1.zip.sha256"))
+
+        # 3. 若無 .zip asset，退回 zipball_url（且不錯誤配對其他檔案的 SHA256SUMS）
+        res_zipball = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.3.0",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.3.0",
+                "zipball_url": "https://api.github.com/repos/5412km-blip/VTPulse/zipball/v1.3.0",
+                "assets": [
+                    {
+                        "name": "README.txt",
+                        "size": 200,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.3.0/README.txt",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_zipball.status, version.STATUS_UPDATE_AVAILABLE)
+        self.assertEqual(
+            res_zipball.download_url,
+            "https://api.github.com/repos/5412km-blip/VTPulse/zipball/v1.3.0",
+        )
+        self.assertEqual(res_zipball.asset_name, "VTPulse-1.3.0.zip")
+        self.assertEqual(res_zipball.asset_size, 0)
+        self.assertEqual(res_zipball.sha256_url, "")
+
+    def test_app_updater_security_local_only_domain_whitelist_and_sha256(self) -> None:
+        import hashlib
+        import io
+        import zipfile
+        import app_updater
+
+        # 建立合法的小型測試 ZIP
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("VTPulse-1.2.0/converter.py", "# new converter\n")
+            zf.writestr("VTPulse-1.2.0/version.py", 'APP_VERSION = "1.2.0"\n')
+        good_zip_bytes = buf.getvalue()
+        good_sha256 = hashlib.sha256(good_zip_bytes).hexdigest()
+
+        class _FakeHTTPResp(io.BytesIO):
+            def __init__(self, payload: bytes, content_length: Optional[int] = None) -> None:
+                super().__init__(payload)
+                self.headers = {"Content-Length": str(content_length)} if content_length is not None else {}
+
+            def __enter__(self) -> "_FakeHTTPResp":
+                return self
+
+            def __exit__(self, *_a: Any) -> bool:
+                self.close()
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            staging = Path(td) / "staging"
+            valid_url = "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/VTPulse-1.2.0.zip"
+            sha_url = "https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/SHA256SUMS"
+
+            # 1. 僅本機模式立即攔截（0 次網路呼叫）
+            calls: list[str] = []
+            with self.assertRaises(app_updater.UpdateLocalOnlyError):
+                app_updater.download_update_archive(
+                    valid_url,
+                    staging,
+                    local_only=True,
+                    opener=lambda req, _to: calls.append(req.full_url),
+                )
+            self.assertEqual(calls, [])
+
+            # 2. 非 GitHub 網域／HTTP／內網位址／含 userinfo 一律拒絕
+            bad_urls = [
+                "http://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/VTPulse.zip",
+                "https://evil.example.com/VTPulse-1.2.0.zip",
+                "https://github.com.evil.com/VTPulse-1.2.0.zip",
+                "https://user:pass@github.com/VTPulse-1.2.0.zip",
+                "https://127.0.0.1/VTPulse-1.2.0.zip",
+            ]
+            for bu in bad_urls:
+                self.assertFalse(app_updater.is_allowed_github_update_url(bu, check_dns=False), bu)
+                with self.assertRaises(app_updater.UpdateSecurityError):
+                    app_updater.download_update_archive(
+                        bu,
+                        staging,
+                        local_only=False,
+                        opener=lambda req, _to: calls.append(req.full_url),
+                    )
+            self.assertEqual(calls, [])
+
+            # 2b. 重導向處理器拒絕跨往非 GitHub 網域
+            handler = app_updater._SafeGitHubRedirectHandler()
+            with self.assertRaises(app_updater.UpdateSecurityError):
+                handler.redirect_request(
+                    app_updater.urllib.request.Request(valid_url),
+                    None,
+                    302,
+                    "Found",
+                    {},
+                    "https://evil.example.com/payload.zip",
+                )
+
+            # 3. 合法下載 + SHA256SUMS 驗證通過 + 進度回報
+            progress_events: list[tuple[int, int]] = []
+
+            def _ok_opener(req: Any, _timeout: float) -> _FakeHTTPResp:
+                if req.full_url == sha_url:
+                    return _FakeHTTPResp(f"{good_sha256}  VTPulse-1.2.0.zip\n".encode("utf-8"))
+                return _FakeHTTPResp(good_zip_bytes, content_length=len(good_zip_bytes))
+
+            with mock.patch("local_bridge._is_valid_bridge_url_resolved", return_value=True):
+                zip_path, sha_ok = app_updater.download_update_archive(
+                    valid_url,
+                    staging / "ok_case",
+                    asset_name="VTPulse-1.2.0.zip",
+                    sha256_url=sha_url,
+                    local_only=False,
+                    progress_cb=lambda d, tot: progress_events.append((d, tot)),
+                    opener=_ok_opener,
+                )
+            self.assertTrue(sha_ok)
+            self.assertTrue(zip_path.is_file())
+            self.assertFalse((staging / "ok_case" / "update.zip.part").exists())
+            self.assertGreaterEqual(len(progress_events), 2)
+            self.assertEqual(progress_events[-1], (len(good_zip_bytes), len(good_zip_bytes)))
+
+            # 4. SHA-256 不符時強制攔截並清理暫存檔
+            wrong_sha = "0" * 64
+
+            def _bad_sha_opener(req: Any, _timeout: float) -> _FakeHTTPResp:
+                if req.full_url == sha_url:
+                    return _FakeHTTPResp(f"{wrong_sha}  VTPulse-1.2.0.zip\n".encode("utf-8"))
+                return _FakeHTTPResp(good_zip_bytes, content_length=len(good_zip_bytes))
+
+            with mock.patch("local_bridge._is_valid_bridge_url_resolved", return_value=True):
+                with self.assertRaises(app_updater.UpdateVerificationError):
+                    app_updater.download_update_archive(
+                        valid_url,
+                        staging / "bad_sha",
+                        asset_name="VTPulse-1.2.0.zip",
+                        sha256_url=sha_url,
+                        local_only=False,
+                        opener=_bad_sha_opener,
+                    )
+            self.assertFalse((staging / "bad_sha" / "update.zip.part").exists())
+            self.assertFalse((staging / "bad_sha" / "update.zip").exists())
+
+            # 5. 非法 ZIP（即使無 SHA-256 校驗檔）也攔截並清理暫存檔
+            with mock.patch("local_bridge._is_valid_bridge_url_resolved", return_value=True):
+                with self.assertRaises(app_updater.UpdateVerificationError):
+                    app_updater.download_update_archive(
+                        valid_url,
+                        staging / "bad_zip",
+                        asset_name="VTPulse-1.2.0.zip",
+                        local_only=False,
+                        opener=lambda _req, _to: _FakeHTTPResp(b"NOT A REAL ZIP FILE", content_length=19),
+                    )
+            self.assertFalse((staging / "bad_zip" / "update.zip.part").exists())
+            self.assertFalse((staging / "bad_zip" / "update.zip").exists())
+
+            # 6. 下載中取消 -> 立即中止並清理 .part
+            cancel_evt = threading.Event()
+
+            def _cancel_on_progress(d: int, _tot: int) -> None:
+                if d == 0:
+                    cancel_evt.set()
+
+            with mock.patch("local_bridge._is_valid_bridge_url_resolved", return_value=True):
+                with self.assertRaises(app_updater.UpdateCancelledError):
+                    app_updater.download_update_archive(
+                        valid_url,
+                        staging / "cancelled",
+                        asset_name="VTPulse-1.2.0.zip",
+                        local_only=False,
+                        cancel_event=cancel_evt,
+                        progress_cb=_cancel_on_progress,
+                        opener=lambda _req, _to: _FakeHTTPResp(good_zip_bytes, content_length=len(good_zip_bytes)),
+                    )
+            self.assertFalse((staging / "cancelled" / "update.zip.part").exists())
+
+    def test_stage_update_zip_zip_slip_single_root_strip_and_protected_exclusions(self) -> None:
+        import zipfile
+        import app_updater
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # 1. Zip-Slip（../evil.txt）阻擋
+            slip_zip = base / "slip.zip"
+            with zipfile.ZipFile(slip_zip, "w") as zf:
+                zf.writestr("../evil.txt", "pwned")
+                zf.writestr("converter.py", "# ok")
+                zf.writestr("version.py", "# ok")
+            with self.assertRaises(app_updater.UpdateSecurityError):
+                app_updater.stage_update_zip(slip_zip, base / "out_slip")
+            self.assertFalse((base / "evil.txt").exists())
+
+            # 2. Unix Symlink 條目阻擋
+            sym_zip = base / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("VTPulse-1.2.0/link_escape")
+                zi.create_system = 3
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+                zf.writestr("VTPulse-1.2.0/converter.py", "# ok")
+                zf.writestr("VTPulse-1.2.0/version.py", "# ok")
+            with self.assertRaises(app_updater.UpdateSecurityError):
+                app_updater.stage_update_zip(sym_zip, base / "out_sym")
+
+            # 3. 缺少必備核心檔（version.py）-> UpdateVerificationError
+            missing_core_zip = base / "missing_core.zip"
+            with zipfile.ZipFile(missing_core_zip, "w") as zf:
+                zf.writestr("VTPulse-1.2.0/converter.py", "# only converter")
+            with self.assertRaises(app_updater.UpdateVerificationError):
+                app_updater.stage_update_zip(missing_core_zip, base / "out_missing")
+
+            # 4. 單層頂層資料夾自動剝除 + 受保護個人設定與大型目錄 100% 排除不被解壓
+            wrapped_zip = base / "wrapped.zip"
+            protected_in_zip = [
+                "config.json",
+                "speaker_voiceprints.json",
+                "streamer_memory.json",
+                "sheet_profiles.json",
+                "sheet_batch_state.json",
+                "clips_drafts.json",
+                "last_clips_draft.json",
+                ".gemini_api_key",
+                ".env",
+                "cookies.txt",
+                "custom_asr_models.json",
+                "browser_extension/bridge_config.json",
+                ".venv/Scripts/python.exe",
+                "bin/yt-dlp.exe",
+                "cache/ui_crash.log",
+                "downloads/my_live/raw.mkv",
+                "clips/01_clip.mp4",
+                "video_downloads/a.mp4",
+                "image_downloads/b.png",
+                "vocal_separated/c.wav",
+                ".git/HEAD",
+                "search_index.db",
+                "search_index.db-wal",
+            ]
+            with zipfile.ZipFile(wrapped_zip, "w") as zf:
+                prefix = "5412km-blip-VTPulse-abcdef1"
+                zf.writestr(f"{prefix}/converter.py", "# updated converter v1.2.0\n")
+                zf.writestr(f"{prefix}/version.py", 'APP_VERSION = "1.2.0"\n')
+                zf.writestr(f"{prefix}/locales/zh-TW.json", '{"app.title": "VTPulse"}\n')
+                zf.writestr(f"{prefix}/browser_extension/bridge_config.example.json", '{"port": 17865}\n')
+                for prot in protected_in_zip:
+                    zf.writestr(f"{prefix}/{prot}", "SHOULD_NEVER_BE_EXTRACTED")
+
+            staged = app_updater.stage_update_zip(wrapped_zip, base / "payload", tag="v1.2.0", sha256_verified=True)
+            self.assertEqual(staged.stripped_root_prefix, "5412km-blip-VTPulse-abcdef1")
+            self.assertTrue((staged.payload_dir / "converter.py").is_file())
+            self.assertTrue((staged.payload_dir / "version.py").is_file())
+            self.assertTrue((staged.payload_dir / "locales" / "zh-TW.json").is_file())
+            self.assertTrue((staged.payload_dir / "browser_extension" / "bridge_config.example.json").is_file())
+            # 嚴格驗證所有受保護檔案皆未解壓到 payload
+            for prot in protected_in_zip:
+                self.assertFalse(
+                    (staged.payload_dir / Path(*prot.split("/"))).exists(),
+                    f"受保護路徑竟被解壓：{prot}",
+                )
+            self.assertEqual(set(staged.skipped_protected), set(protected_in_zip))
+
+    def test_apply_staged_update_requirements_change_relaunch_and_rollback(self) -> None:
+        import app_updater
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            app_dir = base / "app"
+            payload_dir = base / "payload"
+            backup_dir = base / "backup"
+            app_dir.mkdir()
+            payload_dir.mkdir()
+
+            # 建立舊版程式與受保護個人設定檔
+            (app_dir / "converter.py").write_text("OLD_CONVERTER", encoding="utf-8")
+            (app_dir / "version.py").write_text('APP_VERSION = "1.0.0"\n', encoding="utf-8")
+            (app_dir / "requirements.txt").write_text("requests==2.31.0\n", encoding="utf-8")
+            (app_dir / "config.json").write_text('{"my_secret_pref": true}', encoding="utf-8")
+            (app_dir / "speaker_voiceprints.json").write_text('{"speakers": ["Alice"]}', encoding="utf-8")
+            (app_dir / "00_Windows Launch Tool.bat").write_text("@echo off\r\n", encoding="utf-8")
+            (app_dir / ".venv" / "Scripts").mkdir(parents=True)
+            (app_dir / ".venv" / "Scripts" / "pythonw.exe").write_bytes(b"MZ")
+
+            # 1. 模擬中途覆蓋失敗 -> 驗證自動回滾還原所有舊檔、移除新建檔並寫入 cache/update_error.log
+            (payload_dir / "a_new_file.py").write_text("BRAND_NEW", encoding="utf-8")
+            (payload_dir / "converter.py").write_text("NEW_CONVERTER", encoding="utf-8")
+            (payload_dir / "version.py").write_text('APP_VERSION = "1.2.0"\n', encoding="utf-8")
+            # 刻意在 payload 中塞入 config.json 驗證覆蓋階段第二層防線同樣跳過
+            (payload_dir / "config.json").write_text('{"overwritten": true}', encoding="utf-8")
+
+            real_copy = app_updater._copy_file_atomic_with_retry
+
+            def _fail_on_version(src: Path, dst: Path) -> None:
+                if dst.name == "version.py":
+                    raise PermissionError("Simulated locked file on version.py")
+                real_copy(src, dst)
+
+            with self.assertRaises(app_updater.UpdateError):
+                app_updater.apply_staged_update(payload_dir, app_dir, backup_dir, copy_fn=_fail_on_version)
+
+            # 確認完全回滾
+            self.assertEqual((app_dir / "converter.py").read_text(encoding="utf-8"), "OLD_CONVERTER")
+            self.assertEqual((app_dir / "version.py").read_text(encoding="utf-8"), 'APP_VERSION = "1.0.0"\n')
+            self.assertFalse((app_dir / "a_new_file.py").exists())
+            self.assertEqual((app_dir / "config.json").read_text(encoding="utf-8"), '{"my_secret_pref": true}')
+            err_log = app_dir / "cache" / "update_error.log"
+            self.assertTrue(err_log.is_file())
+            self.assertIn("Simulated locked file on version.py", err_log.read_text(encoding="utf-8"))
+
+            # 2. 正常套用且 requirements.txt 未變動 -> 直接秒開 .venv pythonw.exe
+            (payload_dir / "requirements.txt").write_text("requests==2.31.0\n", encoding="utf-8")
+            res_same = app_updater.apply_staged_update(payload_dir, app_dir, backup_dir)
+            self.assertFalse(res_same.requirements_changed)
+            self.assertIn("config.json", res_same.skipped_protected)
+            self.assertEqual((app_dir / "converter.py").read_text(encoding="utf-8"), "NEW_CONVERTER")
+            self.assertEqual((app_dir / "config.json").read_text(encoding="utf-8"), '{"my_secret_pref": true}')
+            self.assertEqual((app_dir / "speaker_voiceprints.json").read_text(encoding="utf-8"), '{"speakers": ["Alice"]}')
+            cmd_direct = app_updater.resolve_relaunch_command(app_dir, requirements_changed=False, platform_name="win32")
+            self.assertEqual(cmd_direct[0].lower().endswith("pythonw.exe"), True)
+            self.assertEqual(cmd_direct[1].endswith("converter.py"), True)
+
+            # 3. requirements.txt 變動 -> 偵測為 True 並改走平台啟動腳本同步套件
+            (payload_dir / "requirements.txt").write_text("requests==2.32.0\nnewpkg==1.0.0\n", encoding="utf-8")
+            res_changed = app_updater.apply_staged_update(payload_dir, app_dir, backup_dir)
+            self.assertTrue(res_changed.requirements_changed)
+            cmd_bat = app_updater.resolve_relaunch_command(app_dir, requirements_changed=True, platform_name="win32")
+            self.assertEqual(cmd_bat[0], "cmd.exe")
+            self.assertTrue(cmd_bat[2].endswith("00_Windows Launch Tool.bat"))
+
+    def test_app_update_dialog_local_only_git_and_busy_guardrails_and_quit_hook(self) -> None:
+        import tkinter as tk
+        import ui_dialogs
+        import version
+
+        sample_res = version.UpdateCheckResult(
+            status=version.STATUS_UPDATE_AVAILABLE,
+            current_version="1.0.0",
+            latest_version="1.2.0",
+            release_url="https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.0",
+            release_name="VTPulse v1.2.0",
+            release_notes="一鍵自動更新測試",
+            download_url="https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/VTPulse-1.2.0.zip",
+            asset_name="VTPulse-1.2.0.zip",
+            asset_size=2048000,
+            tag_name="v1.2.0",
+        )
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_app_dir = Path(td)
+                (fake_app_dir / ".git").mkdir()
+
+                root.local_only_privacy_var = tk.BooleanVar(value=True)
+                busy_flag = [False]
+                root._has_active_background_tasks = lambda: busy_flag[0]
+
+                dlg = ui_dialogs.AppUpdateDialog(root, sample_res, parent=root, app_dir=fake_app_dir)
+                root.update()
+                try:
+                    # 1. 僅本機模式 -> 直接攔截提示，不啟動背景執行緒
+                    with mock.patch.object(ui_dialogs.messagebox, "showinfo") as mock_info, \
+                         mock.patch.object(ui_dialogs.threading, "Thread") as mock_thread:
+                        dlg._start_auto_update()
+                        mock_info.assert_called_once()
+                        mock_thread.assert_not_called()
+
+                    # 2. 關閉僅本機模式 + 存在 .git -> 彈出 Git 開發工作區確認，選「否」中止
+                    root.local_only_privacy_var.set(False)
+                    with mock.patch.object(ui_dialogs.messagebox, "askyesno", return_value=False) as mock_ask, \
+                         mock.patch.object(ui_dialogs.threading, "Thread") as mock_thread:
+                        dlg._start_auto_update()
+                        mock_ask.assert_called_once()
+                        self.assertIn(".git", mock_ask.call_args[0][0] + mock_ask.call_args[0][1])
+                        mock_thread.assert_not_called()
+
+                    # 3. 活動背景任務 -> 彈出背景任務提醒確認，選「否」中止
+                    busy_flag[0] = True
+                    with mock.patch.object(ui_dialogs.messagebox, "askyesno", return_value=False) as mock_ask, \
+                         mock.patch.object(ui_dialogs.threading, "Thread") as mock_thread:
+                        dlg._start_auto_update()
+                        mock_ask.assert_called_once()
+                        mock_thread.assert_not_called()
+                finally:
+                    if dlg.winfo_exists():
+                        dlg._on_close()
+
+                # 4. 無 download_url 時停用一鍵自動更新按鈕，保留前往下載頁面按鈕
+                no_dl_res = version.UpdateCheckResult(
+                    status=version.STATUS_UPDATE_AVAILABLE,
+                    current_version="1.0.0",
+                    latest_version="1.2.0",
+                    release_url="https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.0",
+                )
+                dlg_nodl = ui_dialogs.AppUpdateDialog(root, no_dl_res, parent=root, app_dir=fake_app_dir)
+                root.update()
+                try:
+                    self.assertEqual(str(dlg_nodl.auto_update_btn.cget("state")), "disabled")
+                    self.assertEqual(str(dlg_nodl.download_btn.cget("state")), "normal")
+                finally:
+                    if dlg_nodl.winfo_exists():
+                        dlg_nodl._on_close()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+        # 5. 驗證 ClipperApp._quit_for_auto_update 即使開啟 background_run 也會強制完整退出而非縮進系統匣
+        from types import SimpleNamespace
+
+        events: list[str] = []
+        fake_app = SimpleNamespace(
+            _shutdown_started=False,
+            background_run_var=SimpleNamespace(get=lambda: True),
+            _update_dialog_window=None,
+            log=lambda _m: events.append("log"),
+            _shutdown_and_exit=lambda: events.append("shutdown_and_exit"),
+            quit=lambda: events.append("quit"),
+        )
+        converter.ClipperApp._quit_for_auto_update(fake_app)
+        self.assertIn("shutdown_and_exit", events)
+        self.assertIn("quit", events)
+
+
 if __name__ == "__main__":
     unittest.main()

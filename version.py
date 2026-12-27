@@ -7,7 +7,7 @@ import json
 import os
 import re
 import time
-from typing import Callable, Mapping, Optional, Tuple
+from typing import Any, Callable, Mapping, Optional, Tuple
 import urllib.error
 import urllib.request
 
@@ -30,7 +30,7 @@ _SEMVER_RE = re.compile(
 
 @dataclass(frozen=True)
 class UpdateCheckResult:
-    """唯讀更新檢查結果（絕不自動下載或覆寫本機檔案）。"""
+    """更新檢查結果（含可選的官方發布壓縮檔資產與雜湊網址資訊）。"""
 
     status: str
     current_version: str
@@ -39,6 +39,11 @@ class UpdateCheckResult:
     release_name: str = ""
     error: str = ""
     release_notes: str = ""
+    download_url: str = ""
+    asset_name: str = ""
+    asset_size: int = 0
+    sha256_url: str = ""
+    tag_name: str = ""
 
 
 def parse_semver(version_text: str) -> Optional[Tuple[Tuple[int, ...], Tuple[Tuple[int, object], ...]]]:
@@ -111,6 +116,82 @@ def is_local_only_privacy_enabled(local_only: Optional[bool] = None) -> bool:
     if local_only is not None:
         return bool(local_only)
     return os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+
+
+def _extract_release_download_info(
+    payload: Mapping[str, Any],
+    tag_name: str = "",
+) -> Tuple[str, str, int, str]:
+    """從 GitHub Release JSON 提取最佳更新壓縮檔與可選 SHA-256 校驗檔資訊。
+
+    優先挑選 assets 中的乾淨發布 `.zip`（優先名稱含 `vtpulse` 者，其次任一 `.zip` asset）；
+    若無 `.zip` asset，則退回 `zipball_url`。同時尋找對應的 `SHA256SUMS`／`.sha256` asset。
+    回傳 `(download_url, asset_name, asset_size, sha256_url)`。
+    """
+    raw_assets = payload.get("assets")
+    assets = [a for a in raw_assets if isinstance(a, Mapping)] if isinstance(raw_assets, list) else []
+
+    zip_candidates: list[Tuple[int, str, str, int]] = []
+    sha_candidates: list[Tuple[str, str]] = []
+
+    for asset in assets:
+        name = str(asset.get("name") or "").strip()
+        url = str(asset.get("browser_download_url") or "").strip()
+        if not name or not url.lower().startswith("https://"):
+            continue
+        name_low = name.lower()
+        try:
+            size_val = max(0, int(asset.get("size") or 0))
+        except (TypeError, ValueError):
+            size_val = 0
+
+        if name_low.endswith(".zip"):
+            if name_low.startswith("vtpulse"):
+                prio = 0
+            elif "vtpulse" in name_low:
+                prio = 1
+            else:
+                prio = 2
+            zip_candidates.append((prio, name, url, size_val))
+        elif (
+            name_low in ("sha256sums", "sha256sums.txt", "sha2-256sums", "sha2-256sums.txt", "checksums.txt")
+            or name_low.endswith((".sha256", ".sha256sum", ".sha256sums"))
+        ):
+            sha_candidates.append((name_low, url))
+
+    download_url = ""
+    asset_name = ""
+    asset_size = 0
+    if zip_candidates:
+        zip_candidates.sort(key=lambda item: (item[0], item[1].lower()))
+        _, asset_name, download_url, asset_size = zip_candidates[0]
+    else:
+        zipball = str(payload.get("zipball_url") or "").strip()
+        if zipball.lower().startswith("https://"):
+            download_url = zipball
+            clean_tag = str(tag_name or "").strip().lstrip("vV") or "latest"
+            asset_name = f"VTPulse-{clean_tag}.zip"
+            asset_size = 0
+
+    sha256_url = ""
+    if sha_candidates and download_url:
+        target_low = asset_name.lower()
+        # 優先尋找與選中 .zip 資產完全對應的 sidecar 校驗檔
+        for cname, curl in sha_candidates:
+            if target_low and cname in (f"{target_low}.sha256", f"{target_low}.sha256sum"):
+                sha256_url = curl
+                break
+        if not sha256_url:
+            # 其次尋找彙整型的 SHA256SUMS 檔（僅當下載的是 release asset 時才配對）
+            if zip_candidates:
+                for cname, curl in sha_candidates:
+                    if cname in ("sha256sums", "sha256sums.txt", "sha2-256sums", "sha2-256sums.txt", "checksums.txt"):
+                        sha256_url = curl
+                        break
+                if not sha256_url:
+                    sha256_url = sha_candidates[0][1]
+
+    return download_url, asset_name, asset_size, sha256_url
 
 
 def _sanitize_release_notes(raw_body: object, max_len: int = MAX_RELEASE_NOTES_LEN) -> str:
@@ -301,6 +382,8 @@ def check_github_update(
             release_notes=release_notes,
         )
 
+    download_url, asset_name, asset_size, sha256_url = _extract_release_download_info(payload, tag_name=tag_name)
+
     if cmp_val < 0:
         return UpdateCheckResult(
             status=STATUS_UPDATE_AVAILABLE,
@@ -309,6 +392,11 @@ def check_github_update(
             release_url=html_url,
             release_name=release_name,
             release_notes=release_notes,
+            download_url=download_url,
+            asset_name=asset_name,
+            asset_size=asset_size,
+            sha256_url=sha256_url,
+            tag_name=tag_name,
         )
 
     return UpdateCheckResult(
@@ -318,4 +406,9 @@ def check_github_update(
         release_url=html_url,
         release_name=release_name,
         release_notes=release_notes,
+        download_url=download_url,
+        asset_name=asset_name,
+        asset_size=asset_size,
+        sha256_url=sha256_url,
+        tag_name=tag_name,
     )
