@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import ctypes
 import importlib.metadata
-from i18n import t, to_canonical_zh, tr_log, tr_text
+from i18n import get_language, t, to_canonical_zh, tr_log, tr_text
 import os
 import random
 import re
@@ -19,7 +19,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Set, Tuple
 
 ENGINE_AUTO = "auto"
 ENGINE_FASTER_WHISPER = "faster_whisper"
@@ -994,6 +994,231 @@ def apply_text_replacements(
     return out
 
 
+_LATIN_WORD_RE = re.compile(r"[A-Za-z]+(?:['’][A-Za-z]+)*")
+_HAN_CHAR_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_KANA_CHAR_RE = re.compile(r"[\u3040-\u30ff]")
+_HANGUL_CHAR_RE = re.compile(r"[\uac00-\ud7a3]")
+_NORM_STRIP_RE = re.compile(r"[\s\W_]+", re.UNICODE)
+
+# 常見英文句子功能詞與口語動詞，用來區分「未翻英文句」與「專有名詞／品牌名／遊戲標題」
+_COMMON_ENGLISH_SENTENCE_WORDS: Set[str] = {
+    "i", "you", "we", "they", "he", "she", "it", "me", "us", "them",
+    "my", "your", "our", "his", "her", "its", "their",
+    "is", "are", "am", "was", "were", "be", "been", "being",
+    "have", "has", "had", "do", "does", "did",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "not", "no", "yes", "yeah", "yep", "nope",
+    "the", "a", "an", "this", "that", "these", "those",
+    "to", "of", "in", "on", "at", "for", "from", "with", "about", "into",
+    "over", "after", "before", "between", "out", "up", "down", "off",
+    "and", "or", "but", "so", "because", "if", "when", "while", "where",
+    "what", "who", "whom", "which", "why", "how",
+    "just", "really", "very", "too", "also", "still", "already", "now", "then",
+    "here", "there", "today", "tonight", "tomorrow", "yesterday",
+    "going", "gonna", "wanna", "gotta", "think", "know", "want", "like", "love",
+    "need", "feel", "look", "see", "watch", "play", "playing", "make", "take",
+    "give", "get", "got", "come", "go", "say", "said", "tell", "ask", "try",
+    "wait", "let", "lets", "thank", "thanks", "please", "sorry", "hello", "hey",
+    "guys", "everyone", "everybody", "welcome", "stream", "chat", "right", "okay",
+    "actually", "maybe", "something", "anything", "nothing", "someone",
+    "i'm", "you're", "we're", "they're", "it's", "that's", "there's", "here's",
+    "don't", "doesn't", "didn't", "can't", "won't", "wouldn't", "shouldn't",
+    "isn't", "aren't", "wasn't", "weren't", "let's", "what's", "who's",
+}
+_TITLE_CONNECTOR_WORDS: Set[str] = {"of", "the", "and", "in", "on", "to", "for", "a", "an", "at", "by"}
+
+
+def format_segment_index_ranges(indices: Sequence[int]) -> str:
+    """將 1-based 句號清單壓縮為可讀區間字串（例如 [41..50] -> '41～50' 或 '41-50'）。"""
+    uniq = sorted({int(x) for x in indices if int(x) > 0})
+    if not uniq:
+        return ""
+    lang = get_language()
+    range_sep = "～" if lang in ("zh-TW", "ja") else "-"
+    item_sep = "、" if lang == "zh-TW" else ", "
+    parts: List[str] = []
+    start = prev = uniq[0]
+    for cur in uniq[1:]:
+        if cur == prev + 1:
+            prev = cur
+        else:
+            parts.append(f"{start}" if start == prev else f"{start}{range_sep}{prev}")
+            start = prev = cur
+    parts.append(f"{start}" if start == prev else f"{start}{range_sep}{prev}")
+    return item_sep.join(parts)
+
+
+def _is_latin_sentence_like(text: str) -> bool:
+    """判斷字串中的拉丁字母片段是否像完整英文句子（排除縮寫、短詞與專有名詞／品牌標題）。"""
+    words = _LATIN_WORD_RE.findall(text or "")
+    if len(words) < 3:
+        return False
+    latin_chars = sum(len(w.replace("'", "").replace("’", "")) for w in words)
+    if latin_chars < 10:
+        return False
+    lower_words = [w.lower().replace("’", "'") for w in words]
+    common_hits = sum(1 for w in lower_words if w in _COMMON_ENGLISH_SENTENCE_WORDS)
+    non_title_common_hits = sum(
+        1 for w in lower_words if w in _COMMON_ENGLISH_SENTENCE_WORDS and w not in _TITLE_CONNECTOR_WORDS
+    )
+    all_upper = all(w.isupper() for w in words)
+    if all_upper:
+        return len(words) >= 4 and non_title_common_hits >= 2
+    # 全部首字大寫（或首字大寫夾雜標題介系詞）且詞數 <= 4，若無明顯句子動詞／代名詞則視為專名或標題
+    all_title_or_connector = all(
+        (w[0].isupper() or w.lower() in _TITLE_CONNECTOR_WORDS) for w in words
+    )
+    if all_title_or_connector and len(words) <= 4 and non_title_common_hits < 2:
+        return False
+    if common_hits >= 1:
+        return True
+    has_lowercase_word = any(w.islower() and len(w) >= 2 for w in words)
+    return len(words) >= 4 and has_lowercase_word
+
+
+def is_suspected_untranslated_segment(
+    text: str,
+    target_lang: str,
+    *,
+    source_text: str = "",
+    glossary_terms: Optional[Sequence[str]] = None,
+) -> bool:
+    """
+    判斷單句字幕是否「疑似未翻／殘留非目標語言原文」。
+    - 目標語系為中文（zh-TW / zh-CN / yue）時，重點偵測大段拉丁字母／英文句段（排除專有名詞、縮寫與品牌名）以及殘留日文假名／韓文諺文。
+    - 支援 en / ja / ko / id / de / fr 跨語系殘留偵測，供批次守門與既有 SRT 局部補翻共用。
+    """
+    txt = (text or "").strip()
+    t_lang = (target_lang or "").strip()
+    if not txt or not t_lang or t_lang in (TARGET_LANG_NONE, "auto_proofread"):
+        return False
+
+    if glossary_terms:
+        norm_txt = _NORM_STRIP_RE.sub("", txt).casefold()
+        for term in glossary_terms:
+            t_clean = _NORM_STRIP_RE.sub("", str(term or "")).casefold()
+            if t_clean and norm_txt == t_clean:
+                return False
+
+    latin_words = _LATIN_WORD_RE.findall(txt)
+    latin_chars = sum(len(w.replace("'", "").replace("’", "")) for w in latin_words)
+    han_chars = len(_HAN_CHAR_RE.findall(txt))
+    kana_chars = len(_KANA_CHAR_RE.findall(txt))
+    hangul_chars = len(_HANGUL_CHAR_RE.findall(txt))
+
+    src = (source_text or "").strip()
+    has_src = bool(src)
+
+    if t_lang in ("zh-TW", "zh-CN", "yue"):
+        if latin_chars >= 10 and _is_latin_sentence_like(txt):
+            latin_ratio = latin_chars / max(1.0, float(latin_chars) + float(han_chars) * 2.2)
+            if han_chars == 0 or latin_ratio >= 0.72:
+                if not has_src:
+                    return True
+                src_words = _LATIN_WORD_RE.findall(src)
+                src_latin = sum(len(w.replace("'", "").replace("’", "")) for w in src_words)
+                if src_latin >= 8 and len(src_words) >= 2:
+                    return True
+        if kana_chars >= 4 and (kana_chars >= han_chars * 0.4 or kana_chars >= 6):
+            if not has_src or len(_KANA_CHAR_RE.findall(src)) >= 2:
+                return True
+        if hangul_chars >= 4 and hangul_chars > han_chars:
+            if not has_src or len(_HANGUL_CHAR_RE.findall(src)) >= 2:
+                return True
+        if has_src and han_chars == 0 and _is_latin_sentence_like(src):
+            if _NORM_STRIP_RE.sub("", txt).casefold() == _NORM_STRIP_RE.sub("", src).casefold():
+                return True
+        return False
+
+    if t_lang == "en":
+        non_latin = han_chars + kana_chars + hangul_chars
+        if non_latin >= 4 and latin_chars < 6:
+            return True
+        return False
+
+    if t_lang == "ja":
+        if kana_chars == 0:
+            if han_chars == 0 and latin_chars >= 10 and _is_latin_sentence_like(txt):
+                return True
+            if hangul_chars >= 4:
+                return True
+            if has_src and han_chars >= 6:
+                if _NORM_STRIP_RE.sub("", txt).casefold() == _NORM_STRIP_RE.sub("", src).casefold():
+                    return True
+        return False
+
+    if t_lang == "ko":
+        if hangul_chars == 0:
+            if han_chars == 0 and latin_chars >= 10 and _is_latin_sentence_like(txt):
+                return True
+            if kana_chars >= 4 or han_chars >= 6:
+                return True
+        return False
+
+    if t_lang in ("id", "de", "fr"):
+        non_latin = han_chars + kana_chars + hangul_chars
+        if non_latin >= 4 and latin_chars < 6:
+            return True
+        return False
+
+    return False
+
+
+def find_untranslated_srt_indices(
+    segments: Sequence[SrtSegment],
+    target_lang: str,
+    *,
+    glossary_terms: Optional[Sequence[str]] = None,
+) -> List[int]:
+    """掃描既有 SRT 片段，回傳所有疑似未翻／殘留原文的 1-based 句號清單。"""
+    found: List[int] = []
+    for idx, seg in enumerate(segments, start=1):
+        if is_suspected_untranslated_segment(
+            seg.text,
+            target_lang,
+            glossary_terms=glossary_terms,
+        ):
+            found.append(idx)
+    return found
+
+
+def infer_target_lang_from_srt_path(srt_path: Path) -> str:
+    """從 SRT 檔名後綴（如 foo.zh-TW.srt、foo.ja (2).srt）推斷目標語言代碼，找不到則回傳空字串。"""
+    stem = re.sub(r"\s*\(\d+\)\s*$", "", srt_path.stem.strip())
+    if "." not in stem:
+        return ""
+    cand = stem.rsplit(".", 1)[-1].strip()
+    valid_codes = {c.lower(): c for c in TARGET_LANG_CODE_TO_LABEL if c != TARGET_LANG_NONE}
+    return valid_codes.get(cand.lower(), "")
+
+
+def _is_fatal_translation_error(exc: BaseException) -> bool:
+    """判斷是否為不可透過縮批重試恢復的致命錯誤（如使用者中止、授權失敗、僅本機模式阻擋）。"""
+    if isinstance(exc, urllib.error.HTTPError) and exc.code in (401, 403):
+        return True
+    msg = str(exc).lower()
+    fatal_markers = (
+        "api key", "api_key", "unauthorized", "permission_denied", "forbidden",
+        "invalid_argument", "unauthenticated", "僅本機", "local-only", "local only",
+        "中止字幕翻譯", "cancelled", "canceled",
+    )
+    return any(tok in msg for tok in fatal_markers)
+
+
+def _format_batch_issue_reason(*, has_missing: bool, has_suspected: bool, has_call_error: bool) -> str:
+    reasons: List[str] = []
+    if has_missing:
+        reasons.append(t("srt_translate.reason_missing"))
+    if has_suspected:
+        reasons.append(t("srt_translate.reason_suspected"))
+    if has_call_error:
+        reasons.append(t("srt_translate.reason_call_error"))
+    if not reasons:
+        reasons.append(t("srt_translate.reason_missing"))
+    sep = "／" if get_language() == "zh-TW" else " / "
+    return sep.join(reasons)
+
+
 def translate_srt_segments(
     segments: Sequence[SrtSegment],
     target_lang: str,
@@ -1010,12 +1235,25 @@ def translate_srt_segments(
     cancel_event: Optional[threading.Event] = None,
     log: Optional[Callable[[str], None]] = None,
     progress_cb: Optional[Callable[[float, str], None]] = None,
+    report_out: Optional[Dict[str, Any]] = None,
 ) -> List[SrtSegment]:
     """
     將字幕片段批次翻譯／校對為指定目標語言（zh-TW / zh-CN / ja / ko / id / en / de / fr / auto_proofread），
-    內建「前後文同音錯字自動糾錯＋專有名詞強制對照表」，嚴格保留原句序號與起訖時間軸。
+    內建「前後文同音錯字自動糾錯＋專有名詞強制對照表＋逐批完整性守門與縮批自動重試」，嚴格保留原句序號與起訖時間軸。
+    若提供 report_out 字典，將填入 untranslated_indices / failed_batches / retried_batches / recovered_count 等中繼資訊。
     """
     if not segments or not target_lang or target_lang == TARGET_LANG_NONE:
+        if report_out is not None:
+            report_out.clear()
+            report_out.update({
+                "target_lang": target_lang,
+                "total_segments": len(segments),
+                "untranslated_indices": [],
+                "untranslated_ranges": "",
+                "failed_batches": [],
+                "retried_batches": 0,
+                "recovered_count": 0,
+            })
         return list(segments)
 
     from llm_client import (
@@ -1051,27 +1289,38 @@ def translate_srt_segments(
         client = _build_genai_client_with_timeout(genai, api_key, 90.0)
 
     glossary_lines: List[str] = []
+    glossary_ref_terms: List[str] = []
     if glossary_pairs:
         if len(glossary_pairs) > 40 and log:
             log(tr_log(f"[警告] 專有名詞對照表共 {len(glossary_pairs)} 組，AI 翻譯 Prompt 僅注入前 40 組（其餘仍由本機規則套用）。"))
         pair_str = "；".join(f"「{src}」必須翻為「{dst}」" for src, dst in glossary_pairs[:40])
         glossary_lines.append(f"【強制專有名詞譯文對照表（最高優先，務必嚴格一致使用）】：{pair_str}")
+        for src_t, dst_t in glossary_pairs:
+            if src_t:
+                glossary_ref_terms.append(src_t)
+            if dst_t:
+                glossary_ref_terms.append(dst_t)
     if glossary_hint.strip():
         glossary_lines.append(f"專有名詞／主播人名參考（請優先正確拼寫）：{glossary_hint.strip()}")
+        for tok in re.split(r"[、,，;；/\n]+", glossary_hint.strip()):
+            tok_s = tok.strip()
+            if tok_s:
+                glossary_ref_terms.append(tok_s)
     if streamer_memory_prompt and streamer_memory_prompt.strip():
         glossary_lines.append(streamer_memory_prompt.strip())
     glossary_block = ("\n".join(glossary_lines) + "\n") if glossary_lines else ""
-    eff_batch = max(10, int(batch_size))
-    total_untranslated = 0
-    for start_i in range(0, total, eff_batch):
-        if cancel_event is not None and cancel_event.is_set():
-            raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
-        chunk = segments[start_i : start_i + eff_batch]
-        numbered = {str(i + 1): seg.text for i, seg in enumerate(chunk)}
+
+    def _build_prompt(sub_chunk: Sequence[SrtSegment], *, strict_retry: bool = False) -> str:
+        numbered = {str(i + 1): seg.text for i, seg in enumerate(sub_chunk)}
+        retry_note = (
+            "【重要重試要求】前次輸出有遺漏鍵值或未翻譯原文；本次請逐句完整翻譯並輸出全部鍵名，嚴禁省略鍵值或直接照抄非專有名詞的外語句子。\n"
+            if strict_retry
+            else ""
+        )
         if is_auto_proofread:
-            prompt = (
+            return (
                 "你是專業 VTuber 影片字幕校對師。請對以下 JSON 物件中的每一句字幕進行原文校對：\n"
-                f"{glossary_block}"
+                f"{glossary_block}{retry_note}"
                 "規則：\n"
                 "1. **嚴格保留每句原本的語言**（日文保持日文、英文保持英文、韓文保持韓文、中文保持繁體中文），絕對不可翻譯成其他語言。\n"
                 "2. 原文來自語音辨識（ASR），請結合前後文與專有名詞參考修正同音錯字、人名誤植與語意斷句。\n"
@@ -1081,28 +1330,30 @@ def translate_srt_segments(
                 "6. 只輸出純 JSON 物件，不要加任何解釋文字。\n\n"
                 f"待校對字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
             )
-        else:
-            prompt = (
-                f"你是專業 VTuber 影片字幕翻譯與校對師。請將以下 JSON 物件中的每一句字幕翻譯／校對為「{lang_desc}」。\n"
-                f"{glossary_block}"
-                "規則：\n"
-                "1. 原文可能來自語音辨識（ASR）而含有同音錯字或人名誤植，請先結合整段前後文與專有名詞參考還原正確原意，修正錯字後再自然翻譯。\n"
-                "2. 若上方提供了「強制專有名詞譯文對照表」，凡出現對應詞彙或其同音誤植，一律必須嚴格使用指定譯文，不可自行換字。\n"
-                "3. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
-                "4. 只輸出純 JSON 物件，不要加任何解釋文字。\n"
-                "5. 語氣自然口語、適合影片字幕閱讀；若原本已是目標語言，請修正同音錯字與語意即可。\n"
-                "6. 嚴格遵守影片字幕風格：每行句尾嚴禁加上逗號（、，）與句號（。），僅保留表達語氣所需的標點（如 ？、！、…、～）。\n\n"
-                f"待處理字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
-            )
+        return (
+            f"你是專業 VTuber 影片字幕翻譯與校對師。請將以下 JSON 物件中的每一句字幕翻譯／校對為「{lang_desc}」。\n"
+            f"{glossary_block}{retry_note}"
+            "規則：\n"
+            "1. 原文可能來自語音辨識（ASR）而含有同音錯字或人名誤植，請先結合整段前後文與專有名詞參考還原正確原意，修正錯字後再自然翻譯。\n"
+            "2. 若上方提供了「強制專有名詞譯文對照表」，凡出現對應詞彙或其同音誤植，一律必須嚴格使用指定譯文，不可自行換字。\n"
+            "3. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
+            "4. 只輸出純 JSON 物件，不要加任何解釋文字。\n"
+            "5. 語氣自然口語、適合影片字幕閱讀；若原本已是目標語言，請修正同音錯字與語意即可。\n"
+            "6. 嚴格遵守影片字幕風格：每行句尾嚴禁加上逗號（、，）與句號（。），僅保留表達語氣所需的標點（如 ？、！、…、～）。\n\n"
+            f"待處理字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
+        )
 
-        if log:
-            log(tr_log(f"[字幕翻譯] 正在翻譯第 {start_i + 1}～{start_i + len(chunk)} / {total} 句 → {TARGET_LANG_CODE_TO_LABEL.get(target_lang, target_lang)}..."))
-        if progress_cb:
-            pct = min(98.0, 50.0 + (start_i / max(1, total)) * 48.0)
-            progress_cb(pct, tr_log(f"翻譯字幕中 {start_i}/{total}..."))
+    def _postprocess_text(raw_text: str) -> str:
+        txt = str(raw_text or "").strip()
+        if target_lang in ("zh-TW", "zh-CN"):
+            txt = _convert_chinese_script(txt, target_lang)
+        cleaned_t = strip_subtitle_trailing_punctuation(txt)
+        return cleaned_t if cleaned_t.strip() else txt
 
+    _retry_markers = ("429", "503", "resource_exhausted", "unavailable", "overloaded", "too many requests", "high demand")
+
+    def _invoke_llm(prompt_text: str) -> str:
         raw_resp = ""
-        _retry_markers = ("429", "503", "resource_exhausted", "unavailable", "overloaded", "too many requests", "high demand")
         max_retries = 3
         for attempt in range(max_retries + 1):
             if cancel_event is not None and cancel_event.is_set():
@@ -1115,7 +1366,7 @@ def translate_srt_segments(
                     req_body = json.dumps(
                         {
                             "model": model_name,
-                            "messages": [{"role": "user", "content": prompt}],
+                            "messages": [{"role": "user", "content": prompt_text}],
                             "temperature": 0.2,
                         },
                         ensure_ascii=False,
@@ -1130,7 +1381,7 @@ def translate_srt_segments(
                 else:
                     assert client is not None
 
-                    def _call_gemini(p_txt: str = prompt) -> str:
+                    def _call_gemini(p_txt: str = prompt_text) -> str:
                         r = client.models.generate_content(model=model_name, contents=p_txt)
                         return str(getattr(r, "text", "") or "")
 
@@ -1162,39 +1413,456 @@ def translate_srt_segments(
                         time.sleep(delay)
                     continue
                 raise
+        return raw_resp
 
-        trans_map = _parse_translation_json(raw_resp, len(chunk)) or {}
-        missing_in_chunk = 0
-        for i, seg in enumerate(chunk):
+    def _evaluate_sub_response(
+        sub_segs: Sequence[SrtSegment],
+        raw_resp: str,
+    ) -> Tuple[Dict[int, str], List[int], List[int]]:
+        """驗證單次批次回應：回傳 (通過守門的 local_idx->譯文, 漏鍵索引, 疑似殘留原文索引)。"""
+        trans_map = _parse_translation_json(raw_resp, len(sub_segs)) or {}
+        ok_map: Dict[int, str] = {}
+        missing_idxs: List[int] = []
+        suspected_idxs: List[int] = []
+        for i, seg in enumerate(sub_segs):
             raw_val = trans_map.get(i + 1)
             if raw_val is None or not str(raw_val).strip():
-                missing_in_chunk += 1
-                translated = seg.text
-            else:
-                translated = str(raw_val).strip()
-            if target_lang in ("zh-TW", "zh-CN"):
-                translated = _convert_chinese_script(translated, target_lang)
-            cleaned_t = strip_subtitle_trailing_punctuation(translated)
-            if cleaned_t.strip():
-                translated = cleaned_t
-            out.append(SrtSegment(seg.start_sec, seg.end_sec, translated))
-        if missing_in_chunk > 0:
-            total_untranslated += missing_in_chunk
-            hit_ratio = (len(chunk) - missing_in_chunk) / max(1, len(chunk))
-            if log and (missing_in_chunk == len(chunk) or hit_ratio < 0.8):
+                missing_idxs.append(i)
+                continue
+            cand = _postprocess_text(str(raw_val))
+            if not cand.strip():
+                missing_idxs.append(i)
+                continue
+            if (not is_auto_proofread) and is_suspected_untranslated_segment(
+                cand,
+                target_lang,
+                source_text=seg.text,
+                glossary_terms=glossary_ref_terms,
+            ):
+                suspected_idxs.append(i)
+                continue
+            ok_map[i] = cand
+        return ok_map, missing_idxs, suspected_idxs
+
+    eff_batch = max(1, int(batch_size))
+    untranslated_indices: List[int] = []
+    failed_batches: List[Dict[str, Any]] = []
+    retried_batches = 0
+    recovered_count = 0
+    max_shrink_rounds = 2
+
+    for start_i in range(0, total, eff_batch):
+        if cancel_event is not None and cancel_event.is_set():
+            raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
+        chunk = segments[start_i : start_i + eff_batch]
+
+        if log:
+            log(tr_log(f"[字幕翻譯] 正在翻譯第 {start_i + 1}～{start_i + len(chunk)} / {total} 句 → {TARGET_LANG_CODE_TO_LABEL.get(target_lang, target_lang)}..."))
+        if progress_cb:
+            pct = min(98.0, 50.0 + (start_i / max(1, total)) * 48.0)
+            progress_cb(pct, tr_log(f"翻譯字幕中 {start_i}/{total}..."))
+
+        raw_resp = _invoke_llm(_build_prompt(chunk, strict_retry=False))
+        resolved_map, missing_local, suspected_local = _evaluate_sub_response(chunk, raw_resp)
+        missing_set: Set[int] = set(missing_local)
+        suspected_set: Set[int] = set(suspected_local)
+        had_call_error = False
+
+        pending_local = sorted(missing_set | suspected_set)
+        can_shrink_retry = bool(pending_local) and (len(chunk) > 1 or bool(suspected_set))
+        if can_shrink_retry:
+            retried_batches += 1
+            initial_pending_global = [start_i + idx + 1 for idx in pending_local]
+            prev_sub_bs = len(chunk)
+            chunk_recovered = 0
+            eff_max_rounds = 1 if len(chunk) == 1 else max_shrink_rounds
+
+            for retry_round in range(1, eff_max_rounds + 1):
+                if not pending_local:
+                    break
+                if cancel_event is not None and cancel_event.is_set():
+                    raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
+                if retry_round == 1:
+                    half_chunk = max(1, len(chunk) // 2)
+                    sub_bs = min(len(pending_local), half_chunk)
+                    if sub_bs == len(pending_local) and len(pending_local) > 1 and len(pending_local) == len(chunk):
+                        sub_bs = max(1, len(pending_local) // 2)
+                else:
+                    sub_bs = max(1, min(len(pending_local), max(1, prev_sub_bs // 2)))
+                prev_sub_bs = sub_bs
+
+                pending_global = [start_i + idx + 1 for idx in pending_local]
+                reason_txt = _format_batch_issue_reason(
+                    has_missing=bool(missing_set),
+                    has_suspected=bool(suspected_set),
+                    has_call_error=had_call_error,
+                )
+                if log:
+                    log(
+                        t(
+                            "srt_translate.retry_batch_log",
+                            ranges=format_segment_index_ranges(pending_global),
+                            count=len(pending_local),
+                            reason=reason_txt,
+                            sub_batch=sub_bs,
+                            round=retry_round,
+                            max_rounds=eff_max_rounds,
+                        )
+                    )
+
+                next_missing: Set[int] = set()
+                next_suspected: Set[int] = set()
+                for sub_pos in range(0, len(pending_local), sub_bs):
+                    sub_local_idxs = pending_local[sub_pos : sub_pos + sub_bs]
+                    sub_segs = [chunk[idx] for idx in sub_local_idxs]
+                    try:
+                        sub_resp = _invoke_llm(_build_prompt(sub_segs, strict_retry=True))
+                    except Exception as retry_exc:
+                        if _is_fatal_translation_error(retry_exc) or (cancel_event is not None and cancel_event.is_set()):
+                            raise
+                        had_call_error = True
+                        next_missing.update(sub_local_idxs)
+                        continue
+                    sub_ok, sub_miss, sub_susp = _evaluate_sub_response(sub_segs, sub_resp)
+                    for k_local, val in sub_ok.items():
+                        orig_local_idx = sub_local_idxs[k_local]
+                        resolved_map[orig_local_idx] = val
+                        chunk_recovered += 1
+                    for k_local in sub_miss:
+                        next_missing.add(sub_local_idxs[k_local])
+                    for k_local in sub_susp:
+                        next_suspected.add(sub_local_idxs[k_local])
+
+                missing_set = next_missing
+                suspected_set = next_suspected
+                pending_local = sorted(missing_set | suspected_set)
+
+            recovered_count += chunk_recovered
+            if not pending_local and chunk_recovered > 0 and log:
                 log(
-                    tr_log(f"[警告] [字幕翻譯] 第 {start_i + 1}～{start_i + len(chunk)} 句有 {missing_in_chunk}/{len(chunk)} 句未取得有效譯文"
-                    "（AI 回傳非 JSON、截斷或漏鍵），已暫保留原文。")
+                    t(
+                        "srt_translate.retry_recovered_log",
+                        ranges=format_segment_index_ranges(initial_pending_global),
+                        recovered=chunk_recovered,
+                    )
                 )
 
-    if total_untranslated > 0 and log:
-        log(tr_log(f"[警告] [字幕翻譯] 本次共 {total_untranslated}/{len(out)} 句未能成功翻譯而保留原文，建議檢查模型輸出或調小批次大小。"))
+        batch_failed_global: List[int] = []
+        for i, seg in enumerate(chunk):
+            if i in resolved_map:
+                translated = resolved_map[i]
+            else:
+                batch_failed_global.append(start_i + i + 1)
+                untranslated_indices.append(start_i + i + 1)
+                fallback_txt = strip_subtitle_trailing_punctuation(seg.text)
+                translated = fallback_txt if fallback_txt.strip() else seg.text
+            out.append(SrtSegment(seg.start_sec, seg.end_sec, translated))
+
+        if batch_failed_global:
+            reason_summary = _format_batch_issue_reason(
+                has_missing=bool(missing_set),
+                has_suspected=bool(suspected_set),
+                has_call_error=had_call_error,
+            )
+            failed_ranges = format_segment_index_ranges(batch_failed_global)
+            failed_batches.append({
+                "start_index": start_i + 1,
+                "end_index": start_i + len(chunk),
+                "indices": list(batch_failed_global),
+                "ranges": failed_ranges,
+                "missing_count": len(missing_set),
+                "suspected_count": len(suspected_set),
+                "reason": reason_summary,
+            })
+            if log:
+                log(
+                    t(
+                        "srt_translate.batch_failed_warn",
+                        ranges=failed_ranges,
+                        failed=len(batch_failed_global),
+                        total=len(chunk),
+                        reason=reason_summary,
+                    )
+                )
+
+    untranslated_sorted = sorted(set(untranslated_indices))
+    untranslated_ranges = format_segment_index_ranges(untranslated_sorted)
+    if report_out is not None:
+        report_out.clear()
+        report_out.update({
+            "target_lang": target_lang,
+            "total_segments": len(out),
+            "untranslated_indices": untranslated_sorted,
+            "untranslated_ranges": untranslated_ranges,
+            "failed_batches": failed_batches,
+            "retried_batches": retried_batches,
+            "recovered_count": recovered_count,
+        })
+
+    if untranslated_sorted and log:
+        log(
+            t(
+                "srt_translate.summary_untranslated_warn",
+                count=len(untranslated_sorted),
+                total=len(out),
+                ranges=untranslated_ranges,
+            )
+        )
     if progress_cb:
-        if total_untranslated > 0:
-            progress_cb(100.0, tr_log(f"翻譯完成（⚠️ {total_untranslated}/{len(out)} 句未翻保留原文）"))
+        if untranslated_sorted:
+            progress_cb(
+                100.0,
+                t("srt_translate.progress_done_with_warn", count=len(untranslated_sorted), total=len(out)),
+            )
         else:
-            progress_cb(100.0, tr_log(f"翻譯完成（共 {len(out)} 句）"))
+            progress_cb(100.0, t("srt_translate.progress_done", total=len(out)))
     return out
+
+
+def _make_srt_backup_path(srt_path: Path) -> Path:
+    """產生不覆蓋既有檔案的 SRT 備份路徑（<stem>.bak.srt、.bak2.srt...）。"""
+    cand = srt_path.with_name(f"{srt_path.stem}.bak{srt_path.suffix or '.srt'}")
+    if not cand.exists():
+        return cand
+    idx = 2
+    while True:
+        cand = srt_path.with_name(f"{srt_path.stem}.bak{idx}{srt_path.suffix or '.srt'}")
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def _write_segments_to_srt_atomic(
+    segments: Sequence[SrtSegment],
+    out_path: Path,
+    *,
+    touched_indices: Optional[Set[int]] = None,
+    to_traditional: bool = True,
+    target_script: str = "",
+) -> Path:
+    """
+    以同目錄暫存檔＋os.replace 安全原子寫入標準 UTF-8（含 BOM）SRT 檔。
+    若指定 touched_indices（0-based），僅對該集合內句段做字體轉換與標點清理，其餘既有句段文字與時間軸原封不動保留。
+    """
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    eff_script = target_script if target_script in ("zh-TW", "zh-CN") else ("zh-TW" if to_traditional else "")
+    blocks: List[str] = []
+    idx = 1
+    for i, seg in enumerate(segments):
+        raw_txt = (seg.text or "").strip()
+        if not raw_txt:
+            continue
+        if touched_indices is None or i in touched_indices:
+            txt = _convert_chinese_script(raw_txt, eff_script)
+            cleaned = strip_subtitle_trailing_punctuation(txt)
+            txt = cleaned if cleaned.strip() else txt
+        else:
+            txt = raw_txt
+        s_str = format_srt_timestamp(seg.start_sec)
+        e_str = format_srt_timestamp(max(seg.start_sec + 0.1, seg.end_sec))
+        blocks.append(f"{idx}\n{s_str} --> {e_str}\n{txt}\n")
+        idx += 1
+    content = "\n".join(blocks)
+    tmp_path = out_path.with_name(f".{out_path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with open(tmp_path, "w", encoding="utf-8-sig") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, out_path)
+    except Exception:
+        try:
+            if tmp_path.exists():
+                tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+    return out_path
+
+
+def retranslate_residual_srt_file(
+    srt_path: Path,
+    target_lang: str,
+    *,
+    provider: str = "gemini",
+    model_name: str = "gemini-2.5-flash",
+    api_key: str = "",
+    base_url: str = "",
+    glossary_hint: str = "",
+    glossary_pairs: Optional[Sequence[Tuple[str, str]]] = None,
+    strict_post_replacements: Optional[Sequence[Tuple[str, str]]] = None,
+    streamer_memory_prompt: str = "",
+    batch_size: int = 20,
+    local_only: bool = False,
+    create_backup: bool = True,
+    target_indices: Optional[Sequence[int]] = None,
+    cancel_event: Optional[threading.Event] = None,
+    log: Optional[Callable[[str], None]] = None,
+    progress_cb: Optional[Callable[[float, str], None]] = None,
+) -> Dict[str, Any]:
+    """
+    讀取既有 .srt 字幕檔，僅挑出疑似未翻／殘留非目標語言的句段重跑翻譯（不重跑語音辨識），
+    保留其餘已翻好句段與所有句段之原始時間軸，回寫前自動建立備份並以原子替換安全覆蓋。
+    """
+    srt_p = Path(srt_path)
+    if not srt_p.is_file():
+        raise FileNotFoundError(tr_log(f"找不到媒體檔案：{srt_p}"))
+    t_lang = (target_lang or "").strip()
+    if not t_lang or t_lang in (TARGET_LANG_NONE, "auto_proofread"):
+        raise ValueError(t("srt_translate.retranslate_err_invalid_lang"))
+
+    segments = parse_srt_text(srt_p.read_text(encoding="utf-8", errors="ignore"))
+    if not segments:
+        raise RuntimeError(t("srt_translate.retranslate_err_empty_srt", filename=srt_p.name))
+
+    glossary_ref_terms: List[str] = []
+    if glossary_pairs:
+        for src_t, dst_t in glossary_pairs:
+            if src_t:
+                glossary_ref_terms.append(src_t)
+            if dst_t:
+                glossary_ref_terms.append(dst_t)
+    if glossary_hint.strip():
+        for tok in re.split(r"[、,，;；/\n]+", glossary_hint.strip()):
+            tok_s = tok.strip()
+            if tok_s:
+                glossary_ref_terms.append(tok_s)
+
+    if target_indices is not None:
+        detected_indices = sorted({int(i) for i in target_indices if 1 <= int(i) <= len(segments)})
+    else:
+        detected_indices = find_untranslated_srt_indices(
+            segments,
+            t_lang,
+            glossary_terms=glossary_ref_terms,
+        )
+
+    if not detected_indices:
+        if log:
+            log(t("srt_translate.retranslate_no_residual", filename=srt_p.name))
+        if progress_cb:
+            progress_cb(100.0, t("tab3.retranslate_status_clean"))
+        return {
+            "status": "clean",
+            "total_segments": len(segments),
+            "detected_indices": [],
+            "detected_ranges": "",
+            "retranslated_indices": [],
+            "remaining_indices": [],
+            "remaining_ranges": "",
+            "backup_path": "",
+            "output_path": str(srt_p),
+            "failed_batches": [],
+        }
+
+    detected_ranges = format_segment_index_ranges(detected_indices)
+    if log:
+        log(
+            t(
+                "srt_translate.retranslate_start_log",
+                filename=srt_p.name,
+                count=len(detected_indices),
+                total=len(segments),
+                ranges=detected_ranges,
+                target_lang=TARGET_LANG_CODE_TO_LABEL.get(t_lang, t_lang),
+            )
+        )
+
+    subset_segs = [segments[idx - 1] for idx in detected_indices]
+    sub_report: Dict[str, Any] = {}
+    retranslated_subset = translate_srt_segments(
+        subset_segs,
+        t_lang,
+        provider=provider,
+        model_name=model_name,
+        api_key=api_key,
+        base_url=base_url,
+        glossary_hint=glossary_hint,
+        glossary_pairs=glossary_pairs,
+        streamer_memory_prompt=streamer_memory_prompt,
+        batch_size=max(1, min(int(batch_size), 20)),
+        local_only=local_only,
+        cancel_event=cancel_event,
+        log=log,
+        progress_cb=progress_cb,
+        report_out=sub_report,
+    )
+    if strict_post_replacements:
+        retranslated_subset = apply_text_replacements(retranslated_subset, strict_post_replacements)
+
+    sub_untranslated_pos = set(int(x) for x in (sub_report.get("untranslated_indices") or []))
+    merged_segments = list(segments)
+    touched_zero_based: Set[int] = set()
+    retranslated_indices: List[int] = []
+    remaining_indices: List[int] = []
+
+    for sub_pos, global_idx in enumerate(detected_indices, start=1):
+        orig_seg = segments[global_idx - 1]
+        new_seg = retranslated_subset[sub_pos - 1]
+        if sub_pos in sub_untranslated_pos:
+            remaining_indices.append(global_idx)
+            continue
+        cleaned_txt = strip_subtitle_trailing_punctuation(new_seg.text)
+        final_txt = cleaned_txt if cleaned_txt.strip() else new_seg.text
+        merged_segments[global_idx - 1] = SrtSegment(orig_seg.start_sec, orig_seg.end_sec, final_txt)
+        touched_zero_based.add(global_idx - 1)
+        retranslated_indices.append(global_idx)
+
+    backup_path_str = ""
+    if touched_zero_based:
+        if create_backup:
+            bak_p = _make_srt_backup_path(srt_p)
+            shutil.copy2(srt_p, bak_p)
+            backup_path_str = str(bak_p)
+            if log:
+                log(t("srt_translate.retranslate_backup_log", backup_name=bak_p.name))
+        eff_script = "zh-TW" if t_lang in ("zh-TW", "yue") else ("zh-CN" if t_lang == "zh-CN" else "")
+        _write_segments_to_srt_atomic(
+            merged_segments,
+            srt_p,
+            touched_indices=touched_zero_based,
+            to_traditional=(eff_script == "zh-TW"),
+            target_script=eff_script,
+        )
+
+    remaining_ranges = format_segment_index_ranges(remaining_indices)
+    if remaining_indices:
+        status = "partial"
+        if log:
+            log(
+                t(
+                    "srt_translate.retranslate_partial_warn",
+                    filename=srt_p.name,
+                    updated=len(retranslated_indices),
+                    detected=len(detected_indices),
+                    remaining=len(remaining_indices),
+                    ranges=remaining_ranges,
+                )
+            )
+    else:
+        status = "updated"
+        if log:
+            log(
+                t(
+                    "srt_translate.retranslate_done_log",
+                    filename=srt_p.name,
+                    updated=len(retranslated_indices),
+                    detected=len(detected_indices),
+                )
+            )
+
+    return {
+        "status": status,
+        "total_segments": len(segments),
+        "detected_indices": detected_indices,
+        "detected_ranges": detected_ranges,
+        "retranslated_indices": retranslated_indices,
+        "remaining_indices": remaining_indices,
+        "remaining_ranges": remaining_ranges,
+        "backup_path": backup_path_str,
+        "output_path": str(srt_p),
+        "failed_batches": list(sub_report.get("failed_batches") or []),
+    }
 
 
 def _find_ffmpeg_bin() -> str:

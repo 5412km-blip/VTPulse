@@ -164,14 +164,18 @@ from whisper_engine import (
     apply_text_replacements,
     detect_cohere_capabilities,
     detect_whisper_capabilities,
+    find_untranslated_srt_indices,
+    format_segment_index_ranges,
     get_nvidia_cuda_runtime_status,
     download_ggml_model,
     format_srt_timestamp,
+    infer_target_lang_from_srt_path,
     install_cohere_isolated_backend,
     install_cuda_runtime,
     make_unique_srt_path,
     parse_glossary_entries,
     parse_srt_text,
+    retranslate_residual_srt_file,
     sync_custom_asr_engines,
     prepare_cohere_install_dir,
     transcribe_media_to_segments,
@@ -5890,6 +5894,13 @@ class ClipperApp(tk.Tk):
         self.srt_disable_vad_cb.bind("<Enter>", lambda _e: self._show_srt_vad_tooltip(self.srt_disable_vad_cb), add="+")
         self.srt_disable_vad_cb.bind("<Leave>", lambda _e: self._hide_srt_vad_tooltip(), add="+")
         self.srt_disable_vad_cb.bind("<Destroy>", lambda _e: self._hide_srt_vad_tooltip(), add="+")
+        self.srt_retranslate_btn = ttk.Button(
+            r3b,
+            text=t("tab3.retranslate_residual_btn"),
+            command=self._srt_retranslate_residual_action,
+        )
+        self.srt_retranslate_btn._vtp_i18n_key = "tab3.retranslate_residual_btn"
+        self.srt_retranslate_btn.pack(side="right", padx=(4, 0))
 
         r3_diar = ttk.Frame(cfg_frame)
         r3_diar.pack(fill="x", padx=8, pady=(0, 4))
@@ -7471,6 +7482,8 @@ class ClipperApp(tk.Tk):
         self.srt_start_btn.configure(state="disabled")
         if hasattr(self, "srt_resume_btn"):
             self.srt_resume_btn.configure(state="disabled")
+        if hasattr(self, "srt_retranslate_btn"):
+            self.srt_retranslate_btn.configure(state="disabled")
         self.srt_stop_btn.configure(state="normal")
 
         engine_key = _resolve_asr_engine_key(self.srt_engine_lbl_var.get())
@@ -7716,10 +7729,13 @@ class ClipperApp(tk.Tk):
                                     diar_rescored_base = None
 
                         saved_srts: List[Path] = []
+                        item_untranslated_total = 0
+                        item_untranslated_notes: List[tuple[Path, str, List[int]]] = []
                         # 1. 若有勾選「原文」，若同時勾選「啟用 AI 校對」則先經 AI 抓同音錯字潤飾，否則 0 AI 直接輸出
                         if TARGET_LANG_NONE in selected_langs:
                             orig_segs = base_segs
                             is_zh_orig = (lang_code or "").strip().lower() in ("zh", "zh-tw")
+                            proof_report: Dict[str, Any] = {}
                             if ai_proofread:
                                 item["status"] = "AI 校對原文中..."
                                 self.after(0, self._srt_refresh_tree)
@@ -7760,6 +7776,7 @@ class ClipperApp(tk.Tk):
                                     cancel_event=self._srt_stop_evt,
                                     log=self._srt_log,
                                     progress_cb=_proof_cb,
+                                    report_out=proof_report,
                                 )
                             if not is_existing_srt or ai_proofread:
                                 if use_glossary:
@@ -7800,6 +7817,7 @@ class ClipperApp(tk.Tk):
                                     self._srt_log(
                                         t("diar.log_exported_srt", tag=orig_tag, files=names_txt, count=len(orig_segs))
                                     )
+                                    orig_out_ref = out_paths[0] if out_paths else orig_base_path
                                 else:
                                     orig_out = make_unique_srt_path(orig_base_path)
                                     write_segments_to_srt(
@@ -7810,6 +7828,11 @@ class ClipperApp(tk.Tk):
                                     )
                                     saved_srts.append(orig_out)
                                     self._srt_log(tr_log(f"  -> [原文{'+AI校對' if ai_proofread else ''}] 已輸出 {orig_out.name}（{len(orig_segs)} 句）"))
+                                    orig_out_ref = orig_out
+                                proof_untrans = list(proof_report.get("untranslated_indices") or [])
+                                if proof_untrans:
+                                    item_untranslated_total += len(proof_untrans)
+                                    item_untranslated_notes.append((orig_out_ref, proof_lang, proof_untrans))
 
                         # 2. 針對每個勾選的翻譯／校對目標語言依序輸出（同一次語音辨識複用，完全不重跑 Whisper！）
                         for t_i, t_lang in enumerate(trans_targets, start=1):
@@ -7825,6 +7848,7 @@ class ClipperApp(tk.Tk):
                                 overall = ((_pos - 1) + frac) / max(1, total) * 100.0
                                 self._srt_set_progress(overall, f"[{_pos}/{total}] ({t_lang}) {st_msg}")
 
+                            t_report: Dict[str, Any] = {}
                             t_segs = translate_srt_segments(
                                 base_segs,
                                 t_lang,
@@ -7841,6 +7865,7 @@ class ClipperApp(tk.Tk):
                                 cancel_event=self._srt_stop_evt,
                                 log=self._srt_log,
                                 progress_cb=_tcb,
+                                report_out=t_report,
                             )
                             if use_glossary:
                                 t_segs = apply_text_replacements(
@@ -7874,11 +7899,30 @@ class ClipperApp(tk.Tk):
                                 self._srt_log(
                                     t("diar.log_exported_srt", tag=t_lang, files=names_txt, count=len(t_segs))
                                 )
+                                t_out_ref = out_paths[0] if out_paths else t_base_path
                             else:
                                 t_out = make_unique_srt_path(t_base_path)
                                 write_segments_to_srt(t_segs, t_out, to_traditional=(eff_script == "zh-TW"), target_script=eff_script)
                                 saved_srts.append(t_out)
                                 self._srt_log(tr_log(f"  -> [{t_lang}] 已輸出 {t_out.name}（{len(t_segs)} 句）"))
+                                t_out_ref = t_out
+
+                            t_untrans = list(t_report.get("untranslated_indices") or [])
+                            if t_untrans:
+                                item_untranslated_total += len(t_untrans)
+                                item_untranslated_notes.append((t_out_ref, t_lang, t_untrans))
+
+                        for note_path, note_lang, note_idxs in item_untranslated_notes:
+                            self._srt_log(
+                                t(
+                                    "srt_translate.suggest_partial_retranslate",
+                                    filename=note_path.name,
+                                    count=len(note_idxs),
+                                    ranges=format_segment_index_ranges(note_idxs),
+                                )
+                            )
+                            item["untranslated_lang"] = note_lang
+                            item["untranslated_indices"] = list(note_idxs)
 
                         dt = time.perf_counter() - t0
                         if self._srt_stop_evt.is_set():
@@ -7887,7 +7931,10 @@ class ClipperApp(tk.Tk):
                                 item["out_srt"] = saved_srts[-1]
                             self._srt_log(tr_log(f"  -> [已中止] {media_p.name} 尚未完成所有勾選語言（已產出 {len(saved_srts)} 份，可點擊「接續剩餘進度」重跑）。"))
                         else:
-                            item["status"] = f"完成 ({len(saved_srts)}檔)"
+                            if item_untranslated_total > 0:
+                                item["status"] = t("tab3.status_done_with_warn", files=len(saved_srts), count=item_untranslated_total)
+                            else:
+                                item["status"] = f"完成 ({len(saved_srts)}檔)"
                             if saved_srts:
                                 item["out_srt"] = saved_srts[-1]
                             ok_cnt += 1
@@ -7910,12 +7957,190 @@ class ClipperApp(tk.Tk):
                     self.srt_start_btn.configure(state="normal")
                     if hasattr(self, "srt_resume_btn"):
                         self.srt_resume_btn.configure(state="normal")
+                    if hasattr(self, "srt_retranslate_btn"):
+                        self.srt_retranslate_btn.configure(state="normal")
                     self.srt_stop_btn.configure(state="disabled")
                     done_txt = f"轉錄結束：成功 {ok_cnt} 支、失敗 {fail_cnt} 支"
                     self.srt_status_var.set(done_txt)
                     if ok_cnt > 0:
                         self.srt_prog_var.set(100.0)
                     self._srt_log(f"=== {done_txt} ===")
+                self.after(0, _done)
+
+        self._run_in_thread(_worker)
+
+    def _resolve_retranslate_target_lang(self, srt_path: Path, item: Optional[dict[str, Any]] = None) -> str:
+        """推斷局部補翻的目標語言：依序取檔名後綴、項目上次殘留語系、分頁 3 已勾選之目標語系，預設 zh-TW。"""
+        inferred = infer_target_lang_from_srt_path(srt_path)
+        if inferred:
+            return inferred
+        if isinstance(item, dict):
+            prev_lang = str(item.get("untranslated_lang") or "").strip()
+            if prev_lang and prev_lang not in (TARGET_LANG_NONE, "auto_proofread"):
+                return prev_lang
+        for code, _lbl in getattr(self, "_srt_lang_choices", []):
+            if code != TARGET_LANG_NONE and bool(self.srt_out_lang_vars[code].get()):
+                return code
+        return "zh-TW"
+
+    def _srt_retranslate_residual_action(self, srt_path_override: Optional[Path] = None) -> None:
+        """分頁 3 既有 SRT 殘留原文局部補翻入口（不重跑語音辨識，回寫前自動備份）。"""
+        if self._srt_running:
+            messagebox.showwarning(t("common.hint"), t("tab3.retranslate_busy_warn"))
+            return
+
+        selected_item: Optional[dict[str, Any]] = None
+        srt_p: Optional[Path] = Path(srt_path_override) if srt_path_override is not None else None
+        if srt_p is None:
+            sel = self.srt_tree.selection() if hasattr(self, "srt_tree") else ()
+            if sel and sel[0].isdigit() and 0 <= int(sel[0]) < len(self._srt_items):
+                selected_item = self._srt_items[int(sel[0])]
+                cand_out = selected_item.get("out_srt")
+                cand_src = selected_item.get("path")
+                if isinstance(cand_out, Path) and cand_out.is_file():
+                    srt_p = cand_out
+                elif isinstance(cand_src, Path) and cand_src.suffix.lower() == ".srt" and cand_src.is_file():
+                    srt_p = cand_src
+                elif isinstance(cand_src, Path):
+                    resolved_cand = self._srt_resolve_out_path(cand_src)
+                    if resolved_cand.is_file():
+                        srt_p = resolved_cand
+
+        if srt_p is None or not srt_p.is_file():
+            picked = filedialog.askopenfilename(
+                title=t("tab3.retranslate_pick_title"),
+                filetypes=[("SRT", "*.srt"), ("All files", "*.*")],
+            )
+            if not picked:
+                return
+            srt_p = Path(picked)
+
+        target_lang = self._resolve_retranslate_target_lang(srt_p, selected_item)
+        if not self._ensure_llm_api_key_ready("字幕 AI 翻譯／校對"):
+            return
+
+        # 於主執行緒預先讀取純 Python 設定值，遵守 Tkinter 執行緒安全規範
+        srt_local_only = bool(self.local_only_privacy_var.get())
+        use_glossary = bool(self.srt_use_glossary_var.get())
+        srt_glossary_ai_select = bool(self.glossary_ai_select_var.get())
+        srt_streamer_memory_enabled = bool(self.streamer_memory_enabled_var.get())
+        llm_provider = self.llm_provider_var.get().strip() or LLM_PROVIDER_GEMINI
+        llm_model = self.model_var.get().strip() or "gemini-3.5-flash-lite"
+        llm_base_url = self.llm_base_url_var.get().strip() or DEFAULT_OPENAI_BASE_URL
+        llm_api_key = (
+            get_openai_api_key()
+            if llm_provider.lower() in (LLM_PROVIDER_OPENAI, "openai", "openai_compat", "ollama")
+            else get_gemini_api_key()
+        )
+        srt_params_override: dict[str, Any] = {
+            "provider": llm_provider,
+            "model_name": llm_model,
+            "base_url": llm_base_url,
+            "glossary_ai_select": srt_glossary_ai_select,
+            "srt_glossary_group_override": getattr(self, "srt_glossary_group_override", ""),
+            "local_only": srt_local_only,
+        }
+
+        self._srt_running = True
+        self._srt_stop_evt.clear()
+        self.srt_start_btn.configure(state="disabled")
+        if hasattr(self, "srt_resume_btn"):
+            self.srt_resume_btn.configure(state="disabled")
+        if hasattr(self, "srt_retranslate_btn"):
+            self.srt_retranslate_btn.configure(state="disabled")
+        self.srt_stop_btn.configure(state="normal")
+        self._srt_set_progress(5.0, t("tab3.retranslate_status_running"))
+
+        def _worker() -> None:
+            final_status = t("tab3.retranslate_status_failed")
+            try:
+                parent_hint = srt_p.parent.name if srt_p.parent else ""
+                item_glossary_groups: Optional[List[dict[str, Any]]] = None
+                item_llm_glossary_hint = ""
+                if use_glossary:
+                    item_glossary_groups = self._select_glossary_for_context(
+                        title=srt_p.stem,
+                        uploader=parent_hint,
+                        filename=srt_p.name,
+                        sample_text="",
+                        log=self._srt_log,
+                        params_override=srt_params_override,
+                    )
+                    llm_asr_terms, _llm_pairs = parse_glossary_entries(
+                        self._collect_enabled_glossary_raw_tokens(selected_groups=item_glossary_groups)
+                    )
+                    full_llm_hint = "、".join(list(dict.fromkeys(llm_asr_terms)))
+                    item_llm_glossary_hint = full_llm_hint[:1200]
+
+                srt_mem_prompt = ""
+                if srt_streamer_memory_enabled:
+                    item_streamers, item_game_tags = self.get_vod_meta_tags(
+                        parent_hint,
+                        title=srt_p.stem,
+                        uploader="",
+                    )
+                    if item_streamers or item_game_tags:
+                        srt_mem_prompt = self.streamer_memory.build_multi_streamer_guidance_prompt(
+                            item_streamers,
+                            game_tags=item_game_tags,
+                        )
+
+                result = retranslate_residual_srt_file(
+                    srt_p,
+                    target_lang,
+                    provider=llm_provider,
+                    model_name=llm_model,
+                    api_key=llm_api_key,
+                    base_url=llm_base_url,
+                    glossary_hint=item_llm_glossary_hint,
+                    glossary_pairs=self._get_glossary_translation_pairs(
+                        target_lang, selected_groups=item_glossary_groups
+                    ) if use_glossary else [],
+                    strict_post_replacements=self._get_glossary_translation_pairs(
+                        target_lang, strict_lang_only=True, selected_groups=item_glossary_groups
+                    ) if use_glossary else [],
+                    streamer_memory_prompt=srt_mem_prompt,
+                    local_only=srt_local_only,
+                    create_backup=True,
+                    cancel_event=self._srt_stop_evt,
+                    log=self._srt_log,
+                    progress_cb=self._srt_set_progress,
+                )
+                st = str(result.get("status") or "")
+                if st == "clean":
+                    final_status = t("tab3.retranslate_status_clean")
+                elif st == "partial":
+                    final_status = t(
+                        "tab3.retranslate_status_partial",
+                        remaining=len(result.get("remaining_indices") or []),
+                    )
+                else:
+                    final_status = t(
+                        "tab3.retranslate_status_done",
+                        updated=len(result.get("retranslated_indices") or []),
+                        detected=len(result.get("detected_indices") or []),
+                    )
+            except Exception as exc:
+                self._srt_log(tr_log(f"  -> [失敗] {srt_p.name}：{exc}"))
+                final_status = t("tab3.retranslate_status_failed")
+            finally:
+                def _done() -> None:
+                    self._srt_running = False
+                    if not self.winfo_exists():
+                        return
+                    bar = getattr(self, "srt_prog_bar", None)
+                    if bar is not None and getattr(self, "_srt_prog_indet", False):
+                        bar.stop()
+                        bar.configure(mode="determinate")
+                        self._srt_prog_indet = False
+                    self.srt_start_btn.configure(state="normal")
+                    if hasattr(self, "srt_resume_btn"):
+                        self.srt_resume_btn.configure(state="normal")
+                    if hasattr(self, "srt_retranslate_btn"):
+                        self.srt_retranslate_btn.configure(state="normal")
+                    self.srt_stop_btn.configure(state="disabled")
+                    self.srt_status_var.set(final_status)
+                    self.srt_prog_var.set(100.0)
                 self.after(0, _done)
 
         self._run_in_thread(_worker)
@@ -7952,6 +8177,7 @@ class ClipperApp(tk.Tk):
             self.srt_tree.selection_set(row)
         menu = tk.Menu(self, tearoff=0)
         menu.add_command(label=tr_text("預覽選中 SRT"), command=self._srt_preview_selected)
+        menu.add_command(label=t("tab3.retranslate_residual_menu"), command=self._srt_retranslate_residual_action)
         menu.add_command(label=t("tab1.open_out_dir_icon"), command=self._srt_open_out_dir)
         menu.add_separator()
         menu.add_command(label=tr_text("移除選取"), command=self._srt_remove_selected)

@@ -21294,6 +21294,377 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             finally:
                 bridge.stop()
 
+    def test_srt_translate_batch_gate_shrink_retry_and_proper_nouns(self) -> None:
+        """驗證第 2 批回傳殘留英文時觸發自動縮批重試並成功補齊（含句尾標點清理），且專有名詞／縮寫不誤報。"""
+        import i18n
+        import whisper_engine
+
+        # 專有名詞／縮寫／品牌名與混合句不應誤判為未翻殘留
+        for safe_txt in (
+            "OK",
+            "GG",
+            "YouTube",
+            "Apex Legends",
+            "Red Dead Redemption",
+            "NVIDIA GeForce RTX",
+            "今天來玩 Minecraft 跟 Apex Legends",
+        ):
+            self.assertFalse(
+                whisper_engine.is_suspected_untranslated_segment(safe_txt, "zh-TW", source_text=safe_txt),
+                f"專有名詞／縮寫不應被誤判為未翻：{safe_txt}",
+            )
+
+        # 大段英文句段在目標中文時必須被判定為疑似殘留原文
+        for raw_en in (
+            "Hello everyone welcome back to the stream today!",
+            "I think this boss fight is really difficult to clear",
+            "Wait a second let me check the chat right now",
+        ):
+            self.assertTrue(
+                whisper_engine.is_suspected_untranslated_segment(raw_en, "zh-TW", source_text=raw_en),
+                f"殘留英文句段應被判定為疑似未翻：{raw_en}",
+            )
+
+        segs = [
+            whisper_engine.SrtSegment(0.0, 2.0, "Hello everyone welcome back to the stream"),
+            whisper_engine.SrtSegment(2.0, 4.0, "Apex Legends"),
+            whisper_engine.SrtSegment(4.0, 6.0, "Thank you so much for watching today"),
+            whisper_engine.SrtSegment(6.0, 8.0, "We are going to start the game soon"),
+            whisper_engine.SrtSegment(8.0, 10.0, "Wait a second let me check the audio settings"),
+            whisper_engine.SrtSegment(10.0, 12.0, "I think the microphone volume is too loud right now"),
+            whisper_engine.SrtSegment(12.0, 14.0, "Can you guys hear the background music clearly"),
+            whisper_engine.SrtSegment(14.0, 16.0, "Okay everything looks good now let us go"),
+        ]
+        zh_lookup = {
+            "Hello everyone welcome back to the stream": "大家好歡迎回到今天的直播。",
+            "Apex Legends": "Apex Legends",
+            "Thank you so much for watching today": "非常感謝大家今天的收看，",
+            "We are going to start the game soon": "我們馬上就要開始玩遊戲囉。",
+            "Wait a second let me check the audio settings": "等一下讓我檢查一下音訊設定。",
+            "I think the microphone volume is too loud right now": "我覺得現在麥克風音量太大了，",
+            "Can you guys hear the background music clearly": "大家聽得清楚背景音樂嗎？",
+            "Okay everything looks good now let us go": "好了現在一切正常我們出發吧！",
+        }
+
+        request_sizes: list[int] = []
+        call_counter = {"n": 0}
+
+        class _JsonResp:
+            def __init__(self, payload: dict[str, str]) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"choices": [{"message": {"content": json.dumps(self._payload, ensure_ascii=False)}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+
+        def _extract_numbered(req_obj: Any) -> dict[str, str]:
+            body = json.loads(req_obj.data.decode("utf-8"))
+            prompt_txt = body["messages"][0]["content"]
+            m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", prompt_txt)
+            self.assertIsNotNone(m, "Prompt 應包含 JSON 待處理字幕")
+            return json.loads(m.group(1))  # type: ignore[union-attr]
+
+        def _mock_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+            call_counter["n"] += 1
+            numbered = _extract_numbered(req)
+            request_sizes.append(len(numbered))
+            # 第 1 批（call 1）正常翻譯；第 2 批初次（call 2，4 句）刻意原樣回傳英文殘留；
+            # 觸發縮批重試後（call 3、4，每次 2 句）回傳正確繁中譯文（含句尾逗句號測試清理）
+            if call_counter["n"] == 2:
+                return _JsonResp({k: v for k, v in numbered.items()})
+            return _JsonResp({k: zh_lookup[v] for k, v in numbered.items()})
+
+        logs: list[str] = []
+        report: dict[str, Any] = {}
+        try:
+            i18n.set_language("zh-TW")
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_mock_urlopen):
+                out = whisper_engine.translate_srt_segments(
+                    segs,
+                    "zh-TW",
+                    provider="openai_compat",
+                    model_name="gpt-4o-mini",
+                    api_key="sk-test",
+                    base_url="http://127.0.0.1:11434/v1",
+                    batch_size=4,
+                    log=logs.append,
+                    report_out=report,
+                )
+        finally:
+            i18n.set_language("zh-TW")
+
+        # 應有 4 次請求：第 1 批 (4)、第 2 批初次失敗 (4)、縮批重試 2 次 (2, 2)
+        self.assertEqual(request_sizes, [4, 4, 2, 2])
+        self.assertEqual(len(out), 8)
+        self.assertEqual(report.get("untranslated_indices"), [])
+        self.assertEqual(report.get("failed_batches"), [])
+        self.assertEqual(report.get("retried_batches"), 1)
+        self.assertEqual(report.get("recovered_count"), 4)
+        # 驗證補齊後同樣經過行尾停頓標點清理（移除句尾。與，但保留？與！）
+        self.assertEqual(out[0].text, "大家好歡迎回到今天的直播")
+        self.assertEqual(out[1].text, "Apex Legends")
+        self.assertEqual(out[4].text, "等一下讓我檢查一下音訊設定")
+        self.assertEqual(out[5].text, "我覺得現在麥克風音量太大了")
+        self.assertEqual(out[6].text, "大家聽得清楚背景音樂嗎？")
+        self.assertEqual(out[7].text, "好了現在一切正常我們出發吧！")
+        self.assertTrue(any("縮小批次" in ln for ln in logs), f"應記錄縮批重試日誌：{logs}")
+        self.assertFalse(any("[警告]" in ln for ln in logs), f"補齊後不應有未翻警告：{logs}")
+
+    def test_srt_translate_batch_gate_failure_emits_explicit_warning_and_metadata(self) -> None:
+        """驗證縮批重試後仍殘留原文／缺漏時，嚴禁靜默吞錯，必須印出明確 [警告] 與句號範圍並記錄中繼資訊。"""
+        import i18n
+        import whisper_engine
+
+        segs = [
+            whisper_engine.SrtSegment(float(i * 2), float(i * 2 + 1.8), f"This is English test sentence number {i + 1} for subtitles")
+            for i in range(10)
+        ]
+
+        class _JsonResp:
+            def __init__(self, payload: dict[str, str]) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"choices": [{"message": {"content": json.dumps(self._payload, ensure_ascii=False)}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+
+        def _mock_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+            body = json.loads(req.data.decode("utf-8"))
+            prompt_txt = body["messages"][0]["content"]
+            m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", prompt_txt)
+            numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+            # 第 1～5 句正常翻譯；第 6～10 句無論重試幾次都刻意回傳殘留英文或漏鍵
+            first_txt = next(iter(numbered.values()))
+            if "number 1 " in first_txt:
+                return _JsonResp({k: f"這是第 {k} 句中文測試字幕。" for k in numbered})
+            # 刻意漏掉最後一鍵，其餘原樣回傳英文
+            keys = list(numbered.keys())
+            partial = {k: numbered[k] for k in keys[:-1]} if len(keys) > 1 else {}
+            return _JsonResp(partial)
+
+        logs: list[str] = []
+        progress_msgs: list[str] = []
+        report: dict[str, Any] = {}
+        try:
+            i18n.set_language("zh-TW")
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_mock_urlopen):
+                out = whisper_engine.translate_srt_segments(
+                    segs,
+                    "zh-TW",
+                    provider="openai_compat",
+                    model_name="gpt-4o-mini",
+                    api_key="sk-test",
+                    base_url="http://127.0.0.1:11434/v1",
+                    batch_size=5,
+                    log=logs.append,
+                    progress_cb=lambda _p, msg: progress_msgs.append(msg),
+                    report_out=report,
+                )
+        finally:
+            i18n.set_language("zh-TW")
+
+        self.assertEqual(len(out), 10)
+        # 第 1～5 句正常翻譯且清尾標點
+        self.assertEqual(out[0].text, "這是第 1 句中文測試字幕")
+        self.assertEqual(out[4].text, "這是第 5 句中文測試字幕")
+        # 第 6～10 句保留原文安全退路與原時間軸
+        for idx in range(5, 10):
+            self.assertEqual(out[idx].text, segs[idx].text)
+            self.assertAlmostEqual(out[idx].start_sec, segs[idx].start_sec, places=3)
+            self.assertAlmostEqual(out[idx].end_sec, segs[idx].end_sec, places=3)
+
+        # 中繼資訊與明確 [警告] + 句號範圍（6～10）
+        self.assertEqual(report.get("untranslated_indices"), [6, 7, 8, 9, 10])
+        self.assertEqual(report.get("untranslated_ranges"), "6～10")
+        self.assertEqual(len(report.get("failed_batches") or []), 1)
+        self.assertEqual(report["failed_batches"][0]["ranges"], "6～10")
+        warn_logs = [ln for ln in logs if "[警告]" in ln]
+        self.assertTrue(warn_logs, f"重試失敗必須印出明確 [警告]：{logs}")
+        self.assertTrue(any("6～10" in ln for ln in warn_logs), f"警告必須標明未翻句號範圍 6～10：{warn_logs}")
+        self.assertTrue(progress_msgs and "⚠️" in progress_msgs[-1], f"進度列結尾不可靜默假裝全翻完：{progress_msgs}")
+
+    def test_srt_retranslate_residual_file_patches_only_untranslated_and_preserves_timeline(self) -> None:
+        """驗證既有 SRT 局部補翻僅重翻殘留句段、建立備份、不更動已翻好句段與時間軸，且四語新增鍵對齊無偽日文。"""
+        import i18n
+        import whisper_engine
+
+        # 1. 檢查所有新增四語鍵值對齊與零偽日文
+        new_keys = (
+            "srt_translate.reason_missing",
+            "srt_translate.reason_suspected",
+            "srt_translate.reason_call_error",
+            "srt_translate.retry_batch_log",
+            "srt_translate.retry_recovered_log",
+            "srt_translate.batch_failed_warn",
+            "srt_translate.summary_untranslated_warn",
+            "srt_translate.progress_done_with_warn",
+            "srt_translate.progress_done",
+            "srt_translate.suggest_partial_retranslate",
+            "srt_translate.retranslate_no_residual",
+            "srt_translate.retranslate_start_log",
+            "srt_translate.retranslate_backup_log",
+            "srt_translate.retranslate_done_log",
+            "srt_translate.retranslate_partial_warn",
+            "srt_translate.retranslate_err_empty_srt",
+            "srt_translate.retranslate_err_invalid_lang",
+            "tab3.retranslate_residual_btn",
+            "tab3.retranslate_residual_menu",
+            "tab3.retranslate_pick_title",
+            "tab3.retranslate_busy_warn",
+            "tab3.retranslate_status_running",
+            "tab3.retranslate_status_done",
+            "tab3.retranslate_status_clean",
+            "tab3.retranslate_status_partial",
+            "tab3.retranslate_status_failed",
+            "tab3.status_done_with_warn",
+        )
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        tw_only_chars = set(
+            "這們與點顯關錄區覽繼續檢聲體壓傳轉變實據圍總當從讓將畫圖寫讀賣廣廳廠廢戰戲擴攝數斷會樣樂權歸氣沒淨滿營獨產發盡礦稱穩繪聽肅腦舉萬藏號蟲裝觀覺譯證讚賴踐輕輛辭邊醫釋鐵險隱雙雜驅驗髮齊齒龍龜處訊檔裡鈕篩嗎呢吧喔呀啦嘛儲刪籤"
+        )
+        for key in new_keys:
+            for lang in i18n.SUPPORTED_LANGUAGES:
+                val = i18n.t_for_lang(key, lang)
+                self.assertTrue(val.strip(), f"{lang} 缺少 {key}")
+                self.assertNotEqual(val, key, f"{lang} 裸露 Key: {key}")
+                if lang in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(val), f"{lang} Key {key} 殘留中文: {val}")
+                if lang == "ja":
+                    self.assertFalse(set(val) & tw_only_chars, f"ja Key {key} 含繁中字: {val}")
+
+        # 2. 在隔離 TemporaryDirectory 測試既有 SRT 局部補翻
+        with tempfile.TemporaryDirectory() as td:
+            srt_path = Path(td) / "clip_demo.zh-TW.srt"
+            self.assertEqual(whisper_engine.infer_target_lang_from_srt_path(srt_path), "zh-TW")
+            original_srt = (
+                "1\n"
+                "00:00:01,125 --> 00:00:03,450\n"
+                "第一句已翻好的中文，故意保留句尾句號。\n"
+                "\n"
+                "2\n"
+                "00:00:04,000 --> 00:00:06,250\n"
+                "第二句也已經翻譯完成囉！\n"
+                "\n"
+                "3\n"
+                "00:00:07,333 --> 00:00:10,888\n"
+                "Wait a second I forgot to turn on the game audio\n"
+                "\n"
+                "4\n"
+                "00:00:11,100 --> 00:00:14,900\n"
+                "Thank you guys for telling me in the chat right away\n"
+                "\n"
+                "5\n"
+                "00:00:15,500 --> 00:00:18,000\n"
+                "第五句已翻好不該被改動\n"
+                "\n"
+                "6\n"
+                "00:00:18,200 --> 00:00:19,700\n"
+                "Apex Legends\n"
+            )
+            srt_path.write_text(original_srt, encoding="utf-8-sig")
+
+            sent_payloads: list[dict[str, str]] = []
+
+            class _JsonResp:
+                def __init__(self, payload: dict[str, str]) -> None:
+                    self._payload = payload
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def read(self) -> bytes:
+                    return json.dumps(
+                        {"choices": [{"message": {"content": json.dumps(self._payload, ensure_ascii=False)}}]},
+                        ensure_ascii=False,
+                    ).encode("utf-8")
+
+            def _mock_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+                body = json.loads(req.data.decode("utf-8"))
+                prompt_txt = body["messages"][0]["content"]
+                m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", prompt_txt)
+                numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+                sent_payloads.append(numbered)
+                return _JsonResp({
+                    "1": "等一下我忘了開遊戲聲音。",
+                    "2": "謝謝大家立刻在聊天室提醒我，",
+                })
+
+            logs: list[str] = []
+            try:
+                i18n.set_language("zh-TW")
+                with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                     mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_mock_urlopen):
+                    res = whisper_engine.retranslate_residual_srt_file(
+                        srt_path,
+                        "zh-TW",
+                        provider="openai_compat",
+                        model_name="gpt-4o-mini",
+                        api_key="sk-test",
+                        base_url="http://127.0.0.1:11434/v1",
+                        create_backup=True,
+                        log=logs.append,
+                    )
+            finally:
+                i18n.set_language("zh-TW")
+
+            # 只送出第 3、4 句，絕不重翻第 1、2、5、6 句
+            self.assertEqual(len(sent_payloads), 1)
+            self.assertEqual(len(sent_payloads[0]), 2)
+            self.assertIn("forgot to turn on the game audio", sent_payloads[0]["1"])
+            self.assertIn("telling me in the chat", sent_payloads[0]["2"])
+            self.assertEqual(res["status"], "updated")
+            self.assertEqual(res["detected_indices"], [3, 4])
+            self.assertEqual(res["retranslated_indices"], [3, 4])
+            self.assertEqual(res["remaining_indices"], [])
+
+            # 驗證回寫前備份檔存在且保留原始內容
+            bak_p = Path(res["backup_path"])
+            self.assertTrue(bak_p.is_file(), "回寫前應建立備份檔")
+            self.assertIn("Wait a second I forgot to turn on the game audio", bak_p.read_text(encoding="utf-8-sig"))
+
+            # 驗證回寫後的 SRT：第 1、2、5、6 句一字不動；第 3、4 句已補翻並清尾標點；全部時間軸一毫秒不變
+            patched_segs = whisper_engine.parse_srt_text(srt_path.read_text(encoding="utf-8-sig"))
+            self.assertEqual(len(patched_segs), 6)
+            self.assertEqual(patched_segs[0].text, "第一句已翻好的中文，故意保留句尾句號。")
+            self.assertEqual(patched_segs[1].text, "第二句也已經翻譯完成囉！")
+            self.assertEqual(patched_segs[2].text, "等一下我忘了開遊戲聲音")
+            self.assertEqual(patched_segs[3].text, "謝謝大家立刻在聊天室提醒我")
+            self.assertEqual(patched_segs[4].text, "第五句已翻好不該被改動")
+            self.assertEqual(patched_segs[5].text, "Apex Legends")
+
+            expected_ts = [
+                (1.125, 3.450),
+                (4.000, 6.250),
+                (7.333, 10.888),
+                (11.100, 14.900),
+                (15.500, 18.000),
+                (18.200, 19.700),
+            ]
+            for seg, (es, ee) in zip(patched_segs, expected_ts):
+                self.assertAlmostEqual(seg.start_sec, es, places=3)
+                self.assertAlmostEqual(seg.end_sec, ee, places=3)
+
 
 if __name__ == "__main__":
     unittest.main()
