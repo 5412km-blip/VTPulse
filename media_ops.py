@@ -3237,10 +3237,11 @@ def sync_moved_path_in_records(
     external_vod_records: Optional[dict[str, dict[str, Any]]] = None,
     source_url: str = "",
     moved_status: str = TAB4_MOVED_TO_TAB1_STATUS,
+    remove_from_history: bool = True,
 ) -> dict[str, Any]:
     """
     搬家完成後同步更新分頁 4 歷史清單、URL 對照表與本機直播庫 external_vod_records 路徑，
-    避免殘留失效路徑或產生重複紀錄。
+    預設將已搬至分頁 1 的項目自原分頁 4 歷史移除，同時保留目標路徑之 URL 對照與直播庫有效路徑。
     """
     old_key = _norm_file_key(old_path)
     new_key = _norm_file_key(new_path)
@@ -3260,31 +3261,42 @@ def sync_moved_path_in_records(
 
     history_updated = False
     if generic_history is not None:
-        matched = False
         new_rows: List[tuple[str, str, Path]] = []
-        seen_new = False
-        for status, url, fpath in generic_history:
-            if status == "_deleted" or str(fpath) in ("", "."):
-                new_rows.append((status, url, fpath))
-                continue
-            cur_key = _norm_file_key(fpath)
-            if cur_key == old_key:
-                matched = True
-                history_updated = True
-                if not seen_new:
-                    seen_new = True
-                    new_rows.append((moved_status, url or effective_url, new_path))
-            elif cur_key == new_key:
-                if not seen_new:
-                    seen_new = True
-                    new_rows.append((moved_status, url or effective_url, new_path))
-                else:
+        if remove_from_history:
+            for status, url, fpath in generic_history:
+                if status == "_deleted" or str(fpath) in ("", "."):
+                    new_rows.append((status, url, fpath))
+                    continue
+                cur_key = _norm_file_key(fpath)
+                if cur_key in (old_key, new_key):
                     history_updated = True
-            else:
+                    continue
                 new_rows.append((status, url, fpath))
-        if not matched and not seen_new:
-            new_rows.insert(0, (moved_status, effective_url, new_path))
-            history_updated = True
+        else:
+            matched = False
+            seen_new = False
+            for status, url, fpath in generic_history:
+                if status == "_deleted" or str(fpath) in ("", "."):
+                    new_rows.append((status, url, fpath))
+                    continue
+                cur_key = _norm_file_key(fpath)
+                if cur_key == old_key:
+                    matched = True
+                    history_updated = True
+                    if not seen_new:
+                        seen_new = True
+                        new_rows.append((moved_status, url or effective_url, new_path))
+                elif cur_key == new_key:
+                    if not seen_new:
+                        seen_new = True
+                        new_rows.append((moved_status, url or effective_url, new_path))
+                    else:
+                        history_updated = True
+                else:
+                    new_rows.append((status, url, fpath))
+            if not matched and not seen_new:
+                new_rows.insert(0, (moved_status, effective_url, new_path))
+                history_updated = True
         generic_history[:] = new_rows
 
     external_updated = False

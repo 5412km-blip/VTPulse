@@ -3713,12 +3713,12 @@ class TestI18nMultiLanguage(unittest.TestCase):
         self.assertEqual(app.ui_lang_cb.cget("state"), "readonly")
 
     def test_theme_display_names_four_langs_preserve_theme_id(self) -> None:
-        """驗證六套主題在四種語言下的顯示名稱皆正確且不破壞實際內部主題鍵值"""
+        """驗證七套主題在四種語言下的顯示名稱皆正確且不破壞實際內部主題鍵值"""
         import i18n
         import ui_theme
 
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
-        expected_en = {"Light Pro", "Dark Pro", "Warm Cream", "Earth Tone", "Ocean Blue", "Modern Purple"}
+        expected_en = {"Light Pro", "Dark Pro", "Warm Cream", "Earth Tone", "Ocean Blue", "Modern Purple", "Sakura Pink"}
         try:
             for code in ("zh-TW", "en", "ja", "ko"):
                 i18n.set_language(code)
@@ -3934,6 +3934,20 @@ class TestI18nMultiLanguage(unittest.TestCase):
             # 核心斷言：不得綁定 transient 父視窗，且維持 -topmost=True
             self.assertEqual(str(dlg.transient()), "")
             self.assertTrue(bool(int(dlg.attributes("-topmost"))))
+            # 驗證亮燈置頂切換：啟用為實心點亮色、點擊關閉後還原為空心暗色
+            pin_btn = getattr(dlg, "_pin_toggle_btn", None)
+            toggle_pin = getattr(dlg, "_toggle_pin", None)
+            self.assertIsNotNone(pin_btn)
+            self.assertIsNotNone(toggle_pin)
+            self.assertIn("●", str(pin_btn.cget("text")))
+            on_bg = str(pin_btn.cget("bg"))
+            toggle_pin()
+            self.assertFalse(bool(int(dlg.attributes("-topmost"))))
+            self.assertIn("○", str(pin_btn.cget("text")))
+            self.assertNotEqual(str(pin_btn.cget("bg")), on_bg)
+            toggle_pin()
+            self.assertTrue(bool(int(dlg.attributes("-topmost"))))
+            self.assertIn("●", str(pin_btn.cget("text")))
             dlg.destroy()
 
             reuse_dialog = types.SimpleNamespace(
@@ -21851,8 +21865,13 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             sub_dir.mkdir()
             self.assertEqual(media_ops.move_download_file_to_tab1(sub_dir, tab1_dl)["status"], "not_file")
 
-            # 6. 歷史紀錄、直播庫路徑同步與無重複紀錄驗證
-            hist_rows = [("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid)]
+            # 6. 歷史紀錄移除、直播庫路徑同步與實體檔保留驗證
+            keep_other = vid_dl / "keep_in_tab4.mp4"
+            keep_other.write_bytes(b"KEEP_OTHER")
+            hist_rows = [
+                ("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid),
+                ("已完成", "https://www.youtube.com/watch?v=zzzzzzzzzzz", keep_other),
+            ]
             url_map = {str(src_vid.resolve()).lower(): "https://www.youtube.com/watch?v=abcdefghijk"}
             ext_recs = {
                 "ext_demo": {
@@ -21873,15 +21892,17 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             )
             self.assertTrue(sync_info["history_updated"])
             self.assertTrue(sync_info["external_updated"])
-            self.assertEqual(hist_rows[0][0], media_ops.TAB4_MOVED_TO_TAB1_STATUS)
-            self.assertEqual(hist_rows[0][2], dst_vid)
+            self.assertEqual(len(hist_rows), 1, "已搬至分頁 1 的項目應自原分頁 4 歷史移除")
+            self.assertEqual(hist_rows[0][2], keep_other)
+            self.assertTrue(dst_vid.is_file(), "移除分頁 4 歷史不得刪除已搬移至分頁 1 的實體檔案")
+            self.assertEqual(url_map.get(str(dst_vid.resolve()).lower()), "https://www.youtube.com/watch?v=abcdefghijk")
             self.assertEqual(ext_recs["ext_demo"]["video_path"], str(dst_vid))
             self.assertEqual(ext_recs["ext_demo"]["segments"][0]["path"], str(dst_vid))
 
             hist_json = root / "download_history.json"
             hist_json.write_text(
                 json.dumps(
-                    {"generic": [{"status": media_ops.TAB4_MOVED_TO_TAB1_STATUS, "url": "https://www.youtube.com/watch?v=abcdefghijk", "file": str(dst_vid)}]},
+                    {"generic": [{"status": "已完成", "url": "https://www.youtube.com/watch?v=zzzzzzzzzzz", "file": str(keep_other)}]},
                     ensure_ascii=False,
                 ),
                 encoding="utf-8",
@@ -21893,9 +21914,9 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                 download_history_path=hist_json,
                 query="demo_stream",
             )
-            self.assertEqual(summary["count"], 1, f"同場不應在直播庫與歷史產生重複紀錄：{summary}")
+            self.assertEqual(summary["count"], 1, f"同場應維持於直播庫有效且無重複紀錄：{summary}")
 
-            # 7. 分頁 4 _finish_generic_move_to_tab1 主執行緒接線：分頁 1 閒置載入 vs 分頁 1 忙碌安全提示
+            # 7. 分頁 4 _finish_generic_move_to_tab1 主執行緒接線：移除歷史＋持久化＋狀態列／日誌「已搬至分頁 1」提示
             class _Var:
                 def __init__(self, v: str = "") -> None:
                     self._v = v
@@ -21914,7 +21935,10 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             fake_app = SimpleNamespace(
                 _shutdown_started=False,
                 _generic_moving_to_tab1=True,
-                _generic_dl_history=[("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid)],
+                _generic_dl_history=[
+                    ("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid),
+                    ("已完成", "https://www.youtube.com/watch?v=zzzzzzzzzzz", keep_other),
+                ],
                 _url_map_by_path={},
                 _generic_moved_source_dirs={},
                 external_vod_records={},
@@ -21940,13 +21964,18 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                     vid_dl,
                 )
             self.assertFalse(fake_app._generic_moving_to_tab1)
+            self.assertEqual([row[2] for row in fake_app._generic_dl_history], [keep_other])
+            self.assertEqual(fake_app._generic_moved_source_dirs, {})
+            self.assertIn("已搬至分頁 1", fake_app.generic_status_var.get())
+            self.assertTrue(any("已搬至分頁 1" in ln for ln in logs), f"日誌應含「已搬至分頁 1」提示：{logs}")
+            self.assertTrue(dst_vid.is_file(), "搬家後實體檔案必須留存於分頁 1 目錄")
             self.assertEqual(synced_tabs, ["generic"])
             self.assertEqual(len(saved_hist), 1)
             self.assertEqual(len(lib_refreshed), 1)
             self.assertEqual(len(loaded_calls), 1)
             self.assertEqual(loaded_calls[0][0], dst_vid)
 
-            # 分頁 1 忙碌時不中斷載入，僅完成搬家並提示
+            # 分頁 1 忙碌時不中斷載入，僅完成搬家並顯示「已搬至分頁 1」提示
             loaded_calls.clear()
             dialogs.clear()
             fake_app._bridge_is_tab1_busy = lambda: True
@@ -21958,6 +21987,7 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                     vid_dl,
                 )
             self.assertEqual(loaded_calls, [], "分頁 1 執行中不得覆寫分頁 1 素材路徑")
+            self.assertIn("已搬至分頁 1", fake_app.generic_status_var.get())
             self.assertEqual(len(dialogs), 1)
             self.assertEqual(dialogs[0][0], "info")
 

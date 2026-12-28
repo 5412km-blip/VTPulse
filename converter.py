@@ -2671,11 +2671,6 @@ class ClipperApp(tk.Tk):
                                 continue
                             if raw_url:
                                 self._url_map_by_path[norm] = raw_url
-                            if key == "generic" and raw_status == TAB4_MOVED_TO_TAB1_STATUS and p_obj.exists():
-                                self._generic_dl_history.append((TAB4_MOVED_TO_TAB1_STATUS, raw_url, p_obj))
-                                raw_src_dir = str(item.get("source_dir") or "").strip()
-                                if raw_src_dir:
-                                    self._generic_moved_source_dirs[norm] = raw_src_dir
             except Exception:
                 pass
         self._sync_folder_history("generic")
@@ -3126,11 +3121,13 @@ class ClipperApp(tk.Tk):
                     external_vod_records=getattr(self, "external_vod_records", None),
                     source_url=u_val,
                     moved_status=TAB4_MOVED_TO_TAB1_STATUS,
+                    remove_from_history=True,
                 )
                 if sync_res.get("external_updated"):
                     any_external_updated = True
                 eff_url = str(sync_res.get("effective_url") or u_val or "").strip()
-                self._generic_moved_source_dirs[_download_history_path_key(dest_p)] = src_dir_key
+                self._generic_moved_source_dirs.pop(_download_history_path_key(fp_val), None)
+                self._generic_moved_source_dirs.pop(_download_history_path_key(dest_p), None)
                 moved_items.append((fp_val, dest_p, eff_url, res))
                 self.log_generic(t("tab4.move_log_done", src=fp_val.name, dst=str(dest_p)))
                 if res.get("renamed"):
@@ -12150,25 +12147,61 @@ class ClipperApp(tk.Tk):
             btn_row,
             text="",
             font=("Microsoft JhengHei UI", 9, "bold"),
-            padx=10,
+            padx=9,
             pady=4,
             relief="solid",
             bd=1,
             cursor="hand2",
         )
         setattr(pin_toggle_btn, "_vtp_keep_colors", True)
+        pin_tip_win: list[Optional[tk.Toplevel]] = [None]
+
+        def _hide_pin_tip(_event: object = None) -> None:
+            tip = pin_tip_win[0]
+            pin_tip_win[0] = None
+            if tip is not None:
+                try:
+                    if tip.winfo_exists():
+                        tip.destroy()
+                except Exception:
+                    pass
+
+        def _show_pin_tip(_event: object = None) -> None:
+            _hide_pin_tip()
+            try:
+                tip = tk.Toplevel(dlg)
+                tip.wm_overrideredirect(True)
+                tip.attributes("-topmost", True)
+                tip_text = t("tab1.pin_top_tip_on") if bool(pin_top_var.get()) else t("tab1.pin_top_tip_off")
+                x = pin_toggle_btn.winfo_rootx()
+                y = pin_toggle_btn.winfo_rooty() + pin_toggle_btn.winfo_height() + 4
+                tip.wm_geometry(f"+{max(8, x)}+{y}")
+                tk.Label(
+                    tip,
+                    text=tip_text,
+                    bg="#1f2937",
+                    fg="#f9fafb",
+                    font=("Microsoft JhengHei UI", 8),
+                    padx=8,
+                    pady=4,
+                    relief="solid",
+                    bd=1,
+                ).pack()
+                pin_tip_win[0] = tip
+            except Exception:
+                pass
 
         def _sync_pin_btn_style() -> None:
             is_on = bool(pin_top_var.get())
             if is_on:
                 pin_toggle_btn.configure(
-                    text=tr_text("● 📌 保持置頂：開"),
+                    text=t("tab1.pin_top_on"),
                     bg=_pal.get("accent", "#2563EB"),
                     fg=_pal.get("accent_fg", "#FFFFFF"),
                 )
             else:
                 pin_toggle_btn.configure(
-                    text=tr_text("○ 📌 保持置頂：關"),
+                    text=t("tab1.pin_top_off"),
                     bg=_pal.get("card_alt", "#F1F5F9"),
                     fg=_pal.get("muted", "#64748B"),
                 )
@@ -12182,8 +12215,11 @@ class ClipperApp(tk.Tk):
             except Exception:
                 pass
             _sync_pin_btn_style()
+            if pin_tip_win[0] is not None:
+                _show_pin_tip()
 
         def _close_dlg() -> None:
+            _hide_pin_tip()
             try:
                 if getattr(self, "_cloud_trim_dlg", None) is dlg:
                     self._cloud_trim_dlg = None
@@ -12203,7 +12239,12 @@ class ClipperApp(tk.Tk):
 
         _sync_pin_btn_style()
         pin_toggle_btn.bind("<Button-1>", _toggle_pin)
+        pin_toggle_btn.bind("<Enter>", _show_pin_tip)
+        pin_toggle_btn.bind("<Leave>", _hide_pin_tip)
         pin_toggle_btn.pack(side="left", padx=(0, 6))
+        dlg._pin_toggle_btn = pin_toggle_btn
+        dlg._pin_top_var = pin_top_var
+        dlg._toggle_pin = _toggle_pin
         ttk.Button(btn_row, text="取消", command=_close_dlg).pack(side="right")
 
         dlg.protocol("WM_DELETE_WINDOW", _close_dlg)
