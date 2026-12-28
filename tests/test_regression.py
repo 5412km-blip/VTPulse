@@ -23293,159 +23293,31 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
         finally:
             i18n.set_language(orig_lang)
 
-    def test_screenshots_dir_and_bridge_remote_screenshot_fallback(self) -> None:
-        """驗證截圖專用目錄 screenshots/、四語鍵值與橋接 download_screenshot（具體原因碼／SSRF 防護／封面縮圖防覆寫／僅本機攔截）。"""
-        import subprocess as sp
-        from types import SimpleNamespace
-        from unittest import mock
-        import i18n
-        import local_bridge
-
+    def test_screenshots_dir_retained_and_bridge_download_screenshot_removed(self) -> None:
+        """驗證剪裁器暫停截圖與 screenshots/ 資料夾入口完整保留，且橋接端已移除 download_screenshot 分支。"""
         proj_root = Path(__file__).resolve().parent.parent
-        new_keys = (
-            "trim.open_screenshots_btn",
-            "trim.snapshot_saved_dir",
-            "bridge.screenshot_queued",
-            "bridge.screenshot_fallback_thumb",
-            "bridge.screenshot_restricted",
-            "bridge.screenshot_restricted_detail",
-            "bridge.screenshot_local_only_blocked",
-        )
+        kept_keys = ("trim.open_screenshots_btn", "trim.snapshot_saved_dir")
         for lang in ("zh-TW", "en", "ja", "ko"):
             data = json.loads((proj_root / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
-            for k in new_keys:
+            for k in kept_keys:
                 self.assertIn(k, data, f"{lang}.json 缺少 {k}")
                 self.assertTrue(str(data[k]).strip(), f"{lang}.json 的 {k} 不可為空")
-        zh_data = json.loads((proj_root / "locales" / "zh-TW.json").read_text(encoding="utf-8"))
-        self.assertIn("封面縮圖", zh_data["bridge.screenshot_fallback_thumb"])
-        self.assertIn("{reason}", zh_data["bridge.screenshot_fallback_thumb"])
+            for removed_k in (
+                "bridge.screenshot_queued",
+                "bridge.screenshot_fallback_thumb",
+                "bridge.screenshot_restricted",
+                "bridge.screenshot_restricted_detail",
+                "bridge.screenshot_local_only_blocked",
+            ):
+                self.assertNotIn(removed_k, data, f"{lang}.json 應已移除 {removed_k}")
 
-        orig_lang = i18n.get_language()
-        i18n.set_language("zh-TW")
-        try:
-            with tempfile.TemporaryDirectory() as td:
-                out_dir = Path(td) / "screenshots"
-                dummy_app = SimpleNamespace(
-                    _get_selected_browser=lambda: "",
-                    _get_screenshots_dir=lambda: out_dir,
-                    local_only_privacy_var=SimpleNamespace(get=lambda: False),
-                )
-
-                # 路徑 1：優先 yt-dlp -g + ffmpeg 單幀擷取成功（帶 CREATE_NO_WINDOW 與 SSRF 驗證）
-                seen_flags = []
-
-                def _fake_run_frame(cmd, **_kw):
-                    seen_flags.append(_kw.get("creationflags", 0))
-                    if "-g" in cmd:
-                        return SimpleNamespace(returncode=0, stdout=b"https://cdn.example.com/live.mp4\n", stderr=b"")
-                    Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\nframe")
-                    return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
-
-                with mock.patch.object(converter, "get_ffmpeg_bin", return_value="ffmpeg"), \
-                        mock.patch.object(converter.shutil, "which", return_value="yt-dlp"), \
-                        mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", return_value=True), \
-                        mock.patch.object(sp, "run", side_effect=_fake_run_frame):
-                    saved, kind, reason = converter.ClipperApp._capture_remote_video_screenshot(
-                        dummy_app,
-                        "https://www.youtube.com/watch?v=abc123",
-                        playhead_sec=12.5,
-                        title="測試影片",
-                        output_dir=out_dir,
-                    )
-                self.assertEqual(kind, "frame")
-                self.assertEqual(reason, "")
-                self.assertTrue(saved.is_file())
-                self.assertEqual(saved.parent, out_dir)
-                if os.name == "nt":
-                    self.assertTrue(all(f == sp.CREATE_NO_WINDOW for f in seen_flags))
-
-                # 路徑 2：yt-dlp -g 失敗（含具體原因碼與 stderr 摘要）-> 降級下載「封面縮圖」且不誤蓋既有檔
-                seen_thumb_names = []
-
-                def _fake_dl_thumb(**kw):
-                    cname = kw["custom_filename"]
-                    seen_thumb_names.append(cname)
-                    f = Path(kw["output_dir"]) / f"{cname}.jpg"
-                    f.write_bytes(b"\xff\xd8\xffthumb")
-                    return [f]
-
-                def _fake_run_yt_fail(cmd, **_kw):
-                    return SimpleNamespace(returncode=1, stdout=b"", stderr=b"ERROR: Sign in to confirm your age\n")
-
-                with mock.patch.object(converter, "get_ffmpeg_bin", return_value="ffmpeg"), \
-                        mock.patch.object(converter.shutil, "which", return_value="yt-dlp"), \
-                        mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", return_value=True), \
-                        mock.patch.object(sp, "run", side_effect=_fake_run_yt_fail), \
-                        mock.patch.object(
-                            converter,
-                            "resolve_video_thumbnail_url",
-                            return_value=("https://i.ytimg.com/vi/abc123/maxresdefault.jpg", "縮圖標題"),
-                        ), \
-                        mock.patch.object(converter, "download_image_or_gif", side_effect=_fake_dl_thumb):
-                    saved2, kind2, reason2 = converter.ClipperApp._capture_remote_video_screenshot(
-                        dummy_app,
-                        "https://www.youtube.com/watch?v=abc123",
-                        output_dir=out_dir,
-                    )
-                    # 第二次下載相同影片封面縮圖不得覆寫既有檔
-                    saved2b, kind2b, _reason2b = converter.ClipperApp._capture_remote_video_screenshot(
-                        dummy_app,
-                        "https://www.youtube.com/watch?v=abc123",
-                        output_dir=out_dir,
-                    )
-                self.assertEqual(kind2, "thumbnail")
-                self.assertEqual(kind2b, "thumbnail")
-                self.assertIn("yt_dlp_exit_1", reason2)
-                self.assertIn("Sign in to confirm your age", reason2)
-                self.assertIn("_cover_thumb", saved2.name)
-                self.assertTrue(saved2b.name.endswith("_cover_thumb_2.jpg"), saved2b.name)
-                self.assertNotEqual(saved2, saved2b)
-
-                # 路徑 3：yt-dlp -g 回傳內網位址被 SSRF 攔截 -> 記錄 stream_url_ssrf_blocked
-                def _fake_run_ssrf(cmd, **_kw):
-                    return SimpleNamespace(returncode=0, stdout=b"http://127.0.0.1:8080/internal.mp4\n", stderr=b"")
-
-                with mock.patch.object(converter, "get_ffmpeg_bin", return_value="ffmpeg"), \
-                        mock.patch.object(converter.shutil, "which", return_value="yt-dlp"), \
-                        mock.patch.object(sp, "run", side_effect=_fake_run_ssrf), \
-                        mock.patch.object(converter, "resolve_video_thumbnail_url", return_value=("", "")):
-                    with self.assertRaises(RuntimeError) as ctx_ssrf:
-                        converter.ClipperApp._capture_remote_video_screenshot(
-                            dummy_app,
-                            "https://www.youtube.com/watch?v=abc123",
-                            output_dir=out_dir,
-                        )
-                self.assertIn("stream_url_ssrf_blocked", str(ctx_ssrf.exception))
-
-                # 路徑 4：ffmpeg 擷取失敗（含 exit code 與 stderr 摘要）且無縮圖 -> 拋出具體失敗原因
-                def _fake_run_ff_fail(cmd, **_kw):
-                    if "-g" in cmd:
-                        return SimpleNamespace(returncode=0, stdout=b"https://cdn.example.com/live.mp4\n", stderr=b"")
-                    return SimpleNamespace(returncode=1, stdout=b"", stderr=b"HTTP error 403 Forbidden\n")
-
-                with mock.patch.object(converter, "get_ffmpeg_bin", return_value="ffmpeg"), \
-                        mock.patch.object(converter.shutil, "which", return_value="yt-dlp"), \
-                        mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", return_value=True), \
-                        mock.patch.object(sp, "run", side_effect=_fake_run_ff_fail), \
-                        mock.patch.object(converter, "resolve_video_thumbnail_url", return_value=("", "")):
-                    with self.assertRaises(RuntimeError) as ctx_ff:
-                        converter.ClipperApp._capture_remote_video_screenshot(
-                            dummy_app,
-                            "https://members.example.com/private",
-                            output_dir=out_dir,
-                        )
-                self.assertIn("ffmpeg_exit_1", str(ctx_ff.exception))
-                self.assertIn("403 Forbidden", str(ctx_ff.exception))
-
-                # 路徑 5：僅本機隱私模式攔截線上截圖
-                dummy_app.local_only_privacy_var = SimpleNamespace(get=lambda: True)
-                with self.assertRaises(ValueError) as ctx_priv:
-                    converter.ClipperApp._enqueue_bridge_screenshot_download(
-                        dummy_app, {"url": "https://www.youtube.com/watch?v=abc123"}
-                    )
-                self.assertIn("僅本機", str(ctx_priv.exception))
-        finally:
-            i18n.set_language(orig_lang)
+        lb_src = (proj_root / "local_bridge.py").read_text(encoding="utf-8")
+        conv_src = (proj_root / "converter.py").read_text(encoding="utf-8")
+        self.assertNotIn("download_screenshot", lb_src)
+        self.assertNotIn("download_screenshot", conv_src)
+        self.assertNotIn("_capture_remote_video_screenshot", conv_src)
+        self.assertIn("def _get_screenshots_dir(", conv_src)
+        self.assertIn("def _open_screenshots_dir(", conv_src)
 
 
 if __name__ == "__main__":

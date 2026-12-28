@@ -1664,10 +1664,5 @@
   "trim.snapshot_no_ffmpeg": "ffmpeg not found; cannot capture snapshot.",
   "trim.snapshot_busy": "Capturing snapshot...",
   "trim.open_screenshots_btn": "📂 Screenshots",
-  "trim.snapshot_saved_dir": "✓ Snapshot saved to {dirname}/: {filename}",
-  "bridge.screenshot_queued": "Added to background screenshot queue; will save to screenshots/.",
-  "bridge.screenshot_fallback_thumb": "[Browser Extension] Frame capture failed ({reason}); fell back to saving cover thumbnail to screenshots/: {filename}",
-  "bridge.screenshot_restricted": "This page is restricted (DRM/auth/hotlink) and cannot capture a frame or thumbnail (download the video and use the trimmer snapshot instead).",
-  "bridge.screenshot_restricted_detail": "Failed to capture video frame ({reason}) and no cover thumbnail is available (download the video and use the trimmer snapshot instead).",
-  "bridge.screenshot_local_only_blocked": "Local-only privacy mode is active; online video screenshot capture is blocked."
+  "trim.snapshot_saved_dir": "✓ Snapshot saved to {dirname}/: {filename}"
 }

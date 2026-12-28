@@ -1591,9 +1591,15 @@ async function run() {
       const messages = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "browser_extension", "_locales", lang, "messages.json"), "utf8"));
       assert.ok(messages.menu_download_video.message.startsWith("🎞️ "));
       assert.ok(messages.menu_download_thumbnail.message.startsWith("⬇️ "));
+      assert.strictEqual(messages.menu_download_screenshot, undefined, `menu_download_screenshot should be removed in ${lang}`);
       assert.ok(messages.card_detected_media.message.startsWith("📡 "));
       assert.ok(!/VTPulse:|VTSpulse:/.test(messages.menu_download_video.message + messages.menu_download_thumbnail.message));
     }
+    const bgSrc = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "background.js"), "utf8");
+    const i18nSrc = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    assert.strictEqual(bgSrc.indexOf("clipper-download-screenshot"), -1, "background.js should not register clipper-download-screenshot");
+    assert.strictEqual(bgSrc.indexOf("download_screenshot"), -1, "background.js should not dispatch download_screenshot");
+    assert.strictEqual(i18nSrc.indexOf("menu_download_screenshot"), -1, "i18n.js should not contain menu_download_screenshot");
   }
   {
     const popupHtml = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.html"), "utf8");

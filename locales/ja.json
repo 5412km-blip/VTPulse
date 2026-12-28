@@ -1664,10 +1664,5 @@
   "trim.snapshot_no_ffmpeg": "ffmpeg が見つからないため、スクリーンショットを保存できません。",
   "trim.snapshot_busy": "スクリーンショットを保存中...",
   "trim.open_screenshots_btn": "📂 スクショフォルダ",
-  "trim.snapshot_saved_dir": "✓ {dirname}/ に保存しました：{filename}",
-  "bridge.screenshot_queued": "バックグラウンドのスクリーンショットキューに追加しました（保存先：screenshots/）。",
-  "bridge.screenshot_fallback_thumb": "[ブラウザ連携] 動画フレームの取得に失敗（{reason}）したため、カバーサムネイルを screenshots/ に保存しました：{filename}",
-  "bridge.screenshot_restricted": "このページは制限（権限・保護など）によりフレームやサムネイルを取得できません（動画を保存後にトリミング画面で保存してください）。",
-  "bridge.screenshot_restricted_detail": "動画フレームを取得できず（{reason}）、カバーサムネイルも取得できませんでした（動画を保存後にトリミング画面で保存してください）。",
-  "bridge.screenshot_local_only_blocked": "ローカル専用プライバシーモードが有効なため、オンライン動画のスクリーンショット取得をブロックしました。"
+  "trim.snapshot_saved_dir": "✓ {dirname}/ に保存しました：{filename}"
 }
