@@ -1231,6 +1231,12 @@ def translate_srt_segments(
     glossary_pairs: Optional[Sequence[Tuple[str, str]]] = None,
     streamer_memory_prompt: str = "",
     batch_size: int = 40,
+    context_window: int = 3,
+    initial_context_lines: Optional[Sequence[str]] = None,
+    segment_context_overrides: Optional[Dict[int, Sequence[str]]] = None,
+    colloquial_style: bool = True,
+    style_hint: str = "",
+    fallback_models: Optional[Sequence[str]] = None,
     local_only: bool = False,
     cancel_event: Optional[threading.Event] = None,
     log: Optional[Callable[[str], None]] = None,
@@ -1239,8 +1245,10 @@ def translate_srt_segments(
 ) -> List[SrtSegment]:
     """
     將字幕片段批次翻譯／校對為指定目標語言（zh-TW / zh-CN / ja / ko / id / en / de / fr / auto_proofread），
-    內建「前後文同音錯字自動糾錯＋專有名詞強制對照表＋逐批完整性守門與縮批自動重試」，嚴格保留原句序號與起訖時間軸。
-    若提供 report_out 字典，將填入 untranslated_indices / failed_batches / retried_batches / recovered_count 等中繼資訊。
+    內建「前文滑動視窗參考＋實況口語風格提示＋專有名詞強制對照表＋逐批完整性守門、縮批與第 2 輪保守直譯／備援路由」，
+    嚴格保留原句序號與起訖時間軸。
+    若提供 report_out 字典，將填入 untranslated_indices / failed_batches / retried_batches / recovered_count /
+    conservative_recovered_count 等中繼資訊。
     """
     if not segments or not target_lang or target_lang == TARGET_LANG_NONE:
         if report_out is not None:
@@ -1253,6 +1261,7 @@ def translate_srt_segments(
                 "failed_batches": [],
                 "retried_batches": 0,
                 "recovered_count": 0,
+                "conservative_recovered_count": 0,
             })
         return list(segments)
 
@@ -1281,12 +1290,41 @@ def translate_srt_segments(
         )
 
     client = None
+    genai_types: Any = None
     if not use_openai:
         if not api_key:
             raise RuntimeError(tr_log("尚未設定 Gemini API Key，請先在主畫面「AI 設定」填入金鑰，或改選「不翻譯」。"))
         from google import genai  # type: ignore
 
+        try:
+            from google.genai import types as _g_types  # type: ignore
+            genai_types = _g_types
+        except Exception:
+            genai_types = None
         client = _build_genai_client_with_timeout(genai, api_key, 90.0)
+
+    eff_ctx_window = max(0, min(6, int(context_window)))
+    init_ctx_clean: List[str] = [
+        str(ln).strip() for ln in (initial_context_lines or ()) if str(ln or "").strip()
+    ]
+    non_chat_tokens = ("embed", "rerank", "whisper", "tts", "moderation")
+    eff_fallback_model = ""
+    for raw_fb in (fallback_models or ()):
+        cand_m = str(raw_fb or "").strip()
+        if not cand_m or cand_m == model_name:
+            continue
+        if any(tok in cand_m.lower() for tok in non_chat_tokens):
+            continue
+        if eff_local_only:
+            try:
+                from llm_client import is_cloud_proxy_model_name
+
+                if is_cloud_proxy_model_name(cand_m):
+                    continue
+            except Exception:
+                pass
+        eff_fallback_model = cand_m
+        break
 
     glossary_lines: List[str] = []
     glossary_ref_terms: List[str] = []
@@ -1310,17 +1348,92 @@ def translate_srt_segments(
         glossary_lines.append(streamer_memory_prompt.strip())
     glossary_block = ("\n".join(glossary_lines) + "\n") if glossary_lines else ""
 
-    def _build_prompt(sub_chunk: Sequence[SrtSegment], *, strict_retry: bool = False) -> str:
+    clean_style_hint = str(style_hint or "").strip()
+
+    def _collect_context_lines(
+        batch_start: int,
+        local_first_idx: int = 0,
+        resolved_in_batch: Optional[Dict[int, str]] = None,
+    ) -> List[str]:
+        """收集目標句段前最近 eff_ctx_window 句已譯文作為唯讀參考（不計入輸出句數）。"""
+        if eff_ctx_window <= 0:
+            return []
+        global_idx = batch_start + local_first_idx
+        if segment_context_overrides and global_idx in segment_context_overrides:
+            override_lines = [
+                str(x).strip() for x in segment_context_overrides[global_idx] if str(x or "").strip()
+            ]
+            if override_lines:
+                return override_lines[-eff_ctx_window:]
+
+        collected_rev: List[str] = []
+        if resolved_in_batch and local_first_idx > 0:
+            for prev_local in range(local_first_idx - 1, -1, -1):
+                if len(collected_rev) >= eff_ctx_window:
+                    break
+                val = str(resolved_in_batch.get(prev_local) or "").strip()
+                if val:
+                    collected_rev.append(val)
+                else:
+                    break
+        if len(collected_rev) < eff_ctx_window and out:
+            need = eff_ctx_window - len(collected_rev)
+            for prev_seg in reversed(out[-need:]):
+                val = str(prev_seg.text or "").strip()
+                if val:
+                    collected_rev.append(val)
+                    if len(collected_rev) >= eff_ctx_window:
+                        break
+        if len(collected_rev) < eff_ctx_window and batch_start == 0 and local_first_idx == 0 and init_ctx_clean:
+            need = eff_ctx_window - len(collected_rev)
+            for val in reversed(init_ctx_clean[-need:]):
+                collected_rev.append(val)
+                if len(collected_rev) >= eff_ctx_window:
+                    break
+        collected_rev.reverse()
+        return collected_rev[-eff_ctx_window:]
+
+    def _format_context_block(ctx_lines: Sequence[str]) -> str:
+        if not ctx_lines:
+            return ""
+        safe_items = []
+        for idx_c, raw_c in enumerate(ctx_lines, start=1):
+            sanitized = str(raw_c).replace("{", "（").replace("}", "）").replace("\n", " ").strip()
+            if sanitized:
+                safe_items.append(f"  - [前句 {idx_c}] {sanitized}")
+        if not safe_items:
+            return ""
+        if is_auto_proofread:
+            header = "【前文已校對參考（僅供延續主詞、人稱與語境連貫，嚴禁將前句參考列入輸出 JSON，輸出鍵數須與下方待校對字幕完全一致）】："
+        else:
+            header = "【前文已譯參考（僅供延續人稱代名詞、主詞與實況語境連貫，嚴禁將前句參考列入輸出 JSON，輸出鍵數須與下方待處理字幕完全一致）】："
+        return header + "\n" + "\n".join(safe_items) + "\n"
+
+    def _build_prompt(
+        sub_chunk: Sequence[SrtSegment],
+        *,
+        strict_retry: bool = False,
+        conservative_retry: bool = False,
+        context_lines: Optional[Sequence[str]] = None,
+    ) -> str:
         numbered = {str(i + 1): seg.text for i, seg in enumerate(sub_chunk)}
-        retry_note = (
-            "【重要重試要求】前次輸出有遺漏鍵值或未翻譯原文；本次請逐句完整翻譯並輸出全部鍵名，嚴禁省略鍵值或直接照抄非專有名詞的外語句子。\n"
-            if strict_retry
-            else ""
-        )
+        context_block = _format_context_block(context_lines or ())
+        if conservative_retry:
+            retry_note = (
+                f"【保守直譯備援模式】前次翻譯仍有外語原文殘留或缺漏；本次請改採保守、忠實直譯策略，"
+                f"逐句完整譯為「{lang_desc}」（句中夾雜的非專有名詞外語詞彙亦須完整譯出，嚴禁照抄外語原句或遺漏任何數字鍵名）。\n"
+            )
+        elif strict_retry:
+            retry_note = (
+                "【重要重試要求】前次輸出有遺漏鍵值或未翻譯原文；本次請逐句完整翻譯並輸出全部鍵名，嚴禁省略鍵值或直接照抄非專有名詞的外語句子。\n"
+            )
+        else:
+            retry_note = ""
+
         if is_auto_proofread:
             return (
                 "你是專業 VTuber 影片字幕校對師。請對以下 JSON 物件中的每一句字幕進行原文校對：\n"
-                f"{glossary_block}{retry_note}"
+                f"{glossary_block}{context_block}{retry_note}"
                 "規則：\n"
                 "1. **嚴格保留每句原本的語言**（日文保持日文、英文保持英文、韓文保持韓文、中文保持繁體中文），絕對不可翻譯成其他語言。\n"
                 "2. 原文來自語音辨識（ASR），請結合前後文與專有名詞參考修正同音錯字、人名誤植與語意斷句。\n"
@@ -1330,15 +1443,32 @@ def translate_srt_segments(
                 "6. 只輸出純 JSON 物件，不要加任何解釋文字。\n\n"
                 f"待校對字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
             )
+
+        if conservative_retry:
+            style_rule = (
+                "5. 以準確完整傳達原意為第一優先，依前文參考維持人稱代名詞與主詞一致，語句自然通順；若原本已是目標語言，請修正同音錯字與語意即可。\n"
+            )
+        elif colloquial_style:
+            extra_style = f"（補充風格：{clean_style_hint}）" if clean_style_hint else ""
+            style_rule = (
+                "5. 語氣採用自然流暢的 VTuber 實況口語與聊天室互動風格（貼合直播／精華切片節奏，避免生硬書面語或機翻腔，適度保留驚嘆與口語語感但不無中生有），"
+                f"並依前文參考維持人稱代名詞（我／你／他／大家）與主詞連貫一致{extra_style}；若原本已是目標語言，請修正同音錯字與語意即可。\n"
+            )
+        else:
+            extra_style = f"（補充風格：{clean_style_hint}）" if clean_style_hint else ""
+            style_rule = (
+                f"5. 語氣自然流暢、適合影片字幕閱讀，並依前文參考維持代名詞與主詞一致{extra_style}；若原本已是目標語言，請修正同音錯字與語意即可。\n"
+            )
+
         return (
             f"你是專業 VTuber 影片字幕翻譯與校對師。請將以下 JSON 物件中的每一句字幕翻譯／校對為「{lang_desc}」。\n"
-            f"{glossary_block}{retry_note}"
+            f"{glossary_block}{context_block}{retry_note}"
             "規則：\n"
             "1. 原文可能來自語音辨識（ASR）而含有同音錯字或人名誤植，請先結合整段前後文與專有名詞參考還原正確原意，修正錯字後再自然翻譯。\n"
             "2. 若上方提供了「強制專有名詞譯文對照表」，凡出現對應詞彙或其同音誤植，一律必須嚴格使用指定譯文，不可自行換字。\n"
-            "3. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子。\n"
+            "3. 必須嚴格保留原本的數字鍵名（\"1\", \"2\", ...），不可增減或合併句子，亦不可將前文參考句計入輸出。\n"
             "4. 只輸出純 JSON 物件，不要加任何解釋文字。\n"
-            "5. 語氣自然口語、適合影片字幕閱讀；若原本已是目標語言，請修正同音錯字與語意即可。\n"
+            f"{style_rule}"
             "6. 嚴格遵守影片字幕風格：每行句尾嚴禁加上逗號（、，）與句號（。），僅保留表達語氣所需的標點（如 ？、！、…、～）。\n\n"
             f"待處理字幕：\n{json.dumps(numbered, ensure_ascii=False)}"
         )
@@ -1352,7 +1482,14 @@ def translate_srt_segments(
 
     _retry_markers = ("429", "503", "resource_exhausted", "unavailable", "overloaded", "too many requests", "high demand")
 
-    def _invoke_llm(prompt_text: str) -> str:
+    def _invoke_llm(
+        prompt_text: str,
+        *,
+        temperature: float = 0.2,
+        target_model: str = "",
+    ) -> str:
+        eff_model = (target_model or model_name).strip() or model_name
+        eff_temp = max(0.0, min(1.0, float(temperature)))
         raw_resp = ""
         max_retries = 3
         for attempt in range(max_retries + 1):
@@ -1365,9 +1502,9 @@ def translate_srt_segments(
                         eff_url += "/chat/completions"
                     req_body = json.dumps(
                         {
-                            "model": model_name,
+                            "model": eff_model,
                             "messages": [{"role": "user", "content": prompt_text}],
-                            "temperature": 0.2,
+                            "temperature": eff_temp,
                         },
                         ensure_ascii=False,
                     ).encode("utf-8")
@@ -1381,15 +1518,25 @@ def translate_srt_segments(
                 else:
                     assert client is not None
 
-                    def _call_gemini(p_txt: str = prompt_text) -> str:
-                        r = client.models.generate_content(model=model_name, contents=p_txt)
+                    def _call_gemini(p_txt: str = prompt_text, m_id: str = eff_model, t_val: float = eff_temp) -> str:
+                        if genai_types is not None:
+                            try:
+                                r = client.models.generate_content(
+                                    model=m_id,
+                                    contents=p_txt,
+                                    config=genai_types.GenerateContentConfig(temperature=t_val),
+                                )
+                                return str(getattr(r, "text", "") or "")
+                            except TypeError:
+                                pass
+                        r = client.models.generate_content(model=m_id, contents=p_txt)
                         return str(getattr(r, "text", "") or "")
 
                     try:
                         raw_resp = _run_with_daemon_timeout(
                             _call_gemini,
                             90.0,
-                            tr_log(f"Gemini 字幕翻譯逾時（超過 90 秒，模型：{model_name}）。"),
+                            tr_log(f"Gemini 字幕翻譯逾時（超過 90 秒，模型：{eff_model}）。"),
                         )
                     except TimeoutError as exc:
                         raise RuntimeError(str(exc)) from exc
@@ -1449,7 +1596,9 @@ def translate_srt_segments(
     failed_batches: List[Dict[str, Any]] = []
     retried_batches = 0
     recovered_count = 0
+    conservative_recovered_count = 0
     max_shrink_rounds = 2
+    fallback_model_disabled = False
 
     for start_i in range(0, total, eff_batch):
         if cancel_event is not None and cancel_event.is_set():
@@ -1462,7 +1611,12 @@ def translate_srt_segments(
             pct = min(98.0, 50.0 + (start_i / max(1, total)) * 48.0)
             progress_cb(pct, tr_log(f"翻譯字幕中 {start_i}/{total}..."))
 
-        raw_resp = _invoke_llm(_build_prompt(chunk, strict_retry=False))
+        batch_ctx = _collect_context_lines(start_i, 0, None)
+        raw_resp = _invoke_llm(
+            _build_prompt(chunk, strict_retry=False, conservative_retry=False, context_lines=batch_ctx),
+            temperature=0.2,
+            target_model=model_name,
+        )
         resolved_map, missing_local, suspected_local = _evaluate_sub_response(chunk, raw_resp)
         missing_set: Set[int] = set(missing_local)
         suspected_set: Set[int] = set(suspected_local)
@@ -1476,58 +1630,137 @@ def translate_srt_segments(
             prev_sub_bs = len(chunk)
             chunk_recovered = 0
             eff_max_rounds = 1 if len(chunk) == 1 else max_shrink_rounds
+            attempted_sigs: Dict[int, Set[Tuple[int, str, str]]] = {
+                idx: {(len(chunk), "normal", model_name)} for idx in pending_local
+            }
 
-            for retry_round in range(1, eff_max_rounds + 1):
-                if not pending_local:
-                    break
+            retry_round = 1
+            while retry_round <= eff_max_rounds and pending_local:
                 if cancel_event is not None and cancel_event.is_set():
                     raise RuntimeError(tr_log("使用者已中止字幕翻譯。"))
-                if retry_round == 1:
+
+                # 第 1 輪（chunk > 1）：標準折半縮批重試；
+                # 第 2 輪起（或單句殘留重試）：自動切換為保守逐句／微批直譯模式＋低溫（0.05/0.0）＋備援模型路由，避免同參數空轉
+                is_conservative = (len(chunk) == 1) or (retry_round >= 2)
+                if not is_conservative:
                     half_chunk = max(1, len(chunk) // 2)
                     sub_bs = min(len(pending_local), half_chunk)
                     if sub_bs == len(pending_local) and len(pending_local) > 1 and len(pending_local) == len(chunk):
                         sub_bs = max(1, len(pending_local) // 2)
+                    round_temp = 0.15
+                    active_retry_model = model_name
+                    mode_tag = "strict"
                 else:
-                    sub_bs = max(1, min(len(pending_local), max(1, prev_sub_bs // 2)))
+                    if len(pending_local) <= 4 or retry_round >= 3:
+                        sub_bs = 1
+                    else:
+                        sub_bs = max(1, min(2, max(1, prev_sub_bs // 2)))
+                    round_temp = 0.0 if sub_bs == 1 else 0.05
+                    active_retry_model = (
+                        eff_fallback_model
+                        if (eff_fallback_model and not fallback_model_disabled)
+                        else model_name
+                    )
+                    mode_tag = "conservative"
+
+                # 防空轉檢查：過濾掉已經以完全相同 (sub_bs, mode_tag, active_retry_model) 嘗試過的索引
+                runnable_local = [
+                    idx
+                    for idx in pending_local
+                    if (sub_bs, mode_tag, active_retry_model) not in attempted_sigs.setdefault(idx, set())
+                ]
+                if not runnable_local:
+                    break
+                for idx in runnable_local:
+                    attempted_sigs[idx].add((sub_bs, mode_tag, active_retry_model))
                 prev_sub_bs = sub_bs
 
-                pending_global = [start_i + idx + 1 for idx in pending_local]
+                pending_global = [start_i + idx + 1 for idx in runnable_local]
                 reason_txt = _format_batch_issue_reason(
                     has_missing=bool(missing_set),
                     has_suspected=bool(suspected_set),
                     has_call_error=had_call_error,
                 )
                 if log:
-                    log(
-                        t(
-                            "srt_translate.retry_batch_log",
-                            ranges=format_segment_index_ranges(pending_global),
-                            count=len(pending_local),
-                            reason=reason_txt,
-                            sub_batch=sub_bs,
-                            round=retry_round,
-                            max_rounds=eff_max_rounds,
+                    if is_conservative:
+                        log(
+                            t(
+                                "srt_translate.conservative_retry_log",
+                                ranges=format_segment_index_ranges(pending_global),
+                                count=len(runnable_local),
+                                reason=reason_txt,
+                                sub_batch=sub_bs,
+                                model=active_retry_model,
+                                round=retry_round,
+                                max_rounds=eff_max_rounds,
+                            )
                         )
-                    )
+                    else:
+                        log(
+                            t(
+                                "srt_translate.retry_batch_log",
+                                ranges=format_segment_index_ranges(pending_global),
+                                count=len(runnable_local),
+                                reason=reason_txt,
+                                sub_batch=sub_bs,
+                                round=retry_round,
+                                max_rounds=eff_max_rounds,
+                            )
+                        )
 
                 next_missing: Set[int] = set()
                 next_suspected: Set[int] = set()
-                for sub_pos in range(0, len(pending_local), sub_bs):
-                    sub_local_idxs = pending_local[sub_pos : sub_pos + sub_bs]
+                round_recovered = 0
+                for sub_pos in range(0, len(runnable_local), sub_bs):
+                    sub_local_idxs = runnable_local[sub_pos : sub_pos + sub_bs]
                     sub_segs = [chunk[idx] for idx in sub_local_idxs]
+                    sub_ctx = _collect_context_lines(start_i, sub_local_idxs[0], resolved_map)
+                    sub_prompt = _build_prompt(
+                        sub_segs,
+                        strict_retry=not is_conservative,
+                        conservative_retry=is_conservative,
+                        context_lines=sub_ctx,
+                    )
                     try:
-                        sub_resp = _invoke_llm(_build_prompt(sub_segs, strict_retry=True))
+                        sub_resp = _invoke_llm(
+                            sub_prompt,
+                            temperature=round_temp,
+                            target_model=active_retry_model,
+                        )
                     except Exception as retry_exc:
                         if _is_fatal_translation_error(retry_exc) or (cancel_event is not None and cancel_event.is_set()):
                             raise
-                        had_call_error = True
-                        next_missing.update(sub_local_idxs)
-                        continue
+                        # 若備援模型路由不存在或失敗，自動降級回主模型保守直譯，絕不中斷整批
+                        if is_conservative and active_retry_model != model_name:
+                            fallback_model_disabled = True
+                            active_retry_model = model_name
+                            try:
+                                for idx in sub_local_idxs:
+                                    attempted_sigs[idx].add((sub_bs, mode_tag, model_name))
+                                sub_resp = _invoke_llm(
+                                    sub_prompt,
+                                    temperature=round_temp,
+                                    target_model=model_name,
+                                )
+                            except Exception as primary_exc:
+                                if _is_fatal_translation_error(primary_exc) or (cancel_event is not None and cancel_event.is_set()):
+                                    raise
+                                had_call_error = True
+                                next_missing.update(sub_local_idxs)
+                                continue
+                        else:
+                            had_call_error = True
+                            next_missing.update(sub_local_idxs)
+                            continue
+
                     sub_ok, sub_miss, sub_susp = _evaluate_sub_response(sub_segs, sub_resp)
                     for k_local, val in sub_ok.items():
                         orig_local_idx = sub_local_idxs[k_local]
                         resolved_map[orig_local_idx] = val
                         chunk_recovered += 1
+                        round_recovered += 1
+                        if is_conservative:
+                            conservative_recovered_count += 1
                     for k_local in sub_miss:
                         next_missing.add(sub_local_idxs[k_local])
                     for k_local in sub_susp:
@@ -1536,6 +1769,18 @@ def translate_srt_segments(
                 missing_set = next_missing
                 suspected_set = next_suspected
                 pending_local = sorted(missing_set | suspected_set)
+
+                # 若第 2 輪因待重試句數較多而用了微批（sub_bs > 1），且本輪已有進展、僅剩 1～3 句頑固殘留，
+                # 自動擴充最後一輪逐句（sub_bs=1）保守直譯收尾
+                if (
+                    retry_round == 2
+                    and eff_max_rounds == 2
+                    and sub_bs > 1
+                    and 1 <= len(pending_local) <= 3
+                    and (round_recovered > 0 or not had_call_error)
+                ):
+                    eff_max_rounds = 3
+                retry_round += 1
 
             recovered_count += chunk_recovered
             if not pending_local and chunk_recovered > 0 and log:
@@ -1597,6 +1842,7 @@ def translate_srt_segments(
             "failed_batches": failed_batches,
             "retried_batches": retried_batches,
             "recovered_count": recovered_count,
+            "conservative_recovered_count": conservative_recovered_count,
         })
 
     if untranslated_sorted and log:
@@ -1693,6 +1939,9 @@ def retranslate_residual_srt_file(
     strict_post_replacements: Optional[Sequence[Tuple[str, str]]] = None,
     streamer_memory_prompt: str = "",
     batch_size: int = 20,
+    context_window: int = 3,
+    colloquial_style: bool = True,
+    fallback_models: Optional[Sequence[str]] = None,
     local_only: bool = False,
     create_backup: bool = True,
     target_indices: Optional[Sequence[int]] = None,
@@ -1768,6 +2017,29 @@ def retranslate_residual_srt_file(
             )
         )
 
+    eff_ctx_win = max(0, min(6, int(context_window)))
+    detected_set = set(detected_indices)
+    seg_ctx_overrides: Dict[int, List[str]] = {}
+    if eff_ctx_win > 0:
+        for sub_idx, global_one_based in enumerate(detected_indices):
+            prev_translated: List[str] = []
+            scan_pos = global_one_based - 2
+            while scan_pos >= 0 and len(prev_translated) < eff_ctx_win:
+                if (scan_pos + 1) not in detected_set:
+                    cand_prev = str(segments[scan_pos].text or "").strip()
+                    if cand_prev:
+                        prev_translated.append(cand_prev)
+                else:
+                    # 遇到緊鄰的待補翻句時停止回溯固定原文，交由滑動視窗在執行期接續剛翻好的前句
+                    if sub_idx > 0 and detected_indices[sub_idx - 1] == scan_pos + 1:
+                        break
+                scan_pos -= 1
+            prev_translated.reverse()
+            # 僅針對非連續跳躍起點（或首句）注入原 SRT 檔內緊鄰的已譯前文
+            is_contiguous_with_prev = (sub_idx > 0 and detected_indices[sub_idx - 1] == global_one_based - 1)
+            if prev_translated and (sub_idx == 0 or not is_contiguous_with_prev):
+                seg_ctx_overrides[sub_idx] = prev_translated
+
     subset_segs = [segments[idx - 1] for idx in detected_indices]
     sub_report: Dict[str, Any] = {}
     retranslated_subset = translate_srt_segments(
@@ -1781,6 +2053,11 @@ def retranslate_residual_srt_file(
         glossary_pairs=glossary_pairs,
         streamer_memory_prompt=streamer_memory_prompt,
         batch_size=max(1, min(int(batch_size), 20)),
+        context_window=eff_ctx_win,
+        initial_context_lines=seg_ctx_overrides.get(0),
+        segment_context_overrides=seg_ctx_overrides,
+        colloquial_style=colloquial_style,
+        fallback_models=fallback_models,
         local_only=local_only,
         cancel_event=cancel_event,
         log=log,

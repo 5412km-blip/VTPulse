@@ -7982,6 +7982,11 @@ class ClipperApp(tk.Tk):
             if llm_provider.lower() in (LLM_PROVIDER_OPENAI, "openai", "openai_compat", "ollama")
             else get_gemini_api_key()
         )
+        srt_Fallback_list: List[str] = (
+            []
+            if llm_provider.lower() in (LLM_PROVIDER_OPENAI, "openai", "openai_compat", "ollama")
+            else list(FALLBACK_MODELS)
+        )
         srt_params_override: dict[str, Any] = {
             "provider": llm_provider,
             "model_name": llm_model,
@@ -8234,6 +8239,9 @@ class ClipperApp(tk.Tk):
                                         pair_lang, selected_groups=item_glossary_groups
                                     ) if use_glossary else [],
                                     streamer_memory_prompt=srt_mem_prompt,
+                                    context_window=3,
+                                    colloquial_style=True,
+                                    fallback_models=srt_Fallback_list,
                                     local_only=srt_local_only,
                                     cancel_event=self._srt_stop_evt,
                                     log=self._srt_log,
@@ -8323,6 +8331,9 @@ class ClipperApp(tk.Tk):
                                     t_lang, selected_groups=item_glossary_groups
                                 ) if use_glossary else [],
                                 streamer_memory_prompt=srt_mem_prompt,
+                                context_window=3,
+                                colloquial_style=True,
+                                fallback_models=srt_Fallback_list,
                                 local_only=srt_local_only,
                                 cancel_event=self._srt_stop_evt,
                                 log=self._srt_log,
@@ -8494,6 +8505,11 @@ class ClipperApp(tk.Tk):
             if llm_provider.lower() in (LLM_PROVIDER_OPENAI, "openai", "openai_compat", "ollama")
             else get_gemini_api_key()
         )
+        srt_retrans_fallbacks: List[str] = (
+            []
+            if llm_provider.lower() in (LLM_PROVIDER_OPENAI, "openai", "openai_compat", "ollama")
+            else list(FALLBACK_MODELS)
+        )
         srt_params_override: dict[str, Any] = {
             "provider": llm_provider,
             "model_name": llm_model,
@@ -8562,6 +8578,9 @@ class ClipperApp(tk.Tk):
                         target_lang, strict_lang_only=True, selected_groups=item_glossary_groups
                     ) if use_glossary else [],
                     streamer_memory_prompt=srt_mem_prompt,
+                    context_window=3,
+                    colloquial_style=True,
+                    fallback_models=srt_retrans_fallbacks,
                     local_only=srt_local_only,
                     create_backup=True,
                     cancel_event=self._srt_stop_evt,

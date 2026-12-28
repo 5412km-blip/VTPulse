@@ -1637,5 +1637,6 @@
   "dnd.log_tab1_companion_loaded": "[拖曳匯入] 已載入伴隨檔至分頁 1：{filename}",
   "dnd.tab1_busy_warn": "[拖曳匯入] 分頁 1 目前正在執行任務，已略過覆寫目前素材，請待任務完成後再拖曳載入。",
   "dnd.log_runtime_error": "[拖曳提示] 偵測到檔案拖曳掛鉤異常（{error}），已自動安全卸載以保護主程式；請改用「選擇檔案」或「加入資料夾」按鈕匯入。",
-  "dnd.log_dispatch_error": "[拖曳匯入] 處理拖曳項目時發生異常（{error}），已略過此次操作。"
+  "dnd.log_dispatch_error": "[拖曳匯入] 處理拖曳項目時發生異常（{error}），已略過此次操作。",
+  "srt_translate.conservative_retry_log": "[字幕翻譯] 第 {ranges} 句（共 {count} 句）仍偵測到{reason}，改採保守直譯模式（批次 {sub_batch} 句｜模型：{model}）進行第 {round}/{max_rounds} 輪重試..."
 }

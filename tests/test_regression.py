@@ -22203,6 +22203,249 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                 self.assertTrue(state_ref.get("restored"))
                 self.assertNotIn(hwnd_val, ui_theme._ACTIVE_WIN32_DND_HOOKS)
 
+    def test_srt_translate_sliding_context_colloquial_conservative_round2_and_zero_damage(self) -> None:
+        """驗證字幕翻譯滑動前文視窗、實況口語提示、第 2 輪保守逐句／備援模型重試（防空轉）與既有 SRT 零破壞補翻。"""
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        tw_only_chars = set(
+            "這們與點顯關錄區覽繼續檢聲體壓傳轉變實據圍總當從讓將畫圖寫讀賣廣廳廠廢戰戲擴攝數斷會樣樂權歸氣沒淨滿營獨產發盡礦稱穩繪聽肅腦舉萬藏號蟲裝觀覺譯證讚賴踐輕輛辭邊醫釋鐵險隱雙雜驅驗髮齊齒龍龜處訊檔裡鈕篩嗎呢吧喔呀啦嘛儲刪籤"
+        )
+        for lang in i18n.SUPPORTED_LANGUAGES:
+            val = i18n.t_for_lang("srt_translate.conservative_retry_log", lang)
+            self.assertTrue(val.strip())
+            self.assertNotEqual(val, "srt_translate.conservative_retry_log")
+            if lang in ("en", "ko"):
+                self.assertIsNone(cjk_re.search(val), f"{lang} 殘留中文: {val}")
+            if lang == "ja":
+                self.assertFalse(set(val) & tw_only_chars, f"ja 含繁中字: {val}")
+
+        class _JsonResp:
+            def __init__(self, payload: dict[str, str]) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"choices": [{"message": {"content": json.dumps(self._payload, ensure_ascii=False)}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+
+        # 1. 驗證跨批前文滑動視窗（context_window=2，不計入輸出句數）＋實況口語風格＋標點清理與專有名詞保留
+        ctx_segs = [
+            whisper_engine.SrtSegment(0.0, 2.0, "My cat Mochi jumped onto the keyboard right now"),
+            whisper_engine.SrtSegment(2.2, 4.0, "She pressed the ultimate button in HoloCure"),
+            whisper_engine.SrtSegment(4.2, 6.0, "Chat did you all see what she just did?"),
+            whisper_engine.SrtSegment(6.2, 8.0, "She looks so proud sitting in front of the monitor"),
+            whisper_engine.SrtSegment(8.2, 10.0, "Wait do not step on the mute key again!"),
+            whisper_engine.SrtSegment(10.2, 12.0, "Okay crisis averted let us keep playing HoloCure"),
+        ]
+        zh_map = {
+            ctx_segs[0].text: "我家貓咪麻糬剛剛直接跳上鍵盤了。",
+            ctx_segs[1].text: "她在 HoloCure 裡面把大絕按掉了，",
+            ctx_segs[2].text: "聊天室大家剛有看到她幹了什麼好事嗎？",
+            ctx_segs[3].text: "她坐在螢幕前面看起來超得意的。",
+            ctx_segs[4].text: "等一下別再踩到靜音鍵啦！",
+            ctx_segs[5].text: "好危機解除我們繼續玩 HoloCure。",
+        }
+        seen_batch_calls: list[tuple[str, dict[str, str]]] = []
+
+        def _ctx_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+            body = json.loads(req.data.decode("utf-8"))
+            p_txt = body["messages"][0]["content"]
+            m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", p_txt)
+            self.assertIsNotNone(m)
+            numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+            seen_batch_calls.append((p_txt, numbered))
+            return _JsonResp({k: zh_map[v] for k, v in numbered.items()})
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_ctx_urlopen):
+            ctx_out = whisper_engine.translate_srt_segments(
+                ctx_segs,
+                "zh-TW",
+                provider="openai_compat",
+                model_name="gpt-4o-mini",
+                api_key="sk-test",
+                base_url="http://127.0.0.1:11434/v1",
+                glossary_pairs=[("HoloCure", "HoloCure")],
+                batch_size=3,
+                context_window=2,
+                colloquial_style=True,
+            )
+
+        self.assertEqual(len(seen_batch_calls), 2)
+        p_batch1, num_batch1 = seen_batch_calls[0]
+        p_batch2, num_batch2 = seen_batch_calls[1]
+        self.assertEqual(len(num_batch1), 3)
+        self.assertEqual(len(num_batch2), 3, "前文滑動視窗嚴禁計入待處理字幕輸出鍵數")
+        self.assertNotIn("【前文已譯參考", p_batch1)
+        self.assertIn("VTuber 實況口語", p_batch1)
+        self.assertIn("強制專有名詞譯文對照表", p_batch1)
+        self.assertIn("【前文已譯參考", p_batch2)
+        # context_window=2：第 2 批只帶入第 1 批最後 2 句已清理後譯文，不含第 1 句
+        self.assertNotIn("我家貓咪麻糬剛剛直接跳上鍵盤了", p_batch2)
+        self.assertIn("她在 HoloCure 裡面把大絕按掉了", p_batch2)
+        self.assertIn("聊天室大家剛有看到她幹了什麼好事嗎？", p_batch2)
+        self.assertEqual(ctx_out[1].text, "她在 HoloCure 裡面把大絕按掉了")
+        self.assertEqual(ctx_out[2].text, "聊天室大家剛有看到她幹了什麼好事嗎？")
+        self.assertEqual(ctx_out[4].text, "等一下別再踩到靜音鍵啦！")
+        self.assertEqual(ctx_out[5].text, "好危機解除我們繼續玩 HoloCure")
+
+        # 2. 驗證縮批第 1 輪後仍有殘留英文時，第 2 輪切換保守逐句直譯＋低溫（0.0）＋備援模型路由（絕不同參數空轉）
+        retry_segs = [
+            whisper_engine.SrtSegment(0.0, 2.0, "First sentence translates fine right away"),
+            whisper_engine.SrtSegment(2.0, 4.0, "Second sentence also translates on first try"),
+            whisper_engine.SrtSegment(4.0, 6.0, "Third sentence recovers during shrink round one"),
+            whisper_engine.SrtSegment(6.0, 8.0, "Fourth sentence is stubborn English until conservative round two"),
+        ]
+        retry_calls: list[tuple[int, float, str, str]] = []
+
+        def _retry_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+            body = json.loads(req.data.decode("utf-8"))
+            p_txt = body["messages"][0]["content"]
+            used_model = str(body.get("model") or "")
+            used_temp = float(body.get("temperature", -1.0))
+            m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", p_txt)
+            numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+            retry_calls.append((len(numbered), used_temp, used_model, p_txt))
+
+            out_obj: dict[str, str] = {}
+            for k, v in numbered.items():
+                if "First sentence" in v:
+                    out_obj[k] = "第一句一次就翻好了。"
+                elif "Second sentence" in v:
+                    out_obj[k] = "第二句也是一次就翻好。"
+                elif "Third sentence" in v:
+                    # 初次 4 句整批時故意殘留英文，第 1 輪折半（2 句）時成功翻出
+                    out_obj[k] = v if len(numbered) >= 4 else "第三句在第一輪縮批成功補回。"
+                else:
+                    # 第 4 句在第 1 輪折半仍故意殘留英文，唯有切換至保守直譯備援模式（逐句＋備援模型）才翻出
+                    if "【保守直譯備援模式】" in p_txt and used_model == "backup-model-v2" and len(numbered) == 1:
+                        out_obj[k] = "第四句在第二輪保守逐句備援模型成功翻出。"
+                    else:
+                        out_obj[k] = v
+            return _JsonResp(out_obj)
+
+        retry_logs: list[str] = []
+        retry_report: dict[str, Any] = {}
+        try:
+            i18n.set_language("zh-TW")
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_retry_urlopen):
+                retry_out = whisper_engine.translate_srt_segments(
+                    retry_segs,
+                    "zh-TW",
+                    provider="openai_compat",
+                    model_name="primary-model-v1",
+                    fallback_models=["backup-model-v2"],
+                    api_key="sk-test",
+                    base_url="http://127.0.0.1:11434/v1",
+                    batch_size=4,
+                    context_window=2,
+                    log=retry_logs.append,
+                    report_out=retry_report,
+                )
+        finally:
+            i18n.set_language("zh-TW")
+
+        # 呼叫軌跡：(4句, 0.2, primary) -> (2句, 0.15, primary) -> (1句, 0.0, backup)，三階段參數完全不同無空轉
+        self.assertEqual(
+            [(n, round(tp, 2), mdl) for n, tp, mdl, _ in retry_calls],
+            [
+                (4, 0.20, "primary-model-v1"),
+                (2, 0.15, "primary-model-v1"),
+                (1, 0.00, "backup-model-v2"),
+            ],
+        )
+        # 第 2 輪逐句重試第 4 句時，前文參考應包含剛在第 1 輪補回的第 3 句譯文
+        self.assertIn("第三句在第一輪縮批成功補回", retry_calls[2][3])
+        self.assertEqual([s.text for s in retry_out], [
+            "第一句一次就翻好了",
+            "第二句也是一次就翻好",
+            "第三句在第一輪縮批成功補回",
+            "第四句在第二輪保守逐句備援模型成功翻出",
+        ])
+        self.assertEqual(retry_report.get("untranslated_indices"), [])
+        self.assertEqual(retry_report.get("recovered_count"), 2)
+        self.assertEqual(retry_report.get("conservative_recovered_count"), 1)
+        self.assertTrue(any("保守直譯模式" in ln for ln in retry_logs), retry_logs)
+
+        # 3. 驗證既有 SRT 局部補翻：自動帶入原檔前文、保守重試補回殘留英文，且對已譯句與時間軸 100% 零破壞
+        with tempfile.TemporaryDirectory() as td:
+            srt_file = Path(td) / "stream_clip.zh-TW.srt"
+            raw_srt = (
+                "1\n"
+                "00:00:01,050 --> 00:00:03,200\n"
+                "阿庫婭剛剛偷偷把陷阱放在門口了。\n"
+                "\n"
+                "2\n"
+                "00:00:03,500 --> 00:00:05,750\n"
+                "她還假裝若無其事在旁邊看風景\n"
+                "\n"
+                "3\n"
+                "00:00:06,100 --> 00:00:08,900\n"
+                "Wait why did she fall into her own trap right away\n"
+                "\n"
+                "4\n"
+                "00:00:09,200 --> 00:00:11,600\n"
+                "第四句原本就翻好絕對不能動，保留逗號，\n"
+            )
+            srt_file.write_text(raw_srt, encoding="utf-8-sig")
+            retrans_prompts: list[str] = []
+
+            def _retrans_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+                body = json.loads(req.data.decode("utf-8"))
+                p_txt = body["messages"][0]["content"]
+                retrans_prompts.append(p_txt)
+                m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", p_txt)
+                numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+                # 首次故意殘留英文，觸發單句保守直譯重試後成功翻出
+                if len(retrans_prompts) == 1:
+                    return _JsonResp(numbered)
+                return _JsonResp({"1": "等等為什麼她馬上掉進自己設的陷阱裡啦？"})
+
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_retrans_urlopen):
+                patch_res = whisper_engine.retranslate_residual_srt_file(
+                    srt_file,
+                    "zh-TW",
+                    provider="openai_compat",
+                    model_name="gpt-4o-mini",
+                    api_key="sk-test",
+                    base_url="http://127.0.0.1:11434/v1",
+                    context_window=2,
+                    create_backup=True,
+                )
+
+            self.assertEqual(patch_res["status"], "updated")
+            self.assertEqual(patch_res["detected_indices"], [3])
+            self.assertEqual(patch_res["retranslated_indices"], [3])
+            self.assertEqual(patch_res["remaining_indices"], [])
+            self.assertEqual(len(retrans_prompts), 2)
+            # 原檔第 1、2 句應作為唯讀前文注入，且第 2 次請求切換為保守直譯備援模式
+            self.assertIn("阿庫婭剛剛偷偷把陷阱放在門口了", retrans_prompts[0])
+            self.assertIn("她還假裝若無其事在旁邊看風景", retrans_prompts[0])
+            self.assertIn("【保守直譯備援模式】", retrans_prompts[1])
+            self.assertTrue(Path(patch_res["backup_path"]).is_file())
+
+            final_segs = whisper_engine.parse_srt_text(srt_file.read_text(encoding="utf-8-sig"))
+            self.assertEqual(len(final_segs), 4)
+            # 已譯好的第 1、2、4 句連同原有句尾標點一字不變，僅第 3 句更新且全檔時間軸零誤差
+            self.assertEqual(final_segs[0].text, "阿庫婭剛剛偷偷把陷阱放在門口了。")
+            self.assertEqual(final_segs[1].text, "她還假裝若無其事在旁邊看風景")
+            self.assertEqual(final_segs[2].text, "等等為什麼她馬上掉進自己設的陷阱裡啦？")
+            self.assertEqual(final_segs[3].text, "第四句原本就翻好絕對不能動，保留逗號，")
+            for orig_ts, seg_now in zip(
+                [(1.05, 3.20), (3.50, 5.75), (6.10, 8.90), (9.20, 11.60)],
+                final_segs,
+            ):
+                self.assertAlmostEqual(seg_now.start_sec, orig_ts[0], places=3)
+                self.assertAlmostEqual(seg_now.end_sec, orig_ts[1], places=3)
+
 
 if __name__ == "__main__":
     unittest.main()

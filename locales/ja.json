@@ -1637,5 +1637,6 @@
   "dnd.log_tab1_companion_loaded": "[ドラッグ＆ドロップ] タブ1へ関連ファイルを読み込みました：{filename}",
   "dnd.tab1_busy_warn": "[ドラッグ＆ドロップ] タブ1が処理中のため現在の素材の上書きを見送りました。完了後に再度お試しください。",
   "dnd.log_runtime_error": "[ドラッグ＆ドロップ] ドロップフックの異常（{error}）を検出したため安全に解除しました。「ファイルを選択」または「フォルダを追加」ボタンをご利用ください。",
-  "dnd.log_dispatch_error": "[ドラッグ＆ドロップ] ドロップ項目の処理中にエラーが発生しました（{error}）。今回の操作をスキップしました。"
+  "dnd.log_dispatch_error": "[ドラッグ＆ドロップ] ドロップ項目の処理中にエラーが発生しました（{error}）。今回の操作をスキップしました。",
+  "srt_translate.conservative_retry_log": "[字幕翻訳] 第 {ranges} 文（計 {count} 文）で依然として{reason}を検出。保守的な直訳モード（バッチ {sub_batch} 文｜モデル：{model}）に切り替えて {round}/{max_rounds} 回目の再試行を行います..."
 }

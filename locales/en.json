@@ -1637,5 +1637,6 @@
   "dnd.log_tab1_companion_loaded": "[Drag & Drop] Loaded companion asset into Tab 1: {filename}",
   "dnd.tab1_busy_warn": "[Drag & Drop] Tab 1 is currently busy; skipped replacing the active media. Please try again after the task finishes.",
   "dnd.log_runtime_error": "[Drag & Drop] Detected a drag-and-drop hook error ({error}) and safely disabled it to protect the app; please use Select Files or Add Folder instead.",
-  "dnd.log_dispatch_error": "[Drag & Drop] Error while handling dropped items ({error}); skipped this operation."
+  "dnd.log_dispatch_error": "[Drag & Drop] Error while handling dropped items ({error}); skipped this operation.",
+  "srt_translate.conservative_retry_log": "[Subtitle Translate] Lines {ranges} ({count} line(s)) still have {reason}; switching to conservative literal mode (batch {sub_batch} | model: {model}) for retry {round}/{max_rounds}..."
 }

@@ -1637,5 +1637,6 @@
   "dnd.log_tab1_companion_loaded": "[드래그 앤 드롭] 탭 1에 연관 파일을 불러왔습니다: {filename}",
   "dnd.tab1_busy_warn": "[드래그 앤 드롭] 탭 1이 작업 중이므로 현재 소재 교체를 건너뛰었습니다. 작업 완료 후 다시 시도하세요.",
   "dnd.log_runtime_error": "[드래그 앤 드롭] 드롭 훅 오류({error})를 감지하여 앱 보호를 위해 안전하게 해제했습니다. '파일 선택' 또는 '폴더 추가' 버튼을 이용해 주세요.",
-  "dnd.log_dispatch_error": "[드래그 앤 드롭] 드롭 항목 처리 중 오류가 발생했습니다({error}). 이번 작업을 건너뛰었습니다."
+  "dnd.log_dispatch_error": "[드래그 앤 드롭] 드롭 항목 처리 중 오류가 발생했습니다({error}). 이번 작업을 건너뛰었습니다.",
+  "srt_translate.conservative_retry_log": "[자막 번역] {ranges}번 문장(총 {count}문장)에서 여전히 {reason} 감지됨. 보수적 직역 모드(배치 {sub_batch}문장 | 모델: {model})로 전환하여 {round}/{max_rounds}차 재시도 중..."
 }
