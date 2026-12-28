@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import errno
 from i18n import t, tr_log
 import concurrent.futures
 import hashlib
@@ -2880,4 +2881,432 @@ def collect_library_summary(
         "count": len(sliced),
         "total": len(filtered),
         "items": sliced,
+    }
+
+
+TAB4_MOVED_TO_TAB1_STATUS = "已搬至分頁1"
+
+_TAB4_IN_PROGRESS_STATUSES = frozenset({
+    "下載中",
+    "探測中",
+    "排隊中",
+    "進行中",
+    "轉檔中",
+    "合併中",
+})
+
+_TAB4_COMPANION_EXTS = frozenset({
+    ".json",
+    ".jsonl",
+    ".srt",
+    ".vtt",
+    ".ass",
+    ".ssa",
+    ".xml",
+    ".lrc",
+    ".description",
+})
+
+
+def _is_same_volume(src: Path, dst_dir: Path) -> bool:
+    """判斷來源檔案與目標資料夾是否位於同一磁碟區（同磁碟可走原子 move，跨磁碟走複製驗證後刪源）。"""
+    try:
+        s_stat = os.stat(src)
+        d_stat = os.stat(dst_dir)
+        if s_stat.st_dev and d_stat.st_dev:
+            return s_stat.st_dev == d_stat.st_dev
+    except OSError:
+        pass
+    try:
+        s_drv = os.path.splitdrive(os.path.abspath(str(src)))[0].casefold()
+        d_drv = os.path.splitdrive(os.path.abspath(str(dst_dir)))[0].casefold()
+        if s_drv and d_drv:
+            return s_drv == d_drv
+    except OSError:
+        pass
+    return False
+
+
+def _files_have_identical_content(path_a: Path, path_b: Path) -> bool:
+    """比對兩檔案大小與 SHA-256 內容是否完全一致。"""
+    try:
+        st_a = path_a.stat()
+        st_b = path_b.stat()
+        if st_a.st_size != st_b.st_size:
+            return False
+        h_a = hashlib.sha256()
+        h_b = hashlib.sha256()
+        with open(path_a, "rb") as fa, open(path_b, "rb") as fb:
+            while True:
+                ca = fa.read(65536)
+                cb = fb.read(65536)
+                if not ca and not cb:
+                    break
+                h_a.update(ca)
+                h_b.update(cb)
+        return h_a.digest() == h_b.digest()
+    except OSError:
+        return False
+
+
+def _safe_move_single_file(src: Path, dst: Path) -> str:
+    """
+    安全搬移單一檔案（絕不靜默覆蓋既有目標檔）：
+    - 同磁碟優先使用 shutil.move。
+    - 跨磁碟（或遇 EXDEV）時先複製至同目錄暫存檔、比對大小一致後再轉正並刪除來源檔；
+      若過程中失敗或大小不符，清理暫存檔並完整保留來源檔。
+    回傳實際方式："move" 或 "copy_verify_delete"。
+    """
+    if dst.exists():
+        raise FileExistsError(t("tab4.move_err_target_exists", filename=dst.name))
+    dst.parent.mkdir(parents=True, exist_ok=True)
+
+    if _is_same_volume(src, dst.parent):
+        try:
+            shutil.move(str(src), str(dst))
+            return "move"
+        except OSError as exc:
+            if getattr(exc, "errno", None) != errno.EXDEV:
+                raise
+
+    expected_size = src.stat().st_size
+    tmp_dst = dst.parent / f".{dst.name}.{os.getpid()}.{threading.get_ident()}.moving.tmp"
+    finalized = False
+    try:
+        shutil.copy2(str(src), str(tmp_dst))
+        if not tmp_dst.is_file() or tmp_dst.stat().st_size != expected_size:
+            raise OSError(t("tab4.move_err_size_mismatch", filename=src.name))
+        if dst.exists():
+            raise FileExistsError(t("tab4.move_err_target_exists", filename=dst.name))
+        os.replace(str(tmp_dst), str(dst))
+        finalized = True
+        if not dst.is_file() or dst.stat().st_size != expected_size:
+            raise OSError(t("tab4.move_err_size_mismatch", filename=dst.name))
+        try:
+            src.unlink()
+        except OSError:
+            # 無法移除來源檔時回滾新建立的目標檔，維持單一完整狀態
+            try:
+                if dst.exists():
+                    dst.unlink()
+            except OSError:
+                pass
+            raise
+        return "copy_verify_delete"
+    except Exception:
+        if not finalized:
+            try:
+                if tmp_dst.exists():
+                    tmp_dst.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _has_in_progress_download_artifact(source_path: Path) -> bool:
+    """檢查來源檔本身或同目錄是否存在對應的 .part / .ytdl 進行中暫存標記。"""
+    low_name = source_path.name.casefold()
+    if low_name.endswith((".part", ".ytdl")) or ".part." in low_name or ".ytdl." in low_name:
+        return True
+    parent = source_path.parent
+    if not parent.is_dir():
+        return False
+    stem_low = source_path.stem.casefold()
+    exact_markers = {
+        f"{low_name}.part",
+        f"{low_name}.ytdl",
+        f"{stem_low}.part",
+        f"{stem_low}.ytdl",
+    }
+    try:
+        for entry in parent.iterdir():
+            ename = entry.name.casefold()
+            if ename in exact_markers:
+                return True
+            if stem_low and ename.startswith(f"{stem_low}.") and ename.endswith((".part", ".ytdl")):
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _collect_stem_companion_files(source_path: Path) -> List[Path]:
+    """收集與來源檔同資料夾、同 stem 的伴隨檔（.info.json、.srt、.ass、.vtt、聊天室／熱力圖 .json 等）。"""
+    parent = source_path.parent
+    if not parent.is_dir():
+        return []
+    prefix_cf = f"{source_path.stem}.".casefold()
+    companions: List[Path] = []
+    try:
+        for cand in sorted(parent.iterdir(), key=lambda p: p.name.casefold()):
+            if not cand.is_file() or _is_same_file_path(cand, source_path):
+                continue
+            cname_cf = cand.name.casefold()
+            if cname_cf.endswith((".part", ".ytdl")):
+                continue
+            if not cname_cf.startswith(prefix_cf):
+                continue
+            if cand.suffix.lower() in _TAB4_COMPANION_EXTS:
+                companions.append(cand)
+    except OSError:
+        pass
+    return companions
+
+
+def _pick_non_overwriting_path(target_dir: Path, filename: str) -> tuple[Path, bool]:
+    """產生目標目錄內不覆蓋既有檔案的路徑，回傳 (dest_path, was_renamed)。"""
+    cand = target_dir / filename
+    if not cand.exists():
+        return cand, False
+    stem = cand.stem
+    suffix = cand.suffix
+    idx = 2
+    while True:
+        alt = target_dir / f"{stem}_{idx}{suffix}"
+        if not alt.exists():
+            return alt, True
+        idx += 1
+
+
+def move_download_file_to_tab1(
+    source_path: Path,
+    tab1_downloads_dir: Path,
+    *,
+    source_status: str = "",
+    source_url: str = "",
+    use_vod_subfolder: bool = True,
+    folder_name_hint: str = "",
+) -> dict[str, Any]:
+    """
+    將分頁 4 已下載完成的媒體檔（連同同 stem 伴隨檔）安全搬移至分頁 1 素材目錄（免重抓）：
+    - 攔截進行中（.part / .ytdl 或進行中狀態）、缺檔與資料夾項目。
+    - 同磁碟優先 shutil.move；跨磁碟複製至暫存檔、比對大小一致後才移除來源檔，失敗清理暫存並保留來源。
+    - 目標已存在同名檔時自動採用不覆蓋命名（_<序號>），絕不靜默覆寫。
+    - 同 stem 伴隨檔（.info.json、.srt、.ass、聊天室／熱力圖 .json 等）一併搬移，若目標已存在不同內容檔案則保留不覆蓋。
+    """
+    src = Path(source_path)
+    st_clean = str(source_status or "").strip()
+    if st_clean in _TAB4_IN_PROGRESS_STATUSES or _has_in_progress_download_artifact(src):
+        return {
+            "ok": False,
+            "status": "blocked_in_progress",
+            "source_path": src,
+            "dest_path": None,
+            "renamed": False,
+            "method": "",
+            "moved_companions": [],
+            "skipped_companions": [],
+            "error": "",
+        }
+    if not src.exists():
+        return {
+            "ok": False,
+            "status": "missing",
+            "source_path": src,
+            "dest_path": None,
+            "renamed": False,
+            "method": "",
+            "moved_companions": [],
+            "skipped_companions": [],
+            "error": "",
+        }
+    if not src.is_file():
+        return {
+            "ok": False,
+            "status": "not_file",
+            "source_path": src,
+            "dest_path": None,
+            "renamed": False,
+            "method": "",
+            "moved_companions": [],
+            "skipped_companions": [],
+            "error": "",
+        }
+
+    try:
+        src_resolved = src.resolve()
+    except OSError:
+        src_resolved = Path(os.path.abspath(str(src)))
+
+    tab1_root = Path(tab1_downloads_dir)
+    tab1_root.mkdir(parents=True, exist_ok=True)
+    try:
+        tab1_root_resolved = tab1_root.resolve()
+    except OSError:
+        tab1_root_resolved = Path(os.path.abspath(str(tab1_root)))
+
+    try:
+        rel = src_resolved.relative_to(tab1_root_resolved)
+        if (not use_vod_subfolder) or len(rel.parts) >= 2:
+            return {
+                "ok": True,
+                "status": "already_in_tab1",
+                "source_path": src_resolved,
+                "dest_path": src_resolved,
+                "renamed": False,
+                "method": "",
+                "moved_companions": [],
+                "skipped_companions": [],
+                "error": "",
+            }
+    except ValueError:
+        pass
+
+    if use_vod_subfolder:
+        folder_seed = str(folder_name_hint or "").strip()
+        if not folder_seed:
+            info_cand = src_resolved.parent / f"{src_resolved.stem}.info.json"
+            if info_cand.is_file():
+                try:
+                    info_d = json.loads(info_cand.read_text(encoding="utf-8", errors="ignore"))
+                    if isinstance(info_d, dict):
+                        folder_seed = str(info_d.get("title") or "").strip()
+                except Exception:
+                    folder_seed = ""
+        safe_folder = (
+            sanitize_download_title(folder_seed)
+            or sanitize_download_title(src_resolved.stem)
+            or "vod"
+        )
+        target_dir = tab1_root_resolved / safe_folder
+    else:
+        target_dir = tab1_root_resolved
+
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dest_path, renamed = _pick_non_overwriting_path(target_dir, src_resolved.name)
+    companions = _collect_stem_companion_files(src_resolved)
+
+    try:
+        method = _safe_move_single_file(src_resolved, dest_path)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "error",
+            "source_path": src_resolved,
+            "dest_path": None,
+            "renamed": False,
+            "method": "",
+            "moved_companions": [],
+            "skipped_companions": [],
+            "error": str(exc),
+        }
+
+    src_stem = src_resolved.stem
+    dst_stem = dest_path.stem
+    moved_companions: List[tuple[Path, Path]] = []
+    skipped_companions: List[tuple[Path, Path, str]] = []
+
+    for comp_src in companions:
+        tail = comp_src.name[len(src_stem):]
+        comp_dst = target_dir / f"{dst_stem}{tail}"
+        if comp_dst.exists():
+            if _files_have_identical_content(comp_src, comp_dst):
+                try:
+                    comp_src.unlink()
+                except OSError:
+                    pass
+                skipped_companions.append((comp_src, comp_dst, "identical_deduped"))
+            else:
+                skipped_companions.append((comp_src, comp_dst, "conflict_different"))
+            continue
+        try:
+            _safe_move_single_file(comp_src, comp_dst)
+            moved_companions.append((comp_src, comp_dst))
+        except Exception as exc:
+            skipped_companions.append((comp_src, comp_dst, f"error:{exc}"))
+
+    return {
+        "ok": True,
+        "status": "moved",
+        "source_path": src_resolved,
+        "dest_path": dest_path,
+        "renamed": renamed,
+        "method": method,
+        "moved_companions": moved_companions,
+        "skipped_companions": skipped_companions,
+        "error": "",
+    }
+
+
+def sync_moved_path_in_records(
+    old_path: Path,
+    new_path: Path,
+    *,
+    generic_history: Optional[List[tuple[str, str, Path]]] = None,
+    url_map_by_path: Optional[dict[str, str]] = None,
+    external_vod_records: Optional[dict[str, dict[str, Any]]] = None,
+    source_url: str = "",
+    moved_status: str = TAB4_MOVED_TO_TAB1_STATUS,
+) -> dict[str, Any]:
+    """
+    搬家完成後同步更新分頁 4 歷史清單、URL 對照表與本機直播庫 external_vod_records 路徑，
+    避免殘留失效路徑或產生重複紀錄。
+    """
+    old_key = _norm_file_key(old_path)
+    new_key = _norm_file_key(new_path)
+    effective_url = str(source_url or "").strip()
+
+    if url_map_by_path is not None:
+        popped_url = ""
+        for k in list(url_map_by_path.keys()):
+            if _norm_file_key(Path(k)) == old_key:
+                val = str(url_map_by_path.pop(k, "") or "").strip()
+                if val and not popped_url:
+                    popped_url = val
+        if not effective_url and popped_url:
+            effective_url = popped_url
+        if effective_url:
+            url_map_by_path[new_key] = effective_url
+
+    history_updated = False
+    if generic_history is not None:
+        matched = False
+        new_rows: List[tuple[str, str, Path]] = []
+        seen_new = False
+        for status, url, fpath in generic_history:
+            if status == "_deleted" or str(fpath) in ("", "."):
+                new_rows.append((status, url, fpath))
+                continue
+            cur_key = _norm_file_key(fpath)
+            if cur_key == old_key:
+                matched = True
+                history_updated = True
+                if not seen_new:
+                    seen_new = True
+                    new_rows.append((moved_status, url or effective_url, new_path))
+            elif cur_key == new_key:
+                if not seen_new:
+                    seen_new = True
+                    new_rows.append((moved_status, url or effective_url, new_path))
+                else:
+                    history_updated = True
+            else:
+                new_rows.append((status, url, fpath))
+        if not matched and not seen_new:
+            new_rows.insert(0, (moved_status, effective_url, new_path))
+            history_updated = True
+        generic_history[:] = new_rows
+
+    external_updated = False
+    if external_vod_records is not None:
+        for rec in external_vod_records.values():
+            if not isinstance(rec, dict):
+                continue
+            vp_raw = str(rec.get("video_path") or "").strip()
+            if vp_raw and _norm_file_key(Path(vp_raw)) == old_key:
+                rec["video_path"] = str(new_path)
+                external_updated = True
+            segs = rec.get("segments")
+            if isinstance(segs, list):
+                for seg in segs:
+                    if isinstance(seg, dict):
+                        sp_raw = str(seg.get("path") or "").strip()
+                        if sp_raw and _norm_file_key(Path(sp_raw)) == old_key:
+                            seg["path"] = str(new_path)
+                            external_updated = True
+
+    return {
+        "history_updated": history_updated,
+        "external_updated": external_updated,
+        "effective_url": effective_url,
     }

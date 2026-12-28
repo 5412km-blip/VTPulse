@@ -481,6 +481,7 @@ from media_ops import (  # noqa: F401,E402
     load_clip_from_mp4,
     load_clips_from_mp4_batch,
     load_skipped_history,
+    move_download_file_to_tab1,
     normalize_vod_segments,
     register_stream_recording_to_library,
     make_transcript_cache_key,
@@ -492,6 +493,8 @@ from media_ops import (  # noqa: F401,E402
     scan_existing_clips,
     scan_local_vod_library,
     snap_end_to_silence,
+    sync_moved_path_in_records,
+    TAB4_MOVED_TO_TAB1_STATUS,
     transcribe_with_whisper,
 )
 from duplicate_guard import (  # noqa: E402
@@ -1312,6 +1315,8 @@ class ClipperApp(tk.Tk):
         self._generic_dragging: bool = False
         self._media_cancel_token: Optional[DownloadCancelToken] = None
         self._generic_dl_history: List[tuple[str, str, Path]] = []
+        self._generic_moved_source_dirs: dict[str, str] = {}
+        self._generic_moving_to_tab1: bool = False
         self._media_dl_history: List[tuple[str, str, Path]] = []
         self._folder_sig_cache: dict[str, tuple[tuple[str, int], ...]] = {}
         self._last_folder_sync_ts: float = 0.0
@@ -2423,9 +2428,14 @@ class ClipperApp(tk.Tk):
         on_open_url: Callable[[], None],
         on_delete: Callable[[], None],
         count: int = 1,
+        extra_top_actions: Optional[Sequence[tuple[str, Callable[[], None]]]] = None,
     ) -> None:
         suffix = f"（已選 {count} 筆）" if count > 1 else ""
         menu = tk.Menu(self, tearoff=0)
+        if extra_top_actions:
+            for lbl, cmd in extra_top_actions:
+                menu.add_command(label=lbl, command=cmd)
+            menu.add_separator()
         menu.add_command(label=tr_text(f"📂 開啟所在資料夾{suffix}"), command=on_open_folder)
         menu.add_command(label=tr_text(f"複製原連結{suffix}"), command=on_copy_url)
         menu.add_command(label=tr_text(f"在瀏覽器中打開連結{suffix}"), command=on_open_url)
@@ -2498,18 +2508,32 @@ class ClipperApp(tk.Tk):
     def _load_download_history(self) -> None:
         """載入跨次保留的下載歷史紀錄（並自動掃描目前下載資料夾內所有檔案與大量下載子資料夾）"""
         self._url_map_by_path: dict[str, str] = {}
+        if not hasattr(self, "_generic_moved_source_dirs"):
+            self._generic_moved_source_dirs = {}
+        self._generic_moved_source_dirs.clear()
         if DOWNLOAD_HISTORY_PATH.is_file():
             try:
                 data = json.loads(DOWNLOAD_HISTORY_PATH.read_text(encoding="utf-8", errors="ignore"))
                 if isinstance(data, dict):
                     for key in ("generic", "media"):
                         for item in (data.get(key) or [])[-DOWNLOAD_HISTORY_MAX_PER_TAB:]:
-                            if isinstance(item, dict) and item.get("file") and item.get("url"):
-                                try:
-                                    norm = str(Path(str(item["file"])).resolve()).lower()
-                                    self._url_map_by_path[norm] = str(item["url"]).strip()
-                                except Exception:
-                                    pass
+                            if not isinstance(item, dict) or not item.get("file"):
+                                continue
+                            raw_file = str(item["file"]).strip()
+                            raw_url = str(item.get("url") or "").strip()
+                            raw_status = str(item.get("status") or "").strip()
+                            try:
+                                p_obj = Path(raw_file)
+                                norm = _download_history_path_key(p_obj)
+                            except Exception:
+                                continue
+                            if raw_url:
+                                self._url_map_by_path[norm] = raw_url
+                            if key == "generic" and raw_status == TAB4_MOVED_TO_TAB1_STATUS and p_obj.exists():
+                                self._generic_dl_history.append((TAB4_MOVED_TO_TAB1_STATUS, raw_url, p_obj))
+                                raw_src_dir = str(item.get("source_dir") or "").strip()
+                                if raw_src_dir:
+                                    self._generic_moved_source_dirs[norm] = raw_src_dir
             except Exception:
                 pass
         self._sync_folder_history("generic")
@@ -2597,11 +2621,11 @@ class ClipperApp(tk.Tk):
         entries: List[tuple[float, str, str, Path]] = []
         sig_items: List[tuple[str, int]] = []
         cur_keys: set[str] = set()
+        try:
+            base_resolved = str(out_dir.resolve()).lower()
+        except OSError:
+            base_resolved = str(out_dir).lower()
         if out_dir.is_dir():
-            try:
-                base_resolved = str(out_dir.resolve()).lower()
-            except OSError:
-                base_resolved = str(out_dir).lower()
             try:
                 with os.scandir(out_dir) as it:
                     for de in it:
@@ -2632,6 +2656,29 @@ class ClipperApp(tk.Tk):
             except OSError:
                 pass
 
+        moved_src_map = getattr(self, "_generic_moved_source_dirs", None)
+        if tab == "generic":
+            for s_old, u_old, p_old in hist_list:
+                if s_old != TAB4_MOVED_TO_TAB1_STATUS or not p_old or str(p_old) in ("", "."):
+                    continue
+                if not p_old.exists():
+                    continue
+                norm_old = _download_history_path_key(p_old)
+                if norm_old in cur_keys:
+                    continue
+                if isinstance(moved_src_map, dict):
+                    rec_src_dir = str(moved_src_map.get(norm_old) or "").strip()
+                    if rec_src_dir and os.path.normcase(rec_src_dir) != os.path.normcase(base_resolved):
+                        continue
+                try:
+                    mt_old = p_old.stat().st_mtime
+                except OSError:
+                    mt_old = 0.0
+                cur_keys.add(norm_old)
+                eff_u = (u_old or self._url_map_by_path.get(norm_old, "")).strip()
+                entries.append((mt_old, TAB4_MOVED_TO_TAB1_STATUS, eff_u, p_old))
+                sig_items.append((f"moved:{norm_old}", int(mt_old)))
+
         removed_keys = prev_keys - cur_keys
         sig = tuple(sorted(sig_items))
         if not force and not removed_keys and self._folder_sig_cache.get(tab) == sig:
@@ -2642,6 +2689,8 @@ class ClipperApp(tk.Tk):
 
         for rk in removed_keys:
             self._url_map_by_path.pop(rk, None)
+            if tab == "generic" and isinstance(moved_src_map, dict):
+                moved_src_map.pop(rk, None)
 
         entries.sort(key=lambda x: x[0], reverse=True)
         hist_list.clear()
@@ -2651,7 +2700,8 @@ class ClipperApp(tk.Tk):
         for idx, (_mt, status, url, p) in enumerate(entries[:DOWNLOAD_HISTORY_MAX_PER_TAB]):
             hist_list.append((status, url, p))
             disp_name = f"📁 {p.name}" if p.is_dir() else p.name
-            tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp_name, url or "（本機既有檔案）", "⋮"))
+            disp_status = t("tab4.status_moved_tab1") if status == TAB4_MOVED_TO_TAB1_STATUS else status
+            tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", disp_status, disp_name, url or "（本機既有檔案）", "⋮"))
 
         if tab == "media":
             self._clear_media_preview_if_needed()
@@ -2692,12 +2742,19 @@ class ClipperApp(tk.Tk):
                         self._url_map_by_path[str(p.resolve()).lower()] = u
                     except Exception:
                         pass
+            moved_src_map = getattr(self, "_generic_moved_source_dirs", {})
+            generic_rows: List[dict[str, str]] = []
+            for s, u, p in self._generic_dl_history[-DOWNLOAD_HISTORY_MAX_PER_TAB:]:
+                if s == "_deleted" or str(p) in ("", "."):
+                    continue
+                row = {"status": s, "url": u, "file": str(p) if str(p) != "." else ""}
+                if s == TAB4_MOVED_TO_TAB1_STATUS and isinstance(moved_src_map, dict):
+                    src_dir = str(moved_src_map.get(_download_history_path_key(p)) or "").strip()
+                    if src_dir:
+                        row["source_dir"] = src_dir
+                generic_rows.append(row)
             payload = {
-                "generic": [
-                    {"status": s, "url": u, "file": str(p) if str(p) != "." else ""}
-                    for s, u, p in self._generic_dl_history[-DOWNLOAD_HISTORY_MAX_PER_TAB:]
-                    if s != "_deleted" and str(p) not in ("", ".")
-                ],
+                "generic": generic_rows,
                 "media": [
                     {"status": s, "url": u, "file": str(p) if str(p) != "." else ""}
                     for s, u, p in self._media_dl_history[-DOWNLOAD_HISTORY_MAX_PER_TAB:]
@@ -2795,6 +2852,245 @@ class ClipperApp(tk.Tk):
         self._sync_folder_history("generic", force=True)
         self._save_download_history()
 
+    def _generic_context_top_actions(self, count: int) -> List[tuple[str, Callable[[], None]]]:
+        lbl = (
+            t("tab4.menu_move_to_tab1_multi", count=count)
+            if count > 1
+            else t("tab4.menu_move_to_tab1")
+        )
+        return [(lbl, self._generic_sel_move_to_tab1)]
+
+    def _is_generic_path_downloading(self, fpath: Path) -> bool:
+        """檢查指定路徑是否正屬於分頁 4 進行中的下載任務，避免搬移未完成寫入檔。"""
+        active_statuses = {"下載中", "探測中", "排隊中", "轉檔中", "合併中"}
+        lock = getattr(self, "_generic_queue_lock", None)
+        tasks_snap: List[Any] = []
+        if lock is not None:
+            with lock:
+                tasks_snap = list(getattr(self, "_generic_tasks", []) or [])
+        else:
+            tasks_snap = list(getattr(self, "_generic_tasks", []) or [])
+        target_key = _download_history_path_key(fpath)
+        target_stem = fpath.stem.casefold()
+        for task in tasks_snap:
+            if str(getattr(task, "status", "") or "").strip() not in active_statuses:
+                continue
+            out_dir = getattr(task, "out_dir", None)
+            custom_name = str(getattr(task, "custom_name", "") or "").strip()
+            disp_name = str(getattr(task, "display_name", "") or "").strip()
+            if out_dir:
+                try:
+                    if os.path.normcase(str(Path(out_dir).resolve())) == os.path.normcase(str(fpath.parent.resolve())):
+                        if custom_name and custom_name.casefold() == target_stem:
+                            return True
+                        if disp_name and sanitize_download_title(disp_name).casefold() == target_stem:
+                            return True
+                except OSError:
+                    pass
+            saved_f = getattr(task, "saved_path", None)
+            if saved_f and _download_history_path_key(Path(saved_f)) == target_key:
+                return True
+        return False
+
+    def _load_media_file_into_tab1(self, dest_path: Path, *, source_url: str = "") -> None:
+        """於主執行緒將已搬移至分頁 1 目錄的媒體檔載入分頁 1 素材路徑並自動配對伴隨檔與既有切片。"""
+        self.video_var.set(str(dest_path))
+        self._auto_fill_companion_assets(dest_path)
+        try:
+            dest_path.resolve().relative_to(self._bridge_get_downloads_dir().resolve())
+            self._current_vod_folder = dest_path.parent.name
+        except (OSError, ValueError):
+            pass
+        clean_url = str(source_url or "").strip()
+        if clean_url and not str(getattr(self, "_current_vod_url", "") or "").strip():
+            self._current_vod_url = clean_url
+        self._load_existing_clips_for_current_vod()
+        self._sync_ui_button_states()
+        if hasattr(self, "status_var"):
+            self.status_var.set(t("tab4.move_status_done_loaded", filename=dest_path.name))
+        self.log(t("tab4.move_log_loaded_tab1", filename=dest_path.name))
+
+    def _generic_sel_move_to_tab1(self) -> None:
+        """分頁 4 歷史清單「搬家至分頁 1（剪輯）」：背景安全搬移＋主執行緒同步歷史、直播庫與載入分頁 1。"""
+        if getattr(self, "_generic_moving_to_tab1", False):
+            messagebox.showinfo(t("tab4.move_dialog_title"), t("tab4.move_in_progress_busy"))
+            return
+        items = self._get_selected_generic_entries()
+        if not items:
+            return
+
+        tab1_downloads_dir = self._bridge_get_downloads_dir()
+        generic_out_dir = Path(
+            self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads")
+        )
+        work_items: List[tuple[str, str, Path]] = []
+        for _iid, status, url, fpath in items:
+            eff_status = "下載中" if self._is_generic_path_downloading(fpath) else status
+            work_items.append((eff_status, url, fpath))
+
+        self._generic_moving_to_tab1 = True
+        if hasattr(self, "generic_status_var"):
+            self.generic_status_var.set(t("tab4.move_status_running", count=len(work_items)))
+
+        def _worker() -> None:
+            results: List[tuple[str, str, Path, dict[str, Any]]] = []
+            for st_val, u_val, fp_val in work_items:
+                res = move_download_file_to_tab1(
+                    fp_val,
+                    tab1_downloads_dir,
+                    source_status=st_val,
+                    source_url=u_val,
+                    use_vod_subfolder=True,
+                )
+                results.append((st_val, u_val, fp_val, res))
+            try:
+                self.after(0, lambda: self._finish_generic_move_to_tab1(results, generic_out_dir))
+            except (tk.TclError, RuntimeError):
+                self._generic_moving_to_tab1 = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _finish_generic_move_to_tab1(
+        self,
+        results: List[tuple[str, str, Path, dict[str, Any]]],
+        generic_out_dir: Path,
+    ) -> None:
+        """於 Tk 主執行緒完成搬家後處理：更新分頁 4 歷史、同步直播庫並視分頁 1 狀態安全載入素材。"""
+        self._generic_moving_to_tab1 = False
+        if getattr(self, "_shutdown_started", False):
+            return
+
+        if not hasattr(self, "_generic_moved_source_dirs"):
+            self._generic_moved_source_dirs = {}
+        try:
+            src_dir_key = str(generic_out_dir.resolve()).lower()
+        except OSError:
+            src_dir_key = str(generic_out_dir).lower()
+
+        moved_items: List[tuple[Path, Path, str, dict[str, Any]]] = []
+        already_items: List[tuple[Path, Path, str, dict[str, Any]]] = []
+        skipped_reasons: List[str] = []
+        any_external_updated = False
+
+        for _st_val, u_val, fp_val, res in results:
+            r_status = str(res.get("status") or "")
+            if r_status == "moved":
+                dest_p = Path(res["dest_path"])
+                sync_res = sync_moved_path_in_records(
+                    fp_val,
+                    dest_p,
+                    generic_history=self._generic_dl_history,
+                    url_map_by_path=self._url_map_by_path,
+                    external_vod_records=getattr(self, "external_vod_records", None),
+                    source_url=u_val,
+                    moved_status=TAB4_MOVED_TO_TAB1_STATUS,
+                )
+                if sync_res.get("external_updated"):
+                    any_external_updated = True
+                eff_url = str(sync_res.get("effective_url") or u_val or "").strip()
+                self._generic_moved_source_dirs[_download_history_path_key(dest_p)] = src_dir_key
+                moved_items.append((fp_val, dest_p, eff_url, res))
+                self.log_generic(t("tab4.move_log_done", src=fp_val.name, dst=str(dest_p)))
+                if res.get("renamed"):
+                    self.log_generic(t("tab4.move_log_renamed", filename=dest_p.name))
+                moved_comps = res.get("moved_companions") or []
+                if moved_comps:
+                    self.log_generic(t("tab4.move_log_companions", count=len(moved_comps)))
+                for _cs, cd, c_reason in res.get("skipped_companions") or []:
+                    if c_reason == "conflict_different":
+                        self.log_generic(t("tab4.move_log_companion_conflict", filename=Path(cd).name))
+            elif r_status == "already_in_tab1":
+                dest_p = Path(res["dest_path"])
+                eff_url = str(u_val or self._url_map_by_path.get(_download_history_path_key(dest_p), "")).strip()
+                already_items.append((fp_val, dest_p, eff_url, res))
+                msg = t("tab4.move_already_in_tab1", filename=dest_p.name)
+                skipped_reasons.append(msg)
+                self.log_generic(msg)
+            elif r_status == "blocked_in_progress":
+                msg = t("tab4.move_blocked_in_progress", filename=fp_val.name)
+                skipped_reasons.append(msg)
+                self.log_generic(msg)
+            elif r_status == "missing":
+                msg = t("tab4.move_blocked_missing", filename=fp_val.name)
+                skipped_reasons.append(msg)
+                self.log_generic(msg)
+            elif r_status == "not_file":
+                msg = t("tab4.move_blocked_not_file", filename=fp_val.name)
+                skipped_reasons.append(msg)
+                self.log_generic(msg)
+            else:
+                msg = t("tab4.move_log_failed", filename=fp_val.name, error=str(res.get("error") or ""))
+                skipped_reasons.append(msg)
+                self.log_generic(msg)
+
+        if moved_items:
+            self._sync_folder_history("generic", force=True)
+            self._save_download_history()
+            if any_external_updated and os.environ.get("VTPULSE_TEST_MODE", "").strip() != "1":
+                self._save_config()
+            lib_win = getattr(self, "_library_window", None)
+            if lib_win is not None:
+                try:
+                    if lib_win.winfo_exists():
+                        lib_win.refresh_library()
+                except Exception:
+                    pass
+
+        load_candidate: Optional[tuple[Path, str]] = None
+        if moved_items:
+            load_candidate = (moved_items[0][1], moved_items[0][2])
+        elif len(results) == 1 and len(already_items) == 1:
+            load_candidate = (already_items[0][1], already_items[0][2])
+
+        tab1_busy = self._bridge_is_tab1_busy()
+        loaded_to_tab1 = False
+        deferred_for_busy = False
+        if load_candidate is not None:
+            cand_path, cand_url = load_candidate
+            if tab1_busy:
+                deferred_for_busy = True
+                busy_msg = t("tab4.move_tab1_busy_notice", filename=cand_path.name)
+                self.log_generic(busy_msg)
+            else:
+                self._load_media_file_into_tab1(cand_path, source_url=cand_url)
+                loaded_to_tab1 = True
+
+        moved_cnt = len(moved_items)
+        skipped_cnt = len(results) - moved_cnt
+        if hasattr(self, "generic_status_var"):
+            if len(results) == 1 and moved_cnt == 1:
+                fn = moved_items[0][1].name
+                if deferred_for_busy:
+                    self.generic_status_var.set(t("tab4.move_status_done_deferred", filename=fn))
+                else:
+                    self.generic_status_var.set(t("tab4.move_status_done_loaded", filename=fn))
+            elif moved_cnt > 0:
+                self.generic_status_var.set(t("tab4.move_status_batch_done", moved=moved_cnt, skipped=skipped_cnt))
+            elif loaded_to_tab1 and load_candidate is not None:
+                self.generic_status_var.set(t("tab4.move_status_done_loaded", filename=load_candidate[0].name))
+            else:
+                self.generic_status_var.set(t("tab4.move_status_none_moved", skipped=skipped_cnt))
+
+        if len(results) > 1:
+            summary_lines = [t("tab4.move_batch_summary", moved=moved_cnt, skipped=skipped_cnt)]
+            if deferred_for_busy and load_candidate is not None:
+                summary_lines.append(t("tab4.move_tab1_busy_notice", filename=load_candidate[0].name))
+            if skipped_reasons:
+                summary_lines.extend(f"• {ln}" for ln in skipped_reasons[:6])
+            body = "\n".join(summary_lines)
+            if skipped_cnt > 0 and moved_cnt == 0:
+                messagebox.showwarning(t("tab4.move_dialog_title"), body)
+            else:
+                messagebox.showinfo(t("tab4.move_dialog_title"), body)
+        else:
+            if deferred_for_busy and load_candidate is not None:
+                messagebox.showinfo(
+                    t("tab4.move_dialog_title"),
+                    t("tab4.move_tab1_busy_notice", filename=load_candidate[0].name),
+                )
+            elif moved_cnt == 0 and not loaded_to_tab1 and skipped_reasons:
+                messagebox.showwarning(t("tab4.move_dialog_title"), skipped_reasons[0])
+
     def _on_generic_tree_click(self, event: tk.Event) -> Optional[str]:
         col = self.generic_tree.identify_column(event.x)
         row = self.generic_tree.identify_row(event.y)
@@ -2810,6 +3106,7 @@ class ClipperApp(tk.Tk):
                 self._generic_sel_open_url,
                 self._generic_sel_delete,
                 count=len(cur_sel),
+                extra_top_actions=self._generic_context_top_actions(len(cur_sel)),
             )
             return "break"
         return None
@@ -2828,6 +3125,7 @@ class ClipperApp(tk.Tk):
                 self._generic_sel_open_url,
                 self._generic_sel_delete,
                 count=len(cur_sel),
+                extra_top_actions=self._generic_context_top_actions(len(cur_sel)),
             )
 
     def _pick_generic_out_dir(self) -> None:

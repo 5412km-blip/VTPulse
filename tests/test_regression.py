@@ -21665,6 +21665,302 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                 self.assertAlmostEqual(seg.start_sec, es, places=3)
                 self.assertAlmostEqual(seg.end_sec, ee, places=3)
 
+    def test_tab4_move_to_tab1_safe_move_companions_guards_and_sync(self) -> None:
+        """驗證分頁 4 搬家至分頁 1：同／跨磁碟安全搬移、伴隨檔、同名不覆蓋、.part 攔截、歷史與直播庫同步、分頁 1 忙碌保護及四語對齊。"""
+        from types import SimpleNamespace
+        import media_ops
+
+        # 1. 四語鍵值與 .gitattributes 換行規則檢查
+        tab4_keys = (
+            "tab4.menu_move_to_tab1",
+            "tab4.menu_move_to_tab1_multi",
+            "tab4.status_moved_tab1",
+            "tab4.move_in_progress_busy",
+            "tab4.move_status_running",
+            "tab4.move_status_done_loaded",
+            "tab4.move_status_done_deferred",
+            "tab4.move_status_batch_done",
+            "tab4.move_status_none_moved",
+            "tab4.move_dialog_title",
+            "tab4.move_blocked_in_progress",
+            "tab4.move_blocked_missing",
+            "tab4.move_blocked_not_file",
+            "tab4.move_already_in_tab1",
+            "tab4.move_tab1_busy_notice",
+            "tab4.move_batch_summary",
+            "tab4.move_log_done",
+            "tab4.move_log_renamed",
+            "tab4.move_log_companions",
+            "tab4.move_log_companion_conflict",
+            "tab4.move_log_failed",
+            "tab4.move_log_loaded_tab1",
+            "tab4.move_err_target_exists",
+            "tab4.move_err_size_mismatch",
+        )
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        tw_only_chars = set("這們裡為過還讓點檢檔夾錄訊轉網體僅誤寫齊鍵補翻")
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            cat = json.loads((PROJECT_ROOT / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
+            for k in tab4_keys:
+                self.assertIn(k, cat, f"{lang}.json 缺少鍵 {k}")
+                val = str(cat[k]).strip()
+                self.assertTrue(val, f"{lang}.json 鍵 {k} 不可為空")
+                if lang in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(val), f"{lang}.json 鍵 {k} 殘留中文：{val}")
+                if lang == "ja":
+                    self.assertFalse(set(val) & tw_only_chars, f"ja.json 鍵 {k} 含繁中字：{val}")
+
+        gitattrs = (PROJECT_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertIn("*.sh text eol=lf", gitattrs)
+        self.assertIn("*.command text eol=lf", gitattrs)
+        self.assertIn("*.bat text eol=crlf", gitattrs)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid_dl = root / "video_downloads"
+            tab1_dl = root / "downloads"
+            clips_dir = root / "clips"
+            vid_dl.mkdir()
+            tab1_dl.mkdir()
+            clips_dir.mkdir()
+
+            # 2. 同磁碟搬移＋同 stem 伴隨檔保留（不波及他檔）
+            src_vid = vid_dl / "demo_stream.mp4"
+            src_vid.write_bytes(b"VIDEO_PAYLOAD_123456")
+            (vid_dl / "demo_stream.info.json").write_text(
+                json.dumps({"title": "demo_stream", "webpage_url": "https://www.youtube.com/watch?v=abcdefghijk"}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            (vid_dl / "demo_stream.zh-TW.srt").write_text("1\n00:00:01,000 --> 00:00:02,000\n測試\n", encoding="utf-8")
+            (vid_dl / "demo_stream.ass").write_text("[Script Info]\n", encoding="utf-8")
+            (vid_dl / "demo_stream.live_chat.json").write_text('{"replayChatItemAction":{}}\n', encoding="utf-8")
+            (vid_dl / "demo_stream.heatmap.json").write_text('[{"start":0,"value":1}]\n', encoding="utf-8")
+            unrelated = vid_dl / "other_video.srt"
+            unrelated.write_text("keep me", encoding="utf-8")
+
+            res_same = media_ops.move_download_file_to_tab1(
+                src_vid,
+                tab1_dl,
+                source_url="https://www.youtube.com/watch?v=abcdefghijk",
+            )
+            self.assertTrue(res_same["ok"], res_same)
+            self.assertEqual(res_same["status"], "moved")
+            self.assertEqual(res_same["method"], "move")
+            self.assertFalse(res_same["renamed"])
+            dst_vid = Path(res_same["dest_path"])
+            self.assertFalse(src_vid.exists())
+            self.assertTrue(dst_vid.is_file())
+            self.assertEqual(dst_vid.read_bytes(), b"VIDEO_PAYLOAD_123456")
+            self.assertEqual(len(res_same["moved_companions"]), 5)
+            for ext_tail in (".info.json", ".zh-TW.srt", ".ass", ".live_chat.json", ".heatmap.json"):
+                self.assertTrue((dst_vid.parent / f"demo_stream{ext_tail}").is_file(), ext_tail)
+                self.assertFalse((vid_dl / f"demo_stream{ext_tail}").exists(), ext_tail)
+            self.assertTrue(unrelated.is_file(), "非同 stem 檔案不應被誤搬")
+
+            # 驗證已搬移檔案能由直播庫掃描自動收錄且無重複
+            lib_entries = media_ops.scan_local_vod_library(tab1_dl, clips_dir)
+            self.assertEqual(len(lib_entries), 1)
+            self.assertEqual(lib_entries[0].video_path.resolve(), dst_vid.resolve())
+            self.assertIsNotNone(lib_entries[0].chat_path)
+            self.assertIsNotNone(lib_entries[0].info_path)
+
+            # 3. 跨磁碟模擬：成功（複製暫存→比對大小→刪來源）與失敗（清理暫存並保留來源）
+            cross_src = vid_dl / "cross_vol.mp4"
+            cross_src.write_bytes(b"CROSS_DRIVE_DATA_9876543210")
+            with mock.patch.object(media_ops, "_is_same_volume", return_value=False):
+                res_cross = media_ops.move_download_file_to_tab1(cross_src, tab1_dl)
+            self.assertTrue(res_cross["ok"], res_cross)
+            self.assertEqual(res_cross["method"], "copy_verify_delete")
+            self.assertFalse(cross_src.exists())
+            cross_dst = Path(res_cross["dest_path"])
+            self.assertEqual(cross_dst.read_bytes(), b"CROSS_DRIVE_DATA_9876543210")
+            self.assertEqual(list(cross_dst.parent.glob("*.moving.tmp")), [])
+
+            fail_src = vid_dl / "cross_fail.mp4"
+            fail_src.write_bytes(b"MUST_SURVIVE_TRUNCATED_COPY")
+
+            def _bad_copy(_s: str, d: str) -> str:
+                Path(d).write_bytes(b"SHORT")
+                return d
+
+            with mock.patch.object(media_ops, "_is_same_volume", return_value=False), \
+                 mock.patch.object(media_ops.shutil, "copy2", side_effect=_bad_copy):
+                res_fail = media_ops.move_download_file_to_tab1(fail_src, tab1_dl)
+            self.assertFalse(res_fail["ok"])
+            self.assertEqual(res_fail["status"], "error")
+            self.assertTrue(fail_src.is_file(), "跨磁碟複製失敗必須保留來源檔")
+            self.assertEqual(fail_src.read_bytes(), b"MUST_SURVIVE_TRUNCATED_COPY")
+            self.assertEqual(list((tab1_dl / "cross_fail").glob("*.moving.tmp")), [])
+
+            # 4. 同名不覆蓋＋伴隨檔不同內容不覆蓋
+            clash_dir = tab1_dl / "clash_vod"
+            clash_dir.mkdir(parents=True, exist_ok=True)
+            (clash_dir / "clash_vod.mp4").write_bytes(b"OLD_MAIN_KEEP")
+            (clash_dir / "clash_vod.srt").write_text("OLD_SRT_KEEP", encoding="utf-8")
+
+            src_clash = vid_dl / "clash_vod.mp4"
+            src_clash.write_bytes(b"NEW_MAIN_MOVED")
+            (vid_dl / "clash_vod.srt").write_text("NEW_SRT_MOVED", encoding="utf-8")
+            res_clash = media_ops.move_download_file_to_tab1(src_clash, tab1_dl)
+            self.assertTrue(res_clash["ok"])
+            self.assertTrue(res_clash["renamed"])
+            self.assertEqual(Path(res_clash["dest_path"]).name, "clash_vod_2.mp4")
+            self.assertEqual((clash_dir / "clash_vod.mp4").read_bytes(), b"OLD_MAIN_KEEP")
+            self.assertEqual((clash_dir / "clash_vod.srt").read_text(encoding="utf-8"), "OLD_SRT_KEEP")
+            self.assertEqual((clash_dir / "clash_vod_2.mp4").read_bytes(), b"NEW_MAIN_MOVED")
+            self.assertEqual((clash_dir / "clash_vod_2.srt").read_text(encoding="utf-8"), "NEW_SRT_MOVED")
+
+            # 主檔無同名衝突、但目標伴隨檔已存在不同內容時絕不覆蓋
+            conf_dir = tab1_dl / "comp_conflict"
+            conf_dir.mkdir(parents=True, exist_ok=True)
+            (conf_dir / "comp_conflict.srt").write_text("EXISTING_DIFF_SRT", encoding="utf-8")
+            src_conf = vid_dl / "comp_conflict.mp4"
+            src_conf.write_bytes(b"COMP_CONF_VID")
+            src_conf_srt = vid_dl / "comp_conflict.srt"
+            src_conf_srt.write_text("INCOMING_DIFF_SRT", encoding="utf-8")
+            res_conf = media_ops.move_download_file_to_tab1(src_conf, tab1_dl)
+            self.assertTrue(res_conf["ok"])
+            self.assertEqual((conf_dir / "comp_conflict.srt").read_text(encoding="utf-8"), "EXISTING_DIFF_SRT")
+            self.assertTrue(src_conf_srt.is_file(), "不同內容伴隨檔不得覆蓋目標，亦應保留來源")
+            self.assertTrue(any(r == "conflict_different" for _, _, r in res_conf["skipped_companions"]))
+
+            # 5. 進行中 .part / .ytdl、進行中狀態、缺檔與資料夾攔截
+            part_file = vid_dl / "downloading.mp4.part"
+            part_file.write_bytes(b"partial")
+            self.assertEqual(media_ops.move_download_file_to_tab1(part_file, tab1_dl)["status"], "blocked_in_progress")
+            self.assertTrue(part_file.is_file())
+
+            ytdl_file = vid_dl / "downloading.mp4.ytdl"
+            ytdl_file.write_bytes(b"{}")
+            self.assertEqual(media_ops.move_download_file_to_tab1(ytdl_file, tab1_dl)["status"], "blocked_in_progress")
+
+            sibling_vid = vid_dl / "active_stream.mp4"
+            sibling_vid.write_bytes(b"incomplete")
+            (vid_dl / "active_stream.f137.mp4.part").write_bytes(b"frag")
+            self.assertEqual(media_ops.move_download_file_to_tab1(sibling_vid, tab1_dl)["status"], "blocked_in_progress")
+            self.assertTrue(sibling_vid.is_file())
+
+            clean_vid = vid_dl / "queued_status.mp4"
+            clean_vid.write_bytes(b"ok")
+            self.assertEqual(
+                media_ops.move_download_file_to_tab1(clean_vid, tab1_dl, source_status="下載中")["status"],
+                "blocked_in_progress",
+            )
+            self.assertEqual(media_ops.move_download_file_to_tab1(vid_dl / "no_such.mp4", tab1_dl)["status"], "missing")
+            sub_dir = vid_dl / "playlist_folder"
+            sub_dir.mkdir()
+            self.assertEqual(media_ops.move_download_file_to_tab1(sub_dir, tab1_dl)["status"], "not_file")
+
+            # 6. 歷史紀錄、直播庫路徑同步與無重複紀錄驗證
+            hist_rows = [("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid)]
+            url_map = {str(src_vid.resolve()).lower(): "https://www.youtube.com/watch?v=abcdefghijk"}
+            ext_recs = {
+                "ext_demo": {
+                    "video_path": str(src_vid),
+                    "custom_title": "demo_stream",
+                    "stream_key": "yt:abcdefghijk",
+                    "source_url": "https://www.youtube.com/watch?v=abcdefghijk",
+                    "segments": [{"path": str(src_vid), "kind": "vod_download", "recorded_at": 100.0}],
+                }
+            }
+            sync_info = media_ops.sync_moved_path_in_records(
+                src_vid,
+                dst_vid,
+                generic_history=hist_rows,
+                url_map_by_path=url_map,
+                external_vod_records=ext_recs,
+                source_url="https://www.youtube.com/watch?v=abcdefghijk",
+            )
+            self.assertTrue(sync_info["history_updated"])
+            self.assertTrue(sync_info["external_updated"])
+            self.assertEqual(hist_rows[0][0], media_ops.TAB4_MOVED_TO_TAB1_STATUS)
+            self.assertEqual(hist_rows[0][2], dst_vid)
+            self.assertEqual(ext_recs["ext_demo"]["video_path"], str(dst_vid))
+            self.assertEqual(ext_recs["ext_demo"]["segments"][0]["path"], str(dst_vid))
+
+            hist_json = root / "download_history.json"
+            hist_json.write_text(
+                json.dumps(
+                    {"generic": [{"status": media_ops.TAB4_MOVED_TO_TAB1_STATUS, "url": "https://www.youtube.com/watch?v=abcdefghijk", "file": str(dst_vid)}]},
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            summary = media_ops.collect_library_summary(
+                tab1_dl,
+                clips_dir,
+                external_records=ext_recs,
+                download_history_path=hist_json,
+                query="demo_stream",
+            )
+            self.assertEqual(summary["count"], 1, f"同場不應在直播庫與歷史產生重複紀錄：{summary}")
+
+            # 7. 分頁 4 _finish_generic_move_to_tab1 主執行緒接線：分頁 1 閒置載入 vs 分頁 1 忙碌安全提示
+            class _Var:
+                def __init__(self, v: str = "") -> None:
+                    self._v = v
+                def get(self) -> str:
+                    return self._v
+                def set(self, v: str) -> None:
+                    self._v = v
+
+            loaded_calls: list[tuple[Path, str]] = []
+            lib_refreshed: list[bool] = []
+            saved_hist: list[bool] = []
+            synced_tabs: list[str] = []
+            logs: list[str] = []
+            dialogs: list[tuple[str, str]] = []
+
+            fake_app = SimpleNamespace(
+                _shutdown_started=False,
+                _generic_moving_to_tab1=True,
+                _generic_dl_history=[("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid)],
+                _url_map_by_path={},
+                _generic_moved_source_dirs={},
+                external_vod_records={},
+                generic_status_var=_Var(""),
+                status_var=_Var(""),
+                _library_window=SimpleNamespace(
+                    winfo_exists=lambda: True,
+                    refresh_library=lambda: lib_refreshed.append(True),
+                ),
+                log_generic=logs.append,
+                _sync_folder_history=lambda tab, force=True: synced_tabs.append(tab) or False,
+                _save_download_history=lambda: saved_hist.append(True),
+                _save_config=lambda: None,
+                _bridge_is_tab1_busy=lambda: False,
+                _load_media_file_into_tab1=lambda p, source_url="": loaded_calls.append((Path(p), source_url)),
+            )
+
+            with mock.patch.object(converter.messagebox, "showinfo", side_effect=lambda title, msg: dialogs.append(("info", msg))), \
+                 mock.patch.object(converter.messagebox, "showwarning", side_effect=lambda title, msg: dialogs.append(("warn", msg))):
+                converter.ClipperApp._finish_generic_move_to_tab1(
+                    fake_app,
+                    [("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid, res_same)],
+                    vid_dl,
+                )
+            self.assertFalse(fake_app._generic_moving_to_tab1)
+            self.assertEqual(synced_tabs, ["generic"])
+            self.assertEqual(len(saved_hist), 1)
+            self.assertEqual(len(lib_refreshed), 1)
+            self.assertEqual(len(loaded_calls), 1)
+            self.assertEqual(loaded_calls[0][0], dst_vid)
+
+            # 分頁 1 忙碌時不中斷載入，僅完成搬家並提示
+            loaded_calls.clear()
+            dialogs.clear()
+            fake_app._bridge_is_tab1_busy = lambda: True
+            with mock.patch.object(converter.messagebox, "showinfo", side_effect=lambda title, msg: dialogs.append(("info", msg))), \
+                 mock.patch.object(converter.messagebox, "showwarning", side_effect=lambda title, msg: dialogs.append(("warn", msg))):
+                converter.ClipperApp._finish_generic_move_to_tab1(
+                    fake_app,
+                    [("已完成", "https://www.youtube.com/watch?v=abcdefghijk", src_vid, res_same)],
+                    vid_dl,
+                )
+            self.assertEqual(loaded_calls, [], "分頁 1 執行中不得覆寫分頁 1 素材路徑")
+            self.assertEqual(len(dialogs), 1)
+            self.assertEqual(dialogs[0][0], "info")
+
 
 if __name__ == "__main__":
     unittest.main()
