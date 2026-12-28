@@ -107,6 +107,19 @@
     <button id="media">🖼️ 直接下載圖片／GIF</button>
   </div>
 
+  <div class="card" id="activeTasksCard">
+    <div class="card-title">
+      <span id="cardTasksTitle">⏹ 進行中任務與停止控制</span>
+      <span id="queuedCountBadge" style="font-weight:400; color:#64748b; font-size:11px;"></span>
+    </div>
+    <div id="activeTasksList" class="task-list">
+      <div class="task-empty">目前無進行中任務</div>
+    </div>
+    <div style="margin-top: 6px;">
+      <button id="stopAllTasksBtn" class="danger-soft" style="width:100%;" disabled>⏹ 全部停止</button>
+    </div>
+  </div>
+
   <div class="card">
     <div class="card-title">
       <span id="cardRangeTitle">✂️ 影片 IN / OUT 區間截取</span>
@@ -134,19 +147,6 @@
     <div id="rangeActionRow" class="row2">
       <button id="downloadRangeBtn" class="primary" style="text-align:center;">✂️ 背景下載全部區間</button>
       <button id="loadRangeBtn" style="text-align:center;">🎬 載入主程式處理全部區間</button>
-    </div>
-  </div>
-
-  <div class="card" id="activeTasksCard">
-    <div class="card-title">
-      <span id="cardTasksTitle">⏹ 進行中任務與停止控制</span>
-      <span id="queuedCountBadge" style="font-weight:400; color:#64748b; font-size:11px;"></span>
-    </div>
-    <div id="activeTasksList" class="task-list">
-      <div class="task-empty">目前無進行中任務</div>
-    </div>
-    <div style="margin-top: 6px;">
-      <button id="stopAllTasksBtn" class="danger-soft" style="width:100%;" disabled>⏹ 全部停止</button>
     </div>
   </div>
 

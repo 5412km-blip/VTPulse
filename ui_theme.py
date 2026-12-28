@@ -206,6 +206,7 @@ THEME_ORDER: List[str] = [
     "森野大地（Earth Tone）",
     "湛藍海霧（Ocean Blue）",
     "暮紫星塵（Modern Purple）",
+    "櫻霧粉霞 (Sakura Pink)",
 ]
 
 DEFAULT_THEME_NAME = THEME_ORDER[0]
@@ -403,6 +404,38 @@ THEME_PALETTES: Dict[str, Dict[str, Any]] = {
         "warn": "#FBBF24",
         "success": "#34D399",
     },
+    "櫻霧粉霞 (Sakura Pink)": {
+        "key": "sakura_pink",
+        "is_dark": False,
+        "bg": "#FDF5F7",
+        "card": "#FFFFFF",
+        "card_alt": "#F8E9EE",
+        "input_bg": "#FFFFFF",
+        "fg": "#3B1F2B",
+        "muted": "#7D5A68",
+        "border": "#E8CDD6",
+        "border_focus": "#C94A78",
+        "accent": "#C94A78",
+        "accent_hover": "#B03965",
+        "accent_pressed": "#962D54",
+        "accent_fg": "#FFFFFF",
+        "secondary_bg": "#F8E9EE",
+        "secondary_hover": "#F1D7E0",
+        "secondary_fg": "#3B1F2B",
+        "danger": "#C81E3A",
+        "danger_hover": "#A5162E",
+        "danger_fg": "#FFFFFF",
+        "tab_bg": "#F3DFE6",
+        "tab_active_bg": "#FFFFFF",
+        "sel_bg": "#F6D5E1",
+        "sel_fg": "#3B1F2B",
+        "trough": "#EFE0E6",
+        "tree_bg": "#FFFFFF",
+        "tree_heading_bg": "#F8E9EE",
+        "link": "#B83B68",
+        "warn": "#B45309",
+        "success": "#15803D",
+    },
 }
 
 _THEME_LEGACY_ALIASES: Dict[str, str] = {
@@ -418,6 +451,9 @@ _THEME_LEGACY_ALIASES: Dict[str, str] = {
     "質感海藍（ocean blue）": "湛藍海霧（Ocean Blue）",
     "悠閒海藍（ocean blue）": "湛藍海霧（Ocean Blue）",
     "質感暮紫（modern purple）": "暮紫星塵（Modern Purple）",
+    "櫻霧粉霞（sakura pink）": "櫻霧粉霞 (Sakura Pink)",
+    "sakura pink": "櫻霧粉霞 (Sakura Pink)",
+    "sakura_pink": "櫻霧粉霞 (Sakura Pink)",
 }
 
 _CURRENT_THEME_NAME: str = DEFAULT_THEME_NAME

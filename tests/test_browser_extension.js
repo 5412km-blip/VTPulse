@@ -1595,6 +1595,14 @@ async function run() {
       assert.ok(!/VTPulse:|VTSpulse:/.test(messages.menu_download_video.message + messages.menu_download_thumbnail.message));
     }
   }
+  {
+    const popupHtml = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.html"), "utf8");
+    const activeTasksIdx = popupHtml.indexOf('id="activeTasksCard"');
+    const rangeTitleIdx = popupHtml.indexOf('id="cardRangeTitle"');
+    assert.ok(activeTasksIdx > -1, "popup.html should contain activeTasksCard");
+    assert.ok(rangeTitleIdx > -1, "popup.html should contain cardRangeTitle");
+    assert.ok(activeTasksIdx < rangeTitleIdx, "activeTasksCard should appear above IN/OUT range card");
+  }
   process.stdout.write("browser extension offline regression tests: passed\n");
 }
 

@@ -184,7 +184,7 @@ def run_gui_smoke() -> int:
                 app.update()
                 _check("五大分頁切換與邊界輸入", True)
 
-                # 測試 5 套現代主題即時切換
+                # 測試 7 套現代主題即時切換
                 import ui_theme
                 for tname in ui_theme.THEME_ORDER:
                     app.ui_theme_var.set(tname)
@@ -193,7 +193,7 @@ def run_gui_smoke() -> int:
                 app.ui_theme_var.set(ui_theme.DEFAULT_THEME_NAME)
                 app._apply_ui_theme(save=False)
                 app.update()
-                _check("六套配色主題即時切換", len(ui_theme.THEME_ORDER) == 6, str(ui_theme.THEME_ORDER))
+                _check("七套配色主題即時切換", len(ui_theme.THEME_ORDER) == 7, str(ui_theme.THEME_ORDER))
             except Exception as exc:
                 failures.append(f"step_1_tabs_and_edge_inputs 例外: {exc!r}")
             app.after(50, step_2_song_lock)
