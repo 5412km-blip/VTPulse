@@ -1662,5 +1662,12 @@
   "trim.snapshot_saved": "✓ 스크린샷 저장 완료: {filename}",
   "trim.snapshot_failed": "스크린샷 저장 실패: {error}",
   "trim.snapshot_no_ffmpeg": "ffmpeg를 찾을 수 없어 스크린샷을 저장할 수 없습니다.",
-  "trim.snapshot_busy": "스크린샷 저장 중..."
+  "trim.snapshot_busy": "스크린샷 저장 중...",
+  "trim.open_screenshots_btn": "📂 스크린샷 폴더",
+  "trim.snapshot_saved_dir": "✓ {dirname}/에 스크린샷 저장 완료: {filename}",
+  "bridge.screenshot_queued": "백그라운드 스크린샷 대기열에 추가했습니다(저장 위치: screenshots/).",
+  "bridge.screenshot_fallback_thumb": "[브라우저 확장] 프레임 추출 실패({reason})로 커버 썸네일을 screenshots/에 저장했습니다: {filename}",
+  "bridge.screenshot_restricted": "이 페이지는 권한 또는 보호 제한으로 프레임이나 썸네일을 가져올 수 없습니다(영상 다운로드 후 트리머에서 스크린샷을 저장해 주세요).",
+  "bridge.screenshot_restricted_detail": "영상 프레임 추출에 실패({reason})했고 커버 썸네일도 가져올 수 없습니다(영상 다운로드 후 트리머에서 스크린샷을 저장해 주세요).",
+  "bridge.screenshot_local_only_blocked": "로컬 전용 개인정보 보호 모드가 활성화되어 온라인 영상 스크린샷 가져오기를 차단했습니다."
 }
