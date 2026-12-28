@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import queue
 import re
 import tkinter as tk
 from pathlib import Path
@@ -1663,21 +1664,57 @@ def collect_droppable_paths(
     return valid, skipped
 
 
+_ACTIVE_WIN32_DND_HOOKS: Dict[int, Dict[str, Any]] = {}
+
+
+def uninstall_external_file_drop(window: tk.Misc) -> None:
+    """安全卸載指定視窗的原生 Windows 檔案拖曳掛鉤並取消輪詢計時器。"""
+    state = getattr(window, "_vtp_win32_dnd_state", None)
+    if not isinstance(state, dict):
+        return
+    restore_fn = state.get("restore")
+    if callable(restore_fn):
+        try:
+            restore_fn()
+        except Exception:
+            pass
+    after_id = state.get("poll_after_id")
+    state["poll_after_id"] = None
+    if after_id:
+        try:
+            window.after_cancel(after_id)
+        except Exception:
+            pass
+
+
 def _install_win32_wm_dropfiles(
     window: tk.Misc,
     on_drop: Callable[[List[Path], Optional[Tuple[int, int]]], None],
+    *,
+    on_error: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, str]:
     """
     於 Windows 上以純標準庫 ctypes 掛鉤原生 WM_DROPFILES（免安裝 tkinterdnd2／windnd）：
-    - 支援 Unicode 路徑與檔案／資料夾混合拖曳，與 enable_drag_multi_select() 零衝突。
-    - 透過 window.after(0, ...) 回到 Tk 主執行緒派送，並於 WM_DESTROY／<Destroy> 自動還原原 WndProc。
+    - _wndproc 內嚴禁呼叫任何 Tkinter／Tcl 方法（避免於 Tk mainloop DispatchMessageW 期間觸發
+      PyEval_RestoreThread GIL／Tcl 重入閃退），僅將解析後的路徑推入 SimpleQueue。
+    - 主執行緒透過 window.after(...) 輪詢佇列並經 after(0, ...) 安全派送，且全程包覆 try...except。
+    - 模組級 _ACTIVE_WIN32_DND_HOOKS 強參考保留 WNDPROC 回呼不被 GC 回收，於 WM_DESTROY／<Destroy>
+      或異常時自動安全還原原 WndProc。
     """
     if os.name != "nt":
         return False, "non_windows"
 
+    try:
+        if not window.winfo_exists():
+            return False, "window_destroyed"
+    except Exception:
+        return False, "window_destroyed"
+
     existing = getattr(window, "_vtp_win32_dnd_state", None)
     if isinstance(existing, dict) and not existing.get("restored"):
         existing["on_drop"] = on_drop
+        if on_error is not None:
+            existing["on_error"] = on_error
         return True, "win32_wm_dropfiles"
 
     try:
@@ -1744,12 +1781,20 @@ def _install_win32_wm_dropfiles(
 
         shell32.DragAcceptFiles(hwnd, True)
 
+        drop_queue: "queue.SimpleQueue[Tuple[List[Path], Optional[Tuple[int, int]]]]" = queue.SimpleQueue()
+        error_queue: "queue.SimpleQueue[str]" = queue.SimpleQueue()
         state: Dict[str, Any] = {
             "hwnd": hwnd,
             "orig": None,
             "cb": None,
             "restored": False,
             "on_drop": on_drop,
+            "on_error": on_error,
+            "drop_queue": drop_queue,
+            "error_queue": error_queue,
+            "poll_after_id": None,
+            "user32": user32,
+            "shell32": shell32,
         }
 
         def _restore_hook() -> None:
@@ -1766,53 +1811,77 @@ def _install_win32_wm_dropfiles(
                 shell32.DragAcceptFiles(hwnd, False)
             except Exception:
                 pass
+            _ACTIVE_WIN32_DND_HOOKS.pop(hwnd, None)
 
         def _wndproc(h_wnd: Any, msg: int, wparam: int, lparam: int) -> int:
-            if msg == WM_DROPFILES:
-                hdrop = ctypes.c_void_p(wparam)
-                dropped: List[Path] = []
-                drop_pt: Optional[Tuple[int, int]] = None
-                try:
-                    count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
-                    for i in range(count):
-                        needed = int(shell32.DragQueryFileW(hdrop, i, None, 0))
-                        if needed <= 0:
-                            continue
-                        buf = ctypes.create_unicode_buffer(needed + 2)
-                        got = int(shell32.DragQueryFileW(hdrop, i, buf, needed + 2))
-                        if got > 0 and buf.value:
-                            dropped.append(Path(buf.value))
-                    pt = wintypes.POINT()
-                    if shell32.DragQueryPoint(hdrop, ctypes.byref(pt)):
-                        user32.ClientToScreen(h_wnd, ctypes.byref(pt))
-                        drop_pt = (int(pt.x), int(pt.y))
-                except Exception:
-                    pass
-                finally:
+            # 嚴格禁止在此函式內呼叫任何 Tkinter／Tcl API（避免 GIL／Tcl 重入崩潰），且絕不讓例外逃出
+            try:
+                if msg == WM_DROPFILES:
+                    if state["restored"]:
+                        return 0
+                    hdrop = ctypes.c_void_p(wparam)
+                    dropped: List[Path] = []
+                    drop_pt: Optional[Tuple[int, int]] = None
                     try:
-                        shell32.DragFinish(hdrop)
-                    except Exception:
-                        pass
-                if dropped:
-                    cb_fn = state.get("on_drop")
-                    if callable(cb_fn):
+                        count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
+                        for i in range(max(0, count)):
+                            needed = int(shell32.DragQueryFileW(hdrop, i, None, 0))
+                            if needed <= 0:
+                                continue
+                            buf = ctypes.create_unicode_buffer(needed + 2)
+                            got = int(shell32.DragQueryFileW(hdrop, i, buf, needed + 2))
+                            if got > 0 and buf.value:
+                                dropped.append(Path(buf.value))
+                        pt = wintypes.POINT()
+                        if shell32.DragQueryPoint(hdrop, ctypes.byref(pt)):
+                            user32.ClientToScreen(h_wnd, ctypes.byref(pt))
+                            drop_pt = (int(pt.x), int(pt.y))
+                    except Exception as exc:
                         try:
-                            window.after(0, lambda p=dropped, loc=drop_pt, fn=cb_fn: fn(p, loc))
+                            error_queue.put(str(exc))
                         except Exception:
                             pass
-                return 0
+                        _restore_hook()
+                    finally:
+                        try:
+                            shell32.DragFinish(hdrop)
+                        except Exception:
+                            pass
+                    if dropped and not state["restored"]:
+                        try:
+                            drop_queue.put((dropped, drop_pt))
+                        except Exception:
+                            pass
+                    return 0
 
-            orig_ptr = state.get("orig")
-            if msg == WM_DESTROY:
+                orig_ptr = state.get("orig")
+                if msg == WM_DESTROY:
+                    _restore_hook()
+                if orig_ptr:
+                    return int(call_wndproc(orig_ptr, h_wnd, msg, wparam, lparam))
+                return 0
+            except Exception as exc:
+                try:
+                    error_queue.put(str(exc))
+                except Exception:
+                    pass
                 _restore_hook()
-            if orig_ptr:
-                return int(call_wndproc(orig_ptr, h_wnd, msg, wparam, lparam))
-            return 0
+                try:
+                    orig_ptr = state.get("orig")
+                    if orig_ptr:
+                        return int(call_wndproc(orig_ptr, h_wnd, msg, wparam, lparam))
+                except Exception:
+                    pass
+                return 0
 
         cb_obj = WNDPROC_TYPE(_wndproc)
         state["cb"] = cb_obj
+        state["restore"] = _restore_hook
+        _ACTIVE_WIN32_DND_HOOKS[hwnd] = state
+
         orig_proc = set_wndproc(hwnd, GWLP_WNDPROC, ctypes.cast(cb_obj, ctypes.c_void_p))
         if not orig_proc:
+            _ACTIVE_WIN32_DND_HOOKS.pop(hwnd, None)
             try:
                 shell32.DragAcceptFiles(hwnd, False)
             except Exception:
@@ -1820,12 +1889,78 @@ def _install_win32_wm_dropfiles(
             return False, "set_wndproc_failed"
 
         state["orig"] = orig_proc
-        state["restore"] = _restore_hook
         setattr(window, "_vtp_win32_dnd_state", state)
+
+        def _safe_invoke_drop(paths_batch: List[Path], loc: Optional[Tuple[int, int]]) -> None:
+            if state["restored"]:
+                return
+            try:
+                if not window.winfo_exists():
+                    _restore_hook()
+                    return
+            except Exception:
+                _restore_hook()
+                return
+            cb_fn = state.get("on_drop")
+            if not callable(cb_fn):
+                return
+            try:
+                cb_fn(paths_batch, loc)
+            except Exception as exc:
+                err_fn = state.get("on_error")
+                if callable(err_fn):
+                    try:
+                        err_fn(str(exc))
+                    except Exception:
+                        pass
+
+        def _poll_drop_queue() -> None:
+            state["poll_after_id"] = None
+            try:
+                if not window.winfo_exists():
+                    _restore_hook()
+                    return
+            except Exception:
+                _restore_hook()
+                return
+
+            while True:
+                try:
+                    err_msg = error_queue.get_nowait()
+                except queue.Empty:
+                    break
+                err_fn = state.get("on_error")
+                if callable(err_fn):
+                    try:
+                        err_fn(err_msg)
+                    except Exception:
+                        pass
+
+            if state["restored"]:
+                return
+
+            while True:
+                try:
+                    dropped_paths, drop_loc = drop_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    window.after(0, lambda p=dropped_paths, loc=drop_loc: _safe_invoke_drop(p, loc))
+                except Exception:
+                    break
+
+            if not state["restored"]:
+                try:
+                    if window.winfo_exists():
+                        state["poll_after_id"] = window.after(60, _poll_drop_queue)
+                except Exception:
+                    _restore_hook()
+
+        state["poll_after_id"] = window.after(60, _poll_drop_queue)
 
         def _on_destroy(event: Any) -> None:
             if getattr(event, "widget", None) is window:
-                _restore_hook()
+                uninstall_external_file_drop(window)
 
         try:
             window.bind("<Destroy>", _on_destroy, add="+")
@@ -1841,15 +1976,23 @@ def install_external_file_drop(
     on_drop: Callable[[List[Path], Optional[Tuple[int, int]]], None],
     *,
     fallback_widgets: Optional[Sequence[tk.Misc]] = None,
+    on_error: Optional[Callable[[str], None]] = None,
 ) -> Tuple[bool, str]:
     """
     為 Tkinter 視窗安裝外部檔案總管拖曳支援：
-    1. Windows 優先採用零依賴原生 WM_DROPFILES（支援多檔與資料夾混合拖曳）。
+    1. Windows 優先採用零依賴原生 WM_DROPFILES（純佇列非重入派送，支援多檔與資料夾混合拖曳）。
     2. 其他平台或原生掛鉤失敗時，若元件具備 tkinterdnd2 介面則自動降級綁定。
     3. 均不可用時回傳 (False, reason) 供呼叫端記錄溫和提示並維持按鈕備援。
     """
+    try:
+        if not window.winfo_exists():
+            return False, "window_destroyed"
+    except Exception:
+        return False, "window_destroyed"
+
+    reason = "tkinterdnd2_unavailable"
     if os.name == "nt":
-        ok, reason = _install_win32_wm_dropfiles(window, on_drop)
+        ok, reason = _install_win32_wm_dropfiles(window, on_drop, on_error=on_error)
         if ok:
             return True, reason
 
@@ -1862,20 +2005,40 @@ def install_external_file_drop(
         if w is None or not hasattr(w, "drop_target_register") or not hasattr(w, "dnd_bind"):
             continue
         try:
+            if not w.winfo_exists():
+                continue
             w.drop_target_register("DND_Files")  # type: ignore[attr-defined]
 
             def _on_tkdnd(event: Any, _w: tk.Misc = w) -> None:
-                raw = getattr(event, "data", "") or ""
                 try:
-                    parts = list(_w.tk.splitlist(raw))
-                except Exception:
-                    parts = [raw]
-                paths = [Path(p) for p in parts if str(p).strip()]
-                if paths:
+                    raw = getattr(event, "data", "") or ""
                     try:
-                        window.after(0, lambda p=paths: on_drop(p, None))
+                        parts = list(_w.tk.splitlist(raw))
                     except Exception:
-                        pass
+                        parts = [raw]
+                    paths = [Path(p) for p in parts if str(p).strip()]
+                    if not paths:
+                        return
+
+                    def _run_cb(p: List[Path] = paths) -> None:
+                        try:
+                            if not window.winfo_exists():
+                                return
+                            on_drop(p, None)
+                        except Exception as exc:
+                            if callable(on_error):
+                                try:
+                                    on_error(str(exc))
+                                except Exception:
+                                    pass
+
+                    window.after(0, _run_cb)
+                except Exception as exc:
+                    if callable(on_error):
+                        try:
+                            on_error(str(exc))
+                        except Exception:
+                            pass
 
             w.dnd_bind("<<Drop>>", _on_tkdnd)  # type: ignore[attr-defined]
             bound_any = True

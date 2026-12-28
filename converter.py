@@ -741,6 +741,7 @@ from ui_theme import (
     get_screen_work_area,
     install_external_file_drop,
     install_toplevel_auto_prepare,
+    uninstall_external_file_drop,
     apply_window_icon,
     center_window_on_parent,
     resolve_theme_name,
@@ -1604,43 +1605,78 @@ class ClipperApp(tk.Tk):
             self,
             self._on_external_files_dropped,
             fallback_widgets=fallback_widgets,
+            on_error=self._on_external_drop_hook_error,
         )
         self._external_dnd_enabled = bool(ok)
         self._external_dnd_backend = str(reason or "")
         if not ok:
             notice = t("dnd.log_unavailable", reason=reason)
+            self._log_dnd_notice_all_tabs(notice)
+
+    def _log_dnd_notice_all_tabs(self, notice: str) -> None:
+        """將拖曳啟用／異常卸載提示溫和寫入分頁 1／2／3 日誌（絕不拋出例外）。"""
+        try:
             self.log(notice)
-            if vtab is not None and hasattr(vtab, "log"):
-                try:
+        except Exception:
+            pass
+        vtab = getattr(self, "vocal_sep_tab", None)
+        if vtab is not None and hasattr(vtab, "log"):
+            try:
+                if hasattr(vtab, "winfo_exists") and not vtab.winfo_exists():
+                    pass
+                else:
                     vtab.log(notice)
-                except Exception:
-                    pass
-            if hasattr(self, "_srt_log"):
-                try:
-                    self._srt_log(notice)
-                except Exception:
-                    pass
+            except Exception:
+                pass
+        if hasattr(self, "_srt_log"):
+            try:
+                self._srt_log(notice)
+            except Exception:
+                pass
+
+    def _on_external_drop_hook_error(self, error_detail: str) -> None:
+        """拖曳掛鉤或派送異常時安全卸載並記錄原因，確保主程式不閃退且保留資料夾按鈕備援。"""
+        try:
+            uninstall_external_file_drop(self)
+        except Exception:
+            pass
+        self._external_dnd_enabled = False
+        self._external_dnd_backend = "disabled_after_error"
+        self._log_dnd_notice_all_tabs(t("dnd.log_runtime_error", error=str(error_detail or "unknown")))
 
     def _on_external_files_dropped(
         self,
         paths: List[Path],
         drop_pt: Optional[tuple[int, int]] = None,
     ) -> None:
-        """於 Tk 主執行緒將外部檔案總管拖曳的檔案／資料夾派送至目前作用中分頁。"""
+        """於 Tk 主執行緒將外部檔案總管拖曳的檔案／資料夾派送至目前作用中分頁（全程防呆不閃退）。"""
         _ = drop_pt
         if getattr(self, "_shutdown_started", False) or not paths:
             return
         try:
+            if not self.winfo_exists():
+                return
+            if hasattr(self, "state") and self.state() == "withdrawn":
+                return
+        except Exception:
+            return
+        try:
             sel_id = str(self.notebook.select() or "")
         except Exception:
-            sel_id = ""
-        vtab = getattr(self, "vocal_sep_tab", None)
-        if vtab is not None and sel_id == str(vtab):
-            vtab.handle_external_file_drop(paths)
-        elif sel_id == str(getattr(self, "_srt_tab", "")):
-            self._srt_handle_external_drop(paths)
-        elif sel_id == str(getattr(self, "_vod_tab", "")):
-            self._tab1_handle_external_drop(paths)
+            return
+        try:
+            vtab = getattr(self, "vocal_sep_tab", None)
+            if vtab is not None and sel_id == str(vtab):
+                if not hasattr(vtab, "winfo_exists") or vtab.winfo_exists():
+                    vtab.handle_external_file_drop(paths)
+            elif sel_id == str(getattr(self, "_srt_tab", "")):
+                srt_tree = getattr(self, "srt_tree", None)
+                if srt_tree is None or not hasattr(srt_tree, "winfo_exists") or srt_tree.winfo_exists():
+                    self._srt_handle_external_drop(paths)
+            elif sel_id == str(getattr(self, "_vod_tab", "")):
+                self._tab1_handle_external_drop(paths)
+        except Exception as exc:
+            self._log_dnd_notice_all_tabs(t("dnd.log_dispatch_error", error=str(exc)))
 
     def _tab1_handle_external_drop(self, paths: Sequence[Path]) -> bool:
         """處理分頁 1（直播精華剪輯）外部拖曳匯入素材（支援影片／音訊與彈幕／字幕伴隨檔）。"""

@@ -21973,6 +21973,8 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             "dnd.log_tab1_loaded",
             "dnd.log_tab1_companion_loaded",
             "dnd.tab1_busy_warn",
+            "dnd.log_runtime_error",
+            "dnd.log_dispatch_error",
         )
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
         tw_only_chars = set("這們裡為過還讓點檢檔夾錄訊轉網體僅誤寫齊鍵補翻")
@@ -22062,6 +22064,8 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             fake_app._srt_handle_external_drop = lambda ps: converter.ClipperApp._srt_handle_external_drop(fake_app, ps)
             fake_app._tab1_handle_external_drop = lambda ps: converter.ClipperApp._tab1_handle_external_drop(fake_app, ps)
             fake_app._on_external_files_dropped = lambda ps, pt=None: converter.ClipperApp._on_external_files_dropped(fake_app, ps, pt)
+            fake_app._log_dnd_notice_all_tabs = lambda msg: converter.ClipperApp._log_dnd_notice_all_tabs(fake_app, msg)
+            fake_app._on_external_drop_hook_error = lambda err: converter.ClipperApp._on_external_drop_hook_error(fake_app, err)
 
             # 派送至 Tab 3（混合資料夾＋單檔＋.part＋.bak.srt）
             converter.ClipperApp._on_external_files_dropped(fake_app, [folder, direct_wav])
@@ -22096,6 +22100,108 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             self.assertTrue(any("tkinterdnd2_unavailable" in ln for ln in tab1_logs))
             self.assertTrue(any("tkinterdnd2_unavailable" in ln for ln in vtab_logs))
             self.assertTrue(any("tkinterdnd2_unavailable" in ln for ln in srt_logs))
+
+            # 4. 拖曳回呼擲出例外／目標已銷毀／掛鉤異常卸載防崩潰驗證
+            tab1_logs.clear()
+            vtab_logs.clear()
+            srt_logs.clear()
+            fake_app.vocal_sep_tab.handle_external_file_drop = mock.Mock(side_effect=RuntimeError("boom_in_drop"))
+            active_tab["id"] = str(fake_app.vocal_sep_tab)
+            converter.ClipperApp._on_external_files_dropped(fake_app, [direct_wav])
+            self.assertTrue(any("boom_in_drop" in ln for ln in tab1_logs), "回呼擲出例外應安全記錄而不閃退")
+
+            # 目標視窗已銷毀時不得呼叫任何分頁處理函式
+            fake_app.vocal_sep_tab.handle_external_file_drop.reset_mock()
+            fake_app.winfo_exists = lambda: False
+            converter.ClipperApp._on_external_files_dropped(fake_app, [direct_wav])
+            fake_app.vocal_sep_tab.handle_external_file_drop.assert_not_called()
+
+            # 掛鉤安裝於已銷毀視窗應直接安全拒絕
+            ok_dead, reason_dead = ui_theme.install_external_file_drop(fake_app, lambda _p, _pt: None)
+            self.assertFalse(ok_dead)
+            self.assertEqual(reason_dead, "window_destroyed")
+
+            # 掛鉤執行期異常觸發安全卸載與溫和日誌
+            fake_app.winfo_exists = lambda: True
+            tab1_logs.clear()
+            vtab_logs.clear()
+            srt_logs.clear()
+            with mock.patch.object(converter, "uninstall_external_file_drop") as mock_uninstall:
+                converter.ClipperApp._on_external_drop_hook_error(fake_app, "simulated_hook_fault")
+            mock_uninstall.assert_called_once_with(fake_app)
+            self.assertFalse(fake_app._external_dnd_enabled)
+            self.assertEqual(fake_app._external_dnd_backend, "disabled_after_error")
+            self.assertTrue(any("simulated_hook_fault" in ln for ln in tab1_logs))
+            self.assertTrue(any("simulated_hook_fault" in ln for ln in vtab_logs))
+            self.assertTrue(any("simulated_hook_fault" in ln for ln in srt_logs))
+
+            # 5. Windows 原生 mainloop() 內 PostMessageW(WM_DROPFILES) 零重入防崩潰實測
+            if os.name == "nt":
+                import ctypes
+                import struct
+                import tkinter as tk
+                from ctypes import wintypes
+
+                root_win = tk.Tk()
+                root_win.withdraw()
+                root_win.update_idletasks()
+                received_drops: list[list[Path]] = []
+                drop_errors: list[str] = []
+
+                def _on_live_drop(ps: list[Path], _pt: Any) -> None:
+                    received_drops.append(list(ps))
+                    if len(received_drops) == 1:
+                        raise RuntimeError("callback_exception_must_not_crash")
+                    root_win.after(20, root_win.destroy)
+
+                ok_win32, backend_win32 = ui_theme.install_external_file_drop(
+                    root_win,
+                    _on_live_drop,
+                    on_error=drop_errors.append,
+                )
+                self.assertTrue(ok_win32, backend_win32)
+                self.assertEqual(backend_win32, "win32_wm_dropfiles")
+                state_ref = getattr(root_win, "_vtp_win32_dnd_state", {})
+                hwnd_val = int(state_ref["hwnd"])
+                self.assertIn(hwnd_val, ui_theme._ACTIVE_WIN32_DND_HOOKS)
+
+                k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                u32 = ctypes.WinDLL("user32", use_last_error=True)
+                k32.GlobalAlloc.argtypes = [wintypes.UINT, ctypes.c_size_t]
+                k32.GlobalAlloc.restype = ctypes.c_void_p
+                k32.GlobalLock.argtypes = [ctypes.c_void_p]
+                k32.GlobalLock.restype = ctypes.c_void_p
+                k32.GlobalUnlock.argtypes = [ctypes.c_void_p]
+                k32.GlobalUnlock.restype = wintypes.BOOL
+                u32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+                u32.PostMessageW.restype = wintypes.BOOL
+
+                def _post_drop(target_path: Path) -> None:
+                    raw_u16 = (str(target_path) + "\0\0").encode("utf-16-le")
+                    blob = struct.pack("<IiiII", 20, 12, 12, 0, 1) + raw_u16
+                    hmem = k32.GlobalAlloc(0x0042, len(blob))
+                    ptr = k32.GlobalLock(hmem)
+                    ctypes.memmove(ptr, blob, len(blob))
+                    k32.GlobalUnlock(hmem)
+                    u32.PostMessageW(hwnd_val, 0x0233, hmem, 0)
+
+                def _bg_poster() -> None:
+                    import time as _t
+                    _t.sleep(0.08)
+                    _post_drop(valid_mp4)
+                    _t.sleep(0.12)
+                    _post_drop(direct_wav)
+
+                threading.Thread(target=_bg_poster, daemon=True).start()
+                root_win.after(2000, root_win.destroy)
+                root_win.mainloop()
+
+                self.assertEqual(len(received_drops), 2)
+                self.assertEqual(received_drops[0][0].name, "clip_01.mp4")
+                self.assertEqual(received_drops[1][0].name, "vocals.wav")
+                self.assertEqual(drop_errors, ["callback_exception_must_not_crash"])
+                self.assertTrue(state_ref.get("restored"))
+                self.assertNotIn(hwnd_val, ui_theme._ACTIVE_WIN32_DND_HOOKS)
 
 
 if __name__ == "__main__":

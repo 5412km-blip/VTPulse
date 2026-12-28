@@ -997,11 +997,25 @@ class VocalSeparatorTab(ttk.Frame):
         self.log(tr_log(f"[連動] 已將 {len(vocals_files)} 個純人聲檔送至第 3 頁「影片轉 SRT 字幕」。"))
 
     def handle_external_file_drop(self, paths: Sequence[Path]) -> int:
-        """處理來自檔案總管拖曳的檔案或資料夾（自動過濾 .part／.ytdl／.bak.srt 與不支援格式）。"""
-        cnt = self.add_paths([Path(p) for p in paths if p], source_label=t("dnd.source_label"))
-        if cnt == 0:
-            self.log(t("dnd.log_no_supported_files"))
-        return cnt
+        """處理來自檔案總管拖曳的檔案或資料夾（檢查元件存活並自動過濾 .part／.ytdl／.bak.srt）。"""
+        try:
+            if not self.winfo_exists():
+                return 0
+            if hasattr(self, "tree") and not self.tree.winfo_exists():
+                return 0
+        except Exception:
+            return 0
+        try:
+            cnt = self.add_paths([Path(p) for p in paths if p], source_label=t("dnd.source_label"))
+            if cnt == 0:
+                self.log(t("dnd.log_no_supported_files"))
+            return cnt
+        except Exception as exc:
+            try:
+                self.log(t("dnd.log_dispatch_error", error=str(exc)))
+            except Exception:
+                pass
+            return 0
 
     def _on_drop_files(self, event: Any) -> None:
         raw = getattr(event, "data", "") or ""

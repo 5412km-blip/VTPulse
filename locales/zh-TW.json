@@ -1635,5 +1635,7 @@
   "dnd.log_no_supported_files": "[拖曳匯入] 未偵測到可支援的媒體或字幕檔（已自動略過 .part／.ytdl／.bak.srt 等檔案）。",
   "dnd.log_tab1_loaded": "[拖曳匯入] 已載入素材至分頁 1：{filename}",
   "dnd.log_tab1_companion_loaded": "[拖曳匯入] 已載入伴隨檔至分頁 1：{filename}",
-  "dnd.tab1_busy_warn": "[拖曳匯入] 分頁 1 目前正在執行任務，已略過覆寫目前素材，請待任務完成後再拖曳載入。"
+  "dnd.tab1_busy_warn": "[拖曳匯入] 分頁 1 目前正在執行任務，已略過覆寫目前素材，請待任務完成後再拖曳載入。",
+  "dnd.log_runtime_error": "[拖曳提示] 偵測到檔案拖曳掛鉤異常（{error}），已自動安全卸載以保護主程式；請改用「選擇檔案」或「加入資料夾」按鈕匯入。",
+  "dnd.log_dispatch_error": "[拖曳匯入] 處理拖曳項目時發生異常（{error}），已略過此次操作。"
 }
