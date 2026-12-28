@@ -1629,5 +1629,11 @@
   "tab4.move_log_failed": "[タブ1へ移動] 移動に失敗しました（元ファイルは保持）：{filename}（{error}）",
   "tab4.move_log_loaded_tab1": "[タブ1へ移動] タブ1の素材パスへ自動読込しました：{filename}",
   "tab4.move_err_target_exists": "移動先ファイルが既に存在するため上書きを中止しました：{filename}",
-  "tab4.move_err_size_mismatch": "別ドライブ間コピーのサイズ照合が一致しませんでした：{filename}"
+  "tab4.move_err_size_mismatch": "別ドライブ間コピーのサイズ照合が一致しませんでした：{filename}",
+  "dnd.source_label": "ドラッグ＆ドロップ",
+  "dnd.log_unavailable": "[ドラッグ＆ドロップ] 外部ファイルドロップは無効です（{reason}）。「ファイルを選択」または「フォルダを追加」ボタンをご利用ください。",
+  "dnd.log_no_supported_files": "[ドラッグ＆ドロップ] 対応するメディアまたは字幕ファイルが見つかりませんでした（.part／.ytdl／.bak.srt 等は自動除外）。",
+  "dnd.log_tab1_loaded": "[ドラッグ＆ドロップ] タブ1へ素材を読み込みました：{filename}",
+  "dnd.log_tab1_companion_loaded": "[ドラッグ＆ドロップ] タブ1へ関連ファイルを読み込みました：{filename}",
+  "dnd.tab1_busy_warn": "[ドラッグ＆ドロップ] タブ1が処理中のため現在の素材の上書きを見送りました。完了後に再度お試しください。"
 }

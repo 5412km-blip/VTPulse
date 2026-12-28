@@ -21961,6 +21961,142 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             self.assertEqual(len(dialogs), 1)
             self.assertEqual(dialogs[0][0], "info")
 
+    def test_external_file_drop_filter_routing_and_graceful_fallback(self) -> None:
+        """驗證外部檔案總管拖曳：混合檔案／資料夾過濾 .part/.ytdl/.bak.srt、分頁 1/2/3 派送、降級提示與四語對齊。"""
+        from types import SimpleNamespace
+        import ui_theme
+
+        dnd_keys = (
+            "dnd.source_label",
+            "dnd.log_unavailable",
+            "dnd.log_no_supported_files",
+            "dnd.log_tab1_loaded",
+            "dnd.log_tab1_companion_loaded",
+            "dnd.tab1_busy_warn",
+        )
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        tw_only_chars = set("這們裡為過還讓點檢檔夾錄訊轉網體僅誤寫齊鍵補翻")
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            cat = json.loads((PROJECT_ROOT / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
+            for k in dnd_keys:
+                self.assertIn(k, cat, f"{lang}.json 缺少鍵 {k}")
+                val = str(cat[k]).strip()
+                self.assertTrue(val, f"{lang}.json 鍵 {k} 不可為空")
+                if lang in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(val), f"{lang}.json 鍵 {k} 殘留中文：{val}")
+                if lang == "ja":
+                    self.assertFalse(set(val) & tw_only_chars, f"ja.json 鍵 {k} 含繁中字：{val}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / "mixed_folder"
+            folder.mkdir()
+            valid_mp4 = folder / "clip_01.mp4"
+            valid_srt = folder / "clip_01.srt"
+            bak_srt = folder / "clip_01.bak.srt"
+            bak2_srt = folder / "clip_01.bak2.srt"
+            part_file = folder / "clip_02.mp4.part"
+            ytdl_file = folder / "clip_02.mp4.ytdl"
+            hidden_file = folder / ".hidden.mp4"
+            ignored_txt = folder / "notes.txt"
+            direct_wav = root / "vocals.wav"
+
+            for f in (valid_mp4, valid_srt, bak_srt, bak2_srt, part_file, ytdl_file, hidden_file, ignored_txt, direct_wav):
+                f.write_bytes(b"data")
+
+            # 1. 混合檔案＋資料夾過濾（Tab 3 SRT 允許副檔名）
+            found_srt, skipped_srt = ui_theme.collect_droppable_paths(
+                [folder, direct_wav, bak_srt, part_file],
+                allowed_exts=converter._SRT_SUPPORTED_EXTS,
+                expand_dirs=True,
+            )
+            found_names = [p.name for p in found_srt]
+            self.assertEqual(sorted(found_names), ["clip_01.mp4", "clip_01.srt", "vocals.wav"])
+            self.assertGreaterEqual(skipped_srt, 5)
+
+            # 2. 分頁 3 拖曳派送與 _srt_add_paths 整合
+            srt_logs: list[str] = []
+            srt_refreshed: list[bool] = []
+            tab1_loaded: list[str] = []
+            tab1_logs: list[str] = []
+            vtab_received: list[list[Path]] = []
+            vtab_logs: list[str] = []
+
+            class _Var:
+                def __init__(self, v: str = "") -> None:
+                    self._v = v
+                def get(self) -> str:
+                    return self._v
+                def set(self, v: str) -> None:
+                    self._v = v
+
+            active_tab = {"id": "tab3"}
+            fake_app = SimpleNamespace(
+                _shutdown_started=False,
+                winfo_exists=lambda: True,
+                notebook=SimpleNamespace(select=lambda: active_tab["id"]),
+                _vod_tab="tab1",
+                vocal_sep_tab=SimpleNamespace(
+                    __str__=lambda self=None: "tab2",
+                    tree=object(),
+                    log=vtab_logs.append,
+                    handle_external_file_drop=lambda ps: vtab_received.append(list(ps)) or len(ps),
+                ),
+                _srt_tab="tab3",
+                srt_tree=object(),
+                _srt_items=[],
+                _srt_refresh_tree=lambda: srt_refreshed.append(True),
+                _srt_log=srt_logs.append,
+                video_var=_Var(""),
+                chat_var=_Var(""),
+                sub_var=_Var(""),
+                _bridge_is_tab1_busy=lambda: False,
+                _auto_fill_companion_assets=lambda p: tab1_loaded.append(p.name),
+                _register_external_vod_file=lambda _p: None,
+                _load_existing_clips_for_current_vod=lambda: 0,
+                _sync_ui_button_states=lambda: None,
+                _update_asset_status_label=lambda: None,
+                log=tab1_logs.append,
+            )
+            fake_app._srt_add_paths = lambda ps, **kw: converter.ClipperApp._srt_add_paths(fake_app, ps, **kw)
+            fake_app._srt_handle_external_drop = lambda ps: converter.ClipperApp._srt_handle_external_drop(fake_app, ps)
+            fake_app._tab1_handle_external_drop = lambda ps: converter.ClipperApp._tab1_handle_external_drop(fake_app, ps)
+            fake_app._on_external_files_dropped = lambda ps, pt=None: converter.ClipperApp._on_external_files_dropped(fake_app, ps, pt)
+
+            # 派送至 Tab 3（混合資料夾＋單檔＋.part＋.bak.srt）
+            converter.ClipperApp._on_external_files_dropped(fake_app, [folder, direct_wav])
+            self.assertEqual(sorted(it["path"].name for it in fake_app._srt_items), ["clip_01.mp4", "clip_01.srt", "vocals.wav"])
+            self.assertEqual(len(srt_refreshed), 1)
+
+            # 派送至 Tab 2
+            active_tab["id"] = str(fake_app.vocal_sep_tab)
+            converter.ClipperApp._on_external_files_dropped(fake_app, [folder, direct_wav])
+            self.assertEqual(len(vtab_received), 1)
+
+            # 派送至 Tab 1（閒置載入影片）
+            active_tab["id"] = "tab1"
+            converter.ClipperApp._on_external_files_dropped(fake_app, [folder])
+            self.assertEqual(fake_app.video_var.get(), str(valid_mp4.resolve()))
+            self.assertEqual(tab1_loaded, ["clip_01.mp4"])
+
+            # 派送至 Tab 1（忙碌保護不覆寫）
+            fake_app._bridge_is_tab1_busy = lambda: True
+            fake_app.video_var.set("KEEP_CURRENT.mp4")
+            converter.ClipperApp._on_external_files_dropped(fake_app, [direct_wav])
+            self.assertEqual(fake_app.video_var.get(), "KEEP_CURRENT.mp4")
+
+            # 3. 無拖曳套件／掛鉤失敗時溫和降級提示
+            tab1_logs.clear()
+            vtab_logs.clear()
+            srt_logs.clear()
+            with mock.patch.object(converter, "install_external_file_drop", return_value=(False, "tkinterdnd2_unavailable")):
+                converter.ClipperApp._setup_external_file_drop(fake_app)
+            self.assertFalse(fake_app._external_dnd_enabled)
+            self.assertEqual(fake_app._external_dnd_backend, "tkinterdnd2_unavailable")
+            self.assertTrue(any("tkinterdnd2_unavailable" in ln for ln in tab1_logs))
+            self.assertTrue(any("tkinterdnd2_unavailable" in ln for ln in vtab_logs))
+            self.assertTrue(any("tkinterdnd2_unavailable" in ln for ln in srt_logs))
+
 
 if __name__ == "__main__":
     unittest.main()

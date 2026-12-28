@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
 import tkinter as tk
 from pathlib import Path
 from tkinter import ttk
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import AbstractSet, Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 
 def drag_multi_select_indices(anchor: int, current: int, count: int, additive: bool = False, selected: Optional[List[int]] = None) -> List[int]:
@@ -1578,3 +1579,308 @@ def ask_unsaved_changes_three_way(
     eff_title = title if title is not None else _t("dialog.unsaved_title")
     eff_msg = message if message is not None else _t("dialog.unsaved_three_way_msg")
     return _mb.askyesnocancel(eff_title, eff_msg, parent=parent)
+
+
+_IGNORED_DROP_SUFFIXES = (".part", ".ytdl")
+_BAK_SRT_RE = re.compile(r"\.bak\d*\.srt$", re.IGNORECASE)
+
+
+def is_ignored_drop_file(path: Path) -> bool:
+    """過濾未完成暫存檔（.part／.ytdl）、字幕自動備份檔（.bak.srt／.bak2.srt）與隱藏點檔。"""
+    name = path.name
+    if not name or name.startswith("."):
+        return True
+    low = name.casefold()
+    if low.endswith(_IGNORED_DROP_SUFFIXES) or ".part." in low or ".ytdl." in low:
+        return True
+    if _BAK_SRT_RE.search(low):
+        return True
+    return False
+
+
+def collect_droppable_paths(
+    raw_paths: Sequence[Any],
+    allowed_exts: Optional[AbstractSet[str]] = None,
+    *,
+    expand_dirs: bool = True,
+) -> Tuple[List[Path], int]:
+    """
+    將拖曳或選取的混合檔案／資料夾展開並過濾：
+    - 自動略過 .part、.ytdl、.bak.srt（含 .bak2.srt 等）與隱藏檔。
+    - 支援檔案與資料夾混合輸入（展開資料夾第一層合法檔案，排序去重）。
+    回傳：(有效檔案清單, 被過濾／略過數)。
+    """
+    norm_exts = {str(e).lower() for e in allowed_exts} if allowed_exts is not None else None
+    valid: List[Path] = []
+    seen: set[str] = set()
+    skipped = 0
+
+    def _accept_file(cand: Path) -> None:
+        nonlocal skipped
+        if is_ignored_drop_file(cand):
+            skipped += 1
+            return
+        if norm_exts is not None and cand.suffix.lower() not in norm_exts:
+            skipped += 1
+            return
+        try:
+            resolved = cand.resolve()
+        except OSError:
+            resolved = cand
+        key = os.path.normcase(str(resolved)).casefold()
+        if key in seen:
+            return
+        seen.add(key)
+        valid.append(resolved)
+
+    for raw in raw_paths or ():
+        if raw is None:
+            continue
+        raw_s = str(raw).strip()
+        if not raw_s:
+            continue
+        p = Path(raw_s)
+        try:
+            if p.is_dir():
+                if not expand_dirs:
+                    skipped += 1
+                    continue
+                try:
+                    children = sorted(p.iterdir(), key=lambda c: c.name.casefold())
+                except OSError:
+                    skipped += 1
+                    continue
+                for child in children:
+                    if child.is_file():
+                        _accept_file(child)
+            elif p.is_file():
+                _accept_file(p)
+            else:
+                skipped += 1
+        except OSError:
+            skipped += 1
+
+    return valid, skipped
+
+
+def _install_win32_wm_dropfiles(
+    window: tk.Misc,
+    on_drop: Callable[[List[Path], Optional[Tuple[int, int]]], None],
+) -> Tuple[bool, str]:
+    """
+    於 Windows 上以純標準庫 ctypes 掛鉤原生 WM_DROPFILES（免安裝 tkinterdnd2／windnd）：
+    - 支援 Unicode 路徑與檔案／資料夾混合拖曳，與 enable_drag_multi_select() 零衝突。
+    - 透過 window.after(0, ...) 回到 Tk 主執行緒派送，並於 WM_DESTROY／<Destroy> 自動還原原 WndProc。
+    """
+    if os.name != "nt":
+        return False, "non_windows"
+
+    existing = getattr(window, "_vtp_win32_dnd_state", None)
+    if isinstance(existing, dict) and not existing.get("restored"):
+        existing["on_drop"] = on_drop
+        return True, "win32_wm_dropfiles"
+
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+
+        user32.GetParent.argtypes = [wintypes.HWND]
+        user32.GetParent.restype = wintypes.HWND
+
+        raw_id = int(window.winfo_id())
+        if raw_id <= 0:
+            return False, "invalid_hwnd"
+        parent_id = int(user32.GetParent(raw_id) or 0)
+        hwnd = parent_id if parent_id > 0 else raw_id
+
+        WM_DROPFILES = 0x0233
+        WM_DESTROY = 0x0002
+        WM_COPYDATA = 0x004A
+        WM_COPYGLOBALDATA = 0x0049
+        MSGFLT_ALLOW = 1
+        GWLP_WNDPROC = -4
+
+        is_64bit = ctypes.sizeof(ctypes.c_void_p) == 8
+        LRESULT = ctypes.c_ssize_t
+        WPARAM = ctypes.c_size_t
+        LPARAM = ctypes.c_ssize_t
+        WNDPROC_TYPE = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM)
+
+        set_wndproc = user32.SetWindowLongPtrW if is_64bit else user32.SetWindowLongW
+        set_wndproc.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_void_p]
+        set_wndproc.restype = ctypes.c_void_p
+
+        call_wndproc = user32.CallWindowProcW
+        call_wndproc.argtypes = [ctypes.c_void_p, wintypes.HWND, wintypes.UINT, WPARAM, LPARAM]
+        call_wndproc.restype = LRESULT
+
+        user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+        user32.ClientToScreen.restype = wintypes.BOOL
+
+        shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+        shell32.DragAcceptFiles.restype = None
+
+        shell32.DragQueryFileW.argtypes = [ctypes.c_void_p, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+        shell32.DragQueryFileW.restype = wintypes.UINT
+
+        shell32.DragQueryPoint.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.POINT)]
+        shell32.DragQueryPoint.restype = wintypes.BOOL
+
+        shell32.DragFinish.argtypes = [ctypes.c_void_p]
+        shell32.DragFinish.restype = None
+
+        # 允許檔案總管跨權限邊界送出拖曳訊息（Win7+ UIPI，失敗時靜默忽略）
+        try:
+            change_filter = getattr(user32, "ChangeWindowMessageFilterEx", None)
+            if change_filter is not None:
+                change_filter.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p]
+                change_filter.restype = wintypes.BOOL
+                for allowed_msg in (WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA):
+                    change_filter(hwnd, allowed_msg, MSGFLT_ALLOW, None)
+        except Exception:
+            pass
+
+        shell32.DragAcceptFiles(hwnd, True)
+
+        state: Dict[str, Any] = {
+            "hwnd": hwnd,
+            "orig": None,
+            "cb": None,
+            "restored": False,
+            "on_drop": on_drop,
+        }
+
+        def _restore_hook() -> None:
+            if state["restored"]:
+                return
+            state["restored"] = True
+            orig_ptr = state.get("orig")
+            if orig_ptr:
+                try:
+                    set_wndproc(hwnd, GWLP_WNDPROC, orig_ptr)
+                except Exception:
+                    pass
+            try:
+                shell32.DragAcceptFiles(hwnd, False)
+            except Exception:
+                pass
+
+        def _wndproc(h_wnd: Any, msg: int, wparam: int, lparam: int) -> int:
+            if msg == WM_DROPFILES:
+                hdrop = ctypes.c_void_p(wparam)
+                dropped: List[Path] = []
+                drop_pt: Optional[Tuple[int, int]] = None
+                try:
+                    count = int(shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0))
+                    for i in range(count):
+                        needed = int(shell32.DragQueryFileW(hdrop, i, None, 0))
+                        if needed <= 0:
+                            continue
+                        buf = ctypes.create_unicode_buffer(needed + 2)
+                        got = int(shell32.DragQueryFileW(hdrop, i, buf, needed + 2))
+                        if got > 0 and buf.value:
+                            dropped.append(Path(buf.value))
+                    pt = wintypes.POINT()
+                    if shell32.DragQueryPoint(hdrop, ctypes.byref(pt)):
+                        user32.ClientToScreen(h_wnd, ctypes.byref(pt))
+                        drop_pt = (int(pt.x), int(pt.y))
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        shell32.DragFinish(hdrop)
+                    except Exception:
+                        pass
+                if dropped:
+                    cb_fn = state.get("on_drop")
+                    if callable(cb_fn):
+                        try:
+                            window.after(0, lambda p=dropped, loc=drop_pt, fn=cb_fn: fn(p, loc))
+                        except Exception:
+                            pass
+                return 0
+
+            orig_ptr = state.get("orig")
+            if msg == WM_DESTROY:
+                _restore_hook()
+            if orig_ptr:
+                return int(call_wndproc(orig_ptr, h_wnd, msg, wparam, lparam))
+            return 0
+
+        cb_obj = WNDPROC_TYPE(_wndproc)
+        state["cb"] = cb_obj
+        orig_proc = set_wndproc(hwnd, GWLP_WNDPROC, ctypes.cast(cb_obj, ctypes.c_void_p))
+        if not orig_proc:
+            try:
+                shell32.DragAcceptFiles(hwnd, False)
+            except Exception:
+                pass
+            return False, "set_wndproc_failed"
+
+        state["orig"] = orig_proc
+        state["restore"] = _restore_hook
+        setattr(window, "_vtp_win32_dnd_state", state)
+
+        def _on_destroy(event: Any) -> None:
+            if getattr(event, "widget", None) is window:
+                _restore_hook()
+
+        try:
+            window.bind("<Destroy>", _on_destroy, add="+")
+        except Exception:
+            pass
+        return True, "win32_wm_dropfiles"
+    except Exception as exc:
+        return False, f"win32_hook_error:{exc}"
+
+
+def install_external_file_drop(
+    window: tk.Misc,
+    on_drop: Callable[[List[Path], Optional[Tuple[int, int]]], None],
+    *,
+    fallback_widgets: Optional[Sequence[tk.Misc]] = None,
+) -> Tuple[bool, str]:
+    """
+    為 Tkinter 視窗安裝外部檔案總管拖曳支援：
+    1. Windows 優先採用零依賴原生 WM_DROPFILES（支援多檔與資料夾混合拖曳）。
+    2. 其他平台或原生掛鉤失敗時，若元件具備 tkinterdnd2 介面則自動降級綁定。
+    3. 均不可用時回傳 (False, reason) 供呼叫端記錄溫和提示並維持按鈕備援。
+    """
+    if os.name == "nt":
+        ok, reason = _install_win32_wm_dropfiles(window, on_drop)
+        if ok:
+            return True, reason
+
+    targets: List[tk.Misc] = list(fallback_widgets or [])
+    if window not in targets:
+        targets.insert(0, window)
+
+    bound_any = False
+    for w in targets:
+        if w is None or not hasattr(w, "drop_target_register") or not hasattr(w, "dnd_bind"):
+            continue
+        try:
+            w.drop_target_register("DND_Files")  # type: ignore[attr-defined]
+
+            def _on_tkdnd(event: Any, _w: tk.Misc = w) -> None:
+                raw = getattr(event, "data", "") or ""
+                try:
+                    parts = list(_w.tk.splitlist(raw))
+                except Exception:
+                    parts = [raw]
+                paths = [Path(p) for p in parts if str(p).strip()]
+                if paths:
+                    try:
+                        window.after(0, lambda p=paths: on_drop(p, None))
+                    except Exception:
+                        pass
+
+            w.dnd_bind("<<Drop>>", _on_tkdnd)  # type: ignore[attr-defined]
+            bound_any = True
+        except Exception:
+            continue
+    if bound_any:
+        return True, "tkinterdnd2"
+    return False, "tkinterdnd2_unavailable" if os.name != "nt" else reason

@@ -736,8 +736,10 @@ from ui_theme import (
     THEME_ORDER,
     apply_theme,
     bind_tree_standard_shortcuts,
+    collect_droppable_paths,
     enable_drag_multi_select,
     get_screen_work_area,
+    install_external_file_drop,
     install_toplevel_auto_prepare,
     apply_window_icon,
     center_window_on_parent,
@@ -747,6 +749,15 @@ from ui_theme import (
     create_scrollable_frame,
     create_scrollable_readonly_text,
 )
+
+_SRT_SUPPORTED_EXTS = frozenset({
+    ".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v", ".avi",
+    ".mp3", ".wav", ".m4a", ".flac", ".ogg", ".opus", ".srt",
+})
+_TAB1_DROP_MEDIA_EXTS = frozenset({
+    ".mp4", ".mkv", ".mov", ".flv", ".ts", ".webm", ".m4v", ".avi", ".mpg", ".mpeg", ".m2ts",
+    ".mp3", ".m4a", ".wav", ".opus", ".flac",
+})
 
 BRIDGE_STREAM_MODE_LABELS = {
     "assets_analyze": "免載完整直播檔（僅抓素材／音訊＋自動分析）",
@@ -1567,6 +1578,101 @@ class ClipperApp(tk.Tk):
             self._load_download_history()
         except Exception:
             pass
+        try:
+            self.after(0, self._setup_external_file_drop)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _setup_external_file_drop(self) -> None:
+        """安裝外部檔案總管拖曳支援（Windows 原生 WM_DROPFILES／備援 tkinterdnd2），失敗時溫和記錄原因。"""
+        if getattr(self, "_shutdown_started", False):
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except tk.TclError:
+            return
+
+        fallback_widgets: List[Any] = []
+        vtab = getattr(self, "vocal_sep_tab", None)
+        if vtab is not None and hasattr(vtab, "tree"):
+            fallback_widgets.append(vtab.tree)
+        if hasattr(self, "srt_tree"):
+            fallback_widgets.append(self.srt_tree)
+
+        ok, reason = install_external_file_drop(
+            self,
+            self._on_external_files_dropped,
+            fallback_widgets=fallback_widgets,
+        )
+        self._external_dnd_enabled = bool(ok)
+        self._external_dnd_backend = str(reason or "")
+        if not ok:
+            notice = t("dnd.log_unavailable", reason=reason)
+            self.log(notice)
+            if vtab is not None and hasattr(vtab, "log"):
+                try:
+                    vtab.log(notice)
+                except Exception:
+                    pass
+            if hasattr(self, "_srt_log"):
+                try:
+                    self._srt_log(notice)
+                except Exception:
+                    pass
+
+    def _on_external_files_dropped(
+        self,
+        paths: List[Path],
+        drop_pt: Optional[tuple[int, int]] = None,
+    ) -> None:
+        """於 Tk 主執行緒將外部檔案總管拖曳的檔案／資料夾派送至目前作用中分頁。"""
+        _ = drop_pt
+        if getattr(self, "_shutdown_started", False) or not paths:
+            return
+        try:
+            sel_id = str(self.notebook.select() or "")
+        except Exception:
+            sel_id = ""
+        vtab = getattr(self, "vocal_sep_tab", None)
+        if vtab is not None and sel_id == str(vtab):
+            vtab.handle_external_file_drop(paths)
+        elif sel_id == str(getattr(self, "_srt_tab", "")):
+            self._srt_handle_external_drop(paths)
+        elif sel_id == str(getattr(self, "_vod_tab", "")):
+            self._tab1_handle_external_drop(paths)
+
+    def _tab1_handle_external_drop(self, paths: Sequence[Path]) -> bool:
+        """處理分頁 1（直播精華剪輯）外部拖曳匯入素材（支援影片／音訊與彈幕／字幕伴隨檔）。"""
+        if self._bridge_is_tab1_busy():
+            self.log(t("dnd.tab1_busy_warn"))
+            return False
+        candidates, _skipped = collect_droppable_paths(paths, allowed_exts=None, expand_dirs=True)
+        for cand in candidates:
+            if cand.suffix.lower() in _TAB1_DROP_MEDIA_EXTS:
+                self.video_var.set(str(cand))
+                self._auto_fill_companion_assets(cand)
+                self._register_external_vod_file(cand)
+                self._load_existing_clips_for_current_vod()
+                self._sync_ui_button_states()
+                self.log(t("dnd.log_tab1_loaded", filename=cand.name))
+                return True
+        loaded_companion = False
+        for cand in candidates:
+            low = cand.name.casefold()
+            if low.endswith((".live_chat.json", ".twitch_chat.jsonl", ".danmaku.xml")):
+                self.chat_var.set(str(cand))
+                self._update_asset_status_label()
+                self.log(t("dnd.log_tab1_companion_loaded", filename=cand.name))
+                loaded_companion = True
+            elif cand.suffix.lower() in (".srt", ".vtt"):
+                self.sub_var.set(str(cand))
+                self._update_asset_status_label()
+                self.log(t("dnd.log_tab1_companion_loaded", filename=cand.name))
+                loaded_companion = True
+        if not loaded_companion:
+            self.log(t("dnd.log_no_supported_files"))
+        return loaded_companion
 
     def _on_notebook_tab_changed(self, _event: Any = None) -> None:
         """切換分頁時按需觸發延遲初始化，並即時同步分頁 1／4／5 的實體檔案存在狀態。"""
@@ -7617,10 +7723,21 @@ class ClipperApp(tk.Tk):
     def _open_lyrics_align_dialog(self) -> None:
         LyricsAlignDialog(self, self)
 
-    def _srt_add_paths(self, paths: Sequence[Path]) -> None:
+    def _srt_add_paths(
+        self,
+        paths: Sequence[Path],
+        *,
+        expand_dirs: bool = True,
+        filter_exts: bool = False,
+    ) -> int:
+        candidates, _skipped = collect_droppable_paths(
+            paths,
+            allowed_exts=_SRT_SUPPORTED_EXTS if filter_exts else None,
+            expand_dirs=expand_dirs,
+        )
         existing = {str(it["path"]).lower() for it in self._srt_items}
         added = 0
-        for p in paths:
+        for p in candidates:
             if not p.is_file():
                 continue
             key = str(p.resolve()).lower()
@@ -7632,6 +7749,14 @@ class ClipperApp(tk.Tk):
         if added:
             self._srt_refresh_tree()
             self._srt_log(tr_log(f"[清單] 已加入 {added} 個檔案（目前共 {len(self._srt_items)} 個）。"))
+        return added
+
+    def _srt_handle_external_drop(self, paths: Sequence[Path]) -> int:
+        """處理分頁 3（影片轉 SRT 字幕）外部拖曳的混合檔案與資料夾（自動過濾 .part／.ytdl／.bak.srt）。"""
+        added = self._srt_add_paths(paths, expand_dirs=True, filter_exts=True)
+        if added == 0:
+            self._srt_log(t("dnd.log_no_supported_files"))
+        return added
 
     def _srt_add_files(self) -> None:
         files = filedialog.askopenfilenames(
@@ -7649,8 +7774,11 @@ class ClipperApp(tk.Tk):
         d = filedialog.askdirectory(title="選擇包含影片的資料夾（例如某一場直播的切片資料夾）")
         if not d:
             return
-        exts = {".mp4", ".mkv", ".mov", ".webm", ".mp3", ".wav", ".m4a"}
-        found = sorted(p for p in Path(d).iterdir() if p.is_file() and p.suffix.lower() in exts)
+        found, _skipped = collect_droppable_paths(
+            [Path(d)],
+            allowed_exts=_SRT_SUPPORTED_EXTS,
+            expand_dirs=True,
+        )
         if not found:
             messagebox.showinfo(tr_log("提示"), tr_log("該資料夾中沒有支援的影片或音訊檔案。"))
             return

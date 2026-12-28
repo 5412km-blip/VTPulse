@@ -1629,5 +1629,11 @@
   "tab4.move_log_failed": "[탭 1로 이동] 이동 실패 (원본 파일 유지됨): {filename} ({error})",
   "tab4.move_log_loaded_tab1": "[탭 1로 이동] 탭 1 소재 경로에 자동으로 불러왔습니다: {filename}",
   "tab4.move_err_target_exists": "대상 파일이 이미 존재하여 덮어쓰기를 중단했습니다: {filename}",
-  "tab4.move_err_size_mismatch": "다른 드라이브 복사 크기 검증이 일치하지 않습니다: {filename}"
+  "tab4.move_err_size_mismatch": "다른 드라이브 복사 크기 검증이 일치하지 않습니다: {filename}",
+  "dnd.source_label": "드래그 앤 드롭",
+  "dnd.log_unavailable": "[드래그 앤 드롭] 외부 파일 드롭을 사용할 수 없습니다({reason}). '파일 선택' 또는 '폴더 추가' 버튼을 이용해 주세요.",
+  "dnd.log_no_supported_files": "[드래그 앤 드롭] 지원하는 미디어 또는 자막 파일이 없습니다(.part/.ytdl/.bak.srt 파일은 자동 제외됨).",
+  "dnd.log_tab1_loaded": "[드래그 앤 드롭] 탭 1에 소재를 불러왔습니다: {filename}",
+  "dnd.log_tab1_companion_loaded": "[드래그 앤 드롭] 탭 1에 연관 파일을 불러왔습니다: {filename}",
+  "dnd.tab1_busy_warn": "[드래그 앤 드롭] 탭 1이 작업 중이므로 현재 소재 교체를 건너뛰었습니다. 작업 완료 후 다시 시도하세요."
 }

@@ -13,8 +13,8 @@ import tkinter as tk
 from dataclasses import dataclass, field
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
-from ui_theme import bind_tree_standard_shortcuts, enable_drag_multi_select
-from typing import Any, Dict, List, Optional
+from ui_theme import bind_tree_standard_shortcuts, collect_droppable_paths, enable_drag_multi_select
+from typing import Any, Dict, List, Optional, Sequence
 
 from media_ops import (
     extract_all_audio_tracks,
@@ -775,21 +775,17 @@ class VocalSeparatorTab(ttk.Frame):
 
     def add_paths(self, paths: List[Path], source_label: str = "") -> int:
         existing = {str(it.path.resolve()).lower() for it in self._items}
+        candidates, _skipped = collect_droppable_paths(
+            paths,
+            allowed_exts=SUPPORTED_MEDIA_EXTS,
+            expand_dirs=True,
+        )
         added: List[Path] = []
-        for raw in paths:
-            p = Path(raw)
-            if p.is_dir():
-                for child in sorted(p.iterdir()):
-                    if child.is_file() and child.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                        key = str(child.resolve()).lower()
-                        if key not in existing:
-                            existing.add(key)
-                            added.append(child)
-            elif p.is_file() and p.suffix.lower() in SUPPORTED_MEDIA_EXTS:
-                key = str(p.resolve()).lower()
-                if key not in existing:
-                    existing.add(key)
-                    added.append(p)
+        for p in candidates:
+            key = str(p.resolve()).lower()
+            if key not in existing:
+                existing.add(key)
+                added.append(p)
         if not added:
             return 0
         self._push_undo()
@@ -1000,13 +996,20 @@ class VocalSeparatorTab(ttk.Frame):
             self.app.notebook.select(self.app._srt_tab)
         self.log(tr_log(f"[連動] 已將 {len(vocals_files)} 個純人聲檔送至第 3 頁「影片轉 SRT 字幕」。"))
 
+    def handle_external_file_drop(self, paths: Sequence[Path]) -> int:
+        """處理來自檔案總管拖曳的檔案或資料夾（自動過濾 .part／.ytdl／.bak.srt 與不支援格式）。"""
+        cnt = self.add_paths([Path(p) for p in paths if p], source_label=t("dnd.source_label"))
+        if cnt == 0:
+            self.log(t("dnd.log_no_supported_files"))
+        return cnt
+
     def _on_drop_files(self, event: Any) -> None:
         raw = getattr(event, "data", "") or ""
         try:
             parts = list(self.tk.splitlist(raw))
         except Exception:
             parts = [raw]
-        self.add_paths([Path(p) for p in parts if p], source_label="拖曳匯入")
+        self.handle_external_file_drop([Path(p) for p in parts if p])
 
     def _remove_selected(self) -> None:
         if self._running:

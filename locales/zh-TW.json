@@ -1629,5 +1629,11 @@
   "tab4.move_log_failed": "[搬家至分頁 1] 搬移失敗（已保留來源檔）：{filename}（{error}）",
   "tab4.move_log_loaded_tab1": "[搬家至分頁 1] 已自動載入至分頁 1 素材路徑：{filename}",
   "tab4.move_err_target_exists": "目標檔案已存在，拒絕覆蓋：{filename}",
-  "tab4.move_err_size_mismatch": "跨磁碟複製檔案大小比對不一致：{filename}"
+  "tab4.move_err_size_mismatch": "跨磁碟複製檔案大小比對不一致：{filename}",
+  "dnd.source_label": "拖曳匯入",
+  "dnd.log_unavailable": "[拖曳提示] 外部檔案拖曳未啟用（{reason}），請改用「選擇檔案」或「加入資料夾」按鈕匯入。",
+  "dnd.log_no_supported_files": "[拖曳匯入] 未偵測到可支援的媒體或字幕檔（已自動略過 .part／.ytdl／.bak.srt 等檔案）。",
+  "dnd.log_tab1_loaded": "[拖曳匯入] 已載入素材至分頁 1：{filename}",
+  "dnd.log_tab1_companion_loaded": "[拖曳匯入] 已載入伴隨檔至分頁 1：{filename}",
+  "dnd.tab1_busy_warn": "[拖曳匯入] 分頁 1 目前正在執行任務，已略過覆寫目前素材，請待任務完成後再拖曳載入。"
 }

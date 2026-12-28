@@ -1629,5 +1629,11 @@
   "tab4.move_log_failed": "[Move to Tab 1] Move failed (source file preserved): {filename} ({error})",
   "tab4.move_log_loaded_tab1": "[Move to Tab 1] Loaded into Tab 1 media path: {filename}",
   "tab4.move_err_target_exists": "Destination file already exists; refusing to overwrite: {filename}",
-  "tab4.move_err_size_mismatch": "Cross-drive copy size verification mismatch: {filename}"
+  "tab4.move_err_size_mismatch": "Cross-drive copy size verification mismatch: {filename}",
+  "dnd.source_label": "Drag & Drop",
+  "dnd.log_unavailable": "[Drag & Drop] External file drop is unavailable ({reason}); please use the Select Files or Add Folder button instead.",
+  "dnd.log_no_supported_files": "[Drag & Drop] No supported media or subtitle files found (.part/.ytdl/.bak.srt files are automatically skipped).",
+  "dnd.log_tab1_loaded": "[Drag & Drop] Loaded media into Tab 1: {filename}",
+  "dnd.log_tab1_companion_loaded": "[Drag & Drop] Loaded companion asset into Tab 1: {filename}",
+  "dnd.tab1_busy_warn": "[Drag & Drop] Tab 1 is currently busy; skipped replacing the active media. Please try again after the task finishes."
 }
