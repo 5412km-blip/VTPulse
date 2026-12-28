@@ -1642,5 +1642,14 @@
   "dnd.tab1_busy_warn": "[拖曳匯入] 分頁 1 目前正在執行任務，已略過覆寫目前素材，請待任務完成後再拖曳載入。",
   "dnd.log_runtime_error": "[拖曳提示] 偵測到檔案拖曳掛鉤異常（{error}），已自動安全卸載以保護主程式；請改用「選擇檔案」或「加入資料夾」按鈕匯入。",
   "dnd.log_dispatch_error": "[拖曳匯入] 處理拖曳項目時發生異常（{error}），已略過此次操作。",
-  "srt_translate.conservative_retry_log": "[字幕翻譯] 第 {ranges} 句（共 {count} 句）仍偵測到{reason}，改採保守直譯模式（批次 {sub_batch} 句｜模型：{model}）進行第 {round}/{max_rounds} 輪重試..."
+  "srt_translate.conservative_retry_log": "[字幕翻譯] 第 {ranges} 句（共 {count} 句）仍偵測到{reason}，改採保守直譯模式（批次 {sub_batch} 句｜模型：{model}）進行第 {round}/{max_rounds} 輪重試...",
+  "tab4.move_log_companion_error": "[搬家至分頁 1] [警告] 伴隨檔搬移失敗（已保留於原資料夾）：{filename}（{error}）",
+  "tab3.retranslate_multi_select_notice": "[補翻殘留 SRT] 目前已選取 {count} 筆項目，本次將先針對第 1 筆選取項目執行局部補翻。",
+  "srt_translate.fallback_model_failed_log": "[字幕翻譯] 備援模型 {fallback_model} 重試失敗（{error}），自動降級回主模型 {primary_model} 繼續保守直譯...",
+  "srt_translate.primary_retry_failed_log": "[字幕翻譯] 主模型 {model} 保守重試失敗（{error}）。",
+  "srt_translate.shrink_retry_failed_log": "[字幕翻譯] 模型 {model} 縮批重試呼叫失敗（{error}）。",
+  "dnd.log_tab4_unsupported": "[拖曳匯入] 分頁 4 為網址下載頁，不支援直接拖入本機檔案（請切至分頁 1／2／3 進行拖曳匯入）。",
+  "dnd.log_tab5_unsupported": "[拖曳匯入] 分頁 5 為圖片／GIF 網址下載頁，不支援直接拖入本機檔案（請切至分頁 1／2／3 進行拖曳匯入）。",
+  "dnd.log_tab1_multi_skipped": "[拖曳匯入] 分頁 1 每次僅載入 1 支主影片，已載入「{filename}」，其餘 {skipped} 支檔案已略過（多檔批次處理請切換至分頁 2 或分頁 3）。",
+  "tab1.pin_top_toggle_failed_log": "[空降預覽] 切換視窗置頂狀態失敗：{error}"
 }

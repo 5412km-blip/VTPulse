@@ -858,9 +858,18 @@ def style_tk_widget_tree(root: tk.Misc, palette: Dict[str, Any]) -> None:
                     highlightcolor=border_focus,
                 )
             elif cls == "Canvas":
-                # 保留自訂色塊按鈕或進度條以外的捲動容器背景
+                # 保留自訂色塊按鈕或進度條以外的捲動容器背景（動態涵蓋所有已註冊主題色票，含櫻霧粉霞與明亮清新）
                 cur_bg = str(w.cget("bg") or "").lower()
-                if cur_bg in ("systembuttonface", "#f0f0f0", "#f5f5f7", "#18181b", "#faf7f2", "#f2f4f0", "#f0f4f8", "#14121f", "white", "#ffffff"):
+                known_canvas_bgs = {
+                    "systembuttonface", "#f0f0f0", "#f5f5f7", "#18181b", "#faf7f2",
+                    "#f2f4f0", "#f0f4f8", "#14121f", "#fdf5f7", "#f8fafc", "white", "#ffffff",
+                }
+                for _p in THEME_PALETTES.values():
+                    for _k in ("bg", "card"):
+                        _v = str(_p.get(_k) or "").lower()
+                        if _v:
+                            known_canvas_bgs.add(_v)
+                if cur_bg in known_canvas_bgs:
                     w.configure(bg=card if inside_card else bg, highlightthickness=0)
             elif cls == "Button":
                 w.configure(
@@ -1690,6 +1699,8 @@ def collect_droppable_paths(
                 for child in children:
                     if child.is_file():
                         _accept_file(child)
+                    elif child.is_dir():
+                        skipped += 1
             elif p.is_file():
                 _accept_file(p)
             else:
@@ -1982,7 +1993,17 @@ def _install_win32_wm_dropfiles(
                     break
                 try:
                     window.after(0, lambda p=dropped_paths, loc=drop_loc: _safe_invoke_drop(p, loc))
-                except Exception:
+                except Exception as exc:
+                    try:
+                        drop_queue.put((dropped_paths, drop_loc))
+                    except Exception:
+                        pass
+                    err_fn = state.get("on_error")
+                    if callable(err_fn):
+                        try:
+                            err_fn(f"dispatch_schedule_failed: {exc}")
+                        except Exception:
+                            pass
                     break
 
             if not state["restored"]:

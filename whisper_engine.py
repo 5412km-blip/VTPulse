@@ -1730,8 +1730,17 @@ def translate_srt_segments(
                     except Exception as retry_exc:
                         if _is_fatal_translation_error(retry_exc) or (cancel_event is not None and cancel_event.is_set()):
                             raise
-                        # 若備援模型路由不存在或失敗，自動降級回主模型保守直譯，絕不中斷整批
+                        # 若備援模型路由不存在或失敗，記錄原因後自動降級回主模型保守直譯，絕不中斷整批
                         if is_conservative and active_retry_model != model_name:
+                            if log:
+                                log(
+                                    t(
+                                        "srt_translate.fallback_model_failed_log",
+                                        fallback_model=active_retry_model,
+                                        error=str(retry_exc)[:120],
+                                        primary_model=model_name,
+                                    )
+                                )
                             fallback_model_disabled = True
                             active_retry_model = model_name
                             try:
@@ -1745,10 +1754,26 @@ def translate_srt_segments(
                             except Exception as primary_exc:
                                 if _is_fatal_translation_error(primary_exc) or (cancel_event is not None and cancel_event.is_set()):
                                     raise
+                                if log:
+                                    log(
+                                        t(
+                                            "srt_translate.primary_retry_failed_log",
+                                            model=model_name,
+                                            error=str(primary_exc)[:120],
+                                        )
+                                    )
                                 had_call_error = True
                                 next_missing.update(sub_local_idxs)
                                 continue
                         else:
+                            if log:
+                                log(
+                                    t(
+                                        "srt_translate.shrink_retry_failed_log",
+                                        model=active_retry_model,
+                                        error=str(retry_exc)[:120],
+                                    )
+                                )
                             had_call_error = True
                             next_missing.update(sub_local_idxs)
                             continue
@@ -2139,6 +2164,9 @@ def retranslate_residual_srt_file(
         "backup_path": backup_path_str,
         "output_path": str(srt_p),
         "failed_batches": list(sub_report.get("failed_batches") or []),
+        "retried_batches": int(sub_report.get("retried_batches") or 0),
+        "recovered_count": int(sub_report.get("recovered_count") or 0),
+        "conservative_recovered_count": int(sub_report.get("conservative_recovered_count") or 0),
     }
 
 

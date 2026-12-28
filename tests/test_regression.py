@@ -22476,6 +22476,332 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                 self.assertAlmostEqual(seg_now.start_sec, orig_ts[0], places=3)
                 self.assertAlmostEqual(seg_now.end_sec, orig_ts[1], places=3)
 
+    def test_sakura_theme_canvas_switch_and_cloud_trim_pin_sync(self) -> None:
+        """驗證櫻霧粉霞切換至深色主題時 tk.Canvas 不殘留淺粉底色，且空降微調亮燈置頂跨主題／跨語系與例外保護無狀態分裂。"""
+        import tkinter as tk
+        import i18n
+        import ui_theme
+        from models import HighlightClip
+
+        orig_lang = i18n.get_language()
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            # 1. tk.Canvas 底色白名單（含櫻霧粉霞 #fdf5f7 與明亮清新 #f8fafc）切至深色主題必同步變色
+            c_sakura = tk.Canvas(root, bg="#FDF5F7")
+            c_light = tk.Canvas(root, bg="#F8FAFC")
+            c_sakura.pack()
+            c_light.pack()
+            ui_theme.apply_theme(root, "沉穩黑曜（Dark Pro）")
+            root.update_idletasks()
+            dark_bg = ui_theme.THEME_PALETTES["沉穩黑曜（Dark Pro）"]["bg"].lower()
+            self.assertEqual(str(c_sakura.cget("bg")).lower(), dark_bg)
+            self.assertEqual(str(c_light.cget("bg")).lower(), dark_bg)
+
+            ui_theme.apply_theme(root, "櫻霧粉霞 (Sakura Pink)")
+            root.update_idletasks()
+            sakura_bg = ui_theme.THEME_PALETTES["櫻霧粉霞 (Sakura Pink)"]["bg"].lower()
+            self.assertEqual(str(c_sakura.cget("bg")).lower(), sakura_bg)
+
+            ui_theme.apply_theme(root, "暮紫星塵（Modern Purple）")
+            root.update_idletasks()
+            purple_bg = ui_theme.THEME_PALETTES["暮紫星塵（Modern Purple）"]["bg"].lower()
+            self.assertEqual(str(c_sakura.cget("bg")).lower(), purple_bg)
+
+            # 2. 空降微調視窗亮燈置頂：成功切換、TclError 不假亮燈、跨主題與跨語系零分裂
+            i18n.set_language("zh-TW")
+            root.ui_theme_var = tk.StringVar(value="櫻霧粉霞 (Sakura Pink)")
+            root.clips = [HighlightClip(is_highlight=True, start_time=10.0, end_time=35.0, title="測試置頂", reason="", peak_sec=20)]
+            root._cloud_trim_dlg = None
+            root._cloud_trim_switch_clip = None
+            root._cloud_trim_load_pending = None
+            root._sheet_window = None
+            root.log = lambda _m: None
+            root._refresh_clip_tree = lambda: None
+            root._save_clips_draft = lambda: None
+            root._return_to_main_after_cloud_trim = lambda: None
+            root._seek_or_open_browser = lambda *a, **kw: (kw["on_complete"]() if callable(kw.get("on_complete")) else None)
+            root._fit_dialog_to_content = lambda win, **_kw: None
+
+            converter.ClipperApp._open_cloud_clip_trim_dialog(
+                root,
+                0,
+                "https://www.youtube.com/watch?v=PinTest1234",
+                open_browser_now=False,
+            )
+            dlg = root._cloud_trim_dlg
+            self.assertIsNotNone(dlg)
+            root.update_idletasks()
+            try:
+                self.assertTrue(bool(dlg._pin_top_var.get()))
+                self.assertEqual(str(dlg._pin_toggle_btn.cget("text")), i18n.t("tab1.pin_top_on"))
+                self.assertEqual(
+                    str(dlg._pin_toggle_btn.cget("bg")).lower(),
+                    ui_theme.THEME_PALETTES["櫻霧粉霞 (Sakura Pink)"]["accent"].lower(),
+                )
+
+                # 點擊取消置頂 -> 狀態轉 False、文字轉未置頂
+                dlg._toggle_pin()
+                self.assertFalse(bool(dlg._pin_top_var.get()))
+                self.assertEqual(str(dlg._pin_toggle_btn.cget("text")), i18n.t("tab1.pin_top_off"))
+
+                # 模擬 attributes("-topmost", ...) 拋出 TclError -> 絕不假亮燈，狀態維持 False
+                with mock.patch.object(dlg, "attributes", side_effect=tk.TclError("wm denied")):
+                    dlg._toggle_pin()
+                self.assertFalse(bool(dlg._pin_top_var.get()))
+                self.assertEqual(str(dlg._pin_toggle_btn.cget("text")), i18n.t("tab1.pin_top_off"))
+
+                # 跨主題切換（櫻霧粉霞 -> 沉穩黑曜）-> 未置頂底色同步為深色主題 card_alt
+                root.ui_theme_var.set("沉穩黑曜（Dark Pro）")
+                dlg.refresh_theme()
+                self.assertEqual(
+                    str(dlg._pin_toggle_btn.cget("bg")).lower(),
+                    ui_theme.THEME_PALETTES["沉穩黑曜（Dark Pro）"]["card_alt"].lower(),
+                )
+
+                # 跨語系切換（zh-TW -> en -> ja）-> 維持未置頂（pin_top_off）譯文，不被舊狀態覆寫
+                for lc in ("en", "ja"):
+                    i18n.set_language(lc)
+                    i18n.apply_i18n_to_widget_tree(dlg)
+                    dlg.refresh_i18n()
+                    self.assertEqual(str(dlg._pin_toggle_btn.cget("text")), i18n.t("tab1.pin_top_off"))
+            finally:
+                if dlg is not None and dlg.winfo_exists():
+                    dlg.destroy()
+        finally:
+            i18n.set_language(orig_lang)
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_srt_translate_fallback_error_degradation_and_report_passthrough(self) -> None:
+        """驗證第 2 輪保守重試備援模型失敗記錄日誌並自動降級主模型，主模型失敗記入 reason_call_error，且局部補翻透傳統計欄位。"""
+        import i18n
+        import whisper_engine
+
+        class _JsonResp:
+            def __init__(self, payload: dict[str, str]) -> None:
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"choices": [{"message": {"content": json.dumps(self._payload, ensure_ascii=False)}}]},
+                    ensure_ascii=False,
+                ).encode("utf-8")
+
+        segs = [
+            whisper_engine.SrtSegment(0.0, 2.0, "First sentence translates immediately"),
+            whisper_engine.SrtSegment(2.0, 4.0, "Second sentence fails backup model then recovers on primary"),
+        ]
+        seen_models: list[str] = []
+
+        def _degrade_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+            body = json.loads(req.data.decode("utf-8"))
+            mdl = str(body.get("model") or "")
+            p_txt = body["messages"][0]["content"]
+            seen_models.append(mdl)
+            m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", p_txt)
+            numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+            if mdl == "backup-model-v2":
+                raise RuntimeError("404 backup route not found")
+            out_obj: dict[str, str] = {}
+            for k, v in numbered.items():
+                if "First sentence" in v:
+                    out_obj[k] = "第一句一次翻完"
+                elif "【保守直譯備援模式】" in p_txt:
+                    out_obj[k] = "第二句由主模型保守補回"
+                else:
+                    out_obj[k] = v
+            return _JsonResp(out_obj)
+
+        logs: list[str] = []
+        rep: dict[str, Any] = {}
+        try:
+            i18n.set_language("zh-TW")
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_degrade_urlopen):
+                out = whisper_engine.translate_srt_segments(
+                    segs,
+                    "zh-TW",
+                    provider="openai_compat",
+                    model_name="primary-model-v1",
+                    fallback_models=["backup-model-v2"],
+                    api_key="sk-test",
+                    base_url="http://127.0.0.1:11434/v1",
+                    batch_size=2,
+                    log=logs.append,
+                    report_out=rep,
+                )
+            self.assertEqual([s.text for s in out], ["第一句一次翻完", "第二句由主模型保守補回"])
+            self.assertIn("backup-model-v2", seen_models)
+            self.assertTrue(any("backup-model-v2" in ln and "404 backup route not found" in ln for ln in logs), logs)
+            self.assertEqual(rep.get("conservative_recovered_count"), 1)
+
+            # 主模型重試也拋非致命例外 -> report_out.failed_batches[0].reason 包含 reason_call_error
+            def _fail_retry_urlopen(req: Any, timeout: int = 60) -> _JsonResp:
+                body = json.loads(req.data.decode("utf-8"))
+                p_txt = body["messages"][0]["content"]
+                m = re.search(r"待處理字幕：\n(\{[\s\S]*\})\s*$", p_txt)
+                numbered = json.loads(m.group(1))  # type: ignore[union-attr]
+                if "【保守直譯備援模式】" in p_txt:
+                    raise RuntimeError("simulated upstream 500 timeout")
+                return _JsonResp(numbered)
+
+            err_logs: list[str] = []
+            err_rep: dict[str, Any] = {}
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(whisper_engine.urllib.request, "urlopen", side_effect=_fail_retry_urlopen):
+                whisper_engine.translate_srt_segments(
+                    [whisper_engine.SrtSegment(0.0, 2.0, "This stubborn line always triggers retry error")],
+                    "zh-TW",
+                    provider="openai_compat",
+                    model_name="primary-model-v1",
+                    api_key="sk-test",
+                    base_url="http://127.0.0.1:11434/v1",
+                    batch_size=1,
+                    log=err_logs.append,
+                    report_out=err_rep,
+                )
+            self.assertTrue(err_rep.get("failed_batches"))
+            self.assertIn(i18n.t("srt_translate.reason_call_error"), err_rep["failed_batches"][0]["reason"])
+            self.assertTrue(any("simulated upstream 500 timeout" in ln for ln in err_logs), err_logs)
+
+            # retranslate_residual_srt_file 透傳 retried_batches / recovered_count / conservative_recovered_count
+            with tempfile.TemporaryDirectory() as td:
+                sp = Path(td) / "demo.zh-TW.srt"
+                sp.write_text("1\n00:00:01,000 --> 00:00:03,000\nWait a second let me check the audio\n", encoding="utf-8-sig")
+                with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                     mock.patch.object(whisper_engine.urllib.request, "urlopen", return_value=_JsonResp({"1": "等一下我確認一下聲音"})):
+                    r_patch = whisper_engine.retranslate_residual_srt_file(
+                        sp,
+                        "zh-TW",
+                        provider="openai_compat",
+                        model_name="primary-model-v1",
+                        api_key="sk-test",
+                        base_url="http://127.0.0.1:11434/v1",
+                        create_backup=False,
+                    )
+                self.assertIn("retried_batches", r_patch)
+                self.assertIn("recovered_count", r_patch)
+                self.assertIn("conservative_recovered_count", r_patch)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_tab4_companion_error_logged_and_dnd_edge_notices(self) -> None:
+        """驗證分頁 4 伴隨檔搬移 error:... 不被靜默吞沒、active_statuses 含下載中...與已暫停，以及拖放巢狀資料夾與多檔／分頁 4–5 提示。"""
+        from types import SimpleNamespace
+        import ui_theme
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vid_dl = root / "video_downloads"
+            tab1_dl = root / "downloads"
+            vid_dl.mkdir()
+            tab1_dl.mkdir()
+            src_vid = vid_dl / "demo.mp4"
+            dst_vid = tab1_dl / "demo" / "demo.mp4"
+            dst_vid.parent.mkdir(parents=True)
+            dst_vid.write_bytes(b"ok")
+            comp_src = vid_dl / "demo.srt"
+            comp_dst = dst_vid.parent / "demo.srt"
+
+            logs_g: list[str] = []
+            fake_app = SimpleNamespace(
+                _shutdown_started=False,
+                _generic_moving_to_tab1=True,
+                _generic_dl_history=[("已完成", "", src_vid)],
+                _url_map_by_path={},
+                _generic_moved_source_dirs={},
+                external_vod_records={},
+                generic_status_var=SimpleNamespace(set=lambda _v: None),
+                status_var=SimpleNamespace(set=lambda _v: None),
+                _library_window=None,
+                log_generic=logs_g.append,
+                _sync_folder_history=lambda _t, force=True: False,
+                _save_download_history=lambda: None,
+                _save_config=lambda: None,
+                _bridge_is_tab1_busy=lambda: False,
+                _load_media_file_into_tab1=lambda *_a, **_kw: None,
+            )
+            fake_res = {
+                "ok": True,
+                "status": "moved",
+                "dest_path": dst_vid,
+                "renamed": False,
+                "moved_companions": [],
+                "skipped_companions": [(comp_src, comp_dst, "error:PermissionError locked")],
+            }
+            converter.ClipperApp._finish_generic_move_to_tab1(
+                fake_app,
+                [("已完成", "", src_vid, fake_res)],
+                vid_dl,
+            )
+            self.assertTrue(any("伴隨檔搬移失敗" in ln and "demo.srt" in ln for ln in logs_g), logs_g)
+
+            # _is_generic_path_downloading 涵蓋「下載中...」與「已暫停」
+            t_app = SimpleNamespace(
+                _generic_queue_lock=None,
+                _generic_tasks=[
+                    SimpleNamespace(status="已暫停", out_dir=vid_dl, custom_name="demo", display_name="", saved_path=None),
+                ],
+            )
+            self.assertTrue(converter.ClipperApp._is_generic_path_downloading(t_app, src_vid))
+
+            # collect_droppable_paths 對僅含子資料夾之母資料夾將子資料夾計入 skipped
+            parent_dir = root / "nested_parent"
+            (parent_dir / "child_sub").mkdir(parents=True)
+            valid_ps, skipped_cnt = ui_theme.collect_droppable_paths([parent_dir], expand_dirs=True)
+            self.assertEqual(valid_ps, [])
+            self.assertGreaterEqual(skipped_cnt, 1)
+
+            # 分頁 1 多檔拖放與分頁 4／5 拖放提示
+            v1 = root / "a.mp4"
+            v2 = root / "b.mp4"
+            v1.write_bytes(b"1")
+            v2.write_bytes(b"2")
+            t1_logs: list[str] = []
+            t4_logs: list[str] = []
+            t5_logs: list[str] = []
+            dnd_app = SimpleNamespace(
+                _shutdown_started=False,
+                winfo_exists=lambda: True,
+                state=lambda: "normal",
+                notebook=SimpleNamespace(select=lambda: "tab4"),
+                _vod_tab="tab1",
+                vocal_sep_tab=None,
+                _srt_tab="tab3",
+                _dl_tab="tab4",
+                _media_tab="tab5",
+                video_var=SimpleNamespace(set=lambda _v: None),
+                chat_var=SimpleNamespace(set=lambda _v: None),
+                sub_var=SimpleNamespace(set=lambda _v: None),
+                _bridge_is_tab1_busy=lambda: False,
+                _auto_fill_companion_assets=lambda _p: None,
+                _register_external_vod_file=lambda _p: None,
+                _load_existing_clips_for_current_vod=lambda: 0,
+                _sync_ui_button_states=lambda: None,
+                _update_asset_status_label=lambda: None,
+                log=t1_logs.append,
+                log_generic=t4_logs.append,
+                log_media=t5_logs.append,
+            )
+            dnd_app._tab1_handle_external_drop = lambda ps: converter.ClipperApp._tab1_handle_external_drop(dnd_app, ps)
+            converter.ClipperApp._on_external_files_dropped(dnd_app, [v1])
+            self.assertTrue(any("不支援直接拖入本機檔案" in ln for ln in t4_logs), t4_logs)
+            dnd_app.notebook = SimpleNamespace(select=lambda: "tab5")
+            converter.ClipperApp._on_external_files_dropped(dnd_app, [v1])
+            self.assertTrue(any("不支援直接拖入本機檔案" in ln for ln in t5_logs), t5_logs)
+            dnd_app.notebook = SimpleNamespace(select=lambda: "tab1")
+            converter.ClipperApp._on_external_files_dropped(dnd_app, [v1, v2])
+            self.assertTrue(any("其餘 1 支檔案已略過" in ln for ln in t1_logs), t1_logs)
+
 
 if __name__ == "__main__":
     unittest.main()

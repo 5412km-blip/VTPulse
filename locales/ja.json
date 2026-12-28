@@ -1642,5 +1642,14 @@
   "dnd.tab1_busy_warn": "[ドラッグ＆ドロップ] タブ1が処理中のため現在の素材の上書きを見送りました。完了後に再度お試しください。",
   "dnd.log_runtime_error": "[ドラッグ＆ドロップ] ドロップフックの異常（{error}）を検出したため安全に解除しました。「ファイルを選択」または「フォルダを追加」ボタンをご利用ください。",
   "dnd.log_dispatch_error": "[ドラッグ＆ドロップ] ドロップ項目の処理中にエラーが発生しました（{error}）。今回の操作をスキップしました。",
-  "srt_translate.conservative_retry_log": "[字幕翻訳] 第 {ranges} 文（計 {count} 文）で依然として{reason}を検出。保守的な直訳モード（バッチ {sub_batch} 文｜モデル：{model}）に切り替えて {round}/{max_rounds} 回目の再試行を行います..."
+  "srt_translate.conservative_retry_log": "[字幕翻訳] 第 {ranges} 文（計 {count} 文）で依然として{reason}を検出。保守的な直訳モード（バッチ {sub_batch} 文｜モデル：{model}）に切り替えて {round}/{max_rounds} 回目の再試行を行います...",
+  "tab4.move_log_companion_error": "[タブ1へ移動] [警告] 関連ファイルの移動に失敗しました（元のフォルダに保持）：{filename}（{error}）",
+  "tab3.retranslate_multi_select_notice": "[未訳 SRT 再翻訳] {count} 件選択されています。先頭の 1 件を部分再翻訳します。",
+  "srt_translate.fallback_model_failed_log": "[字幕翻訳] 予備モデル {fallback_model} の再試行に失敗しました（{error}）。メインモデル {primary_model} に戻して直訳再試行を継続します...",
+  "srt_translate.primary_retry_failed_log": "[字幕翻訳] メインモデル {model} の保守再試行に失敗しました（{error}）。",
+  "srt_translate.shrink_retry_failed_log": "[字幕翻訳] モデル {model} の分割再試行呼び出しに失敗しました（{error}）。",
+  "dnd.log_tab4_unsupported": "[ドラッグ＆ドロップ] タブ4は URL 保存ページのためローカルファイルのドロップには非対応です（タブ1・2・3へ切り替えてください）。",
+  "dnd.log_tab5_unsupported": "[ドラッグ＆ドロップ] タブ5は画像／GIF URL 保存ページのためローカルファイルのドロップには非対応です（タブ1・2・3へ切り替えてください）。",
+  "dnd.log_tab1_multi_skipped": "[ドラッグ＆ドロップ] タブ1は一度に 1 本のみ読み込みます。「{filename}」を読み込み、残り {skipped} 本をスキップしました（複数処理はタブ2またはタブ3をご利用ください）。",
+  "tab1.pin_top_toggle_failed_log": "[空降プレビュー] 最前面固定の切り替えに失敗しました：{error}"
 }

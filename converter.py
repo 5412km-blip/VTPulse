@@ -1675,6 +1675,12 @@ class ClipperApp(tk.Tk):
                     self._srt_handle_external_drop(paths)
             elif sel_id == str(getattr(self, "_vod_tab", "")):
                 self._tab1_handle_external_drop(paths)
+            elif sel_id == str(getattr(self, "_dl_tab", "")):
+                if hasattr(self, "log_generic"):
+                    self.log_generic(t("dnd.log_tab4_unsupported"))
+            elif sel_id == str(getattr(self, "_media_tab", "")):
+                if hasattr(self, "log_media"):
+                    self.log_media(t("dnd.log_tab5_unsupported"))
         except Exception as exc:
             self._log_dnd_notice_all_tabs(t("dnd.log_dispatch_error", error=str(exc)))
 
@@ -1684,15 +1690,18 @@ class ClipperApp(tk.Tk):
             self.log(t("dnd.tab1_busy_warn"))
             return False
         candidates, _skipped = collect_droppable_paths(paths, allowed_exts=None, expand_dirs=True)
-        for cand in candidates:
-            if cand.suffix.lower() in _TAB1_DROP_MEDIA_EXTS:
-                self.video_var.set(str(cand))
-                self._auto_fill_companion_assets(cand)
-                self._register_external_vod_file(cand)
-                self._load_existing_clips_for_current_vod()
-                self._sync_ui_button_states()
-                self.log(t("dnd.log_tab1_loaded", filename=cand.name))
-                return True
+        media_cands = [cand for cand in candidates if cand.suffix.lower() in _TAB1_DROP_MEDIA_EXTS]
+        if media_cands:
+            cand = media_cands[0]
+            self.video_var.set(str(cand))
+            self._auto_fill_companion_assets(cand)
+            self._register_external_vod_file(cand)
+            self._load_existing_clips_for_current_vod()
+            self._sync_ui_button_states()
+            self.log(t("dnd.log_tab1_loaded", filename=cand.name))
+            if len(media_cands) > 1:
+                self.log(t("dnd.log_tab1_multi_skipped", filename=cand.name, skipped=len(media_cands) - 1))
+            return True
         loaded_companion = False
         for cand in candidates:
             low = cand.name.casefold()
@@ -2999,7 +3008,7 @@ class ClipperApp(tk.Tk):
 
     def _is_generic_path_downloading(self, fpath: Path) -> bool:
         """檢查指定路徑是否正屬於分頁 4 進行中的下載任務，避免搬移未完成寫入檔。"""
-        active_statuses = {"下載中", "探測中", "排隊中", "轉檔中", "合併中"}
+        active_statuses = {"下載中", "下載中...", "探測中", "排隊中", "轉檔中", "合併中", "已暫停"}
         lock = getattr(self, "_generic_queue_lock", None)
         tasks_snap: List[Any] = []
         if lock is not None:
@@ -3138,6 +3147,11 @@ class ClipperApp(tk.Tk):
                 for _cs, cd, c_reason in res.get("skipped_companions") or []:
                     if c_reason == "conflict_different":
                         self.log_generic(t("tab4.move_log_companion_conflict", filename=Path(cd).name))
+                    elif str(c_reason or "").startswith("error:"):
+                        err_detail = str(c_reason)[6:].strip()
+                        comp_err_msg = t("tab4.move_log_companion_error", filename=Path(_cs).name, error=err_detail)
+                        self.log_generic(comp_err_msg)
+                        skipped_reasons.append(comp_err_msg)
             elif r_status == "already_in_tab1":
                 dest_p = Path(res["dest_path"])
                 eff_url = str(u_val or self._url_map_by_path.get(_download_history_path_key(dest_p), "")).strip()
@@ -3374,6 +3388,14 @@ class ClipperApp(tk.Tk):
         theme_name = resolve_theme_name(to_canonical_zh(self.ui_theme_var.get()))
         self.ui_theme_var.set(tr_text(theme_name))
         apply_theme(self, theme_name)
+        for child in self.winfo_children():
+            if isinstance(child, tk.Toplevel):
+                refresh_th = getattr(child, "refresh_theme", None)
+                if callable(refresh_th):
+                    try:
+                        refresh_th()
+                    except Exception:
+                        pass
         if save:
             self._save_config()
 
@@ -8380,8 +8402,22 @@ class ClipperApp(tk.Tk):
                             t_untrans = list(t_report.get("untranslated_indices") or [])
                             if t_untrans:
                                 item_untranslated_total += len(t_untrans)
-                                item_untranslated_notes.append((t_out_ref, t_lang, t_untrans))
+                                if diar_segments and out_paths:
+                                    for _op in out_paths:
+                                        item_untranslated_notes.append((_op, t_lang, t_untrans))
+                                else:
+                                    item_untranslated_notes.append((t_out_ref, t_lang, t_untrans))
 
+                        if item_untranslated_notes:
+                            item["untranslated_srts"] = [(p, lg) for p, lg, _ix in item_untranslated_notes]
+                            item["untranslated_srt"] = item_untranslated_notes[0][0]
+                            item["untranslated_lang"] = item_untranslated_notes[0][1]
+                            item["untranslated_indices"] = list(item_untranslated_notes[0][2])
+                        else:
+                            item.pop("untranslated_srts", None)
+                            item.pop("untranslated_srt", None)
+                            item.pop("untranslated_lang", None)
+                            item.pop("untranslated_indices", None)
                         for note_path, note_lang, note_idxs in item_untranslated_notes:
                             self._srt_log(
                                 t(
@@ -8391,8 +8427,6 @@ class ClipperApp(tk.Tk):
                                     ranges=format_segment_index_ranges(note_idxs),
                                 )
                             )
-                            item["untranslated_lang"] = note_lang
-                            item["untranslated_indices"] = list(note_idxs)
 
                         dt = time.perf_counter() - t0
                         if self._srt_stop_evt.is_set():
@@ -8463,11 +8497,16 @@ class ClipperApp(tk.Tk):
         srt_p: Optional[Path] = Path(srt_path_override) if srt_path_override is not None else None
         if srt_p is None:
             sel = self.srt_tree.selection() if hasattr(self, "srt_tree") else ()
+            if len(sel) > 1:
+                self._srt_log(t("tab3.retranslate_multi_select_notice", count=len(sel)))
             if sel and sel[0].isdigit() and 0 <= int(sel[0]) < len(self._srt_items):
                 selected_item = self._srt_items[int(sel[0])]
+                cand_untrans = selected_item.get("untranslated_srt")
                 cand_out = selected_item.get("out_srt")
                 cand_src = selected_item.get("path")
-                if isinstance(cand_out, Path) and cand_out.is_file():
+                if isinstance(cand_untrans, Path) and cand_untrans.is_file():
+                    srt_p = cand_untrans
+                elif isinstance(cand_out, Path) and cand_out.is_file():
                     srt_p = cand_out
                 elif isinstance(cand_src, Path) and cand_src.suffix.lower() == ".srt" and cand_src.is_file():
                     srt_p = cand_src
@@ -8585,12 +8624,13 @@ class ClipperApp(tk.Tk):
                     progress_cb=self._srt_set_progress,
                 )
                 st = str(result.get("status") or "")
+                rem_idxs = list(result.get("remaining_indices") or [])
                 if st == "clean":
                     final_status = t("tab3.retranslate_status_clean")
                 elif st == "partial":
                     final_status = t(
                         "tab3.retranslate_status_partial",
-                        remaining=len(result.get("remaining_indices") or []),
+                        remaining=len(rem_idxs),
                     )
                 else:
                     final_status = t(
@@ -8598,14 +8638,37 @@ class ClipperApp(tk.Tk):
                         updated=len(result.get("retranslated_indices") or []),
                         detected=len(result.get("detected_indices") or []),
                     )
+                retrans_outcome = (st, rem_idxs)
             except Exception as exc:
                 self._srt_log(tr_log(f"  -> [失敗] {srt_p.name}：{exc}"))
                 final_status = t("tab3.retranslate_status_failed")
+                retrans_outcome = ("failed", [])
             finally:
-                def _done() -> None:
+                def _done(outcome: tuple[str, list[int]] = retrans_outcome) -> None:
                     self._srt_running = False
                     if not self.winfo_exists():
                         return
+                    if selected_item is not None:
+                        out_st, out_rem = outcome
+                        if out_st in ("clean", "updated"):
+                            pending_list = [
+                                pair for pair in (selected_item.get("untranslated_srts") or [])
+                                if pair and Path(pair[0]) != srt_p
+                            ]
+                            if pending_list:
+                                selected_item["untranslated_srts"] = pending_list
+                                selected_item["untranslated_srt"] = pending_list[0][0]
+                                selected_item["untranslated_lang"] = pending_list[0][1]
+                            else:
+                                selected_item.pop("untranslated_srts", None)
+                                selected_item.pop("untranslated_srt", None)
+                                selected_item["untranslated_indices"] = []
+                                selected_item["status"] = "完成 (已補翻)"
+                            self._srt_refresh_tree()
+                        elif out_st == "partial":
+                            selected_item["untranslated_indices"] = list(out_rem)
+                            selected_item["status"] = t("tab3.status_done_with_warn", files=1, count=len(out_rem))
+                            self._srt_refresh_tree()
                     bar = getattr(self, "srt_prog_bar", None)
                     if bar is not None and getattr(self, "_srt_prog_indet", False):
                         bar.stop()
@@ -9227,7 +9290,7 @@ class ClipperApp(tk.Tk):
                 "cuda_runtime_prompt_dismissed": bool(getattr(self, "cuda_runtime_prompt_dismissed", False)),
                 "env_check_dismissed": bool(getattr(self, "env_check_dismissed", False)),
                 "srt_model": self.srt_model_var.get().strip(),
-                "srt_lang": LANGUAGE_LABEL_TO_CODE.get(to_canonical_zh(self.srt_lang_lbl_var.get()), ""),
+                "srt_lang": _resolve_asr_lang_code(self.srt_lang_lbl_var.get()),
                 "srt_output_langs": [c for c, v in self.srt_out_lang_vars.items() if bool(v.get())],
                 "srt_ggml_model": self.srt_ggml_model_var.get().strip(),
                 "srt_ggml_cli": self.srt_ggml_cli_var.get().strip(),
@@ -12142,7 +12205,6 @@ class ClipperApp(tk.Tk):
 
         from ui_theme import THEME_PALETTES, resolve_theme_name as _res_tname
 
-        _pal = THEME_PALETTES.get(_res_tname(self.ui_theme_var.get()), {})
         pin_toggle_btn = tk.Label(
             btn_row,
             text="",
@@ -12154,6 +12216,7 @@ class ClipperApp(tk.Tk):
             cursor="hand2",
         )
         setattr(pin_toggle_btn, "_vtp_keep_colors", True)
+        setattr(pin_toggle_btn, "_vtp_i18n_skip", True)
         pin_tip_win: list[Optional[tk.Toplevel]] = [None]
 
         def _hide_pin_tip(_event: object = None) -> None:
@@ -12192,28 +12255,35 @@ class ClipperApp(tk.Tk):
                 pass
 
         def _sync_pin_btn_style() -> None:
+            if not pin_toggle_btn.winfo_exists():
+                return
+            pal_now = THEME_PALETTES.get(_res_tname(to_canonical_zh(self.ui_theme_var.get())), {})
             is_on = bool(pin_top_var.get())
             if is_on:
                 pin_toggle_btn.configure(
                     text=t("tab1.pin_top_on"),
-                    bg=_pal.get("accent", "#2563EB"),
-                    fg=_pal.get("accent_fg", "#FFFFFF"),
+                    bg=pal_now.get("accent", "#2563EB"),
+                    fg=pal_now.get("accent_fg", "#FFFFFF"),
                 )
             else:
                 pin_toggle_btn.configure(
                     text=t("tab1.pin_top_off"),
-                    bg=_pal.get("card_alt", "#F1F5F9"),
-                    fg=_pal.get("muted", "#64748B"),
+                    bg=pal_now.get("card_alt", "#F1F5F9"),
+                    fg=pal_now.get("muted", "#64748B"),
                 )
 
         def _toggle_pin(_event: object = None) -> None:
-            is_on = not bool(pin_top_var.get())
-            pin_top_var.set(is_on)
+            target_on = not bool(pin_top_var.get())
             try:
                 dlg.transient("")
-                dlg.attributes("-topmost", is_on)
             except Exception:
                 pass
+            try:
+                dlg.attributes("-topmost", target_on)
+            except Exception as exc:
+                self.log(t("tab1.pin_top_toggle_failed_log", error=str(exc)))
+                return
+            pin_top_var.set(target_on)
             _sync_pin_btn_style()
             if pin_tip_win[0] is not None:
                 _show_pin_tip()
@@ -12245,6 +12315,8 @@ class ClipperApp(tk.Tk):
         dlg._pin_toggle_btn = pin_toggle_btn
         dlg._pin_top_var = pin_top_var
         dlg._toggle_pin = _toggle_pin
+        dlg.refresh_i18n = _sync_pin_btn_style
+        dlg.refresh_theme = _sync_pin_btn_style
         ttk.Button(btn_row, text="取消", command=_close_dlg).pack(side="right")
 
         dlg.protocol("WM_DELETE_WINDOW", _close_dlg)

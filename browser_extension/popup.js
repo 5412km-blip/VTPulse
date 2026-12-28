@@ -267,7 +267,9 @@ function renderActiveTasks(statusData, connected) {
   if (totalActiveRows === 0 && queuedCount === 0) {
     const emptyDiv = document.createElement("div");
     emptyDiv.className = "task-empty";
-    emptyDiv.textContent = _t("tasks_empty");
+    emptyDiv.textContent = statusData.degraded
+      ? _t("status_degraded_hint")
+      : _t("tasks_empty");
     listEl.appendChild(emptyDiv);
     stopAllBtn.style.display = "block";
     stopAllBtn.disabled = true;
@@ -421,7 +423,7 @@ async function refreshStatus() {
       renderActiveTasks(null, false);
       return false;
     }
-    lastDetailedStatus = { busy: Boolean(state.busy), active_lives: [], active_vod: null, queued_count: 0 };
+    lastDetailedStatus = { busy: Boolean(state.busy), active_lives: [], active_vod: null, queued_count: 0, degraded: true };
     setStatus(true, Boolean(state.busy));
     renderActiveTasks(lastDetailedStatus, true);
     return true;

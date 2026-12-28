@@ -5,6 +5,23 @@
 
 ---
 
+## 2026-12-28
+
+### 本週異動封盤、靜默略過收斂與全站邊界強化
+
+- **字幕翻譯守門、滑動前文視窗與局部補翻強化（`whisper_engine.py`、`converter.py`）**：
+  - 第 2 輪保守逐句／微批直譯重試補上備援模型與主模型異常日誌，避免靜默吞錯；`retranslate_residual_srt_file()` 回傳字典透傳 `retried_batches`、`recovered_count`、`conservative_recovered_count`。
+  - 修正分頁 3 多語同時輸出與語者分軌（`split`）時局部補翻錯開最後一檔的問題，新增 `untranslated_srts`／`untranslated_srt` 精準追蹤殘留目標檔，並在補翻完成後即時更新清單列狀態與刷新 `srt_tree`；統一 `converter.py` 設定持久化處改用 `_resolve_asr_lang_code()`。
+- **分頁 4 搬家至分頁 1 與下載歷史同步強化（`media_ops.py`、`converter.py`）**：
+  - 搬家完成後自動自原分頁 4 下載歷史移除並同步直播庫索引；`_finish_generic_move_to_tab1()` 補齊伴隨檔搬移錯誤（`error:...`）明確警告日誌與摘要，`_is_generic_path_downloading()` 納入 `"下載中..."` 與 `"已暫停"` 狀態防誤搬。
+- **Win32 原生 `WM_DROPFILES` 拖放防護與邊界提示（`ui_theme.py`、`converter.py`）**：
+  - `_poll_drop_queue()` 於 `window.after(0, ...)` 排程失敗時安全放回佇列並通知 `on_error`，防止靜默丟包；`collect_droppable_paths()` 將未展開子資料夾計入 `skipped`；分頁 1 多檔拖入與分頁 4／5 拖放改給出明確日誌提示。
+- **櫻霧粉霞主題、空降微調亮燈置頂與瀏覽器外掛降級提示（`ui_theme.py`、`converter.py`、`browser_extension/popup.js`、`browser_extension/i18n.js`）**：
+  - `style_tk_widget_tree()` 更新 `tk.Canvas` 底色時動態納入全體主題 `bg`／`card` 色碼（補齊櫻霧粉霞 `#fdf5f7` 與明亮清新 `#f8fafc`），修正切至深色主題殘留粉紅底塊問題。
+  - 空降微調視窗「📌 亮燈置頂」改為先確認 `attributes("-topmost", ...)` 成功再翻轉狀態與同步燈號，並透過 `refresh_theme`／`refresh_i18n` 與 `_vtp_i18n_skip` 確保跨主題／跨語系零狀態分裂；外掛 `refreshStatus()` 退回 `bridge.ping` 時於置頂任務卡顯示明確降級提示。
+
+---
+
 ## 2026-12-26
 
 ### 全專案深度體檢修補、MCP 擴充、免 AI 純熱點總覽條與 Qt 剪裁自訂快捷鍵

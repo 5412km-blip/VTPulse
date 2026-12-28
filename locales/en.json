@@ -1642,5 +1642,14 @@
   "dnd.tab1_busy_warn": "[Drag & Drop] Tab 1 is currently busy; skipped replacing the active media. Please try again after the task finishes.",
   "dnd.log_runtime_error": "[Drag & Drop] Detected a drag-and-drop hook error ({error}) and safely disabled it to protect the app; please use Select Files or Add Folder instead.",
   "dnd.log_dispatch_error": "[Drag & Drop] Error while handling dropped items ({error}); skipped this operation.",
-  "srt_translate.conservative_retry_log": "[Subtitle Translate] Lines {ranges} ({count} line(s)) still have {reason}; switching to conservative literal mode (batch {sub_batch} | model: {model}) for retry {round}/{max_rounds}..."
+  "srt_translate.conservative_retry_log": "[Subtitle Translate] Lines {ranges} ({count} line(s)) still have {reason}; switching to conservative literal mode (batch {sub_batch} | model: {model}) for retry {round}/{max_rounds}...",
+  "tab4.move_log_companion_error": "[Move to Tab 1] [Warning] Failed to move companion file (kept in original folder): {filename} ({error})",
+  "tab3.retranslate_multi_select_notice": "[Retranslate Residual SRT] {count} items selected; retranslating the first selected item first.",
+  "srt_translate.fallback_model_failed_log": "[Subtitle Translate] Fallback model {fallback_model} retry failed ({error}); falling back to primary model {primary_model} for conservative retry...",
+  "srt_translate.primary_retry_failed_log": "[Subtitle Translate] Primary model {model} conservative retry failed ({error}).",
+  "srt_translate.shrink_retry_failed_log": "[Subtitle Translate] Model {model} shrunk-batch retry failed ({error}).",
+  "dnd.log_tab4_unsupported": "[Drag & Drop] Tab 4 is a URL downloader and does not accept local file drops (switch to Tab 1, 2, or 3 to drop files).",
+  "dnd.log_tab5_unsupported": "[Drag & Drop] Tab 5 is an image/GIF URL downloader and does not accept local file drops (switch to Tab 1, 2, or 3 to drop files).",
+  "dnd.log_tab1_multi_skipped": "[Drag & Drop] Tab 1 loads one main video at a time; loaded \"{filename}\" and skipped {skipped} other file(s) (use Tab 2 or Tab 3 for batch files).",
+  "tab1.pin_top_toggle_failed_log": "[Cloud Trim] Failed to toggle always-on-top state: {error}"
 }
