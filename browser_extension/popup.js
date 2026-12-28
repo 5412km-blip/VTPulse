@@ -1441,11 +1441,6 @@ $("pasteUrlBtn").addEventListener("click", async () => {
   }
 });
 
-$("resetUrlBtn").addEventListener("click", async () => {
-  await initTargetUrlFromTab();
-  showMessage(_t("msg_url_reset"), false);
-});
-
 $("targetUrlInput").addEventListener("input", () => {
   updateUrlMismatchWarning();
   updateRangeSummary();
@@ -1532,11 +1527,6 @@ $("focusApp").addEventListener("click", focusMainApp);
 $("openSettings").addEventListener("click", openMainSettings);
 if ($("unlockRightClick")) {
   $("unlockRightClick").addEventListener("click", unlockCurrentPageRightClick);
-}
-if ($("refreshDetectedMediaBtn")) {
-  $("refreshDetectedMediaBtn").addEventListener("click", () => {
-    refreshDetectedMediaForTab();
-  });
 }
 
 if (chrome.storage && chrome.storage.onChanged) {

@@ -24,7 +24,7 @@
       btn_download_media: "🖼️ 直接下載圖片／GIF",
       card_range_title: "✂️ 影片 IN / OUT 區間截取",
       card_range_sub: "Alt＋M：IN → OUT；Alt＋A：加入清單",
-      url_mismatch_warn: "⚠️ 目標網址與目前分頁不同，請手動輸入時間碼或按「↻」改回目前分頁",
+      url_mismatch_warn: "⚠️ 目標網址與目前分頁不同，請手動輸入時間碼或清空網址欄",
       grab_time: "📍 抓目前時間",
       range_empty: "尚未設定區間",
       range_count_info: "清單已收錄 {count} 段區間",
@@ -204,7 +204,7 @@
       btn_download_media: "🖼️ Download Image / GIF",
       card_range_title: "✂️ Video IN / OUT Range Clipper",
       card_range_sub: "Alt+M: IN → OUT; Alt+A: Add to List",
-      url_mismatch_warn: "⚠️ Target URL differs from current tab; enter time manually or click ↻",
+      url_mismatch_warn: "⚠️ Target URL differs from current tab; enter time manually or clear the URL box",
       grab_time: "📍 Grab Time",
       range_empty: "No range set yet",
       range_count_info: "{count} ranges in list",
@@ -384,7 +384,7 @@
       btn_download_media: "🖼️ 画像 / GIF を保存",
       card_range_title: "✂️ 動画 IN / OUT 区間切り出し",
       card_range_sub: "Alt+M：IN → OUT；Alt+A：リストに追加",
-      url_mismatch_warn: "⚠️ 対象 URL が現在のタブと異なります。手入力するか「↻」を押してください",
+      url_mismatch_warn: "⚠️ 対象 URL が現在のタブと異なります。手入力するか URL 欄を空にしてください",
       grab_time: "📍 現在時刻",
       range_empty: "区間未設定",
       range_count_info: "リストに {count} 区間登録済み",
@@ -564,7 +564,7 @@
       btn_download_media: "🖼️ 이미지 / GIF 다운로드",
       card_range_title: "✂️ 영상 IN / OUT 구간 추출",
       card_range_sub: "Alt+M: IN → OUT; Alt+A: 목록에 추가",
-      url_mismatch_warn: "⚠️ 대상 URL이 현재 탭과 다릅니다. 직접 입력하거나 ↻ 버튼을 누르세요",
+      url_mismatch_warn: "⚠️ 대상 URL이 현재 탭과 다릅니다. 직접 입력하거나 URL 입력란을 비워 주세요",
       grab_time: "📍 현재 시간",
       range_empty: "설정된 구간 없음",
       range_count_info: "목록에 {count}개 구간 저장됨",
@@ -773,11 +773,6 @@
     if (pasteBtn) {
       pasteBtn.textContent = t("paste_btn");
       pasteBtn.title = t("paste_title");
-    }
-    const resetBtn = doc.getElementById("resetUrlBtn");
-    if (resetBtn) {
-      resetBtn.title = t("reset_url_title");
-      resetBtn.setAttribute("aria-label", t("reset_url_title"));
     }
     setText("launchApp", "launch_app");
     setText("cardTargetUrlTitle", "card_target_url");

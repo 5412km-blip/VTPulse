@@ -1597,11 +1597,16 @@ async function run() {
   }
   {
     const popupHtml = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.html"), "utf8");
+    const popupJs = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.js"), "utf8");
     const activeTasksIdx = popupHtml.indexOf('id="activeTasksCard"');
     const rangeTitleIdx = popupHtml.indexOf('id="cardRangeTitle"');
     assert.ok(activeTasksIdx > -1, "popup.html should contain activeTasksCard");
     assert.ok(rangeTitleIdx > -1, "popup.html should contain cardRangeTitle");
     assert.ok(activeTasksIdx < rangeTitleIdx, "activeTasksCard should appear above IN/OUT range card");
+    assert.strictEqual(popupHtml.indexOf("refreshDetectedMediaBtn"), -1, "popup.html should not contain refreshDetectedMediaBtn");
+    assert.strictEqual(popupJs.indexOf("refreshDetectedMediaBtn"), -1, "popup.js should not reference refreshDetectedMediaBtn");
+    assert.strictEqual(popupHtml.indexOf("resetUrlBtn"), -1, "popup.html should not contain resetUrlBtn");
+    assert.strictEqual(popupJs.indexOf("resetUrlBtn"), -1, "popup.js should not reference resetUrlBtn");
   }
   process.stdout.write("browser extension offline regression tests: passed\n");
 }

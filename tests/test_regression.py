@@ -3496,7 +3496,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
         import i18n
 
         cjk_re = re.compile(r"[\u4e00-\u9fff]")
-        allow_vtuber = ("灰妲", "熙歌145", "露恰可愛", "古拉", "特別企劃", "日語歌回", "暗影詩章")
+        allow_vtuber = ("灰妲", "熙歌180", "熙歌145", "露恰超可愛", "露恰可愛", "古拉", "特別企劃", "日語歌回", "暗影詩章")
 
         def _eval_tpl(node: ast.AST) -> str:
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -22801,6 +22801,496 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             dnd_app.notebook = SimpleNamespace(select=lambda: "tab1")
             converter.ClipperApp._on_external_files_dropped(dnd_app, [v1, v2])
             self.assertTrue(any("其餘 1 支檔案已略過" in ln for ln in t1_logs), t1_logs)
+
+    def test_quick_color_swatches_survive_theme_and_i18n_redraw(self) -> None:
+        """驗證專名詞庫與分類資料夾的快速選色色票存在且在全部 7 套主題（含櫻霧粉霞）與四語重繪後絕不被洗成底色。"""
+        import tkinter as tk
+        import i18n
+        import models
+        import ui_glossary
+        import ui_tags_groups
+        import ui_theme
+
+        orig_lang = i18n.get_language()
+        orig_theme = ui_theme._CURRENT_THEME_NAME
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            root.vod_groups = [{"name": "雜談", "color": "", "keywords": ""}]
+            root.vod_group_map = {}
+            root.whisper_glossary_groups = [
+                {"name": "日常詞庫", "color": "", "scope": "daily", "match_hint": "", "enabled": True, "terms": "測試"},
+            ]
+            root.glossary_ai_select_var = tk.BooleanVar(value=False)
+            root._save_config = lambda: None
+            root.log = lambda _m: None
+            root._refresh_srt_glossary_choices = lambda: None
+            root._fit_dialog_to_content = lambda win, **_kw: ui_theme.style_toplevel_window(win)
+
+            expected_hexes = [hex_c.lower() for _name, hex_c in models.VOD_GROUP_PALETTE]
+
+            for dlg_cls, build_dlg in (
+                ("VodGroupManagerDialog", lambda: ui_tags_groups.VodGroupManagerDialog(root, root)),
+                ("WhisperGlossaryDialog", lambda: ui_glossary.WhisperGlossaryDialog(root)),
+            ):
+                dlg = build_dlg()
+                root.update_idletasks()
+                try:
+                    swatches = list(getattr(dlg, "_color_swatch_buttons", []))
+                    self.assertEqual(len(swatches), len(expected_hexes), f"{dlg_cls} 色票數量不符")
+                    self.assertTrue(len(swatches) > 0, f"{dlg_cls} 色票不可為空")
+
+                    # 依序套用全部 7 套主題（含櫻霧粉霞與深色主題）重繪整個視窗樹，斷言每顆色票顏色與邊框完全保留
+                    for tname in ui_theme.THEME_ORDER:
+                        pal = ui_theme.apply_theme(root, tname)
+                        ui_theme.style_tk_widget_tree(dlg, pal)
+                        dlg.refresh_theme()
+                        root.update_idletasks()
+                        got_hexes = [str(b.cget("bg")).lower() for b in swatches]
+                        self.assertEqual(got_hexes, expected_hexes, f"{dlg_cls} 在主題 {tname} 重繪後色票遭洗掉: {got_hexes}")
+                        for b in swatches:
+                            self.assertEqual(str(b.cget("relief")), "solid")
+
+                    # 驗證選色預覽與透明標示的視覺區分，以及四語切換不覆寫狀態
+                    dlg._set_color("#fde2e4")
+                    self.assertEqual(str(dlg.color_preview.cget("bg")).lower(), "#fde2e4")
+                    self.assertEqual(str(dlg.color_preview.cget("relief")), "solid")
+
+                    dlg._set_color("")
+                    self.assertEqual(str(dlg.color_preview.cget("relief")), "groove")
+                    for lc in ("zh-TW", "en", "ja", "ko"):
+                        i18n.set_language(lc)
+                        i18n.apply_i18n_to_widget_tree(dlg)
+                        dlg.refresh_i18n()
+                        self.assertEqual(str(dlg.color_preview.cget("text")), i18n.tr_text("透明"))
+                        self.assertEqual([str(b.cget("bg")).lower() for b in swatches], expected_hexes)
+                finally:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+        finally:
+            i18n.set_language(orig_lang)
+            try:
+                ui_theme.apply_theme(root, orig_theme)
+            except Exception:
+                pass
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_streamer_memory_delete_label_and_dual_easter_eggs(self) -> None:
+        """驗證主播記憶「刪除記憶」四語文案與防呆，以及新增視窗雙段獨立 5 連擊彩蛋（逾時重置、不持久化、重開還原）。"""
+        import tkinter as tk
+        from unittest import mock
+        import i18n
+        import streamer_memory
+        import ui_dialogs
+
+        # 1. 四語鍵值檢查：刪除記憶三鍵齊全且範例改為 熙歌180／露恰可愛
+        proj_root = Path(__file__).resolve().parent.parent
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            data = json.loads((proj_root / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
+            for key in ("memory.delete_btn", "memory.confirm_delete_title", "memory.confirm_delete_msg"):
+                self.assertIn(key, data, f"{lang}.json 缺少 {key}")
+                self.assertTrue(str(data[key]).strip(), f"{lang}.json 的 {key} 不可為空")
+            self.assertIn("熙歌180", data["example.streamer_names"])
+            self.assertIn("露恰可愛", data["example.streamer_names"])
+            self.assertNotIn("熙歌145", data["example.streamer_names"])
+
+        orig_lang = i18n.get_language()
+        i18n.set_language("zh-TW")
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                mem_path = Path(td) / "streamer_memory.json"
+                mem = streamer_memory.StreamerMemoryStore(mem_path)
+                mem.set_custom_notes("測試主播", "舊筆記")
+
+                save_cfg_calls = []
+                root.streamer_memory = mem
+                root.streamer_memory_enabled_var = tk.BooleanVar(value=True)
+                root._get_current_streamer_name = lambda: "測試主播"
+                root._save_config = lambda: save_cfg_calls.append(1)
+                root.log = lambda _m: None
+                root._fit_dialog_to_content = lambda *_a, **_kw: None
+
+                dlg = ui_dialogs.StreamerMemoryDialog(root)
+                root.update_idletasks()
+                try:
+                    # 2. 按鈕文案為「刪除記憶」且確認彈窗具備防呆
+                    self.assertEqual(str(dlg.delete_memory_btn.cget("text")), "刪除記憶")
+
+                    ask_calls = []
+
+                    def _fake_ask_cancel(title: str, msg: str, **_kw: object) -> bool:
+                        ask_calls.append((title, msg))
+                        return False
+
+                    with mock.patch.object(ui_dialogs.messagebox, "askyesno", side_effect=_fake_ask_cancel):
+                        dlg._reset_current()
+                    self.assertEqual(len(ask_calls), 1)
+                    self.assertEqual(ask_calls[0][0], "確認刪除")
+                    self.assertIn("刪除「測試主播」的所有學習記憶", ask_calls[0][1])
+                    self.assertIsNotNone(mem.get_profile("測試主播"), "按取消時絕不可刪除記憶")
+
+                    with mock.patch.object(ui_dialogs.messagebox, "askyesno", return_value=True):
+                        dlg._reset_current()
+                    self.assertIsNone(mem.get_profile("測試主播"), "按確定後應刪除該主播記憶")
+
+                    # 3. 雙段獨立 5 連擊彩蛋（可控虛擬時鐘、不持久化、逾時重置、重開還原）
+                    now_box = [100.0]
+                    dlg._easter_egg_clock = lambda: now_box[0]
+
+                    before_mem_text = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
+                    save_cfg_calls.clear()
+
+                    dlg._add_streamer()
+                    add_dlg = dlg._last_add_streamer_dialog
+                    root.update_idletasks()
+                    try:
+                        vars_map = add_dlg._easter_egg_vars
+                        widgets_map = add_dlg._easter_egg_widgets
+                        handlers_map = add_dlg._easter_egg_handlers
+
+                        # 初始值與純靜態外觀（無游標變化）
+                        self.assertEqual(vars_map["xige"].get(), "熙歌180")
+                        self.assertEqual(vars_map["lucha"].get(), "露恰可愛")
+                        self.assertEqual(str(widgets_map["xige"].cget("cursor")), "")
+                        self.assertEqual(str(widgets_map["lucha"].cget("cursor")), "")
+
+                        # xige 連點 4 次 -> 未達 5 下
+                        for _ in range(4):
+                            now_box[0] += 0.1
+                            handlers_map["xige"]()
+                        self.assertEqual(vars_map["xige"].get(), "熙歌180")
+
+                        # 超過 1000ms 後再點 1 次 -> 逾時重置為第 1 下，仍不觸發
+                        now_box[0] += 1.2
+                        handlers_map["xige"]()
+                        self.assertEqual(vars_map["xige"].get(), "熙歌180")
+
+                        # 穿插點擊：xige 補 2 下（共 3 下）、lucha 點 2 下（獨立計數）
+                        for _ in range(2):
+                            now_box[0] += 0.1
+                            handlers_map["xige"]()
+                        for _ in range(2):
+                            now_box[0] += 0.1
+                            handlers_map["lucha"]()
+                        self.assertEqual(vars_map["xige"].get(), "熙歌180")
+                        self.assertEqual(vars_map["lucha"].get(), "露恰可愛")
+
+                        # xige 再補 2 下達 5 連擊 -> 變 熙歌145；lucha 仍維持 露恰可愛
+                        for _ in range(2):
+                            now_box[0] += 0.1
+                            handlers_map["xige"]()
+                        self.assertEqual(vars_map["xige"].get(), "熙歌145")
+                        self.assertEqual(vars_map["lucha"].get(), "露恰可愛")
+
+                        # lucha 再補 3 下達 5 連擊 -> 變 露恰超可愛
+                        for _ in range(3):
+                            now_box[0] += 0.1
+                            handlers_map["lucha"]()
+                        self.assertEqual(vars_map["lucha"].get(), "露恰超可愛")
+                        self.assertEqual(vars_map["xige"].get(), "熙歌145")
+
+                        # 彩蛋不寫入任何設定或記憶檔
+                        self.assertEqual(save_cfg_calls, [])
+                        after_mem_text = mem_path.read_text(encoding="utf-8") if mem_path.exists() else ""
+                        self.assertEqual(before_mem_text, after_mem_text)
+                    finally:
+                        if add_dlg.winfo_exists():
+                            add_dlg.destroy()
+
+                    # 重開對話框後還原初始文字，且可再次觸發
+                    dlg._add_streamer()
+                    add_dlg2 = dlg._last_add_streamer_dialog
+                    root.update_idletasks()
+                    try:
+                        self.assertEqual(add_dlg2._easter_egg_vars["xige"].get(), "熙歌180")
+                        self.assertEqual(add_dlg2._easter_egg_vars["lucha"].get(), "露恰可愛")
+                        for _ in range(5):
+                            now_box[0] += 0.1
+                            add_dlg2._easter_egg_handlers["xige"]()
+                            add_dlg2._easter_egg_handlers["lucha"]()
+                        self.assertEqual(add_dlg2._easter_egg_vars["xige"].get(), "熙歌145")
+                        self.assertEqual(add_dlg2._easter_egg_vars["lucha"].get(), "露恰超可愛")
+                    finally:
+                        if add_dlg2.winfo_exists():
+                            add_dlg2.destroy()
+                finally:
+                    if dlg.winfo_exists():
+                        dlg.destroy()
+        finally:
+            i18n.set_language(orig_lang)
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_safe_shutdown_guardrails_and_owned_subprocess_cleanup(self) -> None:
+        """驗證安全退出護欄：shutting_down 旗標、取消待排程 after／事件綁定、自有子行程優雅收尾與逾時保護，且絕不誤殺外部 MCP。"""
+        import inspect
+        import subprocess as sp
+        import threading
+        import tkinter as tk
+        from types import SimpleNamespace
+        from unittest import mock
+
+        # 1. 靜態檢查：_cleanup_owned_subprocesses 絕不使用寬鬆關鍵字或名稱砍殺，也絕不碰外部 MCP
+        cleanup_src = inspect.getsource(converter.ClipperApp._cleanup_owned_subprocesses)
+        for forbidden in ("taskkill", "/IM", "vtpulse_mcp_server", "pkill", "killall"):
+            self.assertNotIn(forbidden, cleanup_src, f"不可於退出清理中使用寬鬆砍殺關鍵字：{forbidden}")
+
+        # 2. 驗證自有子行程收尾：優雅結束、逾時 kill、作用中寫入跳過、外部未登記行程零碰觸
+        class _FakeProc:
+            def __init__(self, pid: int, *, hang_on_terminate: bool = False, already_done: bool = False) -> None:
+                self.pid = pid
+                self._hang = hang_on_terminate
+                self._exited = already_done
+                self.terminated = 0
+                self.killed = 0
+
+            def poll(self):
+                return 0 if self._exited else None
+
+            def terminate(self) -> None:
+                self.terminated += 1
+                if not self._hang:
+                    self._exited = True
+
+            def wait(self, timeout=None) -> int:
+                if self._exited:
+                    return 0
+                raise sp.TimeoutExpired(cmd="fake", timeout=timeout or 0.1)
+
+            def kill(self) -> None:
+                self.killed += 1
+                self._exited = True
+
+        graceful_proc = _FakeProc(10001, hang_on_terminate=False)
+        stuck_proc = _FakeProc(10002, hang_on_terminate=True)
+        writing_proc = _FakeProc(10003, hang_on_terminate=False)
+        done_proc = _FakeProc(10004, already_done=True)
+        external_mcp_proc = _FakeProc(20001, hang_on_terminate=False)
+
+        dummy = SimpleNamespace(
+            shutting_down=False,
+            _shutdown_started=False,
+            _pending_after_lock=threading.Lock(),
+            _pending_after_ids={"after#1", "after#2"},
+            _bridge_status_after_id="after#3",
+            _trim_launch_timeout_id="after#4",
+            _trim_ready_poll_id=None,
+            _save_config_after_id="after#5",
+            _owned_subprocs_lock=threading.Lock(),
+            _owned_subprocs={},
+            _active_qt_trim_proc=None,
+            _active_qt_trim_key=None,
+            _batch_stop_event=threading.Event(),
+            _srt_stop_evt=threading.Event(),
+            _step1_cancel_event=threading.Event(),
+            _bridge_stream_lock=threading.Lock(),
+            _bridge_stream_queue=["pending_url"],
+            _bridge_media_lock=threading.Lock(),
+            _bridge_media_tokens={},
+            _tray_icon=SimpleNamespace(stop=mock.Mock(side_effect=RuntimeError("tray stop boom"))),
+            _stop_local_bridge=mock.Mock(side_effect=RuntimeError("bridge stop boom")),
+            _save_config=mock.Mock(),
+            _save_clips_draft=mock.Mock(),
+            _save_transcript_cache=mock.Mock(),
+            quit=mock.Mock(side_effect=tk.TclError("already quit")),
+            destroy=mock.Mock(side_effect=tk.TclError("already destroyed")),
+            tk=SimpleNamespace(call=lambda *a: ("after#6", "after#1")),
+        )
+        cancelled_ids = []
+        unbound_seqs = []
+        dummy.after_cancel = lambda aid: cancelled_ids.append(aid)
+        dummy.unbind = lambda seq: unbound_seqs.append(seq)
+        dummy.winfo_children = lambda: []
+
+        converter.ClipperApp._register_owned_subprocess(dummy, graceful_proc, role="qt_trim")
+        converter.ClipperApp._register_owned_subprocess(dummy, stuck_proc, role="aux_worker")
+        converter.ClipperApp._register_owned_subprocess(
+            dummy, writing_proc, role="active_writer", is_writing_fn=lambda: True
+        )
+        converter.ClipperApp._register_owned_subprocess(dummy, done_proc, role="done_worker")
+        # 外部 AI 用戶端持有的 MCP 行程絕不登記在 _owned_subprocs
+
+        # 先單獨測試 _cleanup_owned_subprocesses 的精準分類與逾時保護（短逾時加速測試）
+        stats = converter.ClipperApp._cleanup_owned_subprocesses(dummy, graceful_timeout=0.08, kill_timeout=0.05)
+        self.assertEqual(stats["terminated"], 1)
+        self.assertEqual(stats["killed"], 1)
+        self.assertEqual(stats["skipped_writing"], 1)
+        self.assertEqual(stats["already_exited"], 1)
+        self.assertEqual(graceful_proc.terminated, 1)
+        self.assertEqual(graceful_proc.killed, 0)
+        self.assertEqual(stuck_proc.terminated, 1)
+        self.assertEqual(stuck_proc.killed, 1)
+        self.assertEqual(writing_proc.terminated, 0)
+        self.assertEqual(writing_proc.killed, 0)
+        self.assertEqual(external_mcp_proc.terminated, 0)
+        self.assertEqual(external_mcp_proc.killed, 0)
+
+        # 3. 驗證 _shutdown_and_exit 設定 shutting_down、取消所有 after 與綁定、防重入、即使異常也不卡死
+        with mock.patch.object(converter, "uninstall_external_file_drop") as mock_unhook:
+            converter.ClipperApp._shutdown_and_exit(dummy)
+            mock_unhook.assert_called_once_with(dummy)
+
+        self.assertTrue(dummy.shutting_down)
+        self.assertTrue(dummy._shutdown_started)
+        self.assertEqual(dummy._pending_after_ids, set())
+        for expected_aid in ("after#1", "after#2", "after#3", "after#4", "after#5", "after#6"):
+            self.assertIn(expected_aid, cancelled_ids)
+        self.assertIn("<FocusIn>", unbound_seqs)
+        self.assertIn("<Control-z>", unbound_seqs)
+        self.assertIsNone(dummy._tray_icon)
+        dummy.quit.assert_called_once()
+        dummy.destroy.assert_called_once()
+
+        # 4. 進入 shutting_down 後，再次呼叫 _shutdown_and_exit / _on_close / _queue_exit_confirmation 皆不重入也不報錯
+        dummy.after = mock.Mock(side_effect=AssertionError("shutting_down 後不可再排程 after"))
+        converter.ClipperApp._shutdown_and_exit(dummy)
+        converter.ClipperApp._on_close(dummy)
+        converter.ClipperApp._queue_exit_confirmation(dummy)
+        dummy.after.assert_not_called()
+        self.assertEqual(dummy.destroy.call_count, 1)
+
+    def test_vod_library_refresh_search_shortcuts_and_trim_paused_snapshot(self) -> None:
+        """驗證直播庫重整按鈕、搜尋清除與 F5／Ctrl+F 快捷鍵，以及剪裁預覽暫停截圖功能與四語鍵值。"""
+        import subprocess as sp
+        import threading
+        import tkinter as tk
+        from types import SimpleNamespace
+        from unittest import mock
+        import i18n
+        import ui_trim_tk
+        import ui_vod_library
+
+        proj_root = Path(__file__).resolve().parent.parent
+        req_keys = (
+            "lib.refresh_btn",
+            "lib.search_clear_btn",
+            "trim.snapshot_btn",
+            "trim.snapshot_pause_hint",
+            "trim.snapshot_saved",
+            "trim.snapshot_failed",
+            "trim.snapshot_no_ffmpeg",
+            "trim.snapshot_busy",
+        )
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            data = json.loads((proj_root / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
+            for k in req_keys:
+                self.assertIn(k, data, f"{lang}.json 缺少 {k}")
+                self.assertTrue(str(data[k]).strip(), f"{lang}.json 的 {k} 不可為空")
+
+        # 1. 直播庫快捷鍵與清除搜尋離線行為
+        refresh_calls = []
+        focus_calls = []
+        sel_calls = []
+        icursor_calls = []
+        fake_ent = SimpleNamespace(
+            winfo_exists=lambda: True,
+            focus_set=lambda: focus_calls.append(1),
+            selection_range=lambda a, b: sel_calls.append((a, b)),
+            icursor=lambda pos: icursor_calls.append(pos),
+        )
+        dummy_lib = SimpleNamespace(
+            search_var=SimpleNamespace(_v="abc", set=lambda v: setattr(dummy_lib.search_var, "_v", v)),
+            search_ent=fake_ent,
+            refresh_library=lambda: refresh_calls.append(1),
+        )
+        self.assertEqual(ui_vod_library.VodLibraryWindow._on_f5_refresh(dummy_lib), "break")
+        self.assertEqual(len(refresh_calls), 1)
+        self.assertEqual(ui_vod_library.VodLibraryWindow._focus_search_entry(dummy_lib), "break")
+        self.assertEqual(len(focus_calls), 1)
+        self.assertEqual(sel_calls, [(0, "end")])
+        self.assertEqual(icursor_calls, ["end"])
+        ui_vod_library.VodLibraryWindow._clear_search(dummy_lib)
+        self.assertEqual(dummy_lib.search_var._v, "")
+
+        # 確認 ui_vod_library 原始碼已改回正常大小重新整理按鈕並綁定 F5／Ctrl+F
+        lib_src = (proj_root / "ui_vod_library.py").read_text(encoding="utf-8")
+        self.assertIn('t("lib.refresh_btn")', lib_src)
+        self.assertIn('t("lib.search_clear_btn")', lib_src)
+        self.assertIn('"<F5>"', lib_src)
+        self.assertIn('"<Control-f>"', lib_src)
+
+        # 2. 暫停截圖：ui_trim_tk 播放中提示先暫停；暫停時執行 ffmpeg（CREATE_NO_WINDOW）輸出 PNG 並防同名覆寫
+        orig_lang = i18n.get_language()
+        i18n.set_language("zh-TW")
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                vpath = Path(td) / "stream_clip.mp4"
+                vpath.write_bytes(b"fake_mp4")
+                captured_cmds = []
+                captured_flags = []
+
+                def _fake_run(cmd, **_kw):
+                    captured_cmds.append(list(cmd))
+                    captured_flags.append(_kw.get("creationflags", 0))
+                    Path(cmd[-1]).write_bytes(b"\x89PNG\r\n\x1a\nfakepng")
+                    return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+                status_vals = []
+                btn_states = []
+                done_evt = threading.Event()
+                dummy_trim = SimpleNamespace(
+                    video_path=vpath,
+                    ffmpeg_bin="ffmpeg",
+                    _is_audio_only=False,
+                    _closed=False,
+                    _playing=True,
+                    _snapshot_busy=False,
+                    _playhead_sec=83.45,
+                    play_status_var=SimpleNamespace(set=lambda s: status_vals.append(s)),
+                    btn_snapshot=SimpleNamespace(configure=lambda **kw: btn_states.append(kw.get("state"))),
+                )
+                dummy_trim._capture_paused_frame_snapshot = lambda sec, output_dir=None: (
+                    ui_trim_tk.ClipTrimDialog._capture_paused_frame_snapshot(dummy_trim, sec, output_dir=output_dir)
+                )
+
+                def _run_after(_ms, fn):
+                    fn()
+                    done_evt.set()
+
+                dummy_trim.after = _run_after
+
+                # 播放中呼叫應直接提示先暫停，不呼叫 ffmpeg
+                with mock.patch.object(sp, "run", side_effect=_fake_run):
+                    ui_trim_tk.ClipTrimDialog._save_paused_snapshot(dummy_trim)
+                self.assertEqual(len(captured_cmds), 0)
+                self.assertIn("暫停", status_vals[-1])
+
+                # 暫停狀態呼叫應輸出 PNG 並回報檔名，且 Windows 帶 CREATE_NO_WINDOW
+                dummy_trim._playing = False
+                with mock.patch.object(sp, "run", side_effect=_fake_run):
+                    ui_trim_tk.ClipTrimDialog._save_paused_snapshot(dummy_trim)
+                    self.assertTrue(done_evt.wait(3.0))
+                self.assertEqual(len(captured_cmds), 1)
+                if os.name == "nt":
+                    self.assertEqual(captured_flags[0], sp.CREATE_NO_WINDOW)
+                self.assertIn("stream_clip_snap_00h01m23s_450.png", status_vals[-1])
+                self.assertTrue((Path(td) / "stream_clip_snap_00h01m23s_450.png").is_file())
+
+                # 第二次同時間點截圖不覆寫，自動編號 _2
+                done_evt.clear()
+                with mock.patch.object(sp, "run", side_effect=_fake_run):
+                    ui_trim_tk.ClipTrimDialog._save_paused_snapshot(dummy_trim)
+                    self.assertTrue(done_evt.wait(3.0))
+                self.assertIn("stream_clip_snap_00h01m23s_450_2.png", status_vals[-1])
+                self.assertTrue((Path(td) / "stream_clip_snap_00h01m23s_450_2.png").is_file())
+
+                # 確認 trim_qt.py 與 ui_trim_tk.py 皆將 btn_snapshot 置於 aux 列並支援 _ui_labels
+                qt_src = (proj_root / "trim_qt.py").read_text(encoding="utf-8")
+                tk_src = (proj_root / "ui_trim_tk.py").read_text(encoding="utf-8")
+                self.assertIn("self._ui_labels", qt_src)
+                self.assertIn("aux_row.addWidget(self.btn_snapshot)", qt_src)
+                self.assertIn("def capture_paused_frame_snapshot(", qt_src)
+                self.assertIn("aux_bar,", tk_src)
+                self.assertIn('text=t("trim.snapshot_btn")', tk_src)
+        finally:
+            i18n.set_language(orig_lang)
 
 
 if __name__ == "__main__":

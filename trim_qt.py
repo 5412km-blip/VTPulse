@@ -14,6 +14,12 @@ import threading
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
+try:
+    from i18n import t as _i18n_t
+except Exception:
+    def _i18n_t(key: str, **kwargs: Any) -> str:  # type: ignore[misc]
+        return key.format(**kwargs) if kwargs else key
+
 from PySide6.QtCore import QEvent, QObject, QRectF, QSizeF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -90,6 +96,65 @@ def _find_ffmpeg_bin() -> Optional[str]:
         if cand.is_file():
             return str(cand)
     return None
+
+
+def capture_paused_frame_snapshot(
+    video_path: Path,
+    playhead_sec: float,
+    output_dir: Optional[Path] = None,
+    ffmpeg_bin: Optional[str] = None,
+) -> Path:
+    """於影片暫停時間點以 FFmpeg 擷取單張 PNG 截圖（Windows 強制 CREATE_NO_WINDOW，防同名覆寫）。"""
+    src = Path(video_path)
+    if not src.is_file():
+        raise FileNotFoundError(str(src))
+    ff = ffmpeg_bin or _find_ffmpeg_bin()
+    if not ff:
+        raise RuntimeError(_i18n_t("trim.snapshot_no_ffmpeg"))
+
+    sec = max(0.0, float(playhead_sec))
+    total_ms = int(round(sec * 1000.0))
+    hh = total_ms // 3600000
+    mm = (total_ms % 3600000) // 60000
+    ss = (total_ms % 60000) // 1000
+    ms = total_ms % 1000
+
+    out_root = Path(output_dir) if output_dir is not None else src.parent
+    out_root.mkdir(parents=True, exist_ok=True)
+    stem = src.stem or "snapshot"
+    base_name = f"{stem}_snap_{hh:02d}h{mm:02d}m{ss:02d}s_{ms:03d}"
+    out_path = out_root / f"{base_name}.png"
+    idx = 2
+    while out_path.exists():
+        out_path = out_root / f"{base_name}_{idx}.png"
+        idx += 1
+
+    cmd = [
+        ff,
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-ss",
+        f"{sec:.3f}",
+        "-i",
+        str(src),
+        "-frames:v",
+        "1",
+        "-y",
+        str(out_path),
+    ]
+    creationflags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+    proc = subprocess.run(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        timeout=20,
+        creationflags=creationflags,
+    )
+    if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size <= 0:
+        err = (proc.stderr or b"").decode("utf-8", errors="replace").strip() or f"exit={proc.returncode}"
+        raise RuntimeError(err)
+    return out_path
 
 
 def _extract_waveform_peaks(
@@ -821,9 +886,12 @@ _AUDIO_ONLY_EXTS = {
 class QtTrimWindow(QMainWindow):
     """PySide6 60fps 硬體加速聲畫同步預覽與剪裁視窗"""
 
+    _snapshot_done = Signal(bool, str)
+
     def __init__(self, job: Dict[str, Any], result_path: Optional[Path] = None) -> None:
         super().__init__()
         self.job = job
+        self._ui_labels: Dict[str, str] = dict(job.get("ui_labels")) if isinstance(job.get("ui_labels"), dict) else {}
         self.result_path = result_path
         self.result_payload: Dict[str, Any] = {"action": "cancel"}
         self.pick_range_only: bool = bool(job.get("pick_range_only", False))
@@ -913,6 +981,8 @@ class QtTrimWindow(QMainWindow):
         self.player.durationChanged.connect(self._on_duration_changed)
         self.player.playbackStateChanged.connect(self._on_playback_state_changed)
         self.player.mediaStatusChanged.connect(self._on_media_status_changed)
+        self._snapshot_done.connect(self._on_snapshot_done)
+        self._snapshot_busy: bool = False
 
         # 60fps 游標更新計時器（16ms）
         self._ui_timer = QTimer(self)
@@ -1049,6 +1119,14 @@ class QtTrimWindow(QMainWindow):
         aux_row.addWidget(self.btn_undo)
         aux_row.addWidget(self.btn_redo)
         self._sync_undo_redo_buttons()
+
+        snap_lbl = str(self._ui_labels.get("snapshot_btn") or _i18n_t("trim.snapshot_btn"))
+        snap_tip = str(self._ui_labels.get("snapshot_pause_hint") or _i18n_t("trim.snapshot_pause_hint"))
+        self.btn_snapshot = self._mk_btn(snap_lbl, self._save_paused_snapshot)
+        self.btn_snapshot.setToolTip(snap_tip)
+        if self._is_audio_only:
+            self.btn_snapshot.setEnabled(False)
+        aux_row.addWidget(self.btn_snapshot)
 
         aux_row.addSpacing(10)
         aux_row.addWidget(QLabel("倍速："))
@@ -1502,6 +1580,47 @@ class QtTrimWindow(QMainWindow):
     def _on_playback_state_changed(self, state: QMediaPlayer.PlaybackState) -> None:
         playing = state == QMediaPlayer.PlaybackState.PlayingState
         self.btn_play.setText("❚❚ 暫停" if playing else "▶ 播放")
+        if hasattr(self, "btn_snapshot"):
+            self.btn_snapshot.setEnabled((not playing) and (not self._is_audio_only) and (not getattr(self, "_snapshot_busy", False)))
+
+    def _save_paused_snapshot(self) -> None:
+        """影片暫停時下載目前時間點截圖並回報檔名；播放中禁用並提示先暫停。"""
+        if self._is_audio_only:
+            return
+        if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
+            self.status_lbl.setText(str(self._ui_labels.get("snapshot_pause_hint") or _i18n_t("trim.snapshot_pause_hint")))
+            return
+        if getattr(self, "_snapshot_busy", False):
+            return
+        self._snapshot_busy = True
+        if hasattr(self, "btn_snapshot"):
+            self.btn_snapshot.setEnabled(False)
+        self.status_lbl.setText(str(self._ui_labels.get("snapshot_busy") or _i18n_t("trim.snapshot_busy")))
+        target_sec = float(self.playhead_sec)
+        target_video = self.video_path
+
+        def _worker() -> None:
+            try:
+                out_path = capture_paused_frame_snapshot(target_video, target_sec)
+                self._snapshot_done.emit(True, out_path.name)
+            except Exception as exc:
+                self._snapshot_done.emit(False, str(exc))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_snapshot_done(self, ok: bool, detail: str) -> None:
+        self._snapshot_busy = False
+        playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
+        if hasattr(self, "btn_snapshot"):
+            self.btn_snapshot.setEnabled((not playing) and (not self._is_audio_only))
+        if ok:
+            tpl = str(self._ui_labels.get("snapshot_saved") or "")
+            msg = tpl.replace("{filename}", detail) if tpl else _i18n_t("trim.snapshot_saved", filename=detail)
+            self.status_lbl.setText(msg)
+        else:
+            tpl = str(self._ui_labels.get("snapshot_failed") or "")
+            msg = tpl.replace("{error}", detail) if tpl else _i18n_t("trim.snapshot_failed", error=detail)
+            self.status_lbl.setText(msg)
 
     def _on_ui_tick(self) -> None:
         if self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:

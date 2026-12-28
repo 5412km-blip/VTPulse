@@ -1284,7 +1284,12 @@ class ClipperApp(tk.Tk):
         self._batch_stop_event = threading.Event()
         self._batch_running = False
         self.background_run_var = tk.BooleanVar(value=False)
+        self.shutting_down = False
         self._shutdown_started = False
+        self._pending_after_lock = threading.Lock()
+        self._pending_after_ids: set[str] = set()
+        self._owned_subprocs_lock = threading.Lock()
+        self._owned_subprocs: Dict[int, Dict[str, Any]] = {}
         self._tray_icon: Optional[WindowsTrayIcon] = None
         self._single_instance_mutex_handle: Optional[int] = None
         self._generic_dl_running = False
@@ -11493,6 +11498,8 @@ class ClipperApp(tk.Tk):
         if proc is not None:
             self._active_qt_trim_proc = None
             self._active_qt_trim_key = None
+            if hasattr(self, "_unregister_owned_subprocess"):
+                self._unregister_owned_subprocess(proc)
             try:
                 if proc.poll() is None:
                     pid = getattr(proc, "pid", None)
@@ -11567,6 +11574,8 @@ class ClipperApp(tk.Tk):
                     return True
                 self._close_active_local_trim_instance()
             else:
+                if hasattr(self, "_unregister_owned_subprocess"):
+                    self._unregister_owned_subprocess(proc)
                 self._active_qt_trim_proc = None
                 self._active_qt_trim_key = None
 
@@ -11712,6 +11721,12 @@ class ClipperApp(tk.Tk):
                 "shortcut_unsaved_discard_btn": t("dialog.btn_discard"),
                 "shortcut_unsaved_cancel_btn": t("dialog.btn_cancel"),
                 "invalid_range_hint": t("trim.invalid_range_hint"),
+                "snapshot_btn": t("trim.snapshot_btn"),
+                "snapshot_pause_hint": t("trim.snapshot_pause_hint"),
+                "snapshot_saved": t("trim.snapshot_saved", filename="{filename}"),
+                "snapshot_failed": t("trim.snapshot_failed", error="{error}"),
+                "snapshot_no_ffmpeg": t("trim.snapshot_no_ffmpeg"),
+                "snapshot_busy": t("trim.snapshot_busy"),
             },
             "accurate_cut": bool(self.accurate_cut_var.get()) if hasattr(self, "accurate_cut_var") else False,
             "ready_file": str(ready_path),
@@ -11759,6 +11774,8 @@ class ClipperApp(tk.Tk):
 
         self._active_qt_trim_proc = proc
         self._active_qt_trim_key = target_key
+        if hasattr(self, "_register_owned_subprocess"):
+            self._register_owned_subprocess(proc, role="qt_trim_preview")
 
         def _unlock_busy_safe() -> None:
             if hasattr(self, "_set_trim_launch_busy"):
@@ -11813,6 +11830,8 @@ class ClipperApp(tk.Tk):
                         err_tail = ""
 
                 def _cleanup_on_ui() -> None:
+                    if hasattr(self, "_unregister_owned_subprocess"):
+                        self._unregister_owned_subprocess(proc)
                     if getattr(self, "_active_qt_trim_proc", None) is proc:
                         self._active_qt_trim_proc = None
                         self._active_qt_trim_key = None
@@ -14823,10 +14842,17 @@ class ClipperApp(tk.Tk):
 
     def _stop_local_bridge(self, silent: bool = False) -> None:
         if self._bridge_server is not None:
-            self._bridge_server.stop()
+            try:
+                self._bridge_server.stop()
+            except Exception:
+                pass
             self._bridge_server = None
-        self._refresh_bridge_snapshot(schedule_next=False)
-        if not silent:
+        if not (getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False)):
+            try:
+                self._refresh_bridge_snapshot(schedule_next=False)
+            except (tk.TclError, RuntimeError):
+                pass
+        if not silent and not (getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False)):
             self.log(tr_log("[瀏覽器插件] 本機橋接已停止。"))
 
     def _apply_bridge_settings(self, enabled: bool, port_text: str) -> bool:
@@ -16116,8 +16142,337 @@ class ClipperApp(tk.Tk):
             on_no=_later,
         )
 
+    def after(self, ms: Any, func: Any = None, *args: Any) -> Any:
+        """集中追蹤待排程 after 回呼；進入關閉流程後直接攔截，避免銷毀後 TclError 拖慢退出。"""
+        if func is None:
+            return super().after(ms)
+        if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
+            return ""
+        holder: Dict[str, str] = {"id": ""}
+
+        def _guarded_cb() -> None:
+            aid = holder.get("id", "")
+            if aid:
+                lock = getattr(self, "_pending_after_lock", None)
+                ids = getattr(self, "_pending_after_ids", None)
+                if lock is not None and ids is not None:
+                    with lock:
+                        ids.discard(aid)
+            if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+            except (tk.TclError, RuntimeError):
+                return
+            func(*args)
+
+        try:
+            aid = super().after(ms, _guarded_cb)
+        except (tk.TclError, RuntimeError):
+            return ""
+        holder["id"] = str(aid or "")
+        if holder["id"]:
+            lock = getattr(self, "_pending_after_lock", None)
+            ids = getattr(self, "_pending_after_ids", None)
+            if lock is not None and ids is not None:
+                with lock:
+                    ids.add(holder["id"])
+        return aid
+
+    def after_idle(self, func: Any, *args: Any) -> Any:
+        """集中追蹤待排程 after_idle 回呼；進入關閉流程後直接攔截。"""
+        if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
+            return ""
+        holder: Dict[str, str] = {"id": ""}
+
+        def _guarded_idle() -> None:
+            aid = holder.get("id", "")
+            if aid:
+                lock = getattr(self, "_pending_after_lock", None)
+                ids = getattr(self, "_pending_after_ids", None)
+                if lock is not None and ids is not None:
+                    with lock:
+                        ids.discard(aid)
+            if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
+                return
+            try:
+                if not self.winfo_exists():
+                    return
+            except (tk.TclError, RuntimeError):
+                return
+            func(*args)
+
+        try:
+            aid = super().after_idle(_guarded_idle)
+        except (tk.TclError, RuntimeError):
+            return ""
+        holder["id"] = str(aid or "")
+        if holder["id"]:
+            lock = getattr(self, "_pending_after_lock", None)
+            ids = getattr(self, "_pending_after_ids", None)
+            if lock is not None and ids is not None:
+                with lock:
+                    ids.add(holder["id"])
+        return aid
+
+    def after_cancel(self, id: Any) -> None:
+        aid = str(id or "")
+        if aid:
+            lock = getattr(self, "_pending_after_lock", None)
+            ids = getattr(self, "_pending_after_ids", None)
+            if lock is not None and ids is not None:
+                with lock:
+                    ids.discard(aid)
+        if not aid:
+            return
+        try:
+            super().after_cancel(aid)
+        except (tk.TclError, RuntimeError):
+            pass
+
+    def _register_owned_subprocess(
+        self,
+        proc: Any,
+        role: str = "",
+        *,
+        is_writing_fn: Optional[Any] = None,
+    ) -> None:
+        """僅登記 VTPulse 自身建立的子行程，供安全退出時精準收尾（絕不碰觸外部 MCP 或其他程式）。"""
+        if proc is None:
+            return
+        pid = getattr(proc, "pid", None)
+        if pid is None:
+            return
+        lock = getattr(self, "_owned_subprocs_lock", None)
+        reg = getattr(self, "_owned_subprocs", None)
+        if lock is None or reg is None:
+            return
+        with lock:
+            reg[int(pid)] = {
+                "proc": proc,
+                "role": str(role or ""),
+                "is_writing_fn": is_writing_fn,
+            }
+
+    def _unregister_owned_subprocess(self, proc: Any) -> None:
+        """自 VTPulse 自有子行程登錄表移除已結束的子行程。"""
+        if proc is None:
+            return
+        pid = getattr(proc, "pid", None)
+        if pid is None:
+            return
+        lock = getattr(self, "_owned_subprocs_lock", None)
+        reg = getattr(self, "_owned_subprocs", None)
+        if lock is None or reg is None:
+            return
+        with lock:
+            cur = reg.get(int(pid))
+            if cur is not None and cur.get("proc") is proc:
+                reg.pop(int(pid), None)
+
+    def _cleanup_owned_subprocesses(
+        self,
+        graceful_timeout: float = 1.5,
+        kill_timeout: float = 1.0,
+    ) -> Dict[str, int]:
+        """僅針對 VTPulse 自身建立且已無作用中寫入的子行程做優雅收尾與逾時保護；絕不誤殺外部程式或外部 MCP。"""
+        stats: Dict[str, int] = {
+            "terminated": 0,
+            "killed": 0,
+            "skipped_writing": 0,
+            "already_exited": 0,
+        }
+        entries: List[Dict[str, Any]] = []
+        seen_ids: set[int] = set()
+
+        lock = getattr(self, "_owned_subprocs_lock", None)
+        reg = getattr(self, "_owned_subprocs", None)
+        if lock is not None and isinstance(reg, dict):
+            with lock:
+                for entry in reg.values():
+                    p = entry.get("proc")
+                    if p is not None and id(p) not in seen_ids:
+                        seen_ids.add(id(p))
+                        entries.append(dict(entry))
+                reg.clear()
+        elif isinstance(reg, dict):
+            for entry in reg.values():
+                p = entry.get("proc")
+                if p is not None and id(p) not in seen_ids:
+                    seen_ids.add(id(p))
+                    entries.append(dict(entry))
+            reg.clear()
+
+        qt_proc = getattr(self, "_active_qt_trim_proc", None)
+        if qt_proc is not None:
+            self._active_qt_trim_proc = None
+            self._active_qt_trim_key = None
+            if id(qt_proc) not in seen_ids:
+                seen_ids.add(id(qt_proc))
+                entries.append({"proc": qt_proc, "role": "qt_trim_preview", "is_writing_fn": None})
+
+        g_timeout = max(0.05, float(graceful_timeout))
+        k_timeout = max(0.05, float(kill_timeout))
+
+        for entry in entries:
+            proc = entry.get("proc")
+            if proc is None:
+                continue
+            try:
+                if proc.poll() is not None:
+                    stats["already_exited"] += 1
+                    continue
+            except Exception:
+                continue
+
+            # 若標記仍有作用中寫入，先等待一小段優雅視窗讓寫入自然結束；若仍寫入中則絕不強制硬殺
+            is_writing_fn = entry.get("is_writing_fn")
+            is_writing = bool(entry.get("active_write", False))
+            if callable(is_writing_fn):
+                try:
+                    is_writing = bool(is_writing_fn())
+                except Exception:
+                    is_writing = False
+            if is_writing:
+                deadline = time.monotonic() + g_timeout
+                while time.monotonic() < deadline:
+                    try:
+                        if proc.poll() is not None:
+                            stats["already_exited"] += 1
+                            is_writing = False
+                            break
+                    except Exception:
+                        break
+                    if callable(is_writing_fn):
+                        try:
+                            if not bool(is_writing_fn()):
+                                is_writing = False
+                                break
+                        except Exception:
+                            break
+                    time.sleep(0.05)
+                if is_writing:
+                    stats["skipped_writing"] += 1
+                    continue
+                try:
+                    if proc.poll() is not None:
+                        continue
+                except Exception:
+                    continue
+
+            # 已無作用中寫入之 VTPulse 自有子行程：先 terminate() 優雅收尾，逾時才對單一自有物件 kill()
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            try:
+                proc.wait(timeout=g_timeout)
+                stats["terminated"] += 1
+                continue
+            except subprocess.TimeoutExpired:
+                pass
+            except Exception:
+                try:
+                    if proc.poll() is not None:
+                        stats["terminated"] += 1
+                        continue
+                except Exception:
+                    continue
+
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=k_timeout)
+                    except Exception:
+                        pass
+                    stats["killed"] += 1
+                else:
+                    stats["terminated"] += 1
+            except Exception:
+                pass
+
+        return stats
+
+    def _cancel_pending_after_and_bindings(self) -> None:
+        """退出前集中取消所有待排程 after、解除主視窗事件綁定、卸載 Win32 拖放掛鉤並關閉殘留子視窗。"""
+        # 1. 取消已記錄的具名與集中追蹤 after IDs
+        pending_ids: List[str] = []
+        lock = getattr(self, "_pending_after_lock", None)
+        ids = getattr(self, "_pending_after_ids", None)
+        if lock is not None and isinstance(ids, set):
+            with lock:
+                pending_ids.extend(list(ids))
+                ids.clear()
+        elif isinstance(ids, set):
+            pending_ids.extend(list(ids))
+            ids.clear()
+
+        for attr in ("_bridge_status_after_id", "_trim_launch_timeout_id", "_trim_ready_poll_id", "_save_config_after_id"):
+            aid = getattr(self, attr, None)
+            if aid:
+                pending_ids.append(str(aid))
+                try:
+                    setattr(self, attr, None)
+                except Exception:
+                    pass
+
+        # 補掃 Tk 引擎中殘留的 timer IDs
+        tk_interp = getattr(self, "tk", None)
+        if tk_interp is not None:
+            try:
+                raw_info = tk_interp.call("after", "info")
+                if isinstance(raw_info, str):
+                    pending_ids.extend([tok for tok in raw_info.split() if tok])
+                elif isinstance(raw_info, (tuple, list)):
+                    pending_ids.extend([str(tok) for tok in raw_info if tok])
+            except Exception:
+                pass
+
+        seen_aid: set[str] = set()
+        cancel_fn = getattr(self, "after_cancel", None)
+        for aid in pending_ids:
+            if not aid or aid in seen_aid:
+                continue
+            seen_aid.add(aid)
+            if callable(cancel_fn):
+                try:
+                    cancel_fn(aid)
+                except Exception:
+                    pass
+
+        # 2. 解除主視窗事件綁定，避免銷毀途中再觸發 FocusIn / 快捷鍵回呼
+        unbind_fn = getattr(self, "unbind", None)
+        if callable(unbind_fn):
+            for seq in ("<FocusIn>", "<Control-z>", "<Control-Z>", "<Control-y>", "<Control-Y>", "<Configure>"):
+                try:
+                    unbind_fn(seq)
+                except Exception:
+                    pass
+
+        # 3. 卸載 Win32 外部檔案拖放掛鉤
+        try:
+            uninstall_external_file_drop(self)
+        except Exception:
+            pass
+
+        # 4. 關閉殘留的子 Toplevel 視窗（避免孤立視窗卡住退出）
+        winfo_children_fn = getattr(self, "winfo_children", None)
+        if callable(winfo_children_fn):
+            try:
+                children = list(winfo_children_fn())
+            except Exception:
+                children = []
+            for child in children:
+                try:
+                    if isinstance(child, tk.Toplevel) and child.winfo_exists():
+                        child.destroy()
+                except Exception:
+                    pass
+
     def _on_close(self) -> None:
-        if self._shutdown_started:
+        if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
             return
         if hasattr(self, "_cancel_scheduled_save_config"):
             self._cancel_scheduled_save_config(flush=True)
@@ -16194,13 +16549,15 @@ class ClipperApp(tk.Tk):
         return False
 
     def _queue_exit_confirmation(self) -> None:
+        if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
+            return
         try:
             self.after(0, self._show_exit_confirmation)
         except (tk.TclError, RuntimeError):
             pass
 
     def _show_exit_confirmation(self) -> None:
-        if self._shutdown_started:
+        if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
             return
         win = tk.Toplevel(self)
         win.title(tr_text("確認完全結束"))
@@ -16243,28 +16600,43 @@ class ClipperApp(tk.Tk):
         self._fit_dialog_to_content(win, min_w=430, max_w=620, min_h=140, max_h=260)
 
     def _shutdown_and_exit(self) -> None:
-        if self._shutdown_started:
+        if getattr(self, "shutting_down", False) or getattr(self, "_shutdown_started", False):
             return
         if hasattr(self, "_cancel_scheduled_save_config"):
-            self._cancel_scheduled_save_config(flush=True)
+            try:
+                self._cancel_scheduled_save_config(flush=True)
+            except Exception:
+                pass
+        self.shutting_down = True
         self._shutdown_started = True
         try:
             self._save_clips_draft()
         except Exception as exc:
-            self.log(tr_log(f"[警告] 結束前保存候選精華草稿失敗：{exc}"))
+            try:
+                self.log(tr_log(f"[警告] 結束前保存候選精華草稿失敗：{exc}"))
+            except Exception:
+                pass
+        # 集中取消待排程 after、事件綁定與 Win32 拖放掛鉤，避免銷毀後 TclError 拖慢退出
+        ClipperApp._cancel_pending_after_and_bindings(self)
         # 僅在使用者明確選擇完全結束時停止執行中的工作。
         self._batch_stop_event.set()
         self._srt_stop_evt.set()
         self._step1_cancel_event.set()
         with self._bridge_stream_lock:
             self._bridge_stream_queue.clear()
-        if self._sheet_window and self._sheet_window.winfo_exists():
+        sheet_win = getattr(self, "_sheet_window", None)
+        if sheet_win is not None:
             try:
-                self._sheet_window._stop_batch()
+                if sheet_win.winfo_exists():
+                    sheet_win._stop_batch()
             except Exception:
                 pass
         self._sheet_window_running = False
-        for tok in (self._vod_cancel_token, self._generic_cancel_token, self._media_cancel_token):
+        for tok in (
+            getattr(self, "_vod_cancel_token", None),
+            getattr(self, "_generic_cancel_token", None),
+            getattr(self, "_media_cancel_token", None),
+        ):
             if tok is not None:
                 try:
                     tok.cancel()
@@ -16300,12 +16672,12 @@ class ClipperApp(tk.Tk):
                     sep_tab._cancel_event.set()
             except Exception:
                 pass
-        if self._bridge_status_after_id:
-            try:
-                self.after_cancel(self._bridge_status_after_id)
-            except Exception:
-                pass
-        self._stop_local_bridge(silent=True)
+        # 僅對 VTPulse 自身建立且已無作用中寫入的子行程做優雅收尾與逾時保護（絕不誤殺外部程式或外部 MCP）
+        ClipperApp._cleanup_owned_subprocesses(self)
+        try:
+            self._stop_local_bridge(silent=True)
+        except Exception:
+            pass
         sched = getattr(self, "live_scheduler", None)
         if sched is not None:
             try:
@@ -16315,16 +16687,36 @@ class ClipperApp(tk.Tk):
         rp = getattr(self, "relay_pipeline", None)
         if rp is not None:
             try:
-                self._relay_stop_evt.set()
+                if hasattr(self, "_relay_stop_evt"):
+                    self._relay_stop_evt.set()
                 rp.stop()
             except Exception:
                 pass
-        if self._tray_icon is not None:
-            self._tray_icon.stop()
+        tray = getattr(self, "_tray_icon", None)
+        if tray is not None:
+            try:
+                tray.stop()
+            except Exception:
+                pass
             self._tray_icon = None
-        self._save_config()
-        self._save_transcript_cache()
-        self.destroy()
+        try:
+            self._save_config()
+        except Exception:
+            pass
+        try:
+            self._save_transcript_cache()
+        except Exception:
+            pass
+        quit_fn = getattr(self, "quit", None)
+        if callable(quit_fn):
+            try:
+                quit_fn()
+            except (tk.TclError, RuntimeError):
+                pass
+        try:
+            self.destroy()
+        except (tk.TclError, RuntimeError):
+            pass
 
     def _quit_for_auto_update(self) -> None:
         """一鍵自動更新交棒專用優雅退出（強制結束系統匣、停止本機橋接與背景任務並退出 Tk 主迴圈）。"""
