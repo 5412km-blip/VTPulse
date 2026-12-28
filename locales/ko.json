@@ -656,7 +656,7 @@
   "win.rename_dir": "폴더 이름 변경",
   "win.add_sub_dir": "하위 폴더 추가",
   "win.edit_title_rec": "제목 및 기록 편집",
-  "example.streamer_names": "스트리머 이름을 입력하세요 (예: 熙歌145、露恰可愛):",
+  "example.streamer_names": "스트리머 이름을 입력하세요 (예: 熙歌180、露恰可愛):",
   "example.glossary_hint": "대상 / 트리거 키워드 (선택, 예: Gawr Gura, 古拉, 리듬게임):",
   "example.glossary_folder": "용어집 폴더 이름을 입력하세요 (예: 特別企劃、日語歌回、暗影詩章、HOMO).",
   "example.group_priority_uploader": "예: 灰妲 채널의 「灰妲 3D 企鵝化」 → 채널명 「灰妲」 우선 일치 (「灰妲 / 3D」 하위 폴더가 있으면 자동 분류).",
@@ -1651,5 +1651,16 @@
   "dnd.log_tab4_unsupported": "[드래그 앤 드롭] 탭 4는 URL 다운로드 전용으로 로컬 파일 드롭을 지원하지 않습니다(탭 1/2/3에서 드롭해 주세요).",
   "dnd.log_tab5_unsupported": "[드래그 앤 드롭] 탭 5는 이미지/GIF URL 다운로드 전용으로 로컬 파일 드롭을 지원하지 않습니다(탭 1/2/3에서 드롭해 주세요).",
   "dnd.log_tab1_multi_skipped": "[드래그 앤 드롭] 탭 1은 한 번에 영상 1개만 불러옵니다. '{filename}'을 불러왔으며 나머지 {skipped}개 파일은 건너뛰었습니다(일괄 처리는 탭 2 또는 탭 3 이용).",
-  "tab1.pin_top_toggle_failed_log": "[클라우드 미리보기] 항상 위 전환 실패: {error}"
+  "tab1.pin_top_toggle_failed_log": "[클라우드 미리보기] 항상 위 전환 실패: {error}",
+  "memory.delete_btn": "메모리 삭제",
+  "memory.confirm_delete_title": "삭제 확인",
+  "memory.confirm_delete_msg": "\"{name}\"의 모든 학습 메모리(편집 보정, 밈, 긍정/부정 예시, 메모 포함)를 삭제하시겠습니까? (실수로 삭제한 경우 Ctrl+Z로 되돌릴 수 있습니다)",
+  "lib.refresh_btn": "🔄 새로고침",
+  "lib.search_clear_btn": "✕ 지우기",
+  "trim.snapshot_btn": "📷 스크린샷 저장",
+  "trim.snapshot_pause_hint": "스크린샷을 저장하기 전에 영상을 일시 정지해 주세요.",
+  "trim.snapshot_saved": "✓ 스크린샷 저장 완료: {filename}",
+  "trim.snapshot_failed": "스크린샷 저장 실패: {error}",
+  "trim.snapshot_no_ffmpeg": "ffmpeg를 찾을 수 없어 스크린샷을 저장할 수 없습니다.",
+  "trim.snapshot_busy": "스크린샷 저장 중..."
 }

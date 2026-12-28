@@ -656,7 +656,7 @@
   "win.rename_dir": "重新命名資料夾",
   "win.add_sub_dir": "新增子資料夾",
   "win.edit_title_rec": "編輯標題與紀錄",
-  "example.streamer_names": "請輸入主播名稱（例如：熙歌145、露恰可愛）：",
+  "example.streamer_names": "請輸入主播名稱（例如：熙歌180、露恰可愛）：",
   "example.glossary_hint": "適用對象／觸發關鍵字（選填，例：Gawr Gura, 古拉 或 音遊）：",
   "example.glossary_folder": "請輸入詞庫資料夾名稱（例如：特別企劃、日語歌回、暗影詩章、HOMO）。",
   "example.group_priority_uploader": "例：灰妲頻道的「灰妲 3D 企鵝化」→ 先比對頻道名命中「灰妲」（若有子資料夾「灰妲 / 3D」則自動細分至「灰妲 / 3D」）。",
@@ -1651,5 +1651,16 @@
   "dnd.log_tab4_unsupported": "[拖曳匯入] 分頁 4 為網址下載頁，不支援直接拖入本機檔案（請切至分頁 1／2／3 進行拖曳匯入）。",
   "dnd.log_tab5_unsupported": "[拖曳匯入] 分頁 5 為圖片／GIF 網址下載頁，不支援直接拖入本機檔案（請切至分頁 1／2／3 進行拖曳匯入）。",
   "dnd.log_tab1_multi_skipped": "[拖曳匯入] 分頁 1 每次僅載入 1 支主影片，已載入「{filename}」，其餘 {skipped} 支檔案已略過（多檔批次處理請切換至分頁 2 或分頁 3）。",
-  "tab1.pin_top_toggle_failed_log": "[空降預覽] 切換視窗置頂狀態失敗：{error}"
+  "tab1.pin_top_toggle_failed_log": "[空降預覽] 切換視窗置頂狀態失敗：{error}",
+  "memory.delete_btn": "刪除記憶",
+  "memory.confirm_delete_title": "確認刪除",
+  "memory.confirm_delete_msg": "確定要刪除「{name}」的所有學習記憶（含手感校準、梗詞、正負例與筆記）嗎？（誤刪可按 Ctrl+Z 復原）",
+  "lib.refresh_btn": "🔄 重新整理",
+  "lib.search_clear_btn": "✕ 清除",
+  "trim.snapshot_btn": "📷 下載截圖",
+  "trim.snapshot_pause_hint": "請先暫停影片再下載截圖。",
+  "trim.snapshot_saved": "✓ 已儲存截圖：{filename}",
+  "trim.snapshot_failed": "擷取截圖失敗：{error}",
+  "trim.snapshot_no_ffmpeg": "找不到 ffmpeg，無法擷取截圖。",
+  "trim.snapshot_busy": "正在擷取截圖..."
 }

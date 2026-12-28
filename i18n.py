@@ -668,7 +668,7 @@ _LOG_PHRASE_MAP: List[Tuple[str, str, str, str]] = [
 
 _RUNTIME_PHRASES_CACHE: Optional[Dict[str, Tuple[str, str, str]]] = None
 _RUNTIME_PHRASES_RE: Optional[re.Pattern] = None
-_VTUBER_PROTECT_WORDS: Tuple[str, ...] = ("灰妲", "熙歌145", "露恰可愛", "古拉", "特別企劃", "日語歌回", "暗影詩章")
+_VTUBER_PROTECT_WORDS: Tuple[str, ...] = ("灰妲", "熙歌180", "熙歌145", "露恰超可愛", "露恰可愛", "古拉", "特別企劃", "日語歌回", "暗影詩章")
 _TR_LOG_OUTPUT_CACHE: Dict[str, Set[str]] = {"en": set(), "ja": set(), "ko": set()}
 _TR_LOG_CACHE_MAX = 8192
 _CJK_CHAR_RE = re.compile(r"[\u4e00-\u9fff]")

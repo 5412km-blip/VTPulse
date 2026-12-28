@@ -259,6 +259,19 @@ def run_gui_smoke() -> int:
                         w.update_idletasks()
                         req_w, req_h = w.winfo_reqwidth(), w.winfo_reqheight()
                         _check(f"視窗尺寸正常：{label}", req_w > 100 and req_h > 60, f"{req_w}x{req_h}")
+                        if label == "專名詞庫":
+                            swatches = list(getattr(w, "_color_swatch_buttons", []) or [])
+                            swatch_ok = len(swatches) == 8 and all(
+                                str(b.cget("bg")).strip().lower()
+                                == str(getattr(b, "_vtp_swatch_color", "")).strip().lower()
+                                and bool(str(b.cget("bg")).strip())
+                                for b in swatches
+                            )
+                            _check(
+                                "專名詞庫快速選色色票存在且保留原色",
+                                swatch_ok,
+                                f"count={len(swatches)}, bgs={[str(b.cget('bg')) for b in swatches]}",
+                            )
                     _close_extra_toplevels()
                 except Exception as exc:
                     failures.append(f"開啟／關閉視窗「{label}」例外: {exc!r}")

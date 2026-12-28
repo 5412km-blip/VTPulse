@@ -363,7 +363,9 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         ttk.Checkbutton(r1, text="啟用", variable=self.enabled_var).pack(side="left", padx=(0, 8))
 
-        self.color_preview = tk.Label(r1, text="透明", width=5, relief="groove")
+        self.color_preview = tk.Label(r1, text="透明", width=5, relief="groove", bd=1)
+        setattr(self.color_preview, "_vtp_keep_colors", True)
+        setattr(self.color_preview, "_vtp_i18n_skip", True)
 
         self.color_preview.pack(side="left", padx=(0, 4))
 
@@ -405,13 +407,17 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         ttk.Label(pal_row, text="快速選色（預設透明不著色）：").pack(side="left", padx=(0, 4))
 
+        self._color_swatch_buttons: List[tk.Button] = []
+
         for _cname, hex_c in VOD_GROUP_PALETTE:
 
-            tk.Button(
+            sw_btn = tk.Button(
 
                 pal_row,
 
                 text="  ",
+
+                width=2,
 
                 bg=hex_c,
 
@@ -421,9 +427,21 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
                 bd=1,
 
+                cursor="hand2",
+
                 command=lambda c=hex_c: self._set_color(c),
 
-            ).pack(side="left", padx=2)
+            )
+
+            setattr(sw_btn, "_vtp_keep_colors", True)
+
+            setattr(sw_btn, "_vtp_i18n_skip", True)
+
+            setattr(sw_btn, "_vtp_swatch_color", hex_c)
+
+            sw_btn.pack(side="left", padx=2)
+
+            self._color_swatch_buttons.append(sw_btn)
 
 
 
@@ -610,11 +628,39 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         if c:
 
-            self.color_preview.configure(text=tr_text("預覽"), bg=c, fg=_pick_contrast_fg(c))
+            self.color_preview.configure(
+                text=tr_text("預覽"),
+                bg=c,
+                fg=_pick_contrast_fg(c),
+                relief="solid",
+                bd=1,
+            )
 
         else:
 
-            self.color_preview.configure(text=tr_text("透明"), bg=self._default_bg, fg="#374151")
+            from ui_theme import get_theme_palette
+
+            pal = get_theme_palette()
+            self.color_preview.configure(
+                text=tr_text("透明"),
+                bg=pal.get("card_alt", self._default_bg),
+                fg=pal.get("muted", "#374151"),
+                relief="groove",
+                bd=1,
+            )
+
+    def refresh_theme(self) -> None:
+        if not self.winfo_exists():
+            return
+        self._set_color(self.color_var.get())
+        for btn in getattr(self, "_color_swatch_buttons", []):
+            hex_c = getattr(btn, "_vtp_swatch_color", "")
+            if hex_c and btn.winfo_exists():
+                btn.configure(bg=hex_c, activebackground=hex_c, relief="solid", bd=1)
+
+    def refresh_i18n(self) -> None:
+        if self.winfo_exists():
+            self._set_color(self.color_var.get())
 
 
 

@@ -656,7 +656,7 @@
   "win.rename_dir": "Rename Folder",
   "win.add_sub_dir": "Add Subfolder",
   "win.edit_title_rec": "Edit Title & Record",
-  "example.streamer_names": "Enter streamer name (e.g. 熙歌145、露恰可愛):",
+  "example.streamer_names": "Enter streamer name (e.g. 熙歌180、露恰可愛):",
   "example.glossary_hint": "Target / Trigger keywords (Opt, e.g. Gawr Gura, 古拉, rhythm game):",
   "example.glossary_folder": "Enter glossary folder name (e.g. 特別企劃、日語歌回、暗影詩章、HOMO).",
   "example.group_priority_uploader": "e.g. 灰妲 channel's 「灰妲 3D 企鵝化」 → matches channel 「灰妲」 first (sub-routes to 「灰妲 / 3D」 if present).",
@@ -1651,5 +1651,16 @@
   "dnd.log_tab4_unsupported": "[Drag & Drop] Tab 4 is a URL downloader and does not accept local file drops (switch to Tab 1, 2, or 3 to drop files).",
   "dnd.log_tab5_unsupported": "[Drag & Drop] Tab 5 is an image/GIF URL downloader and does not accept local file drops (switch to Tab 1, 2, or 3 to drop files).",
   "dnd.log_tab1_multi_skipped": "[Drag & Drop] Tab 1 loads one main video at a time; loaded \"{filename}\" and skipped {skipped} other file(s) (use Tab 2 or Tab 3 for batch files).",
-  "tab1.pin_top_toggle_failed_log": "[Cloud Trim] Failed to toggle always-on-top state: {error}"
+  "tab1.pin_top_toggle_failed_log": "[Cloud Trim] Failed to toggle always-on-top state: {error}",
+  "memory.delete_btn": "Delete Memory",
+  "memory.confirm_delete_title": "Confirm Delete",
+  "memory.confirm_delete_msg": "Delete all learned memory for \"{name}\" (including trim calibration, memes, positive/negative clips, and notes)? (Press Ctrl+Z to undo)",
+  "lib.refresh_btn": "🔄 Refresh",
+  "lib.search_clear_btn": "✕ Clear",
+  "trim.snapshot_btn": "📷 Save Snapshot",
+  "trim.snapshot_pause_hint": "Please pause the video before saving a snapshot.",
+  "trim.snapshot_saved": "✓ Snapshot saved: {filename}",
+  "trim.snapshot_failed": "Failed to save snapshot: {error}",
+  "trim.snapshot_no_ffmpeg": "ffmpeg not found; cannot capture snapshot.",
+  "trim.snapshot_busy": "Capturing snapshot..."
 }

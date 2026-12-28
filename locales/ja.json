@@ -656,7 +656,7 @@
   "win.rename_dir": "フォルダ名を変更",
   "win.add_sub_dir": "サブフォルダを追加",
   "win.edit_title_rec": "タイトルと記録を編集",
-  "example.streamer_names": "配信者名を入力してください（例：熙歌145、露恰可愛）：",
+  "example.streamer_names": "配信者名を入力してください（例：熙歌180、露恰可愛）：",
   "example.glossary_hint": "対象／トリガーキーワード（任意、例：Gawr Gura, 古拉, 音ゲー）：",
   "example.glossary_folder": "辞書フォルダ名を入力してください（例：特別企劃、日語歌回、暗影詩章、HOMO）。",
   "example.group_priority_uploader": "例：灰妲チャンネルの「灰妲 3D 企鵝化」→ チャンネル名「灰妲」を優先一致（「灰妲 / 3D」があれば自動細分化）。",
@@ -1651,5 +1651,16 @@
   "dnd.log_tab4_unsupported": "[ドラッグ＆ドロップ] タブ4は URL 保存ページのためローカルファイルのドロップには非対応です（タブ1・2・3へ切り替えてください）。",
   "dnd.log_tab5_unsupported": "[ドラッグ＆ドロップ] タブ5は画像／GIF URL 保存ページのためローカルファイルのドロップには非対応です（タブ1・2・3へ切り替えてください）。",
   "dnd.log_tab1_multi_skipped": "[ドラッグ＆ドロップ] タブ1は一度に 1 本のみ読み込みます。「{filename}」を読み込み、残り {skipped} 本をスキップしました（複数処理はタブ2またはタブ3をご利用ください）。",
-  "tab1.pin_top_toggle_failed_log": "[空降プレビュー] 最前面固定の切り替えに失敗しました：{error}"
+  "tab1.pin_top_toggle_failed_log": "[空降プレビュー] 最前面固定の切り替えに失敗しました：{error}",
+  "memory.delete_btn": "メモリを削除",
+  "memory.confirm_delete_title": "削除の確認",
+  "memory.confirm_delete_msg": "「{name}」の学習メモリ（トリミング補正・定番ネタ・採用／除外例・メモを含む）をすべて削除しますか？（誤削除は Ctrl+Z で元に戻せます）",
+  "lib.refresh_btn": "🔄 更新",
+  "lib.search_clear_btn": "✕ クリア",
+  "trim.snapshot_btn": "📷 スクショ保存",
+  "trim.snapshot_pause_hint": "スクリーンショットを保存する前に動画を一時停止してください。",
+  "trim.snapshot_saved": "✓ スクリーンショットを保存しました：{filename}",
+  "trim.snapshot_failed": "スクリーンショットの保存に失敗しました：{error}",
+  "trim.snapshot_no_ffmpeg": "ffmpeg が見つからないため、スクリーンショットを保存できません。",
+  "trim.snapshot_busy": "スクリーンショットを保存中..."
 }

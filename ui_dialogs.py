@@ -12,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import webbrowser
 from i18n import apply_i18n_to_widget_tree, t, tr_log
 
@@ -893,7 +894,8 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         ttk.Button(lbtn, text="＋ 新增", command=self._add_streamer).pack(side="left", padx=(0, 4))
 
-        ttk.Button(lbtn, text="重置記憶", command=self._reset_current).pack(side="right")
+        self.delete_memory_btn = ttk.Button(lbtn, text=t("memory.delete_btn"), command=self._reset_current)
+        self.delete_memory_btn.pack(side="right")
 
 
 
@@ -1175,7 +1177,117 @@ class StreamerMemoryDialog(tk.Toplevel):
         btn_row = ttk.Frame(dlg)
         btn_row.pack(side="bottom", fill="x", padx=12, pady=(4, 10))
 
-        ttk.Label(dlg, text="請輸入主播名稱（例如：熙歌145、露恰可愛）：").pack(side="top", anchor="w", padx=12, pady=(12, 4))
+        # 範例文字拆成緊密相連的純標籤，保留完全原生靜態外觀，僅於記憶體中支援獨立 5 連擊彩蛋
+        prompt_text = t("example.streamer_names")
+        egg_token_1 = "熙歌180"
+        egg_token_2 = "露恰可愛"
+        egg_target_1 = "熙歌145"
+        egg_target_2 = "露恰超可愛"
+        egg_combo_threshold = 5
+        egg_combo_timeout_ms = 1000
+
+        egg1_var = tk.StringVar(value=egg_token_1)
+        egg2_var = tk.StringVar(value=egg_token_2)
+        egg_states: Dict[str, Dict[str, Any]] = {
+            "xige": {
+                "count": 0,
+                "last_ts": 0.0,
+                "triggered": False,
+                "after_id": None,
+                "var": egg1_var,
+                "target": egg_target_1,
+            },
+            "lucha": {
+                "count": 0,
+                "last_ts": 0.0,
+                "triggered": False,
+                "after_id": None,
+                "var": egg2_var,
+                "target": egg_target_2,
+            },
+        }
+        clock_fn = getattr(self, "_easter_egg_clock", time.monotonic)
+
+        def _make_egg_click_handler(egg_key: str) -> Any:
+            def _on_click(_event: object = None) -> None:
+                st = egg_states[egg_key]
+                if st["triggered"]:
+                    return
+                now = float(clock_fn())
+                if st["after_id"] is not None:
+                    try:
+                        dlg.after_cancel(st["after_id"])
+                    except Exception:
+                        pass
+                    st["after_id"] = None
+                if st["count"] > 0 and (now - float(st["last_ts"])) * 1000.0 > egg_combo_timeout_ms:
+                    st["count"] = 0
+                st["count"] += 1
+                st["last_ts"] = now
+                if st["count"] >= egg_combo_threshold:
+                    st["triggered"] = True
+                    st["count"] = 0
+                    st["var"].set(st["target"])
+                    return
+
+                def _reset_combo() -> None:
+                    st["after_id"] = None
+                    if not st["triggered"]:
+                        st["count"] = 0
+
+                try:
+                    st["after_id"] = dlg.after(egg_combo_timeout_ms, _reset_combo)
+                except Exception:
+                    st["after_id"] = None
+
+            return _on_click
+
+        egg_handlers = {
+            "xige": _make_egg_click_handler("xige"),
+            "lucha": _make_egg_click_handler("lucha"),
+        }
+
+        prompt_row = ttk.Frame(dlg)
+        prompt_row.pack(side="top", anchor="w", padx=12, pady=(12, 4))
+
+        idx1 = prompt_text.find(egg_token_1)
+        idx2 = prompt_text.find(egg_token_2, idx1 + len(egg_token_1)) if idx1 >= 0 else -1
+        if idx1 >= 0 and idx2 >= 0:
+            prefix_txt = prompt_text[:idx1]
+            middle_txt = prompt_text[idx1 + len(egg_token_1):idx2]
+            suffix_txt = prompt_text[idx2 + len(egg_token_2):]
+            if prefix_txt:
+                lbl_pre = ttk.Label(prompt_row, text=prefix_txt)
+                lbl_pre._vtp_i18n_skip = True
+                lbl_pre.pack(side="left")
+            egg1_lbl = ttk.Label(prompt_row, textvariable=egg1_var)
+            egg1_lbl._vtp_i18n_skip = True
+            egg1_lbl.pack(side="left")
+            egg1_lbl.bind("<Button-1>", egg_handlers["xige"])
+            if middle_txt:
+                lbl_mid = ttk.Label(prompt_row, text=middle_txt)
+                lbl_mid._vtp_i18n_skip = True
+                lbl_mid.pack(side="left")
+            egg2_lbl = ttk.Label(prompt_row, textvariable=egg2_var)
+            egg2_lbl._vtp_i18n_skip = True
+            egg2_lbl.pack(side="left")
+            egg2_lbl.bind("<Button-1>", egg_handlers["lucha"])
+            if suffix_txt:
+                lbl_suf = ttk.Label(prompt_row, text=suffix_txt)
+                lbl_suf._vtp_i18n_skip = True
+                lbl_suf.pack(side="left")
+        else:
+            fallback_lbl = ttk.Label(prompt_row, text=prompt_text)
+            fallback_lbl._vtp_i18n_skip = True
+            fallback_lbl.pack(side="left")
+            egg1_lbl = fallback_lbl
+            egg2_lbl = fallback_lbl
+
+        dlg._easter_egg_widgets = {"xige": egg1_lbl, "lucha": egg2_lbl}
+        dlg._easter_egg_vars = {"xige": egg1_var, "lucha": egg2_var}
+        dlg._easter_egg_handlers = egg_handlers
+        dlg._easter_egg_states = egg_states
+        self._last_add_streamer_dialog = dlg
 
         name_var = tk.StringVar(value=self.app._get_current_streamer_name())
 
@@ -1325,9 +1437,9 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         if not messagebox.askyesno(
 
-            tr_log("確認重置"),
+            t("memory.confirm_delete_title"),
 
-            tr_log(f"確定要清除「{self._current_streamer}」的所有學習記憶（含手感校準、梗詞、正負例與筆記）嗎？（誤刪可按 Ctrl+Z 復原）"),
+            t("memory.confirm_delete_msg", name=self._current_streamer),
 
             parent=self,
 

@@ -462,78 +462,91 @@ class VodLibraryWindow(tk.Toplevel):
         self._library_focus_refresh_id: Optional[str] = None
         self.bind("<FocusIn>", self._queue_focus_refresh, add="+")
         self.bind("<Activate>", self._queue_focus_refresh, add="+")
+        self.bind("<F5>", self._on_f5_refresh)
+        self.bind("<Control-f>", self._focus_search_entry)
+        self.bind("<Control-F>", self._focus_search_entry)
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    def _on_f5_refresh(self, _event: object = None) -> str:
+        self.refresh_library()
+        return "break"
+
+    def _focus_search_entry(self, _event: object = None) -> str:
+        ent = getattr(self, "search_ent", None)
+        if ent is not None and ent.winfo_exists():
+            ent.focus_set()
+            ent.selection_range(0, "end")
+            ent.icursor("end")
+        return "break"
+
+    def _clear_search(self) -> None:
+        self.search_var.set("")
+        ent = getattr(self, "search_ent", None)
+        if ent is not None and ent.winfo_exists():
+            ent.focus_set()
 
 
 
     def _build_ui(self) -> None:
 
         top_bar = ttk.Frame(self)
-
         top_bar.pack(fill="x", padx=10, pady=(8, 4))
 
-        ttk.Label(top_bar, text="搜尋：").pack(side="left")
+        top_row1 = ttk.Frame(top_bar)
+        top_row1.pack(fill="x", pady=(0, 4))
 
-        search_ent = ttk.Entry(top_bar, textvariable=self.search_var, width=20)
+        ttk.Label(top_row1, text="搜尋：").pack(side="left")
 
-        search_ent.pack(side="left", padx=(4, 8))
+        self.search_ent = ttk.Entry(top_row1, textvariable=self.search_var, width=20)
+        self.search_ent.pack(side="left", padx=(4, 4))
+
+        self.search_clear_btn = ttk.Button(
+            top_row1,
+            text=t("lib.search_clear_btn"),
+            command=self._clear_search,
+        )
+        self.search_clear_btn.pack(side="left", padx=(0, 8))
 
         self.search_var.trace_add("write", lambda *_: self._apply_filter())
 
-
-
-        ttk.Label(top_bar, text="主播：").pack(side="left")
+        ttk.Label(top_row1, text="主播：").pack(side="left")
 
         self.group_filter_cb = ttk.Combobox(
-
-            top_bar,
-
+            top_row1,
             textvariable=self.group_filter_var,
-
             state="readonly",
-
             width=46,
-
         )
-
         self.group_filter_cb.pack(side="left", padx=(2, 6))
-
         self.group_filter_cb.bind("<<ComboboxSelected>>", self._on_group_filter_combo_select)
 
-
-
-        ttk.Label(top_bar, text="遊戲／類型：").pack(side="left")
+        ttk.Label(top_row1, text="遊戲／類型：").pack(side="left")
 
         self.tag_filter_cb = ttk.Combobox(
-
-            top_bar,
-
+            top_row1,
             textvariable=self.tag_filter_var,
-
             state="readonly",
-
             width=22,
-
         )
-
-        self.tag_filter_cb.pack(side="left", padx=(2, 6))
-
+        self.tag_filter_cb.pack(side="left", padx=(2, 0))
         self.tag_filter_cb.bind("<<ComboboxSelected>>", lambda _e: self._apply_filter())
 
+        top_row2 = ttk.Frame(top_bar)
+        top_row2.pack(fill="x")
 
+        ttk.Button(top_row2, text="🏷️ 管理標籤", command=self._edit_selected_vod_tags).pack(side="left", padx=(0, 5))
 
-        ttk.Button(top_bar, text="🏷️ 管理標籤", command=self._edit_selected_vod_tags).pack(side="left", padx=(0, 5))
+        ttk.Button(top_row2, text="🎨 管理資料夾", command=self._open_group_manager).pack(side="left", padx=(0, 5))
 
-        ttk.Button(top_bar, text="🎨 管理資料夾", command=self._open_group_manager).pack(side="left", padx=(0, 5))
+        ttk.Button(top_row2, text="＋ 匯入外部影片", command=self._import_external_vods).pack(side="left", padx=(0, 5))
 
-        ttk.Button(top_bar, text="＋ 匯入外部影片", command=self._import_external_vods).pack(side="left", padx=(0, 5))
-
-        ttk.Button(top_bar, text="🔄", width=3, command=self.refresh_library).pack(side="left", padx=(0, 8))
+        self.refresh_btn = ttk.Button(top_row2, text=t("lib.refresh_btn"), command=self.refresh_library)
+        self.refresh_btn.pack(side="left", padx=(0, 8))
 
         self.summary_var = tk.StringVar(value="正在掃描本機直播庫...")
 
-        ttk.Label(top_bar, textvariable=self.summary_var, foreground="#555").pack(side="left")
+        ttk.Label(top_row2, textvariable=self.summary_var, foreground="#555").pack(side="left")
 
 
 

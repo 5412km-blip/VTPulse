@@ -858,32 +858,39 @@ def style_tk_widget_tree(root: tk.Misc, palette: Dict[str, Any]) -> None:
                     highlightcolor=border_focus,
                 )
             elif cls == "Canvas":
-                # 保留自訂色塊按鈕或進度條以外的捲動容器背景（動態涵蓋所有已註冊主題色票，含櫻霧粉霞與明亮清新）
-                cur_bg = str(w.cget("bg") or "").lower()
-                known_canvas_bgs = {
-                    "systembuttonface", "#f0f0f0", "#f5f5f7", "#18181b", "#faf7f2",
-                    "#f2f4f0", "#f0f4f8", "#14121f", "#fdf5f7", "#f8fafc", "white", "#ffffff",
-                }
-                for _p in THEME_PALETTES.values():
-                    for _k in ("bg", "card"):
-                        _v = str(_p.get(_k) or "").lower()
-                        if _v:
-                            known_canvas_bgs.add(_v)
-                if cur_bg in known_canvas_bgs:
-                    w.configure(bg=card if inside_card else bg, highlightthickness=0)
+                if getattr(w, "_vtp_keep_colors", False):
+                    pass
+                else:
+                    # 保留自訂色塊按鈕或進度條以外的捲動容器背景（動態涵蓋所有已註冊主題色票，含櫻霧粉霞與明亮清新）
+                    cur_bg = str(w.cget("bg") or "").lower()
+                    known_canvas_bgs = {
+                        "systembuttonface", "#f0f0f0", "#f5f5f7", "#18181b", "#faf7f2",
+                        "#f2f4f0", "#f0f4f8", "#14121f", "#fdf5f7", "#f8fafc", "white", "#ffffff",
+                    }
+                    for _p in THEME_PALETTES.values():
+                        for _k in ("bg", "card"):
+                            _v = str(_p.get(_k) or "").lower()
+                            if _v:
+                                known_canvas_bgs.add(_v)
+                    if cur_bg in known_canvas_bgs:
+                        w.configure(bg=card if inside_card else bg, highlightthickness=0)
             elif cls == "Button":
-                w.configure(
-                    bg=sec_bg,
-                    fg=sec_fg,
-                    activebackground=sec_hover,
-                    activeforeground=sec_fg,
-                    relief="flat",
-                    bd=0,
-                    highlightthickness=1,
-                    highlightbackground=border,
-                    padx=10,
-                    pady=4,
-                )
+                # 保留明確標記的自訂色票按鈕（如快速選色色塊）不被主題重繪洗成單一灰底
+                if getattr(w, "_vtp_keep_colors", False):
+                    pass
+                else:
+                    w.configure(
+                        bg=sec_bg,
+                        fg=sec_fg,
+                        activebackground=sec_hover,
+                        activeforeground=sec_fg,
+                        relief="flat",
+                        bd=0,
+                        highlightthickness=1,
+                        highlightbackground=border,
+                        padx=10,
+                        pady=4,
+                    )
             elif cls in ("Checkbutton", "Radiobutton"):
                 target_bg = card if inside_card else bg
                 w.configure(
