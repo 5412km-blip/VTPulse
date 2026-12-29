@@ -514,14 +514,20 @@ class VocalSeparatorTab(ttk.Frame):
     # ==========================================================
     def log(self, msg: str) -> None:
         from i18n import tr_log
-        rendered = tr_log(msg)
 
         def _append() -> None:
             try:
                 if not self.winfo_exists() or not self.log_text.winfo_exists():
                     return
+                buf = getattr(self, "_log_raw_lines", None)
+                if buf is None:
+                    buf = []
+                    self._log_raw_lines = buf
+                buf.append(str(msg))
+                if len(buf) > 500:
+                    del buf[:-500]
                 self.log_text.configure(state="normal")
-                self.log_text.insert("end", rendered + "\n")
+                self.log_text.insert("end", tr_log(msg) + "\n")
                 self.log_text.see("end")
                 self.log_text.configure(state="disabled")
             except tk.TclError:
@@ -613,11 +619,21 @@ class VocalSeparatorTab(ttk.Frame):
             self._schedule_app_save()
 
     def refresh_i18n(self) -> None:
-        """語系切換時刷新下拉選單項目與即時白話說明。"""
+        """語系切換時刷新下拉選單項目、即時白話說明與既有操作日誌。"""
+        from i18n import tr_log
+
         try:
             self.output_mode_combo.configure(values=[t(i18n_k) for _m, i18n_k in OUTPUT_MODE_SPECS])
             self._sync_output_mode_ui(apply_flags=False)
             self._on_preset_changed()
+            buf = getattr(self, "_log_raw_lines", None)
+            if buf and hasattr(self, "log_text") and self.log_text.winfo_exists():
+                rendered_text = "".join(tr_log(m) + "\n" for m in buf)
+                self.log_text.configure(state="normal")
+                self.log_text.delete("1.0", "end")
+                self.log_text.insert("end", rendered_text)
+                self.log_text.see("end")
+                self.log_text.configure(state="disabled")
         except Exception:
             pass
 

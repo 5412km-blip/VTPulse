@@ -15,6 +15,7 @@ import queue
 import shutil
 
 import subprocess
+import sys
 
 import tempfile
 
@@ -961,6 +962,14 @@ class ClipTrimDialog(tk.Toplevel):
         if self._is_audio_only:
             self.btn_snapshot.configure(state="disabled")
         self.btn_snapshot.pack(side="left", padx=(8, 4))
+
+        self.btn_open_screenshots = ttk.Button(
+            aux_bar,
+            text=t("trim.open_screenshots_btn"),
+            takefocus=False,
+            command=self._open_screenshots_dir,
+        )
+        self.btn_open_screenshots.pack(side="left", padx=(0, 4))
 
 
 
@@ -2410,12 +2419,31 @@ class ClipTrimDialog(tk.Toplevel):
             if self.is_range_valid():
                 self.play_status_var.set(tr_log("已停止播放"))
 
+    def _get_screenshots_dir(self) -> Path:
+        out = Path(__file__).resolve().parent / "screenshots"
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+    def _open_screenshots_dir(self) -> None:
+        folder = self._get_screenshots_dir()
+        try:
+            resolved = folder.resolve()
+            if os.name == "nt":
+                c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+                subprocess.Popen(["explorer", str(resolved)], creationflags=c_flags)
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", str(resolved)])
+            else:
+                subprocess.Popen(["xdg-open", str(resolved)])
+        except Exception as exc:
+            self.play_status_var.set(str(exc))
+
     def _capture_paused_frame_snapshot(
         self,
         playhead_sec: float,
         output_dir: Optional[Path] = None,
     ) -> Path:
-        """於影片暫停時間點以 FFmpeg 擷取單張 PNG 截圖（Windows 強制 CREATE_NO_WINDOW，防同名覆寫）。"""
+        """於影片暫停時間點以 FFmpeg 擷取單張 PNG 截圖至專用 screenshots/ 目錄（Windows 強制 CREATE_NO_WINDOW，防同名覆寫）。"""
         src = Path(self.video_path)
         if not src.is_file():
             raise FileNotFoundError(str(src))
@@ -2429,7 +2457,7 @@ class ClipTrimDialog(tk.Toplevel):
         ss = (total_ms % 60000) // 1000
         ms = total_ms % 1000
 
-        out_root = Path(output_dir) if output_dir is not None else src.parent
+        out_root = Path(output_dir) if output_dir is not None else self._get_screenshots_dir()
         out_root.mkdir(parents=True, exist_ok=True)
         stem = src.stem or "snapshot"
         base_name = f"{stem}_snap_{hh:02d}h{mm:02d}m{ss:02d}s_{ms:03d}"
@@ -2497,7 +2525,7 @@ class ClipTrimDialog(tk.Toplevel):
                         state="disabled" if (self._playing or self._is_audio_only) else "normal"
                     )
                 if ok:
-                    self.play_status_var.set(t("trim.snapshot_saved", filename=detail))
+                    self.play_status_var.set(t("trim.snapshot_saved_dir", dirname="screenshots", filename=detail))
                 else:
                     self.play_status_var.set(t("trim.snapshot_failed", error=detail))
 

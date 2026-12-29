@@ -132,7 +132,15 @@ async function getPing() {
 async function getDetailedStatus() {
   const res = await bridgeRequest("/api/status", null, true);
   if (res && typeof res.ui_language === "string" && res.ui_language.trim()) {
-    broadcastUiLanguage(res.ui_language.trim()).catch(() => {});
+    try {
+      const st = await chrome.storage.local.get({ uiLangManual: false });
+      const keepManual = Boolean(st && st.uiLangManual) && !Boolean(res.language_locked);
+      if (!keepManual) {
+        broadcastUiLanguage(res.ui_language.trim()).catch(() => {});
+      }
+    } catch (_e) {
+      broadcastUiLanguage(res.ui_language.trim()).catch(() => {});
+    }
   }
   return res;
 }
@@ -184,7 +192,16 @@ async function launchMainAppAndWait(timeoutMs = 20000, alreadyTriggered = false)
   let helperTabId = null;
   if (!alreadyTriggered) {
     try {
-      const tab = await chrome.tabs.create({ url: "vtpulse://open", active: true });
+      let launchUrl = "vtpulse://open";
+      try {
+        const st = await chrome.storage.local.get({ uiLang: "" });
+        const rawLang = typeof st.uiLang === "string" ? st.uiLang.trim() : "";
+        if (rawLang) {
+          const normLang = _bgI18n ? _bgI18n.normalizeLang(rawLang) : rawLang;
+          launchUrl = `vtpulse://open?lang=${encodeURIComponent(normLang)}`;
+        }
+      } catch (_langErr) {}
+      const tab = await chrome.tabs.create({ url: launchUrl, active: true });
       if (tab && tab.id) helperTabId = tab.id;
     } catch (_error) {
       // 忽略建立協定分頁錯誤，交由後續輪詢判定

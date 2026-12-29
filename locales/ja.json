@@ -660,6 +660,8 @@
   "example.glossary_hint": "対象／トリガーキーワード（任意、例：Gawr Gura, 古拉, 音ゲー）：",
   "example.glossary_folder": "辞書フォルダ名を入力してください（例：特別企劃、日語歌回、暗影詩章、HOMO）。",
   "example.group_priority_uploader": "例：灰妲チャンネルの「灰妲 3D 企鵝化」→ チャンネル名「灰妲」を優先一致（「灰妲 / 3D」があれば自動細分化）。",
+  "example.group_priority_title": "例：灰妲チャンネルの「日語歌回」→ タイトルでカスタムフォルダ／サブフォルダ（「歌回 / 日語歌回」や「3D」など）を優先一致し、未一致時のみチャンネル名を参照。",
+  "example.group_priority_list": "例：分類フォルダ一覧の上から順に厳密一致します。「3D」や「歌回 / 日語歌回」を「灰妲」より上に置くと優先一致し、逆も同様です。",
   "toolbar.sheet_batch_running": "シート一括（実行中）",
   "toolbar.sheet_batch_running_detail": "シート一括（{detail} 実行中）",
   "sheet.profile_unnamed": "無題のシート",

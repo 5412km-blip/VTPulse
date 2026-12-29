@@ -1173,8 +1173,16 @@ async function launchMainApp() {
   $("launchApp").disabled = true;
   showMessage(_t("msg_launching_app"), false);
   try {
+    const curLang = _i18n ? _i18n.getLang() : "";
+    if (curLang) {
+      uiLangManual = true;
+      await chrome.storage.local.set({ uiLang: curLang, uiLangManual: true }).catch(() => {});
+    }
+    const protocolUrl = curLang
+      ? `vtpulse://open?lang=${encodeURIComponent(curLang)}`
+      : "vtpulse://open";
     const a = document.createElement("a");
-    a.href = "vtpulse://open";
+    a.href = protocolUrl;
     a.style.display = "none";
     document.body.appendChild(a);
     a.click();

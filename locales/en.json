@@ -660,6 +660,8 @@
   "example.glossary_hint": "Target / Trigger keywords (Opt, e.g. Gawr Gura, 古拉, rhythm game):",
   "example.glossary_folder": "Enter glossary folder name (e.g. 特別企劃、日語歌回、暗影詩章、HOMO).",
   "example.group_priority_uploader": "e.g. 灰妲 channel's 「灰妲 3D 企鵝化」 → matches channel 「灰妲」 first (sub-routes to 「灰妲 / 3D」 if present).",
+  "example.group_priority_title": "e.g. 灰妲 channel's 「日語歌回」 → matches custom folder/subfolder by title first (like 「歌回 / 日語歌回」 or 「3D」); falls back to channel name.",
+  "example.group_priority_list": "e.g. Matches strictly from top to bottom in the category folder list; placing 「3D」 or 「歌回 / 日語歌回」 above 「灰妲」 matches it first, and vice versa.",
   "toolbar.sheet_batch_running": "Sheet Batch (Running)",
   "toolbar.sheet_batch_running_detail": "Sheet Batch ({detail} Running)",
   "sheet.profile_unnamed": "Untitled Sheet",

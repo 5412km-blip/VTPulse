@@ -610,12 +610,28 @@ def release_single_instance_mutex(handle: Optional[int]) -> None:
         pass
 
 
-def wake_existing_instance(config_path: Path, window_title: str) -> bool:
-    """優先透過已驗證的 localhost API 喚醒，失敗時使用 Win32 視窗備援。"""
+def wake_existing_instance(
+    config_path: Path,
+    window_title: str,
+    ui_language: Optional[str] = None,
+) -> bool:
+    """優先透過已驗證的 localhost API 喚醒，失敗時使用 Win32 視窗備援；若帶入啟動語系則同步切換。"""
     try:
         pairing = json.loads(Path(config_path).read_text(encoding="utf-8"))
         port = int(pairing.get("port", DEFAULT_BRIDGE_PORT))
         token = str(pairing.get("token") or "")
+        if ui_language:
+            try:
+                lang_req = urllib.request.Request(
+                    "http://127.0.0.1:{}/api/set_language".format(port),
+                    data=json.dumps({"ui_language": str(ui_language)}).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                    method="POST",
+                )
+                with urllib.request.urlopen(lang_req, timeout=2.0):
+                    pass
+            except Exception:
+                pass
         request = urllib.request.Request(
             "http://127.0.0.1:{}/api/focus".format(port),
             data=b"{}",

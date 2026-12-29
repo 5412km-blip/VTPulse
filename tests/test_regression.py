@@ -23319,6 +23319,473 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
         self.assertIn("def _get_screenshots_dir(", conv_src)
         self.assertIn("def _open_screenshots_dir(", conv_src)
 
+    def test_four_lang_examples_subfolder_refinement_and_penguin_sfx_egg(self) -> None:
+        """驗證四語舉例無非預期換行、灰妲→灰妲 / 3D 頻道與子資料夾細分（含 metadata 與安全退回）、以及 2/5/10 隱形連擊音效彩蛋與重置。"""
+        import tkinter as tk
+        import types
+        import i18n
+        import llm_client
+        import models
+        import ui_dialogs
+
+        proj_root = Path(__file__).resolve().parent.parent
+
+        # 1. 四語鍵集合 100% 對齊，且所有舉例 key 不含非預期換行字元
+        example_keys = (
+            "example.streamer_names",
+            "example.glossary_hint",
+            "example.glossary_folder",
+            "example.group_priority_uploader",
+            "example.group_priority_title",
+            "example.group_priority_list",
+            "set.streamer_root_hint",
+            "set.mcp_http_hint",
+        )
+        base_keys = None
+        for lang in ("zh-TW", "en", "ja", "ko"):
+            data = json.loads((proj_root / "locales" / f"{lang}.json").read_text(encoding="utf-8"))
+            if base_keys is None:
+                base_keys = set(data.keys())
+            else:
+                self.assertEqual(set(data.keys()), base_keys, f"{lang}.json 鍵集合與 zh-TW 不一致")
+            for k in example_keys:
+                self.assertIn(k, data, f"{lang}.json 缺少 {k}")
+                val = str(data[k])
+                self.assertTrue(val.strip(), f"{lang}.json 的 {k} 不可為空")
+                self.assertEqual(val, val.strip(), f"{lang}.json 的 {k} 不應含首尾空白")
+                for bad_nl in ("\n", "\r", "\u2028", "\u2029"):
+                    self.assertNotIn(bad_nl, val, f"{lang}.json 的 {k} 不應包含換行字元")
+
+        # 確認三段策略舉例於四語皆可正確透過 tr_text 翻譯且無換行
+        orig_lang = i18n.get_language()
+        try:
+            for lang in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(lang)
+                for pkey, zh_hint in models.AUTO_GROUP_PRIORITY_HINTS.items():
+                    tr_hint = i18n.tr_text(zh_hint)
+                    self.assertTrue(tr_hint.strip())
+                    self.assertNotIn("\n", tr_hint)
+                    self.assertNotIn("\r", tr_hint)
+                    if lang != "zh-TW":
+                        self.assertNotEqual(tr_hint, zh_hint, f"{lang} 下 {pkey} 舉例未翻譯")
+        finally:
+            i18n.set_language(orig_lang)
+
+        # 2. 頻道比對與子資料夾自動細分（灰妲 → 灰妲 / 3D；metadata 細分；缺子資料夾時安全退回主分組）
+        groups_with_3d = [
+            {"name": "灰妲", "parent": "", "color": "", "keywords": ""},
+            {"name": "3D", "parent": "灰妲", "color": "", "keywords": ""},
+            {"name": "歌回", "parent": "", "color": "", "keywords": ""},
+        ]
+        # 標題命中半形 3D -> 灰妲 / 3D
+        self.assertEqual(
+            llm_client.match_vod_group_auto("灰妲 3D 企鵝化", "灰妲", groups_with_3d, priority_mode="uploader_first"),
+            "灰妲 / 3D",
+        )
+        # 標題命中全形 ３Ｄ -> NFKC 正規化後細分至 灰妲 / 3D
+        self.assertEqual(
+            llm_client.match_vod_group_auto("灰妲 ３Ｄ 企鵝化", "灰妲官方頻道", groups_with_3d, priority_mode="uploader_first"),
+            "灰妲 / 3D",
+        )
+        # 標題未含 3D，但 metadata（tags/note）命中 3D -> 自動細分至 灰妲 / 3D
+        self.assertEqual(
+            llm_client.match_vod_group_auto(
+                "灰妲 企鵝化雜談",
+                "灰妲",
+                groups_with_3d,
+                priority_mode="uploader_first",
+                metadata={"tags": ["VTuber", "3D", "企鵝"]},
+            ),
+            "灰妲 / 3D",
+        )
+        # 標題與 metadata 均未命中子資料夾 -> 安全退回主分組「灰妲」
+        self.assertEqual(
+            llm_client.match_vod_group_auto(
+                "灰妲 深夜雜談",
+                "灰妲",
+                groups_with_3d,
+                priority_mode="uploader_first",
+                metadata={"tags": ["雜談"]},
+            ),
+            "灰妲",
+        )
+        # 不存在「灰妲 / 3D」（僅有頂層「3D」或其他主播的「他台 / 3D」）-> 安全退回主分組「灰妲」
+        groups_without_da_3d = [
+            {"name": "灰妲", "parent": "", "color": "", "keywords": ""},
+            {"name": "3D", "parent": "", "color": "", "keywords": ""},
+            {"name": "他台", "parent": "", "color": "", "keywords": ""},
+            {"name": "3D", "parent": "他台", "color": "", "keywords": ""},
+        ]
+        self.assertEqual(
+            llm_client.match_vod_group_auto(
+                "灰妲 3D 企鵝化",
+                "灰妲",
+                groups_without_da_3d,
+                priority_mode="uploader_first",
+                metadata={"tags": ["3D"]},
+            ),
+            "灰妲",
+        )
+        # 容器母資料夾（主播 / 灰妲 / 3D）穿透與細分
+        groups_nested = [
+            {"name": "主播", "parent": "", "color": "", "keywords": ""},
+            {"name": "灰妲", "parent": "主播", "color": "", "keywords": ""},
+            {"name": "3D", "parent": "主播 / 灰妲", "color": "", "keywords": ""},
+        ]
+        self.assertEqual(
+            llm_client.match_vod_group_auto(
+                "日常回",
+                "灰妲",
+                groups_nested,
+                priority_mode="uploader_first",
+                metadata={"note": "3D 披露"},
+            ),
+            "主播 / 灰妲 / 3D",
+        )
+
+        # 3. 隱形連擊音效彩蛋（2→音效1、5→音效2、10+→音效3 含冷卻防洗版、缺檔與例外防呆、切換策略與關閉視窗重置）
+        import wave
+
+        sfx_durations = []
+        for sfx_path in ui_dialogs._PENGUIN_EASTER_EGG_SFX_FILES:
+            self.assertTrue(sfx_path.is_file(), f"缺少彩蛋音效檔：{sfx_path}")
+            with wave.open(str(sfx_path), "rb") as wf:
+                sfx_durations.append(wf.getnframes() / float(wf.getframerate() or 1))
+        # 核對三段音訊順序：音效1 (~3.04s) < 音效2 (~3.37s) < 音效3 (~8.02s)
+        self.assertLess(sfx_durations[0], sfx_durations[1])
+        self.assertGreater(sfx_durations[2], 7.0)
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            played = []
+            now_box = [100.0]
+            dummy = types.SimpleNamespace()
+            dummy.auto_group_priority_lbl_var = tk.StringVar(
+                value=models.AUTO_GROUP_PRIORITY_KEY_TO_LABEL["uploader_first"]
+            )
+            dummy.auto_group_hint_var = tk.StringVar(
+                value=models.AUTO_GROUP_PRIORITY_HINTS["uploader_first"]
+            )
+            dummy._penguin_egg_count = 0
+            dummy._penguin_egg_last_sfx3_ts = None
+            dummy._penguin_egg_sfx3_cooldown_sec = 8.5
+            dummy._penguin_egg_clock = lambda: now_box[0]
+            dummy._penguin_egg_sfx_files = ui_dialogs._PENGUIN_EASTER_EGG_SFX_FILES
+            dummy._penguin_egg_player = lambda p: played.append(Path(p).name)
+            dummy._get_selected_auto_group_priority_key = types.MethodType(
+                ui_dialogs.AppSettingsDialog._get_selected_auto_group_priority_key, dummy
+            )
+            dummy._reset_penguin_easter_egg = types.MethodType(
+                ui_dialogs.AppSettingsDialog._reset_penguin_easter_egg, dummy
+            )
+            dummy._on_auto_group_hint_click = types.MethodType(
+                ui_dialogs.AppSettingsDialog._on_auto_group_hint_click, dummy
+            )
+            dummy._on_priority_changed = types.MethodType(
+                ui_dialogs.AppSettingsDialog._on_priority_changed, dummy
+            )
+
+            # 累計 1..12 下：第 2 下播 01、第 5 下播 02、第 10 下播 03，冷卻內第 11/12 下不洗版
+            expected_by_click = {
+                1: [],
+                2: ["penguin_01.wav"],
+                3: ["penguin_01.wav"],
+                4: ["penguin_01.wav"],
+                5: ["penguin_01.wav", "penguin_02.wav"],
+                6: ["penguin_01.wav", "penguin_02.wav"],
+                7: ["penguin_01.wav", "penguin_02.wav"],
+                8: ["penguin_01.wav", "penguin_02.wav"],
+                9: ["penguin_01.wav", "penguin_02.wav"],
+                10: ["penguin_01.wav", "penguin_02.wav", "penguin_03.wav"],
+                11: ["penguin_01.wav", "penguin_02.wav", "penguin_03.wav"],
+                12: ["penguin_01.wav", "penguin_02.wav", "penguin_03.wav"],
+            }
+            for step in range(1, 13):
+                now_box[0] += 0.2
+                dummy._on_auto_group_hint_click()
+                self.assertEqual(played, expected_by_click[step], f"第 {step} 下觸發結果不符")
+
+            # 冷卻期過後再點（第 13 下）應再次播放音效 3
+            now_box[0] += 9.0
+            dummy._on_auto_group_hint_click()
+            self.assertEqual(played, ["penguin_01.wav", "penguin_02.wav", "penguin_03.wav", "penguin_03.wav"])
+
+            # 切換策略後計數器與冷卻狀態皆歸零，於非 uploader_first 策略點擊不觸發
+            played.clear()
+            dummy.auto_group_priority_lbl_var.set(models.AUTO_GROUP_PRIORITY_KEY_TO_LABEL["title_first"])
+            dummy._on_priority_changed()
+            self.assertEqual(dummy._penguin_egg_count, 0)
+            self.assertIsNone(dummy._penguin_egg_last_sfx3_ts)
+            for _ in range(5):
+                dummy._on_auto_group_hint_click()
+            self.assertEqual(played, [])
+            self.assertEqual(dummy._penguin_egg_count, 0)
+
+            # 切回 uploader_first 後須從 0 重新累計，第 2 下再播 penguin_01.wav
+            dummy.auto_group_priority_lbl_var.set(models.AUTO_GROUP_PRIORITY_KEY_TO_LABEL["uploader_first"])
+            dummy._on_priority_changed()
+            self.assertEqual(dummy._penguin_egg_count, 0)
+            dummy._on_auto_group_hint_click()
+            self.assertEqual(played, [])
+            dummy._on_auto_group_hint_click()
+            self.assertEqual(played, ["penguin_01.wav"])
+
+            # 模擬關閉視窗重置
+            dummy._reset_penguin_easter_egg(stop_audio=True)
+            self.assertEqual(dummy._penguin_egg_count, 0)
+            self.assertIsNone(dummy._penguin_egg_last_sfx3_ts)
+
+            # 缺檔防呆與播放器拋例外防呆（絕不拋錯）
+            dummy._penguin_egg_sfx_files = (
+                proj_root / "assets" / "sfx" / "__missing_01__.wav",
+                proj_root / "assets" / "sfx" / "__missing_02__.wav",
+                proj_root / "assets" / "sfx" / "__missing_03__.wav",
+            )
+            played.clear()
+            for _ in range(10):
+                now_box[0] += 10.0
+                dummy._on_auto_group_hint_click()
+            self.assertEqual(played, [])
+            self.assertFalse(ui_dialogs._play_easter_egg_sfx_safe(proj_root / "assets" / "sfx" / "__missing__.wav"))
+
+            dummy._reset_penguin_easter_egg()
+            dummy._penguin_egg_sfx_files = ui_dialogs._PENGUIN_EASTER_EGG_SFX_FILES
+            dummy._penguin_egg_player = lambda _p: (_ for _ in ()).throw(RuntimeError("audio device busy"))
+            for _ in range(10):
+                now_box[0] += 10.0
+                dummy._on_auto_group_hint_click()
+
+            # 確認原始碼中採原生零按鈕零提示 Label（無 cursor 提示）、動態 wraplength 覆蓋兩段舉例且空狀態列預設不佔位
+            dlg_src = (proj_root / "ui_dialogs.py").read_text(encoding="utf-8")
+            self.assertIn('self.auto_group_hint_lbl.bind("<Button-1>", self._on_auto_group_hint_click)', dlg_src)
+            self.assertIn("wrap_px = max(240, w - 24)", dlg_src)
+            self.assertIn("self.streamer_root_hint_lbl.configure(wraplength=wrap_px)", dlg_src)
+            self.assertIn("self.reclassify_status_lbl = ttk.Label(", dlg_src)
+            self.assertNotIn("min(620, w - 24)", dlg_src)
+            self.assertNotIn('cursor="hand2"', dlg_src[dlg_src.index("self.auto_group_hint_lbl = ttk.Label("):dlg_src.index("self._penguin_egg_widget = self.auto_group_hint_lbl")])
+        finally:
+            root.destroy()
+
+    def test_tab3_asr_engine_dropdown_order_places_cohere_after_faster_whisper(self) -> None:
+        """分頁 3 轉錄引擎下拉選單順序：2B 與 450M 排在 faster-whisper 之後，且不影響 key 映射與四語還原。"""
+        from unittest import mock
+
+        import converter
+        import i18n
+        import whisper_engine as we
+
+        builtin_keys = list(we._BUILTIN_ENGINE_LABEL_TO_KEY.values())
+        self.assertEqual(builtin_keys[0], we.ENGINE_AUTO)
+        idx_fw = builtin_keys.index(we.ENGINE_FASTER_WHISPER)
+        idx_2b = builtin_keys.index(we.ENGINE_COHERE_2B)
+        idx_nano = builtin_keys.index(we.ENGINE_COHERE_NANO)
+        self.assertLess(idx_fw, idx_2b)
+        self.assertLess(idx_2b, idx_nano)
+
+        # 舊版 config.json 儲存的內建 key 皆可無損還原
+        for k in (
+            we.ENGINE_AUTO,
+            we.ENGINE_FASTER_WHISPER,
+            we.ENGINE_COHERE_2B,
+            we.ENGINE_COHERE_NANO,
+            we.ENGINE_WHISPER_CPP,
+            we.ENGINE_OPENAI_WHISPER,
+        ):
+            self.assertIn(k, we.ENGINE_KEY_TO_LABEL)
+            self.assertEqual(we._resolve_asr_engine_key(we.ENGINE_KEY_TO_LABEL[k]), k)
+
+        class _StrVar:
+            def __init__(self, val: str) -> None:
+                self.val = val
+
+            def get(self) -> str:
+                return self.val
+
+            def set(self, val: str) -> None:
+                self.val = val
+
+        class _FakeCb:
+            def __init__(self) -> None:
+                self.values: list[str] = []
+
+            def winfo_exists(self) -> bool:
+                return True
+
+            def configure(self, **kw: Any) -> None:
+                if "values" in kw:
+                    self.values = list(kw["values"])
+
+        try:
+            for lang in ("zh-TW", "en", "ja", "ko"):
+                i18n.set_language(lang)
+                dummy = converter.ClipperApp.__new__(converter.ClipperApp)
+                dummy.srt_engine_cb = _FakeCb()
+                default_lbl = i18n.tr_text(we.ENGINE_KEY_TO_LABEL[we.ENGINE_AUTO])
+                dummy.srt_engine_lbl_var = _StrVar(default_lbl)
+                dummy.tab1_asr_engine_lbl_var = _StrVar(default_lbl)
+                dummy.tab1_temp_asr_engine_lbl_var = _StrVar(default_lbl)
+                dummy._sync_srt_engine_ui_states = lambda: None
+
+                with mock.patch.object(converter, "sync_custom_asr_engines", return_value=we.ENGINE_LABEL_TO_KEY):
+                    converter.ClipperApp._refresh_all_asr_engine_combos(dummy)
+
+                resolved_order = [we._resolve_asr_engine_key(v) for v in dummy.srt_engine_cb.values]
+                self.assertEqual(resolved_order[0], we.ENGINE_AUTO, f"[{lang}] 預設自動適配應置頂")
+                self.assertLess(
+                    resolved_order.index(we.ENGINE_FASTER_WHISPER),
+                    resolved_order.index(we.ENGINE_COHERE_2B),
+                    f"[{lang}] 2B 應排在 faster-whisper 之後",
+                )
+                self.assertLess(
+                    resolved_order.index(we.ENGINE_COHERE_2B),
+                    resolved_order.index(we.ENGINE_COHERE_NANO),
+                    f"[{lang}] 450M 應排在 2B 之後",
+                )
+                self.assertEqual(dummy.srt_engine_lbl_var.get(), default_lbl)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_language_switch_sync_protocol_and_log_retranslation_contract(self) -> None:
+        """驗證四語切換後首次透過協定開窗、既有實例喚醒、擴充功能防覆寫與操作日誌即時重譯皆完全同步。"""
+        import json
+        import re
+        from unittest import mock
+
+        import converter
+        import i18n
+        import local_bridge
+
+        orig_lang = i18n.get_language()
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        try:
+            # 1. 協定／命令列啟動語系優先於舊 config.json（即使舊設定為 zh-TW，韓語 popup 首次進入即為 ko）
+            with tempfile.TemporaryDirectory() as td:
+                cfg_p = Path(td) / "config.json"
+                cfg_p.write_text(json.dumps({"ui_language": "zh-TW"}), encoding="utf-8")
+
+                for code in ("ko", "ja", "en", "zh-TW"):
+                    self.assertEqual(
+                        i18n.parse_startup_language_from_argv([f"vtpulse://open?lang={code}"]),
+                        code,
+                    )
+                    self.assertEqual(
+                        i18n.resolve_startup_ui_language(cfg_p, argv=[f"vtpulse://open?lang={code}"]),
+                        code,
+                    )
+
+                self.assertIsNone(i18n.parse_startup_language_from_argv(["vtpulse://open"]))
+                self.assertIsNone(i18n.parse_startup_language_from_argv(["--unknown=foo"]))
+                self.assertEqual(
+                    i18n.resolve_startup_ui_language(cfg_p, argv=["vtpulse://open"]),
+                    "zh-TW",
+                )
+
+            # 2. 既有實例喚醒帶入 ui_language 時，先 POST /api/set_language 再 POST /api/focus
+            with tempfile.TemporaryDirectory() as td:
+                pair_p = Path(td) / "bridge_config.json"
+                pair_p.write_text(json.dumps({"port": 17865, "token": "tok-sync"}), encoding="utf-8")
+                seen_calls: list[tuple[str, bytes]] = []
+
+                class _FakeResp:
+                    status = 200
+
+                    def __enter__(self) -> "_FakeResp":
+                        return self
+
+                    def __exit__(self, *a: Any) -> None:
+                        return None
+
+                def _fake_urlopen(req: Any, timeout: float = 1.5) -> _FakeResp:
+                    seen_calls.append((req.full_url, req.data or b""))
+                    return _FakeResp()
+
+                with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                    ok = local_bridge.wake_existing_instance(pair_p, "VTPulse", ui_language="ko")
+                self.assertTrue(ok)
+                self.assertEqual(len(seen_calls), 2)
+                self.assertTrue(seen_calls[0][0].endswith("/api/set_language"))
+                self.assertEqual(json.loads(seen_calls[0][1].decode("utf-8")), {"ui_language": "ko"})
+                self.assertTrue(seen_calls[1][0].endswith("/api/focus"))
+
+            # 3. 瀏覽器插件 popup.js / background.js 協定傳參與 uiLangManual 防覆寫契約
+            proj_root = Path(__file__).resolve().parent.parent
+            popup_src = (proj_root / "browser_extension" / "popup.js").read_text(encoding="utf-8")
+            bg_src = (proj_root / "browser_extension" / "background.js").read_text(encoding="utf-8")
+            self.assertIn("vtpulse://open?lang=${encodeURIComponent(curLang)}", popup_src)
+            self.assertIn("vtpulse://open?lang=${encodeURIComponent(normLang)}", bg_src)
+            self.assertIn("const keepManual = Boolean(st && st.uiLangManual) && !Boolean(res.language_locked);", bg_src)
+
+            # 4. 操作日誌即時轉譯與語系切換重譯（切到 ko/en 零殘留中文，切回 zh-TW 無損還原）
+            class _FakeTextBox:
+                def __init__(self) -> None:
+                    self.buf: str = ""
+
+                def winfo_exists(self) -> bool:
+                    return True
+
+                def configure(self, **_kw: Any) -> None:
+                    pass
+
+                def delete(self, _a: str, _b: str) -> None:
+                    self.buf = ""
+
+                def insert(self, _idx: str, txt: str) -> None:
+                    self.buf += txt
+
+                def see(self, _idx: str) -> None:
+                    pass
+
+            dummy = converter.ClipperApp.__new__(converter.ClipperApp)
+            dummy._shutdown_started = False
+            dummy._sheet_window = None
+            dummy._log_raw_history = {}
+            dummy.log_box = _FakeTextBox()
+            dummy.generic_log_box = _FakeTextBox()
+            dummy.media_log_box = _FakeTextBox()
+            dummy.srt_log_box = _FakeTextBox()
+            dummy.winfo_exists = lambda: True
+            dummy.after = lambda _ms, fn: fn()
+
+            raw_lines = [
+                "[快取] 已載入 5 筆本機 Whisper 逐字稿快取。",
+                "[平行直播側錄] 已啟動獨立側錄：TestLive",
+                "[AI 設定] 已背景同步 Gemini 最新可用模型。",
+                "[清單] 已加入 2 個檔案。",
+            ]
+
+            i18n.set_language("zh-TW")
+            converter.ClipperApp.log(dummy, raw_lines[0])
+            converter.ClipperApp.log_generic(dummy, raw_lines[1])
+            converter.ClipperApp.log_media(dummy, raw_lines[2])
+            converter.ClipperApp._srt_log(dummy, raw_lines[3])
+
+            self.assertIn(raw_lines[0], dummy.log_box.buf)
+            self.assertIn(raw_lines[1], dummy.generic_log_box.buf)
+            self.assertIn(raw_lines[2], dummy.media_log_box.buf)
+            self.assertIn(raw_lines[3], dummy.srt_log_box.buf)
+
+            for target_lang in ("ko", "en", "ja"):
+                i18n.set_language(target_lang)
+                converter.ClipperApp._retranslate_all_log_boxes(dummy)
+                for box in (dummy.log_box, dummy.generic_log_box, dummy.media_log_box, dummy.srt_log_box):
+                    self.assertTrue(box.buf.strip())
+                    if target_lang in ("ko", "en"):
+                        self.assertIsNone(
+                            cjk_re.search(box.buf),
+                            f"[{target_lang}] 切換語系重譯後不應殘留中文：{box.buf!r}",
+                        )
+
+            # 切回繁中應無損還原
+            i18n.set_language("zh-TW")
+            converter.ClipperApp._retranslate_all_log_boxes(dummy)
+            self.assertEqual(dummy.log_box.buf.strip(), raw_lines[0])
+            self.assertEqual(dummy.generic_log_box.buf.strip(), raw_lines[1])
+            self.assertEqual(dummy.media_log_box.buf.strip(), raw_lines[2])
+            self.assertEqual(dummy.srt_log_box.buf.strip(), raw_lines[3])
+        finally:
+            i18n.set_language(orig_lang)
+
 
 if __name__ == "__main__":
     unittest.main()

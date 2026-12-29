@@ -98,13 +98,32 @@ def _find_ffmpeg_bin() -> Optional[str]:
     return None
 
 
+def get_default_screenshots_dir() -> Path:
+    """回傳截圖專用目錄（預設 screenshots/）並確保其存在。"""
+    out = Path(__file__).resolve().parent / "screenshots"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _open_folder_in_file_manager(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    resolved = folder.resolve()
+    if os.name == "nt":
+        c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        subprocess.Popen(["explorer", str(resolved)], creationflags=c_flags)
+    elif sys.platform == "darwin":
+        subprocess.Popen(["open", str(resolved)])
+    else:
+        subprocess.Popen(["xdg-open", str(resolved)])
+
+
 def capture_paused_frame_snapshot(
     video_path: Path,
     playhead_sec: float,
     output_dir: Optional[Path] = None,
     ffmpeg_bin: Optional[str] = None,
 ) -> Path:
-    """於影片暫停時間點以 FFmpeg 擷取單張 PNG 截圖（Windows 強制 CREATE_NO_WINDOW，防同名覆寫）。"""
+    """於影片暫停時間點以 FFmpeg 擷取單張 PNG 截圖至專用 screenshots/ 目錄（Windows 強制 CREATE_NO_WINDOW，防同名覆寫）。"""
     src = Path(video_path)
     if not src.is_file():
         raise FileNotFoundError(str(src))
@@ -119,7 +138,7 @@ def capture_paused_frame_snapshot(
     ss = (total_ms % 60000) // 1000
     ms = total_ms % 1000
 
-    out_root = Path(output_dir) if output_dir is not None else src.parent
+    out_root = Path(output_dir) if output_dir is not None else get_default_screenshots_dir()
     out_root.mkdir(parents=True, exist_ok=True)
     stem = src.stem or "snapshot"
     base_name = f"{stem}_snap_{hh:02d}h{mm:02d}m{ss:02d}s_{ms:03d}"
@@ -1128,6 +1147,10 @@ class QtTrimWindow(QMainWindow):
             self.btn_snapshot.setEnabled(False)
         aux_row.addWidget(self.btn_snapshot)
 
+        open_dir_lbl = str(self._ui_labels.get("open_screenshots_btn") or _i18n_t("trim.open_screenshots_btn"))
+        self.btn_open_screenshots = self._mk_btn(open_dir_lbl, self._open_screenshots_dir)
+        aux_row.addWidget(self.btn_open_screenshots)
+
         aux_row.addSpacing(10)
         aux_row.addWidget(QLabel("倍速："))
         self.rate_combo = QComboBox()
@@ -1608,14 +1631,24 @@ class QtTrimWindow(QMainWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    def _open_screenshots_dir(self) -> None:
+        try:
+            _open_folder_in_file_manager(get_default_screenshots_dir())
+        except Exception as exc:
+            self.status_lbl.setText(str(exc))
+
     def _on_snapshot_done(self, ok: bool, detail: str) -> None:
         self._snapshot_busy = False
         playing = self.player.playbackState() == QMediaPlayer.PlaybackState.PlayingState
         if hasattr(self, "btn_snapshot"):
             self.btn_snapshot.setEnabled((not playing) and (not self._is_audio_only))
         if ok:
-            tpl = str(self._ui_labels.get("snapshot_saved") or "")
-            msg = tpl.replace("{filename}", detail) if tpl else _i18n_t("trim.snapshot_saved", filename=detail)
+            tpl = str(self._ui_labels.get("snapshot_saved_dir") or "")
+            msg = (
+                tpl.replace("{dirname}", "screenshots").replace("{filename}", detail)
+                if tpl
+                else _i18n_t("trim.snapshot_saved_dir", dirname="screenshots", filename=detail)
+            )
             self.status_lbl.setText(msg)
         else:
             tpl = str(self._ui_labels.get("snapshot_failed") or "")

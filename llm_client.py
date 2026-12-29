@@ -14,6 +14,7 @@ import subprocess
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1881,20 +1882,75 @@ def match_vod_group_auto(
     auto_create_streamer: bool = False,
     streamer_root: str = "",
     created_out: Optional[List[dict[str, Any]]] = None,
+    metadata: Optional[Any] = None,
 ) -> str:
     """
-    依直播主播名稱（uploader）與標題（title）自動匹配最合適的群組（支援任意多層資料夾結構）。
+    依直播主播名稱（uploader）、標題（title）與選填 metadata 自動匹配最合適的群組（支援任意多層資料夾結構）。
     多層規則：
-    - 條件型母資料夾（自身命中）：命中後遞迴往下尋找最深命中的子資料夾（例：歌回 → 日語歌回）。
+    - 條件型母資料夾（自身命中）：命中後遞迴往下尋找最深命中的子資料夾（例：灰妲 → 灰妲 / 3D、歌回 → 日語歌回）；
+      若標題或 metadata 未命中任何子資料夾或不存在對應子資料夾，則安全退回主分組。
     - 容器型母資料夾（自身未命中但無專屬關鍵字，如『主播』）：若旗下子資料夾命中（如『冰霧』），
       可穿透進入該子資料夾並繼續往下細分（例：主播 / 冰霧 / 快打旋風6）。
     - 自動新增主播子資料夾：當 auto_create_streamer=True 且 streamer_root 非空時，
       若新主播尚未在 streamer_root 底下建立子資料夾，會自動建立（透明顯色 color=''）並回傳。
     """
+    def _norm_text(val: Any) -> str:
+        return unicodedata.normalize("NFKC", str(val or "")).strip().lower()
+
+    def _extract_metadata_text(meta: Any) -> str:
+        if meta is None:
+            return ""
+        if isinstance(meta, str):
+            return _norm_text(meta)
+        parts: List[str] = []
+        if isinstance(meta, dict):
+            # 優先萃取常見直播主題／標籤欄位，避免無關雜訊干擾
+            preferred_keys = (
+                "tags",
+                "categories",
+                "topic",
+                "topics",
+                "subtopic",
+                "subtitle",
+                "fulltitle",
+                "alt_title",
+                "note",
+                "description",
+            )
+            seen_keys = set()
+            for k in preferred_keys:
+                if k in meta:
+                    seen_keys.add(k)
+                    v = meta.get(k)
+                    if isinstance(v, str) and v.strip():
+                        parts.append(v)
+                    elif isinstance(v, (list, tuple, set)):
+                        parts.extend(str(x) for x in v if isinstance(x, str) and x.strip())
+            # 若呼叫端傳入自訂精簡 dict，保留其餘字串／字串陣列欄位（跳過網址與檔名等）
+            skip_keys = {"url", "webpage_url", "id", "video_id", "ext", "format", "thumbnail"}
+            for k, v in meta.items():
+                if k in seen_keys or str(k).lower() in skip_keys:
+                    continue
+                if isinstance(v, str) and v.strip():
+                    parts.append(v)
+                elif isinstance(v, (list, tuple, set)):
+                    parts.extend(str(x) for x in v if isinstance(x, str) and x.strip())
+        elif isinstance(meta, (list, tuple, set)):
+            parts.extend(str(x) for x in meta if isinstance(x, str) and x.strip())
+        return _norm_text(" ".join(parts))
+
     up_raw = (uploader or "").strip()
-    up_low = up_raw.lower()
-    ti_low = (title or "").strip().lower()
-    if not up_low and not ti_low:
+    if not up_raw and isinstance(metadata, dict):
+        for uk in ("uploader", "channel", "creator", "artist"):
+            uv = str(metadata.get(uk, "") or "").strip()
+            if uv:
+                up_raw = uv
+                break
+    up_low = _norm_text(up_raw)
+    ti_low = _norm_text(title)
+    meta_low = _extract_metadata_text(metadata)
+    topic_low = f"{ti_low} {meta_low}".strip() if meta_low else ti_low
+    if not up_low and not ti_low and not meta_low:
         return ""
 
     mode = (priority_mode or "uploader_first").strip()
@@ -1902,33 +1958,34 @@ def match_vod_group_auto(
         mode = "uploader_first"
 
     def _split_kws(raw: str) -> List[str]:
-        s = (raw or "").replace("，", ",").replace("、", ",").replace(";", ",").replace("；", ",")
-        return [tok.strip().lower() for tok in s.split(",") if tok.strip()]
+        s = _norm_text(raw).replace(",", ",").replace("、", ",").replace(";", ",")
+        return [tok.strip() for tok in s.split(",") if tok.strip()]
 
     def _hit_uploader(g: dict[str, Any]) -> bool:
         if not up_low:
             return False
-        gname_low = str(g.get("name", "")).strip().lower()
+        gname_low = _norm_text(g.get("name", ""))
         kws = _split_kws(str(g.get("keywords", "")))
         if gname_low and len(gname_low) >= 2 and (gname_low in up_low or up_low in gname_low):
             return True
         return any(k in up_low for k in kws)
 
-    def _hit_title(g: dict[str, Any], allow_short_generic: bool = False) -> bool:
-        if not ti_low:
+    def _hit_title(g: dict[str, Any], allow_short_generic: bool = False, include_metadata: bool = False) -> bool:
+        haystack = topic_low if include_metadata else ti_low
+        if not haystack:
             return False
-        gname_low = str(g.get("name", "")).strip().lower()
+        gname_low = _norm_text(g.get("name", ""))
         kws = _split_kws(str(g.get("keywords", "")))
         if gname_low:
             if allow_short_generic or len(gname_low) >= 2:
-                if gname_low in ti_low:
+                if gname_low in haystack:
                     return True
-        return any(k in ti_low for k in kws)
+        return any(k in haystack for k in kws)
 
     def _hit_any(g: dict[str, Any]) -> bool:
         gname = str(g.get("name", "")).strip()
         is_generic = gname in _BUILTIN_GENERIC_GROUP_NAMES and not str(g.get("parent", "")).strip()
-        return _hit_uploader(g) or _hit_title(g, allow_short_generic=is_generic)
+        return _hit_uploader(g) or _hit_title(g, allow_short_generic=is_generic, include_metadata=not is_generic)
 
     # 建立完整路徑索引與樹狀父->子映射（保留清單順序）
     by_key: dict[str, dict[str, Any]] = {}
@@ -1956,10 +2013,10 @@ def match_vod_group_auto(
         return bool(children_by_parent.get(k)) and not str(g.get("keywords", "")).strip()
 
     def _refine_deep(node: dict[str, Any]) -> str:
-        """從已命中節點遞迴往下尋找最深命中的子資料夾"""
+        """從已命中節點遞迴往下尋找最深命中的子資料夾（同時比對標題與 metadata，無對應子資料夾時安全退回本節點）"""
         node_key = format_vod_group_key(node)
         for cg in children_by_parent.get(node_key, []):
-            if _hit_title(cg, allow_short_generic=False) or _hit_uploader(cg):
+            if _hit_title(cg, allow_short_generic=False, include_metadata=True) or _hit_uploader(cg):
                 return _refine_deep(cg)
             if _is_container(cg):
                 sub = _match_container_branch(cg, match_fn=_hit_any)

@@ -254,7 +254,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
             if not self.winfo_exists():
                 return
             self.log_box.configure(state="normal")
-            self.log_box.insert("end", msg + "\n")
+            self.log_box.insert("end", tr_log(msg) + "\n")
             self.log_box.see("end")
             self.log_box.configure(state="disabled")
 

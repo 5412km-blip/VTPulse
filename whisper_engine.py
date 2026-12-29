@@ -97,12 +97,12 @@ def _sanitized_subprocess_env() -> Dict[str, str]:
         env["HF_DATASETS_OFFLINE"] = "1"
     return env
 
-# 轉錄引擎清單：預設「自動適配」置頂，其餘依實測辨識準確度由高到低排序
+# 轉錄引擎清單：預設「自動適配」置頂，其次為常用 faster-whisper，再列 Cohere Transcribe 2（2B / 450M）與其餘引擎
 _BUILTIN_ENGINE_LABEL_TO_KEY: Dict[str, str] = {
     "自動適配（依硬體挑最快 Whisper）": ENGINE_AUTO,
+    "faster-whisper（N卡 / CPU）": ENGINE_FASTER_WHISPER,
     "Cohere Transcribe 2 (2B)": ENGINE_COHERE_2B,
     "Cohere Transcribe 2 Nano (450M)": ENGINE_COHERE_NANO,
-    "faster-whisper（N卡 / CPU）": ENGINE_FASTER_WHISPER,
     "本機 GGML（全顯卡 .bin）": ENGINE_WHISPER_CPP,
     "openai-whisper（備援）": ENGINE_OPENAI_WHISPER,
 }

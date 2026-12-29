@@ -660,6 +660,8 @@
   "example.glossary_hint": "대상 / 트리거 키워드 (선택, 예: Gawr Gura, 古拉, 리듬게임):",
   "example.glossary_folder": "용어집 폴더 이름을 입력하세요 (예: 特別企劃、日語歌回、暗影詩章、HOMO).",
   "example.group_priority_uploader": "예: 灰妲 채널의 「灰妲 3D 企鵝化」 → 채널명 「灰妲」 우선 일치 (「灰妲 / 3D」 하위 폴더가 있으면 자동 분류).",
+  "example.group_priority_title": "예: 灰妲 채널의 「日語歌回」 → 제목으로 사용자 폴더/하위 폴더(「歌回 / 日語歌回」 또는 「3D」 등)를 우선 일치하고, 미일치 시 채널명을 확인합니다.",
+  "example.group_priority_list": "예: 분류 폴더 목록의 위에서 아래 순서대로 엄격히 일치합니다. 「3D」나 「歌回 / 日語歌回」를 「灰妲」보다 위에 두면 우선 일치하며 반대도 마찬가지입니다.",
   "toolbar.sheet_batch_running": "시트 일괄 (실행 중)",
   "toolbar.sheet_batch_running_detail": "시트 일괄 ({detail} 실행 중)",
   "sheet.profile_unnamed": "제목 없는 시트",

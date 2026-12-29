@@ -3528,7 +3528,8 @@ class VodLibraryWindow(tk.Toplevel):
 
                 continue
 
-            matched = self.app._match_vod_group_with_autocreate(e.title, e.uploader)
+            meta = self.app._extract_vod_entry_metadata(e) if hasattr(self.app, "_extract_vod_entry_metadata") else None
+            matched = self.app._match_vod_group_with_autocreate(e.title, e.uploader, metadata=meta)
 
             if matched:
 

@@ -379,6 +379,14 @@ def run_gui_smoke() -> int:
                 app._on_toggle_local_only_privacy()
                 app.update()
 
+                def _has_local_only_hint(msg: Any) -> bool:
+                    s = str(msg or "")
+                    low = s.lower()
+                    return any(
+                        tok in s or tok in low
+                        for tok in ("僅本機", "local-only", "local only", "ローカル限定", "로컬 전용")
+                    )
+
                 # 1. llm_client 僅本機模式阻擋 Gemini 與遠端 OpenAI 相容端點
                 blocked_llm = False
                 try:
@@ -388,7 +396,7 @@ def run_gui_smoke() -> int:
                         provider="gemini",
                     )
                 except RuntimeError as e:
-                    blocked_llm = "僅本機" in str(e)
+                    blocked_llm = _has_local_only_hint(e)
                 _check("僅本機模式阻擋 Gemini LLM", blocked_llm, "未被攔截")
 
                 blocked_remote_oai = False
@@ -401,7 +409,7 @@ def run_gui_smoke() -> int:
                         user_prompt="test",
                     )
                 except RuntimeError as e:
-                    blocked_remote_oai = "僅本機" in str(e)
+                    blocked_remote_oai = _has_local_only_hint(e)
                 _check("僅本機模式阻擋遠端 OpenAI 端點", blocked_remote_oai, "未被攔截")
 
                 # 2. _select_glossary_for_context 退回本機不拋例外
@@ -419,7 +427,7 @@ def run_gui_smoke() -> int:
                         local_only=True,
                     )
                 except RuntimeError as e:
-                    blocked_trans = "僅本機" in str(e)
+                    blocked_trans = _has_local_only_hint(e)
                 _check("僅本機模式阻擋遠端字幕翻譯", blocked_trans, "未被攔截")
 
                 # 4. sheet_sync 阻擋遠端試算表與 Webhook
@@ -427,13 +435,13 @@ def run_gui_smoke() -> int:
                 try:
                     sheet_sync.load_rows_from_google_sheet("https://docs.google.com/spreadsheets/d/dummy")
                 except RuntimeError as e:
-                    blocked_sheet = "僅本機" in str(e)
+                    blocked_sheet = _has_local_only_hint(e)
                 _check("僅本機模式阻擋 Google 試算表", blocked_sheet, "未被攔截")
 
                 wh_ok, wh_msg = sheet_sync.push_rows_to_webhook(
                     "https://script.google.com/macros/s/dummy/exec", []
                 )
-                _check("僅本機模式阻擋 Webhook 回寫", (not wh_ok) and ("僅本機" in wh_msg), f"{wh_ok}: {wh_msg}")
+                _check("僅本機模式阻擋 Webhook 回寫", (not wh_ok) and _has_local_only_hint(wh_msg), f"{wh_ok}: {wh_msg}")
 
                 # 5. 確認全域與 Tkinter 異常捕捉鉤子皆已安裝
                 _check(

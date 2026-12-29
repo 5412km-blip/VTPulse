@@ -34,6 +34,8 @@ VTUBER_PRESERVE_ORIGINAL_KEYS: Set[str] = {
     "example.glossary_hint",
     "example.glossary_folder",
     "example.group_priority_uploader",
+    "example.group_priority_title",
+    "example.group_priority_list",
 }
 
 UI_LANGUAGE_LABELS: Dict[str, str] = {
@@ -135,17 +137,80 @@ def detect_default_ui_language(
     return "en"
 
 
+def parse_startup_language_from_argv(argv: Optional[List[str]] = None) -> Optional[str]:
+    """從命令列或 vtpulse://open?lang=ko 協定參數解析明確指定的啟動語系；未指定或無效時回傳 None。"""
+    import sys as _sys
+    from urllib.parse import parse_qs, urlparse
+
+    args = list(_sys.argv[1:]) if argv is None else list(argv)
+
+    def _match_explicit_lang(raw_val: str) -> Optional[str]:
+        raw = str(raw_val or "").strip()
+        if not raw:
+            return None
+        if raw in SUPPORTED_LANGUAGES:
+            return raw
+        if raw in UI_LANGUAGE_LABEL_TO_CODE:
+            return UI_LANGUAGE_LABEL_TO_CODE[raw]
+        low = raw.lower().replace("_", "-")
+        if low in ("zh", "zh-tw", "zh-hant", "tc", "tw"):
+            return "zh-TW"
+        if low.startswith("en"):
+            return "en"
+        if low.startswith("ja") or low == "jp":
+            return "ja"
+        if low.startswith("ko") or low == "kr":
+            return "ko"
+        return None
+
+    i = 0
+    while i < len(args):
+        tok = str(args[i] or "").strip()
+        if not tok:
+            i += 1
+            continue
+        low_tok = tok.lower()
+        if low_tok.startswith("vtpulse://"):
+            try:
+                qs = parse_qs(urlparse(tok).query)
+                for key in ("lang", "ui_language", "uiLang"):
+                    vals = qs.get(key)
+                    if vals:
+                        matched = _match_explicit_lang(vals[0])
+                        if matched:
+                            return matched
+            except Exception:
+                pass
+        elif low_tok.startswith("--lang=") or low_tok.startswith("--ui-language="):
+            matched = _match_explicit_lang(tok.split("=", 1)[1])
+            if matched:
+                return matched
+        elif low_tok in ("--lang", "--ui-language") and i + 1 < len(args):
+            matched = _match_explicit_lang(args[i + 1])
+            if matched:
+                return matched
+            i += 1
+        i += 1
+    return None
+
+
 def resolve_startup_ui_language(
     config_path: Optional[Path] = None,
     *,
+    argv: Optional[List[str]] = None,
     raw_locale: Optional[str] = None,
     win_lang_id: Optional[int] = None,
 ) -> str:
     """
     解析啟動時應採用的介面語系：
+    0. 若命令列或 vtpulse:// 協定明確帶入 lang/ui_language（如韓語 popup 啟動），優先採用。
     1. 若 config.json 已存在且含有非空 ui_language，永遠以 config.json 為準（不被系統語系覆蓋）。
     2. 若為首次啟動（無 config.json 或尚未寫入 ui_language），則自動偵測作業系統語系。
     """
+    if argv is not None:
+        argv_lang = parse_startup_language_from_argv(argv)
+        if argv_lang:
+            return argv_lang
     cfg_p = Path(config_path) if config_path is not None else (PROJECT_ROOT / "config.json")
     try:
         if cfg_p.is_file():
@@ -577,7 +642,19 @@ _LOG_TAG_MAP: Dict[str, Tuple[str, str, str]] = {
     "[下載]": ("[Download]", "[ダウンロード]", "[다운로드]"),
     "[直播下載]": ("[Stream DL]", "[配信保存]", "[방송 다운로드]"),
     "[直播側錄]": ("[Live Rec]", "[ライブ録画]", "[라이브 녹화]"),
+    "[平行直播側錄]": ("[Parallel Live Rec]", "[並列ライブ録画]", "[병렬 라이브 녹화]"),
+    "[停止下載]": ("[Stop Download]", "[ダウンロード停止]", "[다운로드 중지]"),
     "[側錄池]": ("[Live Pool]", "[録画プール]", "[녹화 풀]"),
+    "[AI 設定]": ("[AI Settings]", "[AI 設定]", "[AI 설정]"),
+    "[環境提醒]": ("[Env Notice]", "[環境通知]", "[환경 알림]"),
+    "[Whisper GPU]": ("[Whisper GPU]", "[Whisper GPU]", "[Whisper GPU]"),
+    "[Cohere 安裝]": ("[Cohere Install]", "[Cohere 導入]", "[Cohere 설치]"),
+    "[GGML 模型]": ("[GGML Model]", "[GGML モデル]", "[GGML 모델]"),
+    "[清除剩餘進度]": ("[Clear Remaining]", "[残り進捗クリア]", "[남은 진행률 지우기]"),
+    "[批次排程]": ("[Batch Queue]", "[一括スケジュール]", "[배치 대기열]"),
+    "[預先下載]": ("[Prefetch]", "[事前ダウンロード]", "[사전 다운로드]"),
+    "[清單]": ("[List]", "[リスト]", "[목록]"),
+    "[停止]": ("[Stop]", "[停止]", "[중지]"),
     "[表格批次]": ("[Sheet Batch]", "[シート一括]", "[시트 일괄]"),
     "[表格批次失敗]": ("[Sheet Failed]", "[シート失敗]", "[시트 실패]"),
     "[表格批次 Webhook]": ("[Sheet Webhook]", "[シート Webhook]", "[시트 Webhook]"),

@@ -14,9 +14,7 @@ import subprocess
 import sys
 import time
 import webbrowser
-from i18n import apply_i18n_to_widget_tree, t, tr_log
-
-from i18n import tr_text
+from i18n import apply_i18n_to_widget_tree, t, to_canonical_zh, tr_log, tr_text
 import threading
 
 import tkinter as tk
@@ -92,6 +90,41 @@ from typing import (
     Tuple,
 
 )
+
+_EASTER_EGG_SFX_DIR = Path(__file__).resolve().parent / "assets" / "sfx"
+_PENGUIN_EASTER_EGG_SFX_FILES: Tuple[Path, Path, Path] = (
+    _EASTER_EGG_SFX_DIR / "penguin_01.wav",
+    _EASTER_EGG_SFX_DIR / "penguin_02.wav",
+    _EASTER_EGG_SFX_DIR / "penguin_03.wav",
+)
+
+
+def _play_easter_egg_sfx_safe(sfx_path: Path) -> bool:
+    """非同步播放彩蛋音效（缺檔、非 Windows 或連點例外一律安全靜默防呆，不拋錯）。"""
+    try:
+        p = Path(sfx_path)
+        if not p.is_file():
+            return False
+        if sys.platform != "win32":
+            return False
+        import winsound
+
+        winsound.PlaySound(str(p), winsound.SND_FILENAME | winsound.SND_ASYNC)
+        return True
+    except Exception:
+        return False
+
+
+def _stop_easter_egg_sfx_safe() -> None:
+    """停止正在播放的彩蛋音效（例外安全防呆）。"""
+    try:
+        if sys.platform != "win32":
+            return
+        import winsound
+
+        winsound.PlaySound(None, winsound.SND_PURGE)
+    except Exception:
+        pass
 
 from whisper_engine import (
 
@@ -1550,9 +1583,19 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.auto_group_hint_var = tk.StringVar(
 
-            value=AUTO_GROUP_PRIORITY_HINTS.get(_cur_prio, AUTO_GROUP_PRIORITY_HINTS["uploader_first"])
+            value=tr_text(
+
+                AUTO_GROUP_PRIORITY_HINTS.get(_cur_prio, AUTO_GROUP_PRIORITY_HINTS["uploader_first"])
+
+            ).replace("\r", " ").replace("\n", " ")
 
         )
+        self._penguin_egg_count: int = 0
+        self._penguin_egg_last_sfx3_ts: Optional[float] = None
+        self._penguin_egg_sfx3_cooldown_sec: float = 8.5
+        self._penguin_egg_clock: Callable[[], float] = getattr(app, "_easter_egg_clock", time.monotonic)
+        self._penguin_egg_sfx_files: Tuple[Path, Path, Path] = _PENGUIN_EASTER_EGG_SFX_FILES
+        self._penguin_egg_player: Optional[Callable[[Path], Any]] = getattr(app, "_easter_egg_sfx_player", None)
 
         self.exact_policy_lbl_var = tk.StringVar(
 
@@ -1872,7 +1915,7 @@ class AppSettingsDialog(tk.Toplevel):
 
 
 
-        ttk.Label(
+        self.auto_group_hint_lbl = ttk.Label(
 
             grp_frame,
 
@@ -1882,11 +1925,32 @@ class AppSettingsDialog(tk.Toplevel):
 
             font=("Microsoft JhengHei UI", 8),
 
-            wraplength=620,
+            wraplength=680,
 
             justify="left",
 
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+        )
+        self.auto_group_hint_lbl.pack(anchor="w", fill="x", padx=10, pady=(0, 4))
+        self.auto_group_hint_lbl.bind("<Button-1>", self._on_auto_group_hint_click)
+        self._penguin_egg_widget = self.auto_group_hint_lbl
+
+        def _sync_auto_group_hint_wrap(event: object = None) -> None:
+            try:
+                w = int(getattr(event, "width", 0) or grp_frame.winfo_width() or 0)
+                if w > 40:
+                    wrap_px = max(240, w - 24)
+                    self.auto_group_hint_lbl.configure(wraplength=wrap_px)
+                    if hasattr(self, "streamer_root_hint_lbl"):
+                        self.streamer_root_hint_lbl.configure(wraplength=wrap_px)
+                    if hasattr(self, "reclassify_status_lbl"):
+                        self.reclassify_status_lbl.configure(wraplength=wrap_px)
+            except Exception:
+                pass
+
+        self._sync_auto_group_hint_wrap = _sync_auto_group_hint_wrap
+        grp_frame.bind("<Configure>", _sync_auto_group_hint_wrap, add="+")
+        self.after(0, _sync_auto_group_hint_wrap)
+        self.bind("<Destroy>", self._on_dialog_destroy_reset_egg, add="+")
 
 
 
@@ -1910,7 +1974,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         root_row = ttk.Frame(grp_frame)
 
-        root_row.pack(fill="x", padx=10, pady=(0, 6))
+        root_row.pack(fill="x", padx=10, pady=(0, 2))
 
         ttk.Label(root_row, text="新主播自動放入母資料夾：").pack(side="left")
 
@@ -1934,7 +1998,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.streamer_root_cb.pack(side="left", padx=(4, 8))
 
-        ttk.Label(
+        self.streamer_root_hint_lbl = ttk.Label(
 
             grp_frame,
 
@@ -1944,15 +2008,23 @@ class AppSettingsDialog(tk.Toplevel):
 
             font=("Microsoft JhengHei UI", 8),
 
-        ).pack(anchor="w", padx=10, pady=(0, 2))
+            wraplength=680,
+
+            justify="left",
+
+        )
+        self.streamer_root_hint_lbl.pack(anchor="w", fill="x", padx=10, pady=(0, 6))
 
         self.reclassify_status_var = tk.StringVar(value="")
-        ttk.Label(
+        self.reclassify_status_lbl = ttk.Label(
             grp_frame,
             textvariable=self.reclassify_status_var,
             foreground="#15803d",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+            wraplength=680,
+            justify="left",
+        )
+        # 預設空字串不 pack，避免在舉例下方佔出多餘空白行；僅於按下重算後動態顯示。
 
 
 
@@ -2308,11 +2380,66 @@ class AppSettingsDialog(tk.Toplevel):
 
 
 
+    def _get_selected_auto_group_priority_key(self) -> str:
+        raw_lbl = self.auto_group_priority_lbl_var.get()
+        return AUTO_GROUP_PRIORITY_LABEL_TO_KEY.get(
+            to_canonical_zh(raw_lbl),
+            AUTO_GROUP_PRIORITY_LABEL_TO_KEY.get(raw_lbl, "uploader_first"),
+        )
+
+    def _reset_penguin_easter_egg(self, *, stop_audio: bool = False) -> None:
+        self._penguin_egg_count = 0
+        self._penguin_egg_last_sfx3_ts = None
+        if stop_audio and self._penguin_egg_player is None:
+            _stop_easter_egg_sfx_safe()
+
+    def _on_dialog_destroy_reset_egg(self, event: object = None) -> None:
+        if getattr(event, "widget", None) is self:
+            self._reset_penguin_easter_egg(stop_audio=True)
+
+    def _on_auto_group_hint_click(self, _event: object = None) -> None:
+        if self._get_selected_auto_group_priority_key() != "uploader_first":
+            self._reset_penguin_easter_egg(stop_audio=False)
+            return
+        self._penguin_egg_count += 1
+        cnt = self._penguin_egg_count
+        if cnt == 2:
+            sfx_idx = 0
+        elif cnt == 5:
+            sfx_idx = 1
+        elif cnt >= 10:
+            now = float(self._penguin_egg_clock())
+            last_ts = self._penguin_egg_last_sfx3_ts
+            cooldown = float(getattr(self, "_penguin_egg_sfx3_cooldown_sec", 8.5))
+            if last_ts is not None and (now - last_ts) < cooldown:
+                return
+            self._penguin_egg_last_sfx3_ts = now
+            sfx_idx = 2
+        else:
+            return
+        try:
+            files = self._penguin_egg_sfx_files
+            if sfx_idx >= len(files):
+                return
+            sfx_path = Path(files[sfx_idx])
+            if not sfx_path.is_file():
+                return
+            if self._penguin_egg_player is not None:
+                self._penguin_egg_player(sfx_path)
+            else:
+                _play_easter_egg_sfx_safe(sfx_path)
+        except Exception:
+            pass
+
     def _on_priority_changed(self, _event: object = None) -> None:
 
-        key = AUTO_GROUP_PRIORITY_LABEL_TO_KEY.get(self.auto_group_priority_lbl_var.get(), "uploader_first")
-
-        self.auto_group_hint_var.set(AUTO_GROUP_PRIORITY_HINTS.get(key, AUTO_GROUP_PRIORITY_HINTS["uploader_first"]))
+        self._reset_penguin_easter_egg(stop_audio=False)
+        key = self._get_selected_auto_group_priority_key()
+        self.auto_group_hint_var.set(
+            tr_text(AUTO_GROUP_PRIORITY_HINTS.get(key, AUTO_GROUP_PRIORITY_HINTS["uploader_first"]))
+            .replace("\r", " ")
+            .replace("\n", " ")
+        )
 
 
 
@@ -2348,11 +2475,19 @@ class AppSettingsDialog(tk.Toplevel):
             auto_group_enabled_override=True,
             create_streamer_override=bool(self.auto_group_create_streamer_var.get()),
             streamer_root_override=self.auto_group_streamer_root_var.get().strip() or "主播",
-            priority_override=AUTO_GROUP_PRIORITY_LABEL_TO_KEY.get(self.auto_group_priority_lbl_var.get(), "uploader_first"),
+            priority_override=self._get_selected_auto_group_priority_key(),
         )
         msg = tr_log(f"✓ 已重新分類完成：共掃描 {total} 場本機直播，成功歸類 {matched} 場。")
         if hasattr(self, "reclassify_status_var"):
             self.reclassify_status_var.set(msg)
+        if hasattr(self, "reclassify_status_lbl"):
+            if msg.strip():
+                if not self.reclassify_status_lbl.winfo_manager():
+                    self.reclassify_status_lbl.pack(anchor="w", fill="x", padx=10, pady=(0, 6))
+                if hasattr(self, "_sync_auto_group_hint_wrap"):
+                    self.after(0, self._sync_auto_group_hint_wrap)
+            elif self.reclassify_status_lbl.winfo_manager():
+                self.reclassify_status_lbl.pack_forget()
         self.app.log(tr_log(f"[自動分類] {msg}"))
 
 
@@ -2513,6 +2648,7 @@ class AppSettingsDialog(tk.Toplevel):
 
 
     def _on_close(self) -> None:
+        self._reset_penguin_easter_egg(stop_audio=True)
         self._clear_dirty_traces()
         if self._background_run_trace_id:
 

@@ -1566,10 +1566,10 @@ def push_rows_to_webhook(
     """
     import os
     if os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1":
-        return False, "🔒 目前已啟用「僅本機模式」，已攔截遠端 Webhook 回寫。"
+        return False, tr_log("🔒 目前已啟用「僅本機模式」，已攔截遠端 Webhook 回寫。")
     url = (webhook_url or "").strip()
     if not url:
-        return False, "未設定回寫 Webhook 網址。"
+        return False, tr_log("未設定回寫 Webhook 網址。")
     if not is_apps_script_webhook_url(url):
         return (
             False,

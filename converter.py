@@ -723,6 +723,7 @@ from i18n import (
     get_language,
     normalize_language_code,
     normalize_song_split_code,
+    parse_startup_language_from_argv,
     resolve_startup_ui_language,
     set_language,
     t,
@@ -1238,12 +1239,19 @@ class ClipperApp(tk.Tk):
         """覆寫 Tkinter 預設錯誤處理，確保所有 UI 回呼例外皆寫入 cache/ui_crash.log。"""
         _log_uncaught_exception(tr_log("Tkinter UI 回呼"), exc, val, tb)
 
-    def __init__(self) -> None:
+    def __init__(self, startup_lang: Optional[str] = None) -> None:
         global _ACTIVE_APP_REF
         _install_global_exception_hooks()
-        # 優先於建立任何 UI 與印出第一行啟動日誌前，先讀取 config.json 套用儲存的介面語系；
+        # 優先於建立任何 UI 與印出第一行啟動日誌前，先解析協定／命令列語系覆寫或 config.json 語系；
         # 若 config.json 不存在或未指定合法 ui_language，則自動偵測作業系統語系（首次啟動即顯示對應母語）
-        set_language(resolve_startup_ui_language(Path(__file__).resolve().parent / "config.json"))
+        explicit_lang = (
+            normalize_language_code(startup_lang)
+            if str(startup_lang or "").strip()
+            else parse_startup_language_from_argv(sys.argv[1:])
+        )
+        self._startup_lang_override: Optional[str] = explicit_lang
+        set_language(explicit_lang or resolve_startup_ui_language(CONFIG_PATH))
+        self._log_raw_history: dict[int, List[str]] = {}
         set_windows_app_user_model_id("VTPulse.DesktopApp.1")
         super().__init__()
         install_toplevel_auto_prepare()
@@ -3359,10 +3367,45 @@ class ClipperApp(tk.Tk):
             self.generic_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
         _ins()
 
+    def _record_raw_log_line(self, box: Any, raw_msg: str) -> None:
+        """記錄日誌框的原始未翻譯訊息（上限 500 筆），供即時切換語系時無損重譯。"""
+        hist = getattr(self, "_log_raw_history", None)
+        if hist is None:
+            hist = {}
+            self._log_raw_history = hist
+        key = id(box)
+        buf = hist.setdefault(key, [])
+        buf.append(str(raw_msg))
+        if len(buf) > 500:
+            del buf[:-500]
+
+    def _retranslate_all_log_boxes(self) -> None:
+        """語系切換時，將主視窗與各分頁日誌框中既有的操作日誌依目前語系無損重新渲染。"""
+        hist = getattr(self, "_log_raw_history", None)
+        if not hist:
+            return
+        for attr in ("log_box", "generic_log_box", "media_log_box", "srt_log_box"):
+            box = getattr(self, attr, None)
+            if box is None:
+                continue
+            buf = hist.get(id(box))
+            if not buf:
+                continue
+            try:
+                if not box.winfo_exists():
+                    continue
+                rendered_text = "".join(tr_log(m) + "\n" for m in buf)
+                box.configure(state="normal")
+                box.delete("1.0", "end")
+                box.insert("end", rendered_text)
+                box.see("end")
+                box.configure(state="disabled")
+            except (tk.TclError, RuntimeError):
+                pass
+
     def _append_box_log(self, box: scrolledtext.ScrolledText, msg: str) -> None:
         if getattr(self, "_shutdown_started", False):
             return
-        rendered = tr_log(msg)
 
         def _append() -> None:
             try:
@@ -3370,8 +3413,9 @@ class ClipperApp(tk.Tk):
                     return
                 if box is None or not box.winfo_exists():
                     return
+                self._record_raw_log_line(box, msg)
                 box.configure(state="normal")
-                box.insert("end", rendered + "\n")
+                box.insert("end", tr_log(msg) + "\n")
                 box.see("end")
                 box.configure(state="disabled")
             except (tk.TclError, RuntimeError):
@@ -3581,6 +3625,10 @@ class ClipperApp(tk.Tk):
         try:
             if hasattr(self, "vocal_sep_tab") and self.vocal_sep_tab is not None and hasattr(self.vocal_sep_tab, "refresh_i18n"):
                 self.vocal_sep_tab.refresh_i18n()
+        except Exception:
+            pass
+        try:
+            self._retranslate_all_log_boxes()
         except Exception:
             pass
         self._sync_ui_language_lock()
@@ -6879,7 +6927,7 @@ class ClipperApp(tk.Tk):
             if not win.winfo_exists():
                 return
             output.configure(state="normal")
-            output.insert("end", line + "\n")
+            output.insert("end", tr_log(line) + "\n")
             output.see("end")
             output.configure(state="disabled")
 
@@ -6898,7 +6946,7 @@ class ClipperApp(tk.Tk):
         def _apply_progress(value: float, message: str) -> None:
             if not win.winfo_exists():
                 return
-            status_var.set(message)
+            status_var.set(tr_log(message))
             progress.configure(value=max(0.0, min(100.0, value)))
 
         def _worker() -> None:
@@ -7507,7 +7555,7 @@ class ClipperApp(tk.Tk):
             if not dlg.winfo_exists():
                 return
             log_box.configure(state="normal")
-            log_box.insert("end", msg + "\n")
+            log_box.insert("end", tr_log(msg) + "\n")
             log_box.see("end")
             log_box.configure(state="disabled")
 
@@ -7520,7 +7568,7 @@ class ClipperApp(tk.Tk):
             fallback_btn.configure(state="disabled")
             cancel_btn.configure(state="normal")
             prog_var.set(1.0)
-            prog_txt_var.set("開始自動建置獨立隔離環境...")
+            prog_txt_var.set(tr_log("開始自動建置獨立隔離環境..."))
             _append_log(tr_log(f"=== 開始一鍵自動安裝 {lbl_name}（完全不更動主 .venv）==="))
 
             def _worker() -> None:
@@ -7889,6 +7937,7 @@ class ClipperApp(tk.Tk):
         def _append() -> None:
             if not hasattr(self, "srt_log_box") or not self.winfo_exists():
                 return
+            self._record_raw_log_line(self.srt_log_box, msg)
             self.srt_log_box.configure(state="normal")
             self.srt_log_box.insert("end", tr_log(msg) + "\n")
             self.srt_log_box.see("end")
@@ -7902,13 +7951,14 @@ class ClipperApp(tk.Tk):
         def _upd() -> None:
             if not self.winfo_exists():
                 return
+            disp_status = tr_log(status)
             bar = getattr(self, "srt_prog_bar", None)
             if raw_v < 0.0:
                 if bar is not None and not getattr(self, "_srt_prog_indet", False):
                     bar.configure(mode="indeterminate")
                     bar.start(12)
                     self._srt_prog_indet = True
-                self.srt_status_var.set(status)
+                self.srt_status_var.set(disp_status)
             else:
                 v = max(0.0, min(100.0, raw_v))
                 if bar is not None and getattr(self, "_srt_prog_indet", False):
@@ -7916,7 +7966,7 @@ class ClipperApp(tk.Tk):
                     bar.configure(mode="determinate")
                     self._srt_prog_indet = False
                 self.srt_prog_var.set(v)
-                self.srt_status_var.set(f"{status} ({v:.0f}%)")
+                self.srt_status_var.set(f"{disp_status} ({v:.0f}%)")
 
         self.after(0, _upd)
 
@@ -9060,7 +9110,11 @@ class ClipperApp(tk.Tk):
                 os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = "1" if _loc_priv else "0"
             if "ui_theme" in data:
                 self.ui_theme_var.set(resolve_theme_name(str(data["ui_theme"])))
-            if "ui_language" in data and str(data.get("ui_language") or "").strip():
+            if (
+                not getattr(self, "_startup_lang_override", None)
+                and "ui_language" in data
+                and str(data.get("ui_language") or "").strip()
+            ):
                 _lang_c = normalize_language_code(str(data["ui_language"]))
                 set_language(_lang_c)
                 self.ui_language_var.set(UI_LANGUAGE_LABELS.get(_lang_c, UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE]))
@@ -17312,7 +17366,36 @@ class ClipperApp(tk.Tk):
         else:
             self.auto_group_badge_lbl.configure(text=tr_text("● 自動分類"), bg="#dcfce7", fg="#166534")
 
-    def _match_vod_group_with_autocreate(self, title: str, uploader: str) -> str:
+    @staticmethod
+    def _extract_vod_entry_metadata(entry: Any) -> Optional[dict[str, Any]]:
+        """從 LocalVodEntry 安全萃取可供自動分類細分比對的精簡 metadata（note 與 .info.json 標籤／分類）。"""
+        meta: dict[str, Any] = {}
+        try:
+            note_txt = str(getattr(entry, "note", "") or "").strip()
+            if note_txt:
+                meta["note"] = note_txt
+        except Exception:
+            pass
+        info_p = getattr(entry, "info_path", None)
+        if info_p:
+            try:
+                p = Path(info_p)
+                if p.is_file():
+                    raw = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+                    if isinstance(raw, dict):
+                        for k in ("tags", "categories", "fulltitle", "alt_title", "description", "uploader", "channel"):
+                            if k in raw and raw[k]:
+                                meta[k] = raw[k]
+            except Exception:
+                pass
+        return meta or None
+
+    def _match_vod_group_with_autocreate(
+        self,
+        title: str,
+        uploader: str,
+        metadata: Optional[Any] = None,
+    ) -> str:
         """執行自動分類比對；若開啟自動新增新主播子資料夾則同步寫入分類資料夾清單"""
         created: List[dict[str, Any]] = []
         matched = match_vod_group_auto(
@@ -17323,6 +17406,7 @@ class ClipperApp(tk.Tk):
             auto_create_streamer=bool(self.auto_group_create_streamer_var.get()),
             streamer_root=self.auto_group_streamer_root_var.get().strip(),
             created_out=created,
+            metadata=metadata,
         )
         if created:
             existing_keys = {format_vod_group_key(g) for g in self.vod_groups if g.get("name")}
@@ -17345,7 +17429,13 @@ class ClipperApp(tk.Tk):
                 self.log(tr_log(f"[自動分類] 已自動建立新主播子資料夾：「{k}」（透明顯色）。"))
         return matched
 
-    def _auto_assign_vod_group(self, folder_name: str, title: str, uploader: str) -> None:
+    def _auto_assign_vod_group(
+        self,
+        folder_name: str,
+        title: str,
+        uploader: str,
+        metadata: Optional[Any] = None,
+    ) -> None:
         """輸入／載入直播後，若開啟自動分類且尚未手動分類，則自動依主播名稱與關鍵字歸類並點亮顯示燈"""
         fname = (folder_name or "").strip()
         if not fname:
@@ -17359,7 +17449,7 @@ class ClipperApp(tk.Tk):
         if not self.auto_group_enabled_var.get():
             self._update_auto_group_badge("")
             return
-        matched = self._match_vod_group_with_autocreate(title, uploader)
+        matched = self._match_vod_group_with_autocreate(title, uploader, metadata=metadata)
         if matched:
             self.vod_group_map[fname] = matched
             self._save_config()
@@ -17409,7 +17499,11 @@ class ClipperApp(tk.Tk):
             priority_mode = self.auto_group_priority_var.get().strip() or "uploader_first"
             matched_count = 0
             for e in entries:
-                matched = self._match_vod_group_with_autocreate(e.title, e.uploader)
+                matched = self._match_vod_group_with_autocreate(
+                    e.title,
+                    e.uploader,
+                    metadata=self._extract_vod_entry_metadata(e),
+                )
                 if matched:
                     self.vod_group_map[e.folder_name] = matched
                     matched_count += 1
@@ -18078,6 +18172,7 @@ class ClipperApp(tk.Tk):
                     return
                 if not hasattr(self, "log_box") or not self.log_box.winfo_exists():
                     return
+                self._record_raw_log_line(self.log_box, msg)
                 self.log_box.configure(state="normal")
                 self.log_box.insert("end", tr_log(msg) + "\n")
                 self.log_box.see("end")
@@ -18104,13 +18199,14 @@ class ClipperApp(tk.Tk):
             try:
                 if getattr(self, "_shutdown_started", False) or not self.winfo_exists():
                     return
+                disp_status = tr_log(status)
                 bar = getattr(self, "progress_bar", None)
                 if raw_pct < 0.0:
                     if bar is not None and not getattr(self, "_prog_indet", False):
                         bar.configure(mode="indeterminate")
                         bar.start(12)
                         self._prog_indet = True
-                    self.status_var.set(status)
+                    self.status_var.set(disp_status)
                 else:
                     pct = max(0.0, min(100.0, raw_pct))
                     if bar is not None and getattr(self, "_prog_indet", False):
@@ -18118,7 +18214,7 @@ class ClipperApp(tk.Tk):
                         bar.configure(mode="determinate")
                         self._prog_indet = False
                     self.progress_var.set(pct)
-                    self.status_var.set(f"{status} ({pct:.0f}%)")
+                    self.status_var.set(f"{disp_status} ({pct:.0f}%)")
             except (tk.TclError, RuntimeError):
                 pass
 
@@ -22206,18 +22302,20 @@ class ClipperApp(tk.Tk):
 
 
 if __name__ == "__main__":
+    _startup_arg_lang = parse_startup_language_from_argv(sys.argv[1:])
     _mutex_handle, _already_running = acquire_single_instance_mutex()
     _existing_was_woken = False
     if _already_running or _mutex_handle is None:
         _existing_was_woken = wake_existing_instance(
             Path(__file__).resolve().parent / "browser_extension" / "bridge_config.json",
             "VTPulse - VTuber 直播精華自動擷取 & 全平台影片下載系統",
+            ui_language=_startup_arg_lang,
         )
     if _already_running or _existing_was_woken:
         release_single_instance_mutex(_mutex_handle)
         sys.exit(0)
     try:
-        app = ClipperApp()
+        app = ClipperApp(startup_lang=_startup_arg_lang)
         app._single_instance_mutex_handle = _mutex_handle
         app.mainloop()
     finally:

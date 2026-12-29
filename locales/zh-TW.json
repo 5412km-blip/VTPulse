@@ -660,6 +660,8 @@
   "example.glossary_hint": "適用對象／觸發關鍵字（選填，例：Gawr Gura, 古拉 或 音遊）：",
   "example.glossary_folder": "請輸入詞庫資料夾名稱（例如：特別企劃、日語歌回、暗影詩章、HOMO）。",
   "example.group_priority_uploader": "例：灰妲頻道的「灰妲 3D 企鵝化」→ 先比對頻道名命中「灰妲」（若有子資料夾「灰妲 / 3D」則自動細分至「灰妲 / 3D」）。",
+  "example.group_priority_title": "例：灰妲頻道的「日語歌回」→ 先比對標題命中自訂資料夾／子資料夾（如「歌回 / 日語歌回」或「3D」）；未命中才看頻道名。",
+  "example.group_priority_list": "例：完全依照分類資料夾清單由上往下比對；把「3D」或「歌回 / 日語歌回」排在「灰妲」前面即優先命中，反之亦然。",
   "toolbar.sheet_batch_running": "表格批次（背景執行中）",
   "toolbar.sheet_batch_running_detail": "表格批次（背景 {detail} 執行中）",
   "sheet.profile_unnamed": "未命名表單",
