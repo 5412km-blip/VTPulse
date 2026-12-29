@@ -1023,11 +1023,24 @@ def terminate_headless_browser_process(
         pass
 
 
-# 供 public_extractors.py 等同專案模組使用的清晰共用介面（#106）
+# 供 public_extractors.py、bot.py 等同專案模組使用的清晰共用介面（#106 / #112 / #113）
 cdp_http_get_json = _http_get_json
 cdp_ws_call = _cdp_ws_call
 cookies_to_netscape = _cookies_to_netscape
 find_free_loopback_port = _find_free_port
+is_symlink_or_reparse_point = _is_symlink_or_reparse_point
+tighten_cookie_file_acl = _tighten_cookie_file_acl
+secure_remove_temp_cookie_file = _secure_remove_temp_cookie_file
+get_system_taskkill_exe = _get_system_taskkill_exe
+is_safe_executable_file = _is_safe_executable_file
+
+
+def has_warm_cdp_cookie_cache(prefer: str = "chrome") -> bool:
+    """執行緒安全檢查指定瀏覽器的 CDP Cookie 記憶體快取是否仍於有效 TTL 內（統一使用 time.monotonic()）。"""
+    cache_key = "edge" if "edge" in str(prefer or "").lower() else "chrome"
+    with _CDP_FETCH_LOCK:
+        cached = _CDP_COOKIE_CACHE.get(cache_key)
+        return bool(cached and (time.monotonic() - cached[0]) < _CDP_COOKIE_CACHE_TTL)
 
 
 def launch_cdp_login_browser(prefer: str = "chrome", port: Optional[int] = None) -> tuple[str, Path]:

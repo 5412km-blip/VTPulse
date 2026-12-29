@@ -14,6 +14,8 @@ import re
 
 import shutil
 
+import stat
+
 import subprocess
 
 import threading
@@ -124,37 +126,128 @@ def folder_selection_matches_groups(
 
 
 _PROTECTED_ROOT_NAMES = frozenset({"downloads", "clips", "video_downloads", "image_downloads"})
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_APP_ROOT_DIR = Path(__file__).resolve().parent
+_PROJECT_MANAGED_ROOTS = frozenset(
+    str((_APP_ROOT_DIR / name).resolve()).casefold() for name in _PROTECTED_ROOT_NAMES
+)
+
+
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """檢查路徑是否為符號連結或 Windows 重解析點（含 NTFS 目錄接合點 Junction）。"""
+    p = Path(path)
+    try:
+        if p.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(str(p))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs and (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
+
+
+def _has_reparse_in_chain(target: Path, stop_root: Path) -> bool:
+    """由 target 逐層向上檢查至 stop_root（含兩端），任一層為符號連結或重解析點即回傳 True。"""
+    try:
+        stop_norm = os.path.normcase(os.path.abspath(str(stop_root)))
+    except OSError:
+        return True
+    if _is_symlink_or_reparse_point(stop_root):
+        return True
+    cur = Path(os.path.abspath(str(target)))
+    for _ in range(64):
+        if _is_symlink_or_reparse_point(cur):
+            return True
+        if os.path.normcase(str(cur)) == stop_norm:
+            return False
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def _safe_rmtree_no_reparse(root_dir: Path) -> None:
+    """防符號連結與 NTFS 接合點遞迴刪除資料夾：遇重解析點或符號連結立即拒絕遞迴內容並拋出 OSError。"""
+    p = Path(root_dir)
+    if _is_symlink_or_reparse_point(p):
+        raise OSError(tr_log(f"拒絕刪除符號連結或重解析點目錄：{p}"))
+    if not p.exists():
+        return
+    if not p.is_dir():
+        raise OSError(tr_log(f"目標並非資料夾：{p}"))
+
+    with os.scandir(str(p)) as it:
+        entries = list(it)
+    for entry in entries:
+        ep = Path(entry.path)
+        if _is_symlink_or_reparse_point(ep):
+            raise OSError(tr_log(f"偵測到符號連結或重解析點，已拒絕刪除：{ep}"))
+        if entry.is_dir(follow_symlinks=False):
+            _safe_rmtree_no_reparse(ep)
+        else:
+            ep.unlink()
+    p.rmdir()
 
 
 def _is_safe_managed_subdir(candidate: Path, managed_root: Path) -> bool:
-    """驗證 candidate 確為 managed_root 底下的直屬受管子資料夾（絕不誤刪根目錄或外部任意資料夾）。"""
+    """驗證 candidate 確為 managed_root 底下的直屬受管子資料夾（防符號連結／接合點、保護根目錄集合與保留名稱）。"""
+    cand_p = Path(candidate)
+    root_p = Path(managed_root)
+    if _is_symlink_or_reparse_point(root_p) or _is_symlink_or_reparse_point(cand_p):
+        return False
+    if _is_symlink_or_reparse_point(cand_p.parent):
+        return False
     try:
-        root_res = Path(managed_root).resolve()
-        cand_res = Path(candidate).resolve()
+        root_res = root_p.resolve()
+        cand_res = cand_p.resolve()
     except (OSError, RuntimeError):
+        return False
+    if _is_symlink_or_reparse_point(root_res) or _is_symlink_or_reparse_point(cand_res):
         return False
     if cand_res == root_res:
         return False
     if cand_res.parent != root_res:
         return False
-    if cand_res.name.lower() in _PROTECTED_ROOT_NAMES and cand_res.parent == root_res.parent:
+    if cand_res.name.lower() in _PROTECTED_ROOT_NAMES:
+        return False
+    if str(cand_res).casefold() in _PROJECT_MANAGED_ROOTS:
         return False
     return True
 
 
 def _collect_entry_managed_download_subfolders(entry: LocalVodEntry, downloads_root: Path) -> List[Path]:
     """收集同一場（含多段歸併側錄＋VOD）直播在 downloads/ 下全部受管子資料夾，確保連同彈幕與伴隨檔徹底清除。"""
-    root = Path(downloads_root).resolve()
+    dl_root_raw = Path(downloads_root)
+    if _is_symlink_or_reparse_point(dl_root_raw):
+        return []
+    try:
+        root = dl_root_raw.resolve()
+    except (OSError, RuntimeError):
+        return []
+    if _is_symlink_or_reparse_point(root):
+        return []
     folders: dict[str, Path] = {}
 
     def _add_if_safe_dir(folder: Optional[Path]) -> None:
-        if folder is None:
+        if folder is None or _is_symlink_or_reparse_point(folder):
+            return
+        if not _is_safe_managed_subdir(folder, root):
             return
         try:
             res = folder.resolve()
         except (OSError, RuntimeError):
             return
-        if res.is_dir() and _is_safe_managed_subdir(res, root):
+        if not _is_symlink_or_reparse_point(res) and res.is_dir() and _is_safe_managed_subdir(res, root):
             folders[str(res).casefold()] = res
 
     folder_name = str(getattr(entry, "folder_name", "") or "").strip()
@@ -172,17 +265,20 @@ def _collect_entry_managed_download_subfolders(entry: LocalVodEntry, downloads_r
             asset_paths.append(Path(str(raw_p)))
 
     for ap in asset_paths:
-        try:
-            parent = ap.resolve().parent
-        except (OSError, RuntimeError):
+        if _is_symlink_or_reparse_point(ap) or _is_symlink_or_reparse_point(ap.parent):
             continue
-        _add_if_safe_dir(parent)
+        _add_if_safe_dir(ap.parent)
     return list(folders.values())
 
 
 def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> List[Path]:
     """只回傳登記分段所屬、且具側錄標記的 downloads 直屬子資料夾。"""
-    root = Path(downloads_root).resolve()
+    if _is_symlink_or_reparse_point(downloads_root):
+        return []
+    try:
+        root = Path(downloads_root).resolve()
+    except (OSError, RuntimeError):
+        return []
     paths: List[Path] = []
     vp = getattr(entry, "video_path", None)
     if vp:
@@ -193,11 +289,14 @@ def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> L
             paths.append(Path(str(raw_path)))
     folders: dict[str, Path] = {}
     for path in paths:
+        if _is_symlink_or_reparse_point(path) or _is_symlink_or_reparse_point(path.parent):
+            continue
         try:
             parent = path.resolve().parent
-            if parent == root or parent.parent != root:
+            if not _is_safe_managed_subdir(parent, root):
                 continue
-            if parent.is_dir() and (parent / ".vtpulse_live_stream").is_file():
+            marker = parent / ".vtpulse_live_stream"
+            if parent.is_dir() and not _is_symlink_or_reparse_point(marker) and marker.is_file():
                 folders[str(parent).casefold()] = parent
         except (OSError, RuntimeError):
             continue
@@ -207,6 +306,21 @@ def _registered_live_subfolders(entry: LocalVodEntry, downloads_root: Path) -> L
 _VOD_VIDEO_FILE_EXTS = frozenset({
     ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".ts", ".avi", ".wmv",
 })
+_VOD_AUDIO_FILE_EXTS = frozenset({
+    ".m4a", ".opus", ".mp3", ".wav", ".aac", ".flac", ".ogg",
+})
+_COMPANION_EXACT_SUFFIXES = frozenset({
+    ".info.json", ".live_chat.json", ".twitch_chat.jsonl", ".danmaku.xml", ".xml",
+    ".description", ".annotations.xml", ".jpg", ".jpeg", ".png", ".webp",
+    ".vtt", ".srt", ".ass", ".lrc",
+    ".m4a", ".opus", ".mp3", ".wav", ".aac", ".flac", ".ogg",
+    ".part", ".ytdl", "_ad_cuts.txt",
+})
+_VIDEO_AND_CHAT_COMPANION_SUFFIXES = frozenset({
+    ".live_chat.json", ".twitch_chat.jsonl", ".danmaku.xml",
+    ".m4a", ".opus", ".mp3", ".wav", ".aac", ".flac", ".ogg",
+})
+_COMPANION_SUB_LANG_RE = re.compile(r"^\.[a-z0-9_-]{2,16}\.(?:vtt|srt|ass|ttml|srv[123])$")
 
 
 def _path_cf_key(p: Path) -> str:
@@ -216,40 +330,117 @@ def _path_cf_key(p: Path) -> str:
         return str(p).casefold()
 
 
-def _folder_has_foreign_videos(folder: Path, owned_keys: set) -> bool:
-    """資料夾內是否存在不屬於「所選場次」的影片檔（共用資料夾防誤刪判定）。"""
-    try:
-        for f in Path(folder).iterdir():
-            if f.is_file() and f.suffix.lower() in _VOD_VIDEO_FILE_EXTS and _path_cf_key(f) not in owned_keys:
-                return True
-    except OSError:
-        return False
+def _is_strict_companion_for_stems(
+    filename: str,
+    owned_stems: Sequence[str],
+    *,
+    allowed_exact_suffixes: frozenset = _COMPANION_EXACT_SUFFIXES,
+    allow_lang_subs: bool = True,
+) -> bool:
+    """精準比對同主檔名伴隨檔後綴（絕不使用寬鬆 stem + '_' 前綴誤傷他場檔案）。"""
+    low = filename.casefold()
+    for stem in owned_stems:
+        if not stem or not low.startswith(stem):
+            continue
+        rest = low[len(stem):]
+        if rest in allowed_exact_suffixes:
+            return True
+        if allow_lang_subs and _COMPANION_SUB_LANG_RE.fullmatch(rest):
+            return True
     return False
 
 
-def _shared_folder_owned_targets(folder: Path, owned_keys: set, extra_assets: Sequence[Path]) -> List[Path]:
-    """共用資料夾內僅收集屬於所選場次的影片與同主檔名伴隨檔，絕不整夾刪除。"""
+def _folder_has_foreign_videos(
+    folder: Path,
+    owned_keys: set,
+    owned_extra_keys: Optional[set] = None,
+) -> bool:
+    """資料夾內是否存在不屬於「所選場次」的影片、純音訊或他場 .info.json（Fail-Closed 防誤刪判定）。"""
+    if _is_symlink_or_reparse_point(folder):
+        return True
+    extra_keys = owned_extra_keys or set()
+    try:
+        children = list(Path(folder).iterdir())
+        owned_stems: set = set()
+        for f in children:
+            if _is_symlink_or_reparse_point(f):
+                return True
+            if not f.is_file():
+                continue
+            k = _path_cf_key(f)
+            if k in owned_keys:
+                owned_stems.add(f.stem.casefold())
+            elif k in extra_keys:
+                low_f = f.name.casefold()
+                if low_f.endswith(".info.json"):
+                    owned_stems.add(low_f[: -len(".info.json")])
+                else:
+                    owned_stems.add(f.stem.casefold())
+
+        for f in children:
+            if not f.is_file():
+                continue
+            k = _path_cf_key(f)
+            ext = f.suffix.lower()
+            low = f.name.casefold()
+            if ext in _VOD_VIDEO_FILE_EXTS:
+                if k not in owned_keys:
+                    return True
+            elif ext in _VOD_AUDIO_FILE_EXTS:
+                if k not in owned_keys and f.stem.casefold() not in owned_stems:
+                    return True
+            elif low.endswith(".info.json"):
+                info_stem = low[: -len(".info.json")]
+                if k not in extra_keys and k not in owned_keys and info_stem not in owned_stems:
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def _shared_folder_owned_targets(
+    folder: Path,
+    owned_keys: set,
+    extra_assets: Sequence[Path],
+    *,
+    video_and_chat_only: bool = False,
+) -> List[Path]:
+    """共用資料夾內僅收集屬於所選場次的影片與嚴格同主檔名伴隨檔，絕不整夾刪除或寬鬆前綴誤刪。"""
+    if _is_symlink_or_reparse_point(folder):
+        return []
     folder_key = _path_cf_key(folder)
     targets: dict[str, Path] = {}
     owned_stems: List[str] = []
     try:
-        children = [f for f in Path(folder).iterdir() if f.is_file()]
+        children = [f for f in Path(folder).iterdir() if not _is_symlink_or_reparse_point(f) and f.is_file()]
     except OSError:
         return []
     for f in children:
         if _path_cf_key(f) in owned_keys:
             targets[_path_cf_key(f)] = f
             owned_stems.append(f.stem.casefold())
+
+    allowed_suffixes = _VIDEO_AND_CHAT_COMPANION_SUFFIXES if video_and_chat_only else _COMPANION_EXACT_SUFFIXES
+    allow_lang_subs = not video_and_chat_only
     for f in children:
         k = _path_cf_key(f)
         if k in targets or f.suffix.lower() in _VOD_VIDEO_FILE_EXTS:
             continue
-        low = f.name.casefold()
-        if any(low.startswith(stem + ".") or low.startswith(stem + "_") for stem in owned_stems):
+        if _is_strict_companion_for_stems(
+            f.name,
+            owned_stems,
+            allowed_exact_suffixes=allowed_suffixes,
+            allow_lang_subs=allow_lang_subs,
+        ):
             targets[k] = f
     for ap in extra_assets:
         try:
-            if ap.is_file() and _path_cf_key(ap.parent) == folder_key and ap.suffix.lower() not in _VOD_VIDEO_FILE_EXTS:
+            if (
+                not _is_symlink_or_reparse_point(ap)
+                and ap.is_file()
+                and _path_cf_key(ap.parent) == folder_key
+                and ap.suffix.lower() not in _VOD_VIDEO_FILE_EXTS
+            ):
                 targets[_path_cf_key(ap)] = ap
         except OSError:
             continue
@@ -265,14 +456,38 @@ def collect_managed_vod_delete_targets(
     """
     依刪除模式安全收集受管刪除目標：
     - 嚴格保護 downloads/、clips/、video_downloads/、image_downloads/ 根目錄本身。
+    - 逐層攔截符號連結與 Windows NTFS 接合點，絕不穿透刪除外部目錄。
     - 嚴格保護外部匯入影片所在的任意外部資料夾，不整夾刪除。
-    - mode == 'all' / 'downloads_all' 會完整收集同場歸併之側錄目錄與 VOD 目錄（含 .live_chat.json 等全部伴隨檔）。
+    - 共用子資料夾於所有模式（含 video_and_chat）均僅刪所選場次登記檔與嚴格同主檔名伴隨檔。
     """
-    dl_root = Path(downloads_dir).resolve()
-    cb_root = Path(clips_base).resolve() if clips_base is not None else (dl_root.parent / "clips").resolve()
+    dl_raw = Path(downloads_dir)
+    if _is_symlink_or_reparse_point(dl_raw):
+        return []
+    try:
+        dl_root = dl_raw.resolve()
+    except (OSError, RuntimeError):
+        return []
+    if _is_symlink_or_reparse_point(dl_root):
+        return []
+
+    cb_raw = Path(clips_base) if clips_base is not None else (dl_root.parent / "clips")
+    cb_safe = not _is_symlink_or_reparse_point(cb_raw)
+    cb_root: Optional[Path] = None
+    if cb_safe:
+        try:
+            cb_root = cb_raw.resolve()
+            if _is_symlink_or_reparse_point(cb_root):
+                cb_safe = False
+                cb_root = None
+        except (OSError, RuntimeError):
+            cb_safe = False
+            cb_root = None
+
     seen: dict[str, Path] = {}
 
     def _add_target(p: Path) -> None:
+        if _is_symlink_or_reparse_point(p):
+            return
         # Collaboration folders are managed by their projects.
         try:
             p.resolve().relative_to(dl_root / "collabs")
@@ -281,33 +496,62 @@ def collect_managed_vod_delete_targets(
             pass
         except (OSError, RuntimeError):
             return
+        # 逐層防重解析點驗證：目標必位於 dl_root 或 cb_root 內且鏈路上無符號連結／接合點
+        inside_dl = False
+        inside_cb = False
         try:
-            key = str(p.resolve()).casefold()
+            p_res = p.resolve()
+            try:
+                p_res.relative_to(dl_root)
+                inside_dl = p_res != dl_root and not _has_reparse_in_chain(p, dl_root)
+            except ValueError:
+                inside_dl = False
+            if cb_safe and cb_root is not None:
+                try:
+                    p_res.relative_to(cb_root)
+                    inside_cb = p_res != cb_root and not _has_reparse_in_chain(p, cb_root)
+                except ValueError:
+                    inside_cb = False
         except (OSError, RuntimeError):
-            key = str(p).casefold()
+            return
+        if not (inside_dl or inside_cb):
+            return
+        key = str(p_res).casefold()
         if key not in seen:
             seen[key] = p
 
     def _is_inside_downloads(p: Path) -> bool:
+        if _is_symlink_or_reparse_point(p) or _has_reparse_in_chain(p, dl_root):
+            return False
         try:
-            p.resolve().relative_to(dl_root)
-            return p.resolve() != dl_root
+            p_res = p.resolve()
+            p_res.relative_to(dl_root)
+            return p_res != dl_root
         except (OSError, RuntimeError, ValueError):
             return False
 
     owned_video_keys: set = set()
+    owned_extra_keys: set = set()
     for _oe in entries:
         if _oe.is_external and mode != "clips_only":
             continue
-        if _oe.video_path:
-            owned_video_keys.add(_path_cf_key(_oe.video_path))
+        if _oe.video_path and not _is_symlink_or_reparse_point(Path(_oe.video_path)):
+            owned_video_keys.add(_path_cf_key(Path(_oe.video_path)))
         for _seg in (_oe.segments or []):
             if isinstance(_seg, dict) and str(_seg.get("path") or "").strip():
-                owned_video_keys.add(_path_cf_key(Path(str(_seg.get("path")))))
+                _sp = Path(str(_seg.get("path")))
+                if not _is_symlink_or_reparse_point(_sp):
+                    owned_video_keys.add(_path_cf_key(_sp))
+        for _attr in ("chat_path", "subtitle_path", "info_path"):
+            _ep = getattr(_oe, _attr, None)
+            if _ep and not _is_symlink_or_reparse_point(Path(_ep)):
+                owned_extra_keys.add(_path_cf_key(Path(_ep)))
 
     def _add_folder_or_owned(folder: Path, extra_assets: Sequence[Path]) -> bool:
         """回傳 True 表示該資料夾為共用資料夾（只刪屬於所選場次的檔案）。"""
-        if _folder_has_foreign_videos(folder, owned_video_keys):
+        if _is_symlink_or_reparse_point(folder):
+            return True
+        if _folder_has_foreign_videos(folder, owned_video_keys, owned_extra_keys=owned_extra_keys):
             for fp in _shared_folder_owned_targets(folder, owned_video_keys, extra_assets):
                 _add_target(fp)
             return True
@@ -321,46 +565,72 @@ def collect_managed_vod_delete_targets(
         extra_assets = [
             Path(p) for p in (getattr(e, "chat_path", None), getattr(e, "subtitle_path", None), getattr(e, "info_path", None)) if p
         ]
-        shared_names = {f.name for f in managed_dl_folders if _folder_has_foreign_videos(f, owned_video_keys)}
+        shared_names = {
+            f.name
+            for f in managed_dl_folders
+            if _folder_has_foreign_videos(f, owned_video_keys, owned_extra_keys=owned_extra_keys)
+        }
         segment_paths = [
             Path(str(seg.get("path")))
             for seg in (e.segments or [])
             if isinstance(seg, dict) and str(seg.get("path") or "").strip()
         ]
         safe_clip_dirs: List[Path] = []
-        if e.clip_dir and e.clip_dir.is_dir() and _is_safe_managed_subdir(e.clip_dir, cb_root) and e.clip_dir.name not in shared_names:
-            safe_clip_dirs.append(e.clip_dir)
-        for sub_dl in managed_dl_folders:
-            if sub_dl.name in shared_names:
-                continue
-            cand_clip = cb_root / sub_dl.name
-            if cand_clip.is_dir() and _is_safe_managed_subdir(cand_clip, cb_root):
-                safe_clip_dirs.append(cand_clip)
+        if cb_safe and cb_root is not None:
+            if (
+                e.clip_dir
+                and not _is_symlink_or_reparse_point(e.clip_dir)
+                and e.clip_dir.is_dir()
+                and _is_safe_managed_subdir(e.clip_dir, cb_root)
+                and e.clip_dir.name not in shared_names
+            ):
+                safe_clip_dirs.append(e.clip_dir)
+            for sub_dl in managed_dl_folders:
+                if sub_dl.name in shared_names:
+                    continue
+                cand_clip = cb_root / sub_dl.name
+                if (
+                    not _is_symlink_or_reparse_point(cand_clip)
+                    and cand_clip.is_dir()
+                    and _is_safe_managed_subdir(cand_clip, cb_root)
+                ):
+                    safe_clip_dirs.append(cand_clip)
 
         if mode == "video_only":
-            if e.video_path and e.video_path.is_file() and _is_inside_downloads(e.video_path):
+            if e.video_path and not _is_symlink_or_reparse_point(e.video_path) and e.video_path.is_file() and _is_inside_downloads(e.video_path):
                 _add_target(e.video_path)
             for sp in segment_paths:
-                if sp.is_file() and _is_inside_downloads(sp):
+                if not _is_symlink_or_reparse_point(sp) and sp.is_file() and _is_inside_downloads(sp):
                     _add_target(sp)
         elif mode == "video_and_chat":
-            if e.video_path and e.video_path.is_file() and _is_inside_downloads(e.video_path):
+            if e.video_path and not _is_symlink_or_reparse_point(e.video_path) and e.video_path.is_file() and _is_inside_downloads(e.video_path):
                 _add_target(e.video_path)
             for sp in segment_paths:
-                if sp.is_file() and _is_inside_downloads(sp):
+                if not _is_symlink_or_reparse_point(sp) and sp.is_file() and _is_inside_downloads(sp):
                     _add_target(sp)
-            if e.chat_path and e.chat_path.is_file() and _is_inside_downloads(e.chat_path):
+            if e.chat_path and not _is_symlink_or_reparse_point(e.chat_path) and e.chat_path.is_file() and _is_inside_downloads(e.chat_path):
                 _add_target(e.chat_path)
             for folder in managed_dl_folders:
-                for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
-                    for fp in folder.glob(pat):
-                        if fp.is_file():
-                            _add_target(fp)
+                if folder.name in shared_names:
+                    # 共用子資料夾僅刪所選場次登記之影片／分段／聊天室與嚴格同主檔名伴隨檔，禁止整夾無差別 glob
+                    chat_extra = [Path(e.chat_path)] if e.chat_path else []
+                    for fp in _shared_folder_owned_targets(
+                        folder,
+                        owned_video_keys,
+                        chat_extra,
+                        video_and_chat_only=True,
+                    ):
+                        _add_target(fp)
+                else:
+                    for pat in ("*.m4a", "*.webm", "*.opus", "*.mp3", "*.wav", "*.live_chat.json", "*.twitch_chat.jsonl", "*.danmaku.xml"):
+                        for fp in folder.glob(pat):
+                            if not _is_symlink_or_reparse_point(fp) and fp.is_file():
+                                _add_target(fp)
         elif mode == "downloads_all":
             for folder in managed_dl_folders:
                 _add_folder_or_owned(folder, extra_assets)
             for sp in segment_paths:
-                if sp.is_file() and _is_inside_downloads(sp):
+                if not _is_symlink_or_reparse_point(sp) and sp.is_file() and _is_inside_downloads(sp):
                     if not any(sp.resolve().parent == f.resolve() for f in managed_dl_folders):
                         _add_target(sp)
         elif mode == "clips_only":
@@ -371,7 +641,7 @@ def collect_managed_vod_delete_targets(
             for folder in managed_dl_folders:
                 _add_folder_or_owned(folder, extra_assets)
             for sp in segment_paths:
-                if sp.is_file() and _is_inside_downloads(sp):
+                if not _is_symlink_or_reparse_point(sp) and sp.is_file() and _is_inside_downloads(sp):
                     if not any(sp.resolve().parent == f.resolve() for f in managed_dl_folders):
                         _add_target(sp)
             for cd in safe_clip_dirs:
@@ -2978,11 +3248,21 @@ class VodLibraryWindow(tk.Toplevel):
         removed_keys: List[str] = []
         deleted_paths: List[Path] = []
         failed: List[str] = []
+        selected_folder_names = {e.folder_name for e in entries}
+        other_clip_dir_keys = {
+            _path_cf_key(other.clip_dir)
+            for other in (getattr(self, "_all_entries", None) or [])
+            if getattr(other, "folder_name", None) not in selected_folder_names and getattr(other, "clip_dir", None)
+        }
 
         for entry in entries:
             entry_failed = False
             try:
-                if entry.video_path and entry.video_path.is_file():
+                if entry.video_path and _is_symlink_or_reparse_point(entry.video_path):
+                    entry_failed = True
+                    failed.append(f"{entry.video_path}（符號連結或重解析點，已拒絕刪除）")
+                    self.app.log(tr_log(f"[外部直播刪除] 已拒絕刪除符號連結原始影片：{entry.video_path}"))
+                elif entry.video_path and entry.video_path.is_file():
                     entry.video_path.unlink()
                     deleted_paths.append(entry.video_path)
                     self.app.log(tr_log(f"[外部直播刪除] 已刪除原始影片：{entry.video_path}"))
@@ -2990,7 +3270,7 @@ class VodLibraryWindow(tk.Toplevel):
                 entry_failed = True
                 failed.append(f"{entry.video_path}（{exc}）")
             try:
-                if entry.clip_dir.is_dir():
+                if entry.clip_dir and (_is_symlink_or_reparse_point(entry.clip_dir) or entry.clip_dir.is_dir()):
                     clips_root = Path(
                         self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips")
                     )
@@ -2998,8 +3278,10 @@ class VodLibraryWindow(tk.Toplevel):
                         entry_failed = True
                         failed.append(f"{entry.clip_dir}（非受管切片資料夾，已拒絕刪除）")
                         self.app.log(tr_log(f"[外部直播刪除] 已拒絕刪除非受管切片路徑：{entry.clip_dir}"))
+                    elif _path_cf_key(entry.clip_dir) in other_clip_dir_keys:
+                        self.app.log(tr_log(f"[外部直播刪除] 切片資料夾與其他場次共用，已保留：{entry.clip_dir}"))
                     else:
-                        shutil.rmtree(entry.clip_dir)
+                        _safe_rmtree_no_reparse(entry.clip_dir)
                         deleted_paths.append(entry.clip_dir)
                         self.app.log(tr_log(f"[外部直播刪除] 已刪除切片資料夾：{entry.clip_dir}"))
             except OSError as exc:
@@ -3342,9 +3624,18 @@ class VodLibraryWindow(tk.Toplevel):
 
         for target_p in targets:
             try:
+                if _is_symlink_or_reparse_point(target_p):
+                    raise OSError(tr_log(f"符號連結或重解析點，已拒絕刪除：{target_p}"))
                 if target_p.is_dir():
-                    shutil.rmtree(target_p)
+                    if not (
+                        _is_safe_managed_subdir(target_p, downloads_dir)
+                        or _is_safe_managed_subdir(target_p, clips_base)
+                    ):
+                        raise OSError(tr_log(f"非受管目錄，已拒絕刪除：{target_p}"))
+                    _safe_rmtree_no_reparse(target_p)
                 elif target_p.is_file():
+                    if _has_reparse_in_chain(target_p, downloads_dir) and _has_reparse_in_chain(target_p, clips_base):
+                        raise OSError(tr_log(f"路徑含符號連結或重解析點，已拒絕刪除：{target_p}"))
                     target_p.unlink()
                 else:
                     continue
@@ -3450,7 +3741,37 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
+        clips_base = Path(self.app.out_dir_var.get().strip() or (Path(__file__).resolve().parent / "clips"))
+        clips_base_safe = not _is_symlink_or_reparse_point(clips_base)
+        clips_base_res: Optional[Path] = None
+        if clips_base_safe:
+            try:
+                clips_base_res = clips_base.resolve()
+                if _is_symlink_or_reparse_point(clips_base_res):
+                    clips_base_safe = False
+                    clips_base_res = None
+            except (OSError, RuntimeError):
+                clips_base_safe = False
+                clips_base_res = None
+
+        def _is_safe_managed_clip_file(cp: Path) -> bool:
+            if not clips_base_safe or clips_base_res is None:
+                return False
+            if _is_symlink_or_reparse_point(cp) or _has_reparse_in_chain(cp, clips_base_res):
+                return False
+            try:
+                cp_res = cp.resolve()
+                cp_res.relative_to(clips_base_res)
+                if cp_res == clips_base_res:
+                    return False
+                if _is_symlink_or_reparse_point(cp_res):
+                    return False
+                return cp.is_file()
+            except (OSError, RuntimeError, ValueError):
+                return False
+
         targets: List[Path] = []
+        rejected_unsafe: List[str] = []
 
         for iid in sel:
 
@@ -3462,12 +3783,15 @@ class VodLibraryWindow(tk.Toplevel):
 
                     cp = self._current_clips[pos][0]
 
-                    if cp.is_file():
-
+                    if _is_safe_managed_clip_file(cp):
                         targets.append(cp)
+                    elif _is_symlink_or_reparse_point(cp) or cp.exists():
+                        rejected_unsafe.append(f"{cp}（非受管切片路徑或符號連結，已拒絕刪除）")
+                        self.app.log(tr_log(f"[直播庫刪除切片] 已拒絕刪除不安全路徑：{cp}"))
 
         if not targets:
-
+            if rejected_unsafe:
+                self._show_delete_failed_dialog(rejected_unsafe, ok_cnt=0)
             return
 
         detail_txt = "\n".join(f"• {p}" for p in targets)
@@ -3484,13 +3808,21 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        failed: List[str] = []
+        # 刪除前若分頁 1 正載入這些切片，先安全卸載釋放檔案控制碼
+        if hasattr(self.app, "_unload_media_for_deleted_targets"):
+            self.app._unload_media_for_deleted_targets(targets, [])
+
+        ok_cnt = 0
+        failed: List[str] = list(rejected_unsafe)
 
         for p in targets:
 
             try:
+                if not _is_safe_managed_clip_file(p):
+                    raise OSError(tr_log("非受管切片路徑或符號連結，已拒絕刪除"))
 
                 p.unlink()
+                ok_cnt += 1
 
                 self._clip_meta_cache.pop(p, None)
 
@@ -3498,13 +3830,13 @@ class VodLibraryWindow(tk.Toplevel):
 
             except Exception as exc:
 
-                failed.append(f"{p.name}（{exc}）")
+                failed.append(f"{p}（{exc}）")
 
         self.refresh_library()
 
         if failed:
 
-            messagebox.showwarning(tr_log("部分刪除失敗"), tr_log("以下切片無法刪除（可能正被開啟中）：\n" + "\n".join(failed[:5])), parent=self)
+            self._show_delete_failed_dialog(failed, ok_cnt=ok_cnt)
 
 
 

@@ -12331,20 +12331,24 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             exe_root.parent.mkdir(parents=True, exist_ok=True)
             exe_root.write_bytes(b"MZ")
 
-            with patch.dict(os.environ, {"VTCLIP_STREAMLINK_BIN": ""}, clear=False), \
-                 patch("bot.shutil.which", return_value=r"C:\Program Files\Streamlink\bin\streamlink.exe"):
+            path_dir = root / "sys_path_bin"
+            path_dir.mkdir(parents=True, exist_ok=True)
+            sys_exe = path_dir / ("streamlink.exe" if os.name == "nt" else "streamlink")
+            sys_exe.write_bytes(b"MZ")
+
+            with patch.dict(os.environ, {"VTCLIP_STREAMLINK_BIN": "", "PATH": str(path_dir)}, clear=False):
                 # 1. 有 bin/streamlink/streamlink.exe 時優先於 PATH
                 self.assertEqual(bot.find_streamlink_executable(root), str(exe_root))
                 # 2. 有 bin/streamlink/bin/streamlink.exe 時優先於 bin/streamlink/streamlink.exe
                 exe_sub.parent.mkdir(parents=True, exist_ok=True)
                 exe_sub.write_bytes(b"MZ")
                 self.assertEqual(bot.find_streamlink_executable(root), str(exe_sub))
-                # 3. 兩者皆無時退回 PATH
+                # 3. 兩者皆無時退回安全 PATH
                 exe_sub.unlink()
                 exe_root.unlink()
                 self.assertEqual(
                     bot.find_streamlink_executable(root),
-                    r"C:\Program Files\Streamlink\bin\streamlink.exe",
+                    str(sys_exe),
                 )
 
         # 版本解析與廣告旗標規則
@@ -28497,6 +28501,780 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             if isinstance(node, ast.ImportFrom) and node.module == "typing":
                 for alias in node.names:
                     self.assertNotEqual(alias.name, "Callable")
+
+    def test_s15_107_111_117_ui_vod_library_delete_safety(self) -> None:
+        """S15 #107/#111/#117：驗證受管目錄防重解析點與保留根名、共用資料夾精準刪檔與切片安全刪除全量報錯。"""
+        import stat
+        import types
+        import ui_vod_library
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            dl_root = base / "downloads"
+            clips_root = base / "clips"
+            dl_root.mkdir()
+            clips_root.mkdir()
+
+            # --- #107: 修正 _PROTECTED_ROOT_NAMES 死碼與專案受管根目錄保護 ---
+            for bad_name in ("downloads", "clips", "video_downloads", "image_downloads", "Downloads"):
+                nested_bad = dl_root / bad_name
+                nested_bad.mkdir(exist_ok=True)
+                self.assertFalse(ui_vod_library._is_safe_managed_subdir(nested_bad, dl_root))
+            good_sub = dl_root / "vod_ok_01"
+            good_sub.mkdir()
+            self.assertTrue(ui_vod_library._is_safe_managed_subdir(good_sub, dl_root))
+
+            # --- #107: 模擬 Windows NTFS 重解析點（FILE_ATTRIBUTE_REPARSE_POINT），驗證 _is_safe_managed_subdir 與 _safe_rmtree_no_reparse 拒絕穿透 ---
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            junction_dir = dl_root / "evil_junction"
+            junction_dir.mkdir()
+            victim_file = junction_dir / "victim.txt"
+            victim_file.write_text("keep-me", encoding="utf-8")
+
+            real_lstat = os.lstat
+
+            def _fake_lstat_reparse(p: str):
+                st = real_lstat(p)
+                if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(str(junction_dir))):
+                    return types.SimpleNamespace(
+                        st_mode=st.st_mode,
+                        st_file_attributes=reparse_flag,
+                        st_mtime=st.st_mtime,
+                        st_size=st.st_size,
+                    )
+                return st
+
+            with mock.patch.object(ui_vod_library.os, "lstat", side_effect=_fake_lstat_reparse):
+                self.assertTrue(ui_vod_library._is_symlink_or_reparse_point(junction_dir))
+                self.assertFalse(ui_vod_library._is_safe_managed_subdir(junction_dir, dl_root))
+                with self.assertRaises(OSError):
+                    ui_vod_library._safe_rmtree_no_reparse(junction_dir)
+                # 巢狀接合點同樣拒絕遞迴內容
+                parent_holder = dl_root / "holder_with_junction"
+                parent_holder.mkdir()
+                inner_j = parent_holder / "inner"
+                inner_j.mkdir()
+                inner_victim = inner_j / "secret.txt"
+                inner_victim.write_text("intact", encoding="utf-8")
+
+                def _fake_lstat_inner(p: str):
+                    st = real_lstat(p)
+                    if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(str(inner_j))):
+                        return types.SimpleNamespace(
+                            st_mode=st.st_mode,
+                            st_file_attributes=reparse_flag,
+                            st_mtime=st.st_mtime,
+                            st_size=st.st_size,
+                        )
+                    return st
+
+                with mock.patch.object(ui_vod_library.os, "lstat", side_effect=_fake_lstat_inner):
+                    with self.assertRaises(OSError):
+                        ui_vod_library._safe_rmtree_no_reparse(parent_holder)
+                self.assertTrue(inner_victim.is_file())
+            self.assertTrue(victim_file.is_file())
+
+            # 正常巢狀目錄應可由 _safe_rmtree_no_reparse 完整清除
+            normal_dir = dl_root / "normal_clean"
+            (normal_dir / "nested").mkdir(parents=True)
+            (normal_dir / "nested" / "a.txt").write_text("ok", encoding="utf-8")
+            ui_vod_library._safe_rmtree_no_reparse(normal_dir)
+            self.assertFalse(normal_dir.exists())
+
+            # --- #111: 共用資料夾 video_and_chat 精準刪檔、Fail-Closed 與移除 stem+"_" 誤殺 ---
+            shared = dl_root / "shared_room"
+            shared.mkdir()
+            a_mp4 = shared / "stream.mp4"
+            a_chat = shared / "stream.live_chat.json"
+            a_m4a = shared / "stream.m4a"
+            a_info = shared / "stream.info.json"
+            a_sub = shared / "stream.zh-Hant.vtt"
+            b_mp4 = shared / "stream_2.mp4"
+            b_chat = shared / "stream_2.live_chat.json"
+            b_mp3 = shared / "stream_2.mp3"
+            b_info = shared / "stream_2.info.json"
+            for fp in (a_mp4, a_chat, a_m4a, a_info, a_sub, b_mp4, b_chat, b_mp3, b_info):
+                fp.write_bytes(b"data")
+
+            entry_a = LocalVodEntry(
+                folder_name="shared_room",
+                title="Stream A",
+                video_path=a_mp4,
+                chat_path=a_chat,
+                subtitle_path=a_sub,
+                info_path=a_info,
+                clip_dir=clips_root / "shared_room",
+                clip_files=[],
+                mtime=1700000000.0,
+            )
+
+            # mode == "video_and_chat" 遇共用資料夾不得無差別 glob 誤刪他場音訊／彈幕
+            vc_targets = ui_vod_library.collect_managed_vod_delete_targets(
+                [entry_a], dl_root, "video_and_chat", clips_base=clips_root
+            )
+            vc_res = {p.resolve() for p in vc_targets}
+            self.assertIn(a_mp4.resolve(), vc_res)
+            self.assertIn(a_chat.resolve(), vc_res)
+            self.assertIn(a_m4a.resolve(), vc_res)
+            self.assertNotIn(a_info.resolve(), vc_res)
+            self.assertNotIn(b_mp4.resolve(), vc_res)
+            self.assertNotIn(b_chat.resolve(), vc_res)
+            self.assertNotIn(b_mp3.resolve(), vc_res)
+            self.assertNotIn(b_info.resolve(), vc_res)
+
+            # _shared_folder_owned_targets 嚴禁 stem + "_" 前綴匹配誤傷 stream_2.*
+            owned_targets = ui_vod_library._shared_folder_owned_targets(
+                shared, {ui_vod_library._path_cf_key(a_mp4)}, [a_chat, a_sub, a_info]
+            )
+            owned_res = {p.resolve() for p in owned_targets}
+            self.assertIn(a_sub.resolve(), owned_res)
+            self.assertNotIn(b_chat.resolve(), owned_res)
+            self.assertNotIn(b_mp3.resolve(), owned_res)
+            self.assertNotIn(b_info.resolve(), owned_res)
+
+            # _folder_has_foreign_videos：Fail-Closed（OSError -> True）且偵測純音訊與他場 .info.json
+            self.assertTrue(ui_vod_library._folder_has_foreign_videos(dl_root / "nonexistent_xyz", set()))
+            audio_only_shared = dl_root / "audio_shared"
+            audio_only_shared.mkdir()
+            only_a = audio_only_shared / "vodA.mp4"
+            foreign_audio = audio_only_shared / "vodB.mp3"
+            only_a.write_bytes(b"v")
+            foreign_audio.write_bytes(b"a")
+            self.assertTrue(
+                ui_vod_library._folder_has_foreign_videos(
+                    audio_only_shared, {ui_vod_library._path_cf_key(only_a)}
+                )
+            )
+            foreign_audio.unlink()
+            foreign_info = audio_only_shared / "vodB.info.json"
+            foreign_info.write_text("{}", encoding="utf-8")
+            self.assertTrue(
+                ui_vod_library._folder_has_foreign_videos(
+                    audio_only_shared, {ui_vod_library._path_cf_key(only_a)}
+                )
+            )
+
+            # _delete_external_vods_and_clips：他場共用同一 clip_dir 時保留該切片資料夾
+            shared_ext_clips = clips_root / "shared_ext_clips"
+            shared_ext_clips.mkdir()
+            (shared_ext_clips / "01_keep.mp4").write_bytes(b"clip")
+            ext_v1 = base / "ext1.mp4"
+            ext_v2 = base / "ext2.mp4"
+            ext_v1.write_bytes(b"1")
+            ext_v2.write_bytes(b"2")
+            ext_e1 = LocalVodEntry(
+                folder_name="ext_1", title="Ext 1", video_path=ext_v1, chat_path=None,
+                clip_dir=shared_ext_clips, clip_files=[], mtime=1.0, is_external=True,
+            )
+            ext_e2 = LocalVodEntry(
+                folder_name="ext_2", title="Ext 2", video_path=ext_v2, chat_path=None,
+                clip_dir=shared_ext_clips, clip_files=[], mtime=2.0, is_external=True,
+            )
+            ext_app = types.SimpleNamespace(
+                out_dir_var=types.SimpleNamespace(get=lambda: str(clips_root)),
+                log=mock.Mock(),
+                external_vod_records={},
+                vod_group_map={},
+                _unload_media_for_deleted_targets=mock.Mock(),
+                _cleanup_deleted_vod_metadata=mock.Mock(),
+                _save_config=mock.Mock(),
+            )
+            ext_self = types.SimpleNamespace(
+                app=ext_app,
+                _all_entries=[ext_e1, ext_e2],
+                _get_selected_vod_entries=lambda: [ext_e1],
+                _ask_fitted_confirmation=lambda *a, **k: True,
+                refresh_library=mock.Mock(),
+                _show_delete_failed_dialog=mock.Mock(),
+            )
+            ui_vod_library.VodLibraryWindow._delete_external_vods_and_clips(ext_self)
+            self.assertFalse(ext_v1.exists())
+            self.assertTrue((shared_ext_clips / "01_keep.mp4").is_file())
+
+            # --- #117: _delete_selected_clips 驗證受管邊界、先卸載媒體、全量顯示 7 筆完整路徑不截斷 ---
+            clip_sub = clips_root / "vod_clips"
+            clip_sub.mkdir()
+            outside_clip = base / "outside_clip.mp4"
+            outside_clip.write_bytes(b"out")
+            managed_clips: list[Path] = []
+            for idx in range(7):
+                cp = clip_sub / f"0{idx + 1}_(000010-000020)clip.mp4"
+                cp.write_bytes(b"mp4")
+                managed_clips.append(cp)
+
+            all_selected_clips = [(cp, None) for cp in managed_clips] + [(outside_clip, None)]
+            call_order: list[str] = []
+
+            def _record_unload(targets, fnames):
+                call_order.append(f"unload:{len(targets)}:{len(fnames)}")
+
+            real_unlink = Path.unlink
+
+            def _fail_managed_unlink(self_p: Path, *args, **kwargs):
+                if self_p in managed_clips:
+                    call_order.append("unlink")
+                    raise PermissionError("locked")
+                return real_unlink(self_p, *args, **kwargs)
+
+            clip_app = types.SimpleNamespace(
+                out_dir_var=types.SimpleNamespace(get=lambda: str(clips_root)),
+                log=mock.Mock(),
+                _unload_media_for_deleted_targets=mock.Mock(side_effect=_record_unload),
+            )
+            clip_self = types.SimpleNamespace(
+                app=clip_app,
+                clip_tree=types.SimpleNamespace(selection=lambda: tuple(str(i) for i in range(len(all_selected_clips)))),
+                _current_clips=all_selected_clips,
+                _clip_meta_cache={},
+                _ask_fitted_confirmation=lambda *a, **k: True,
+                refresh_library=mock.Mock(),
+                _show_delete_failed_dialog=mock.Mock(),
+            )
+            with mock.patch.object(Path, "unlink", _fail_managed_unlink):
+                ui_vod_library.VodLibraryWindow._delete_selected_clips(clip_self)
+
+            # 必須先卸載媒體控制碼再嘗試刪除，且外部切片不得被刪除
+            self.assertTrue(outside_clip.is_file())
+            self.assertEqual(call_order[0], "unload:7:0")
+            clip_self._show_delete_failed_dialog.assert_called_once()
+            failed_list = clip_self._show_delete_failed_dialog.call_args[0][0]
+            # 7 筆鎖檔失敗 + 1 筆非受管外部路徑 = 共 8 筆全部列出，絕不截斷前 5 筆，且皆含完整路徑
+            self.assertEqual(len(failed_list), 8)
+            self.assertTrue(any(str(managed_clips[-1]) in item for item in failed_list))
+            self.assertTrue(any(str(outside_clip) in item for item in failed_list))
+
+    def test_s15_108_109_110_112_113_bot_and_auth_cdp_security(self) -> None:
+        """S15 #108/#109/#110/#112/#113：驗證工具防劫持與環境剝離、僅本機與 SSRF/CRLF 防護、側錄死鎖與競態、Cookie ACL 與脫敏。"""
+        import ast
+        import auth_cdp
+        import io
+        import local_bridge
+        import time
+
+        # --- #108 & #113: AST 靜態驗證 bot.py 不裸呼 shutil.which、無 D:\node.js、不匯入 auth_cdp 私有符號 ---
+        bot_src = (PROJECT_ROOT / "bot.py").read_text(encoding="utf-8")
+        self.assertNotIn("shutil.which(", bot_src)
+        self.assertNotIn("D:\\node.js", bot_src)
+        self.assertNotIn('["taskkill"', bot_src)
+        bot_tree = ast.parse(bot_src, filename="bot.py")
+        for node in ast.walk(bot_tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "auth_cdp":
+                for alias in node.names:
+                    if alias.name == "resolve_browser_auth":
+                        continue
+                    self.assertFalse(
+                        alias.name.startswith("_"),
+                        f"bot.py 不應直接匯入 auth_cdp 私有符號：{alias.name}",
+                    )
+
+        # --- #108: 環境變數剝離機密鍵並注入 UTF-8（假金鑰以字串拼接動態組裝） ---
+        fake_gem = "AIza" + "SyDummyKeyForEnvTest12345"
+        fake_oai = "sk-" + "proj-DummyOpenAIKey987654"
+        fake_hf = "hf_" + "DummyHuggingFaceToken1234"
+        clean_env = bot._build_tool_subprocess_env({
+            "PATH": r"C:\Windows\System32",
+            "GEMINI_API_KEY": fake_gem,
+            "OPENAI_API_KEY": fake_oai,
+            "HF_TOKEN": fake_hf,
+            "VTPULSE_BRIDGE_TOKEN": "tok_" + "secret_001",
+            "CUSTOM_SECRET": "sec_" + "value",
+        })
+        self.assertEqual(clean_env.get("PYTHONUTF8"), "1")
+        self.assertEqual(clean_env.get("PYTHONIOENCODING"), "utf-8")
+        for secret_k in ("GEMINI_API_KEY", "OPENAI_API_KEY", "HF_TOKEN", "VTPULSE_BRIDGE_TOKEN", "CUSTOM_SECRET"):
+            self.assertNotIn(secret_k, clean_env)
+
+        # --- #108: _resolve_tool_bin 與 find_streamlink_executable 拒絕相對 PATH、.bat 與 CWD ---
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            cwd_dir = td / "cwd_trap"
+            cwd_dir.mkdir()
+            if os.name == "nt":
+                (cwd_dir / "faketool.exe").write_bytes(b"MZ")
+                (cwd_dir / "faketool.bat").write_text("@echo evil", encoding="utf-8")
+                (cwd_dir / "streamlink.bat").write_text("@echo evil", encoding="utf-8")
+            with mock.patch.object(Path, "cwd", return_value=cwd_dir), \
+                 mock.patch.dict(os.environ, {"PATH": f".{os.pathsep}{cwd_dir}", "VTCLIP_FAKE_BIN": str(cwd_dir / "faketool.bat")}, clear=False):
+                res_tool = bot._resolve_tool_bin("faketool", "VTCLIP_FAKE_BIN", [])
+                self.assertEqual(res_tool, "faketool")
+                self.assertIsNone(bot.find_streamlink_executable(td))
+
+        # --- #109: VTCLIP_LOCAL_ONLY_PRIVACY=1 全面阻斷外連與遠端認證入口 ---
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}, clear=False):
+            with self.assertRaises(RuntimeError):
+                bot._assert_network_allowed()
+            with self.assertRaises(RuntimeError):
+                bot.test_browser_yt_login("chrome")
+            with self.assertRaises(RuntimeError):
+                bot.probe_vod_metadata("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Path(tempfile.gettempdir()))
+            with self.assertRaises(RuntimeError):
+                bot.probe_is_live_stream("https://www.twitch.tv/testchan")
+            with self.assertRaises(RuntimeError):
+                bot.download_vod_assets("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Path(tempfile.gettempdir()))
+            with self.assertRaises(RuntimeError):
+                bot.download_generic_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ", Path(tempfile.gettempdir()))
+            with self.assertRaises(RuntimeError):
+                bot.download_image_or_gif("https://example.com/a.png", Path(tempfile.gettempdir()))
+            with self.assertRaises(RuntimeError):
+                bot.resolve_video_thumbnail_url("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            with self.assertRaises(RuntimeError):
+                bot.download_twitch_chat("https://www.twitch.tv/videos/123456", Path(tempfile.gettempdir()) / "c.jsonl")
+
+        # --- #109: _download_direct_social_video 防 SSRF、拒 '-' 開頭、帶 protocol_whitelist 與清洗 CRLF 標頭 ---
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False):
+            out_dir = Path(tmp)
+            # 拒 '-' 開頭與非公網 SSRF 網址（不得啟動 Popen）
+            with mock.patch.object(bot.subprocess, "Popen", side_effect=AssertionError("非法網址不得呼叫 FFmpeg")):
+                self.assertIsNone(bot._download_direct_social_video({"video_url": "-i /etc/passwd"}, out_dir))
+                self.assertIsNone(bot._download_direct_social_video({"video_url": "file:///C:/Windows/win.ini"}, out_dir))
+                self.assertIsNone(bot._download_direct_social_video({"video_url": "http://127.0.0.1/secret.mp4"}, out_dir))
+
+            captured_ff_cmds: list[list[str]] = []
+
+            class _FakeDirectProc:
+                def __init__(self, out_p: Path) -> None:
+                    self.returncode = 0
+                    self._out_p = out_p
+
+                def poll(self):
+                    return 0
+
+                def communicate(self, timeout=None):
+                    self._out_p.write_bytes(b"\x00" * 20_000)
+                    return ("", "")
+
+            def _fake_direct_popen(cmd, **kw):
+                captured_ff_cmds.append(list(cmd))
+                self.assertEqual(kw.get("stdin"), bot.subprocess.DEVNULL)
+                self.assertIn("env", kw)
+                return _FakeDirectProc(Path(cmd[-1]))
+
+            with mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", return_value=True), \
+                 mock.patch.object(bot.subprocess, "Popen", side_effect=_fake_direct_popen):
+                saved = bot._download_direct_social_video(
+                    {
+                        "video_url": "https://cdn.example.org/video.mp4",
+                        "user_agent": "UA\r\nX-Injected: evil\x00",
+                        "referer": "https://example.org/\r\nCookie: bad",
+                        "title": "ok_vid",
+                    },
+                    out_dir,
+                )
+            self.assertIsNotNone(saved)
+            cmd0 = captured_ff_cmds[0]
+            self.assertIn("-protocol_whitelist", cmd0)
+            wl_idx = cmd0.index("-protocol_whitelist")
+            self.assertEqual(cmd0[wl_idx + 1], "http,https,tcp,tls,crypto")
+            hdr_idx = cmd0.index("-headers")
+            hdr_val = cmd0[hdr_idx + 1]
+            self.assertNotIn("X-Injected:", hdr_val.replace("User-Agent: UAX-Injected: evil", ""))
+            self.assertNotIn("\x00", hdr_val)
+            self.assertEqual(hdr_val.count("\r\n"), 2)
+
+            # download_image_or_gif 拒絕非公網網址，且 _build_cookie_opener 停用系統代理並含 _SafePublicRedirectHandler
+            opener = bot._build_cookie_opener(None)
+            handler_types = {type(h).__name__ for h in opener.handlers}
+            self.assertNotIn("ProxyHandler", handler_types)
+            self.assertIn("_SafePublicRedirectHandler", handler_types)
+            with self.assertRaises(ValueError):
+                bot.download_image_or_gif("http://127.0.0.1/internal.png", out_dir)
+            # _read_bounded_response 超過上限即中止
+            with self.assertRaises(RuntimeError):
+                bot._read_bounded_response(io.BytesIO(b"A" * 20), 10, label="測試回應")
+
+        # --- #110: Streamlink ff_proc.stderr 背景排空防 4KB 死鎖、_finish_proc_safely 關 stderr、手動停止競態與檔名防撞 ---
+        with tempfile.TemporaryDirectory() as tmp, \
+             mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False):
+            td = Path(tmp)
+            part_p = td / "live_rec.mkv.part"
+            big_ff_stderr = [b"[warning] " + (b"x" * 200) + b"\n" for _ in range(100)]
+
+            class _FakeStreamProc:
+                def __init__(self, stderr_chunks):
+                    self.pid = 99991
+                    self.returncode = 0
+                    self.stdin = mock.MagicMock()
+                    self.stdout = mock.MagicMock()
+                    self.stderr = iter(stderr_chunks)
+                    self._closed_stderr = False
+
+                def poll(self):
+                    return 0
+
+                def wait(self, timeout=None):
+                    return 0
+
+            sl_fake = _FakeStreamProc([b"[cli] stream ended\n"])
+            ff_fake = _FakeStreamProc(big_ff_stderr)
+            ff_fake_stderr_consumed = []
+
+            def _gen_ff_err():
+                for chunk in big_ff_stderr:
+                    ff_fake_stderr_consumed.append(len(chunk))
+                    yield chunk
+
+            ff_fake.stderr = _gen_ff_err()
+            popen_seq = iter([sl_fake, ff_fake])
+
+            def _fake_sl_popen(cmd, **kw):
+                proc = next(popen_seq)
+                if proc is ff_fake:
+                    part_p.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * (600 * 1024))
+                return proc
+
+            with mock.patch.object(bot, "get_streamlink_version", return_value=("7.5.0", (7, 5, 0))), \
+                 mock.patch.object(bot.subprocess, "Popen", side_effect=_fake_sl_popen), \
+                 mock.patch.object(bot, "_probe_has_valid_media_streams", return_value=True):
+                rc_sl, _err_sl, saved_sl = bot.record_twitch_live_with_streamlink(
+                    "https://www.twitch.tv/testchan",
+                    part_p,
+                    streamlink_bin=r"C:\Streamlink\streamlink.exe",
+                )
+            self.assertEqual(rc_sl, 0)
+            self.assertIsNotNone(saved_sl)
+            self.assertEqual(len(ff_fake_stderr_consumed), 100)
+
+            # _finish_proc_safely 同時關閉 stdin/stdout/stderr
+            close_proc = mock.MagicMock()
+            close_proc.wait.return_value = 0
+            bot._finish_proc_safely(close_proc, wait_timeout=1.0)
+            close_proc.stdin.close.assert_called_once()
+            close_proc.stdout.close.assert_called_once()
+            close_proc.stderr.close.assert_called_once()
+
+            # 手動停止競態：cancel() 尚未完成 _kill_proc 前，wait_cancel_settled 阻塞避免搶先關閉 stdin
+            tok = bot.DownloadCancelToken()
+            tok.set_graceful_live(True)
+            events_order: list[str] = []
+
+            class _RaceProc:
+                def __init__(self):
+                    self.pid = 0
+                    self.stdin = mock.MagicMock()
+                    self.stdout = mock.MagicMock()
+                    self.stderr = None
+                    self._done = False
+
+                def poll(self):
+                    return 0 if self._done else None
+
+                def wait(self, timeout=None):
+                    self._done = True
+                    return 0
+
+            rp = _RaceProc()
+            tok.register_proc(rp)
+
+            def _slow_graceful_kill(proc, graceful=False):
+                events_order.append("kill_start")
+                time.sleep(0.08)
+                events_order.append("kill_wrote_q")
+                rp._done = True
+
+            with mock.patch.object(bot.DownloadCancelToken, "_kill_proc", side_effect=_slow_graceful_kill):
+                t_cancel = threading.Thread(target=tok.cancel)
+                t_cancel.start()
+                # 等待 cancel() 設定 event
+                deadline = time.monotonic() + 2.0
+                while not tok.is_cancelled() and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                tok.wait_cancel_settled(timeout=2.0)
+                events_order.append("after_settled_close_pipes")
+                t_cancel.join(timeout=2.0)
+            self.assertEqual(events_order, ["kill_start", "kill_wrote_q", "after_settled_close_pipes"])
+
+            # _unique_media_stem 避免撞名既有 .mkv/.ts/.mp4
+            coll_dir = td / "collision"
+            coll_dir.mkdir()
+            (coll_dir / "live_ep.mkv").write_bytes(b"old")
+            self.assertEqual(
+                bot._unique_media_stem(coll_dir, "live_ep", (".mkv", ".ts", ".mp4")),
+                "live_ep_2",
+            )
+
+            # _finalize_live_recorded_part_file 遇既有同名 .mkv 絕不覆寫舊檔亦不遺棄新錄 .mkv.part
+            old_mkv = coll_dir / "stream_a.mkv"
+            old_mkv.write_bytes(b"OLD_DATA" * (70 * 1024))
+            new_part = coll_dir / "stream_a.mkv.part"
+            new_part.write_bytes(b"NEW_DATA" * (75 * 1024))
+            with mock.patch.object(bot, "_probe_has_valid_media_streams", return_value=True):
+                finalized = bot._finalize_live_recorded_part_file([new_part], manual_stop=True)
+            self.assertIsNotNone(finalized)
+            self.assertNotEqual(finalized.resolve(), old_mkv.resolve())
+            self.assertTrue(old_mkv.is_file())
+            self.assertTrue(old_mkv.read_bytes().startswith(b"OLD_DATA"))
+            self.assertTrue(finalized.is_file())
+            self.assertTrue(finalized.read_bytes().startswith(b"NEW_DATA"))
+            self.assertFalse(new_part.exists())
+
+        # --- #112: _temp_guest_cookie_file 使用 os.fdopen＋DACL 收緊＋安全刪除，cleanup_stale_temp_dirs 防重解析點 ---
+        with mock.patch.object(bot, "tighten_cookie_file_acl") as m_acl, \
+             mock.patch.object(bot, "secure_remove_temp_cookie_file", wraps=auth_cdp.secure_remove_temp_cookie_file) as m_rem:
+            with bot._temp_guest_cookie_file("# Netscape HTTP Cookie File\n") as gpath:
+                self.assertTrue(gpath.is_file())
+                saved_gpath = gpath
+            self.assertFalse(saved_gpath.exists())
+            self.assertGreaterEqual(m_acl.call_count, 1)
+            m_rem.assert_called_once_with(saved_gpath)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            stale_tmp = td / ".merge_tmp_deadbeef"
+            stale_tmp.mkdir()
+            (stale_tmp / "f.bin").write_bytes(b"123")
+            old_ts = time.time() - 48 * 3600
+            os.utime(stale_tmp, (old_ts, old_ts))
+            with mock.patch.object(bot, "is_symlink_or_reparse_point", side_effect=lambda p: Path(p) == stale_tmp):
+                removed_cnt = bot.cleanup_stale_temp_dirs([td], max_age_hours=24.0)
+            self.assertEqual(removed_cnt, 0)
+            self.assertTrue((stale_tmp / "f.bin").is_file())
+
+        # --- #113: has_warm_cdp_cookie_cache 使用 time.monotonic() 與錯誤訊息全面脫敏 ---
+        auth_cdp._CDP_COOKIE_CACHE.clear()
+        try:
+            mono_t = time.monotonic()
+            auth_cdp._CDP_COOKIE_CACHE["chrome"] = (
+                mono_t,
+                "# Netscape\n",
+                {"youtube": True, "bilibili": False, "twitch": False},
+                "Chrome",
+            )
+            with mock.patch.object(auth_cdp.time, "time", return_value=9_999_999_999.0), \
+                 mock.patch.object(auth_cdp.time, "monotonic", return_value=mono_t + 30.0):
+                self.assertTrue(auth_cdp.has_warm_cdp_cookie_cache("cdp_chrome"))
+                self.assertFalse(auth_cdp.has_warm_cdp_cookie_cache("cdp_edge"))
+            with mock.patch.object(auth_cdp.time, "monotonic", return_value=mono_t + auth_cdp._CDP_COOKIE_CACHE_TTL + 5.0):
+                self.assertFalse(auth_cdp.has_warm_cdp_cookie_cache("cdp_chrome"))
+        finally:
+            auth_cdp._CDP_COOKIE_CACHE.clear()
+
+        leaked_err = f"ERROR: failed reading C:\\Users\\Alice Smith\\cookies.txt with token={fake_gem}"
+        sanitized_err = bot.format_generic_download_error(leaked_err)
+        self.assertNotIn("Alice Smith", sanitized_err)
+        self.assertNotIn(fake_gem, sanitized_err)
+        self.assertIn("<LOCAL_PATH>", sanitized_err)
+        self.assertIn("<REDACTED>", sanitized_err)
+
+    def test_s15_114_115_116_keyword_search_hardening(self) -> None:
+        """S15 #114/#115/#116：驗證 FTS5 :memory: 探測、索引不毒化、重解析點／大小上限、邏輯鍵與批次查詢防崩潰。"""
+        import keyword_search
+        import sqlite3
+        import time
+        import types
+        from models import LocalVodEntry
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            db_p = td / "search_index.db"
+
+            # --- #114: _check_fts5_trigram 改用 :memory: 探測（不對實體庫執行 DDL） ---
+            old_flag = keyword_search._HAS_FTS5_TRIGRAM
+            try:
+                keyword_search._HAS_FTS5_TRIGRAM = None
+                dummy_conn = mock.MagicMock()
+                dummy_conn.execute.side_effect = AssertionError("不應對實體連線執行 FTS 探測 DDL")
+                fts_ok = keyword_search._check_fts5_trigram(dummy_conn)
+                self.assertIsInstance(fts_ok, bool)
+            finally:
+                keyword_search._HAS_FTS5_TRIGRAM = old_flag
+
+            # --- #114: _open_search_db 初始化異常時必關閉連線 ---
+            closed_flag: list[bool] = []
+
+            class _FailingConn:
+                def execute(self, sql, *args):
+                    raise sqlite3.OperationalError("boom")
+
+                def close(self):
+                    closed_flag.append(True)
+
+            with mock.patch.object(keyword_search.sqlite3, "connect", return_value=_FailingConn()):
+                with self.assertRaises(sqlite3.OperationalError):
+                    keyword_search._open_search_db(td / "fail_init.db")
+            self.assertEqual(closed_flag, [True])
+
+            # --- #114: _ensure_file_indexed 讀檔失敗時保留舊索引絕不寫空紀錄毒化 ---
+            sub_f = td / "ep01.srt"
+            sub_f.write_text("1\n00:00:05,000 --> 00:00:08,000\n今天唱歌破音超好笑\n", encoding="utf-8")
+            conn = keyword_search._open_search_db(db_p)
+            try:
+                use_fts = keyword_search._check_fts5_trigram(conn)
+                fk = keyword_search._ensure_file_indexed(conn, sub_f, "影片字幕", use_fts)
+                before_cnt = conn.execute("SELECT COUNT(*) FROM entries WHERE file_path = ?", (fk,)).fetchone()[0]
+                self.assertEqual(before_cnt, 1)
+
+                # 變更檔案 mtime/size 觸發重索引，但模擬讀取失敗（_parse_subtitle_entries_strict 回傳 None）
+                sub_f.write_text("1\n00:00:05,000 --> 00:00:09,000\nupdated text\n", encoding="utf-8")
+                future_ts = time.time() + 10.0
+                os.utime(sub_f, (future_ts, future_ts))
+                with mock.patch.object(keyword_search, "_rust_core", None), \
+                     mock.patch.object(keyword_search, "_parse_subtitle_entries_strict", return_value=None):
+                    keyword_search._ensure_file_indexed(conn, sub_f, "影片字幕", use_fts)
+                after_cnt = conn.execute("SELECT COUNT(*) FROM entries WHERE file_path = ?", (fk,)).fetchone()[0]
+                self.assertEqual(after_cnt, 1)
+            finally:
+                conn.close()
+
+            # --- #114: prune_missing_indexed_files 遇 FTS5 delete 失敗會觸發 rebuild ---
+            if keyword_search._check_fts5_trigram():
+                sub_f.unlink()
+                real_open = keyword_search._open_search_db
+                rebuild_called: list[bool] = []
+
+                class _ConnProxy:
+                    def __init__(self, inner):
+                        self._inner = inner
+
+                    def __enter__(self):
+                        return self._inner.__enter__()
+
+                    def __exit__(self, *a):
+                        return self._inner.__exit__(*a)
+
+                    def execute(self, sql, *args):
+                        if "VALUES('delete'" in sql:
+                            raise sqlite3.DatabaseError("corrupt fts delete")
+                        if "VALUES('rebuild')" in sql:
+                            rebuild_called.append(True)
+                        return self._inner.execute(sql, *args)
+
+                    def close(self):
+                        return self._inner.close()
+
+                with mock.patch.object(keyword_search, "_open_search_db", side_effect=lambda p=None: _ConnProxy(real_open(p))):
+                    pruned = keyword_search.prune_missing_indexed_files(db_p)
+                self.assertEqual(pruned, 1)
+                self.assertEqual(rebuild_called, [True])
+
+            # --- #115: 防符號連結／重解析點、大小上限、邏輯 stream_key 與含空白路徑脫敏 ---
+            sym_sub = td / "sym.srt"
+            sym_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nhello\n", encoding="utf-8")
+            with mock.patch.object(keyword_search, "_is_symlink_or_reparse_point", side_effect=lambda p: Path(p) == sym_sub):
+                self.assertEqual(keyword_search.parse_subtitle_entries(sym_sub), [])
+                self.assertEqual(keyword_search.parse_subtitle_segments(sym_sub), [])
+                fake_ent = types.SimpleNamespace(subtitle_path=sym_sub, video_path=None, chat_path=None, info_path=None)
+                self.assertEqual(keyword_search.collect_entry_sub_files(fake_ent), [])
+
+            # 超過 20 MB 字幕與超過 10 MB .info.json 直接拒讀
+            oversized_sub = td / "huge.srt"
+            oversized_sub.write_text("1\n00:00:01,000 --> 00:00:02,000\nok\n", encoding="utf-8")
+            real_lstat = os.lstat
+
+            def _fake_big_stat(p: str):
+                st = real_lstat(p)
+                if os.path.normcase(os.path.abspath(p)) == os.path.normcase(os.path.abspath(str(oversized_sub))):
+                    return types.SimpleNamespace(st_mode=st.st_mode, st_size=25 * 1024 * 1024, st_mtime=st.st_mtime)
+                return st
+
+            with mock.patch.object(keyword_search.os, "lstat", side_effect=_fake_big_stat):
+                self.assertIsNone(keyword_search._read_subtitle_text_strict(oversized_sub))
+
+            # is_safe_logical_stream_key：拒 C:relative、strip 前控字元與 0x7F–0x9F
+            self.assertTrue(keyword_search.is_safe_logical_stream_key("yt:dQw4w9WgXcQ"))
+            self.assertFalse(keyword_search.is_safe_logical_stream_key("C:relative.txt"))
+            self.assertFalse(keyword_search.is_safe_logical_stream_key("D:foo"))
+            self.assertFalse(keyword_search.is_safe_logical_stream_key("yt:abc\n"))
+            self.assertFalse(keyword_search.is_safe_logical_stream_key("\tyt:abc"))
+            self.assertFalse(keyword_search.is_safe_logical_stream_key("yt:abc\x85def"))
+
+            # _clean_transcript_text：遮罩含空白 Windows/UNC/Unix 路徑
+            dirty_txt = '說了 "C:\\Users\\Alice Smith\\My Clips\\test 01.mp4" 和 D:\\vtuber clipper\\sub 02.srt 好好笑'
+            cleaned_txt = keyword_search._clean_transcript_text(dirty_txt)
+            self.assertNotIn("Alice Smith", cleaned_txt)
+            self.assertNotIn("vtuber clipper", cleaned_txt)
+            self.assertIn("好好笑", cleaned_txt)
+
+            # --- #116: 查詢邊界上限、大批 file_keys 分批查詢、bool/NaN/Inf 拒收與跨場單一 DB 連線 ---
+            huge_query = " | ".join(" ".join(f"w{g}_{i}\x00" for i in range(20)) for g in range(25))
+            groups = keyword_search.compile_keyword_groups(huge_query)
+            self.assertLessEqual(len(groups), 16)
+            for grp in groups:
+                self.assertLessEqual(len(grp), 12)
+                for tok in grp:
+                    self.assertNotIn("\x00", tok)
+
+            # 超過 500 個 file_keys 分批查詢不拋 OperationalError
+            conn_q = keyword_search._open_search_db(td / "batch_q.db")
+            try:
+                use_fts_q = keyword_search._check_fts5_trigram(conn_q)
+                many_keys = [f"fake_file_{i}.srt" for i in range(520)]
+                conn_q.execute(
+                    "INSERT INTO entries(file_path, source_type, time_sec, author, text) VALUES (?, ?, ?, ?, ?)",
+                    (many_keys[-1], "影片字幕", 42.0, "主播", "超級好笑名場面"),
+                )
+                if use_fts_q:
+                    conn_q.execute(
+                        "INSERT INTO entries_fts(rowid, author, text) "
+                        "SELECT id, author, text FROM entries WHERE file_path = ?",
+                        (many_keys[-1],),
+                    )
+                conn_q.commit()
+                q_rows = keyword_search._query_indexed_files(
+                    conn_q, many_keys, [["好笑"]], use_fts=use_fts_q, limit=50
+                )
+                self.assertEqual(len(q_rows), 1)
+                self.assertEqual(q_rows[0][1], 42.0)
+            finally:
+                conn_q.close()
+
+            # get_entry_transcript_segments 與 search_library_transcripts 拒 bool / NaN / Inf，跨場共用單一 DB 連線
+            e_dirs = []
+            entries_multi = []
+            for idx in range(3):
+                ed = td / f"vod_{idx}"
+                ed.mkdir()
+                sp = ed / f"vod_{idx}.srt"
+                sp.write_text(f"1\n00:00:1{idx},000 --> 00:00:1{idx + 2},000\n第{idx}場關鍵台詞破音\n", encoding="utf-8")
+                e_dirs.append(ed)
+                entries_multi.append(
+                    LocalVodEntry(
+                        folder_name=f"vod_{idx}",
+                        title=f"VOD {idx}",
+                        video_path=ed / f"vod_{idx}.mp4",
+                        chat_path=None,
+                        subtitle_path=sp,
+                        clip_dir=td / f"clips_{idx}",
+                        clip_files=[],
+                        mtime=float(idx),
+                        source_url=f"https://www.youtube.com/watch?v=abcdefghij{idx}",
+                        stream_key=f"yt:abcdefghij{idx}",
+                    )
+                )
+
+            with self.assertRaises(ValueError):
+                keyword_search.get_entry_transcript_segments(entries_multi[0], offset=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                keyword_search.get_entry_transcript_segments(entries_multi[0], limit=False)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                keyword_search.get_entry_transcript_segments(entries_multi[0], start_sec=float("nan"))
+            with self.assertRaises(ValueError):
+                keyword_search.get_entry_transcript_segments(entries_multi[0], end_sec=float("inf"))
+            with self.assertRaises(ValueError):
+                keyword_search.get_entry_transcript_segments(entries_multi[0], start_sec=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                keyword_search.search_library_transcripts(query="破音", entries=entries_multi, limit=True)  # type: ignore[arg-type]
+            with self.assertRaises(ValueError):
+                keyword_search.search_library_transcripts(query="破音", entries=entries_multi, limit=float("inf"))  # type: ignore[arg-type]
+
+            open_db_calls = 0
+            real_open_db = keyword_search._open_search_db
+
+            def _counting_open_db(p=None):
+                nonlocal open_db_calls
+                open_db_calls += 1
+                return real_open_db(p)
+
+            with mock.patch.object(keyword_search, "_open_search_db", side_effect=_counting_open_db):
+                res_multi = keyword_search.search_library_transcripts(
+                    query="破音",
+                    entries=entries_multi,
+                    db_path=td / "shared_multi.db",
+                )
+            self.assertTrue(res_multi["ok"])
+            self.assertEqual(res_multi["count"], 3)
+            self.assertEqual(open_db_calls, 1)
 
 
 if __name__ == "__main__":

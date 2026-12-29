@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import collections
 from i18n import t, tr_log
 import base64
 import concurrent.futures
@@ -21,6 +22,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import statistics
 import struct
 import subprocess
@@ -42,7 +44,90 @@ def _win_no_window_kwargs() -> dict:
         return {"creationflags": subprocess.CREATE_NO_WINDOW}
     return {}
 from pathlib import Path
-from typing import Any, Callable, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Iterator, List, Mapping, Optional, Sequence, Tuple
+
+_MAX_M3U8_HTTP_BYTES = 10 * 1024 * 1024
+_MAX_HTML_HTTP_BYTES = 4 * 1024 * 1024
+_MAX_API_JSON_BYTES = 2 * 1024 * 1024
+_MAX_IMAGE_HTTP_BYTES = 50 * 1024 * 1024
+
+
+def _is_local_only_privacy_enabled() -> bool:
+    """檢查是否啟用「🔒 僅本機模式」（VTCLIP_LOCAL_ONLY_PRIVACY=1）。"""
+    return os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+
+
+def _assert_network_allowed() -> None:
+    """若已啟用「🔒 僅本機模式」，主動阻斷所有外部網路連線與遠端認證入口。"""
+    if _is_local_only_privacy_enabled():
+        raise RuntimeError(tr_log("已啟用「🔒 僅本機模式」，已封鎖所有外部網路連線。"))
+
+
+def _read_bounded_response(resp: Any, max_bytes: int, *, label: str = "HTTP 回應") -> bytes:
+    """以有限上限讀取 HTTP 回應，超過上限立即中止避免記憶體耗盡。"""
+    raw = resp.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise RuntimeError(tr_log(f"{label}超過安全大小上限（{max_bytes} bytes）。"))
+    return raw
+
+
+def _build_tool_subprocess_env(base_env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    """建構外部工具子行程環境變數：剝離 API Key／Token／Secret／Cookie 等機密鍵並固定 UTF-8 編碼。"""
+    clean = build_sanitized_browser_env(base_env)
+    clean["PYTHONUTF8"] = "1"
+    clean["PYTHONIOENCODING"] = "utf-8"
+    return clean
+
+
+def _is_safe_tool_executable(path: Path) -> bool:
+    """驗證外部工具執行檔為絕對路徑一般檔案、Windows 限 .exe，且非符號連結或 NTFS 重解析點。"""
+    return is_safe_executable_file(path)
+
+
+def _safe_rmtree_no_reparse(root_dir: Path) -> bool:
+    """遞迴刪除暫存資料夾，遇符號連結或 Windows NTFS 接合點一律拒絕遞迴其內容。"""
+    p = Path(root_dir)
+    if is_symlink_or_reparse_point(p):
+        return False
+    try:
+        if not p.exists():
+            return True
+        if not p.is_dir():
+            return False
+    except OSError:
+        return False
+
+    ok = True
+    try:
+        with os.scandir(str(p)) as it:
+            entries = list(it)
+    except OSError:
+        return False
+
+    for entry in entries:
+        ep = Path(entry.path)
+        if is_symlink_or_reparse_point(ep):
+            ok = False
+            continue
+        try:
+            if entry.is_dir(follow_symlinks=False):
+                if not _safe_rmtree_no_reparse(ep):
+                    ok = False
+            else:
+                ep.unlink()
+        except OSError:
+            ok = False
+    if ok:
+        try:
+            p.rmdir()
+        except OSError:
+            return False
+    return ok
+
+
+def _sanitize_bot_error_text(value: Any, max_len: int = 300) -> str:
+    """透過共用脫敏器遮罩錯誤與 stderr 內的本機路徑、金鑰、Token 與 Cookie。"""
+    return sanitize_cdp_log_text(value, max_len=max_len)
 
 try:
     import rust_core  # type: ignore[import-not-found]
@@ -163,11 +248,17 @@ class DownloadCancelToken:
 
     def __init__(self) -> None:
         self._event = threading.Event()
+        self._cancel_settled = threading.Event()
+        self._cancel_settled.set()
         self._lock = threading.Lock()
         self._procs: List[subprocess.Popen] = []
         self._graceful_live: bool = False
         self._paused_for_live: bool = False
         self._user_stopped: bool = False
+
+    def wait_cancel_settled(self, timeout: float = 8.0) -> bool:
+        """等待正在進行的優雅取消程序（寫入 'q' / CTRL_BREAK_EVENT 與寫尾）結束，避免工作執行緒搶先關 Pipe。"""
+        return self._cancel_settled.wait(timeout=max(0.0, float(timeout)))
 
     def is_cancelled(self) -> bool:
         return self._event.is_set()
@@ -361,17 +452,24 @@ class DownloadCancelToken:
                     if orig_ctime is not None and cur_ctime is not None and cur_ctime == orig_ctime:
                         pids_to_kill.append(orig_pid)
                 seen_k: set[int] = set()
+                taskkill_exe = get_system_taskkill_exe()
+                kill_env = _build_tool_subprocess_env()
                 for kpid in pids_to_kill:
                     if kpid in seen_k or kpid <= 0:
                         continue
                     seen_k.add(kpid)
-                    subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(kpid)],
-                        stdout=subprocess.DEVNULL,
-                        stderr=subprocess.DEVNULL,
-                        timeout=5,
-                        **_win_no_window_kwargs(),
-                    )
+                    if taskkill_exe is not None:
+                        subprocess.run(
+                            [str(taskkill_exe), "/F", "/T", "/PID", str(kpid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            env=kill_env,
+                            timeout=5,
+                            **_win_no_window_kwargs(),
+                        )
+                    elif kpid == proc.pid and proc.poll() is None:
+                        proc.kill()
             else:
                 if proc.poll() is None:
                     proc.terminate()
@@ -389,9 +487,13 @@ class DownloadCancelToken:
                 self._user_stopped = True
             targets = list(self._procs)
             graceful = self._graceful_live
+            self._cancel_settled.clear()
         self._event.set()
-        for p in targets:
-            self._kill_proc(p, graceful=graceful)
+        try:
+            for p in targets:
+                self._kill_proc(p, graceful=graceful)
+        finally:
+            self._cancel_settled.set()
 
 
 _GUEST_COOKIE_LOCK = threading.Lock()
@@ -404,8 +506,7 @@ def _cleanup_active_guest_cookies() -> None:
         _ACTIVE_GUEST_COOKIE_FILES.clear()
     for p in targets:
         try:
-            if p.is_file():
-                p.unlink()
+            secure_remove_temp_cookie_file(p, retries=2, base_delay=0.02)
         except Exception:
             pass
 
@@ -415,43 +516,41 @@ atexit.register(_cleanup_active_guest_cookies)
 
 @contextlib.contextmanager
 def _temp_guest_cookie_file(cookie_text: str) -> Iterator[Path]:
-    """安全建立訪客暫存 Cookie 檔（0o600 權限＋atexit 清理＋結束即刪）。"""
+    """安全建立訪客暫存 Cookie 檔（os.fdopen 獨占寫入＋Windows DACL 收緊＋防重解析點安全刪除）。"""
     fd, raw_g = tempfile.mkstemp(prefix="vtclip_guestck_", suffix=".txt")
-    os.close(fd)
     tmp_g = Path(raw_g)
     with _GUEST_COOKIE_LOCK:
         _ACTIVE_GUEST_COOKIE_FILES.add(tmp_g)
     try:
+        tighten_cookie_file_acl(tmp_g)
         try:
-            os.chmod(raw_g, 0o600)
-        except OSError:
-            pass
-        tmp_g.write_text(cookie_text, encoding="utf-8")
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        with fh:
+            fh.write(cookie_text)
+            fh.flush()
+        tighten_cookie_file_acl(tmp_g)
         yield tmp_g
     finally:
         with _GUEST_COOKIE_LOCK:
             _ACTIVE_GUEST_COOKIE_FILES.discard(tmp_g)
-        if tmp_g.is_file():
-            try:
-                tmp_g.unlink()
-            except Exception:
-                pass
+        secure_remove_temp_cookie_file(tmp_g)
 
 
 def _finish_proc_safely(proc: subprocess.Popen, wait_timeout: float = 10.0) -> Optional[int]:
-    """安全關閉 stdin／stdout 並於有限逾時內回收子行程，避免取消或異常中斷後 proc.wait() 永久卡死。"""
-    stdin_stream = getattr(proc, "stdin", None)
-    if stdin_stream is not None:
-        try:
-            stdin_stream.close()
-        except Exception:
-            pass
-    stdout_stream = getattr(proc, "stdout", None)
-    if stdout_stream is not None:
-        try:
-            stdout_stream.close()
-        except Exception:
-            pass
+    """安全關閉 stdin／stdout／stderr 並於有限逾時內回收子行程，避免取消或異常中斷後 proc.wait() 永久卡死。"""
+    for attr in ("stdin", "stdout", "stderr"):
+        stream = getattr(proc, attr, None)
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
     try:
         return proc.wait(timeout=wait_timeout)
     except subprocess.TimeoutExpired:
@@ -473,8 +572,10 @@ def _run_subprocess_cancellable(
     if cancel_token is not None and cancel_token.is_cancelled():
         raise DownloadCancelledError("使用者已中途停止下載。")
     popen_kw: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
         "stdout": subprocess.PIPE,
         "stderr": subprocess.PIPE,
+        "env": _build_tool_subprocess_env(),
         **_win_no_window_kwargs(),
     }
     if text:
@@ -580,10 +681,12 @@ def _probe_has_valid_media_streams(media_path: Path) -> bool:
                 "-show_streams",
                 str(media_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=10,
             **_win_no_window_kwargs(),
         )
@@ -743,54 +846,70 @@ def _finalize_live_recorded_part_file(
         if name_low.endswith(".mkv.part") or name_low.endswith(".ts.part"):
             target = p.with_name(p.name[:-5])
             try:
-                if not target.exists():
-                    p.replace(target)
-                    final_path = target
-                    if log:
-                        log(tr_log(f"[直播側錄] 已將側錄暫存檔安全封裝為：{target.name}"))
-                else:
-                    final_path = target if target.stat().st_size > min_bytes else p
+                final_target = (
+                    target
+                    if not target.exists()
+                    else _resolve_non_overwriting_video_target(
+                        target.parent, target.stem, target.suffix, suffix_tag="_live"
+                    )
+                )
+                p.replace(final_target)
+                final_path = final_target
+                if log:
+                    log(tr_log(f"[直播側錄] 已將側錄暫存檔安全封裝為：{final_target.name}"))
             except OSError:
                 final_path = p
         elif name_low.endswith(".mp4.part"):
             # YouTube HLS 直播預設寫入 .mp4.part（MPEG-TS／fMP4）；優先無損重封裝為 .mkv 確保時間軸完整可拖曳
             target_mkv = p.with_name(p.name[:-9] + ".mkv")
+            remux_target = (
+                target_mkv
+                if not target_mkv.exists()
+                else _resolve_non_overwriting_video_target(
+                    p.parent, target_mkv.stem, ".mkv", suffix_tag="_live"
+                )
+            )
             remux_ok = False
-            if not target_mkv.exists():
-                try:
-                    ff_bin = get_ffmpeg_bin()
-                    res = subprocess.run(
-                        [ff_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(p), "-c", "copy", str(target_mkv)],
-                        capture_output=True,
-                        timeout=60,
-                        **_win_no_window_kwargs(),
-                    )
-                    if res.returncode == 0 and target_mkv.is_file() and target_mkv.stat().st_size > min_bytes and _probe_has_valid_media_streams(target_mkv):
-                        remux_ok = True
-                        final_path = target_mkv
-                        try:
-                            p.unlink()
-                        except OSError:
-                            pass
-                        if log:
-                            log(tr_log(f"[直播側錄] 已將 .mp4.part 串流無損封裝為：{target_mkv.name}"))
-                    elif target_mkv.is_file():
-                        try:
-                            target_mkv.unlink()
-                        except OSError:
-                            pass
-                except Exception:
-                    pass
+            try:
+                ff_bin = get_ffmpeg_bin()
+                res = subprocess.run(
+                    [ff_bin, "-y", "-hide_banner", "-loglevel", "error", "-i", str(p), "-c", "copy", str(remux_target)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    env=_build_tool_subprocess_env(),
+                    timeout=60,
+                    **_win_no_window_kwargs(),
+                )
+                if res.returncode == 0 and remux_target.is_file() and remux_target.stat().st_size > min_bytes and _probe_has_valid_media_streams(remux_target):
+                    remux_ok = True
+                    final_path = remux_target
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+                    if log:
+                        log(tr_log(f"[直播側錄] 已將 .mp4.part 串流無損封裝為：{remux_target.name}"))
+                elif remux_target.is_file():
+                    try:
+                        remux_target.unlink()
+                    except OSError:
+                        pass
+            except Exception:
+                pass
             if not remux_ok:
                 target_mp4 = p.with_name(p.name[:-5])
                 try:
-                    if not target_mp4.exists():
-                        p.replace(target_mp4)
-                        final_path = target_mp4
-                        if log:
-                            log(tr_log(f"[直播側錄] 已將側錄暫存檔安全轉正為：{target_mp4.name}"))
-                    else:
-                        final_path = target_mp4 if target_mp4.stat().st_size > min_bytes else p
+                    final_mp4 = (
+                        target_mp4
+                        if not target_mp4.exists()
+                        else _resolve_non_overwriting_video_target(
+                            target_mp4.parent, target_mp4.stem, target_mp4.suffix, suffix_tag="_live"
+                        )
+                    )
+                    p.replace(final_mp4)
+                    final_path = final_mp4
+                    if log:
+                        log(tr_log(f"[直播側錄] 已將側錄暫存檔安全轉正為：{final_mp4.name}"))
                 except OSError:
                     final_path = p
         elif p.suffix.lower() in (".mkv", ".ts", ".mp4"):
@@ -1094,6 +1213,8 @@ def _build_ytdlp_custom_header_args(referer: str = "", user_agent: str = "") -> 
 
 def _url_head_ok(url: str, timeout: float = 6.0) -> bool:
     """快速發送 HEAD 探測指定分段 URL 是否仍存在於 CDN（200 OK）"""
+    if _is_local_only_privacy_enabled():
+        return False
     req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "Mozilla/5.0"})
     try:
         from local_bridge import open_public_url as _open_public_url
@@ -1176,6 +1297,7 @@ def try_download_twitch_unmuted(
     3. 若存在未靜音分段，透過 FFmpeg 直接無損合併為 output_mp4 並回傳 True；
        否則回傳 False，交回一般 yt-dlp 流程下載。
     """
+    _assert_network_allowed()
     yt_dlp_bin = _get_yt_dlp_bin()
     with resolve_browser_auth(cookies_from_browser, cookies_path, log=log) as (eff_browser, eff_ck_path):
         cmd = [yt_dlp_bin, *_get_js_runtime_args(), "-g", "-f", "best"]
@@ -1186,18 +1308,32 @@ def try_download_twitch_unmuted(
         cmd.extend(["--", url])
 
         try:
-            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, **_win_no_window_kwargs())
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_build_tool_subprocess_env(),
+                timeout=30,
+                **_win_no_window_kwargs(),
+            )
             if proc.returncode != 0:
                 return False
             m3u8_url = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip().startswith("http")), "")
             if not m3u8_url or ".m3u8" not in m3u8_url.lower():
                 return False
 
-            from local_bridge import open_public_url as _open_public_url
+            from local_bridge import _is_valid_bridge_url_resolved, open_public_url as _open_public_url
 
+            if not _is_valid_bridge_url_resolved(m3u8_url):
+                return False
             req = urllib.request.Request(m3u8_url, headers={"User-Agent": "Mozilla/5.0"})
             with _open_public_url(req, timeout=15) as resp:
-                m3u8_text = resp.read().decode("utf-8", errors="replace")
+                m3u8_text = _read_bounded_response(resp, _MAX_M3U8_HTTP_BYTES, label="Twitch m3u8 清單").decode(
+                    "utf-8", errors="replace"
+                )
         except Exception:
             return False
 
@@ -1271,6 +1407,7 @@ def download_twitch_chat(
     log: Optional[Callable[[str], None]] = None,
 ) -> Optional[Path]:
     """透過 chat-downloader 下載 Twitch VOD 聊天室並存為統一 JSONL 格式供 Rust 解析"""
+    _assert_network_allowed()
     try:
         from chat_downloader import ChatDownloader
     except ImportError:
@@ -1313,7 +1450,8 @@ def download_twitch_chat(
         return None
     except Exception as exc:
         if log:
-            log(tr_log(f"[Twitch 聊天室] 無法取得聊天室紀錄（{exc}），將自動改由音軌突波備援。"))
+            safe_exc = _sanitize_bot_error_text(exc, max_len=240)
+            log(tr_log(f"[Twitch 聊天室] 無法取得聊天室紀錄（{safe_exc}），將自動改由音軌突波備援。"))
         if output_path.is_file():
             try:
                 output_path.unlink()
@@ -1548,6 +1686,36 @@ _BROWSER_LOCK_MARKERS = (
 )
 
 
+def _iter_safe_path_dirs(*, deprioritize_dir_norm: str = "") -> Iterator[Path]:
+    """迭代 PATH 中的安全絕對目錄：排除空值、`.`、相對路徑、符號連結／重解析點與目前工作目錄（CWD）。"""
+    path_env = str(os.environ.get("PATH") or "")
+    if not path_env:
+        return
+    try:
+        cwd_norm = os.path.normcase(str(Path.cwd().resolve()))
+    except OSError:
+        cwd_norm = ""
+
+    for raw_entry in path_env.split(os.pathsep):
+        entry = raw_entry.strip().strip('"')
+        if not entry or entry in (".", "./", ".\\"):
+            continue
+        entry_path = Path(entry)
+        if not entry_path.is_absolute():
+            continue
+        if is_symlink_or_reparse_point(entry_path):
+            continue
+        try:
+            entry_norm = os.path.normcase(str(entry_path.resolve()))
+        except OSError:
+            continue
+        if cwd_norm and entry_norm == cwd_norm:
+            continue
+        if deprioritize_dir_norm and entry_norm == deprioritize_dir_norm:
+            continue
+        yield entry_path
+
+
 def _resolve_tool_bin(
     name: str,
     env_var: str,
@@ -1555,10 +1723,12 @@ def _resolve_tool_bin(
     *,
     deprioritize_venv: bool = False,
 ) -> str:
-    """跨電腦自動尋找外部工具執行檔（環境變數 → 專案目錄 → 系統 PATH（可延後 .venv） → 常見安裝路徑 → venv 備援）"""
+    """跨電腦自動尋找外部工具執行檔（環境變數 → 專案目錄 → 安全系統 PATH（可延後 .venv） → 常見安裝路徑 → venv 備援）"""
     env_val = os.environ.get(env_var, "").strip()
-    if env_val and Path(env_val).is_file():
-        return env_val
+    if env_val:
+        p_env = Path(env_val)
+        if _is_safe_tool_executable(p_env):
+            return str(p_env)
 
     exe_name = f"{name}.exe" if os.name == "nt" else name
     app_dir = Path(__file__).resolve().parent
@@ -1570,47 +1740,39 @@ def _resolve_tool_bin(
         app_dir / name / "bin" / exe_name,
     ]
     for p in local_cands:
-        if p.is_file():
+        if _is_safe_tool_executable(p):
             return str(p)
 
     venv_dir = Path(sys.executable).resolve().parent
     venv_dir_norm = os.path.normcase(str(venv_dir))
-    path_env = os.environ.get("PATH", "")
-    if path_env:
-        for entry in path_env.split(os.pathsep):
-            entry = entry.strip().strip('"')
-            if not entry:
-                continue
-            try:
-                entry_path = Path(entry)
-                if deprioritize_venv and os.path.normcase(str(entry_path.resolve())) == venv_dir_norm:
-                    continue
-                cand = entry_path / exe_name
-                if cand.is_file():
-                    return str(cand)
-            except OSError:
-                continue
-    else:
-        in_path = shutil.which(name)
-        if in_path:
-            if not deprioritize_venv or os.path.normcase(str(Path(in_path).resolve().parent)) != venv_dir_norm:
-                return in_path
+    for entry_path in _iter_safe_path_dirs(deprioritize_dir_norm=venv_dir_norm if deprioritize_venv else ""):
+        cand = entry_path / exe_name
+        if _is_safe_tool_executable(cand):
+            return str(cand)
 
     for p in extra_candidates:
-        if p.is_file():
+        if _is_safe_tool_executable(p):
             return str(p)
 
     venv_cand = venv_dir / exe_name
-    if venv_cand.is_file():
+    if _is_safe_tool_executable(venv_cand):
         return str(venv_cand)
     return name
 
 
+def _nonempty_abs_env_path(var_name: str) -> Optional[Path]:
+    raw = str(os.environ.get(var_name) or "").strip()
+    if not raw:
+        return None
+    p = Path(raw)
+    return p if p.is_absolute() else None
+
+
 def _get_yt_dlp_bin() -> str:
-    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    local_appdata = _nonempty_abs_env_path("LOCALAPPDATA")
     extras: List[Path] = []
-    if local_appdata:
-        extras.append(Path(local_appdata) / "Microsoft" / "WinGet" / "Links" / "yt-dlp.exe")
+    if local_appdata is not None:
+        extras.append(local_appdata / "Microsoft" / "WinGet" / "Links" / "yt-dlp.exe")
     extras.extend([
         Path(r"C:\yt-dlp\yt-dlp.exe"),
         Path(r"C:\Program Files\yt-dlp\yt-dlp.exe"),
@@ -1619,10 +1781,10 @@ def _get_yt_dlp_bin() -> str:
 
 
 def get_ffmpeg_bin() -> str:
-    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    local_appdata = _nonempty_abs_env_path("LOCALAPPDATA")
     extras: List[Path] = []
-    if local_appdata:
-        extras.append(Path(local_appdata) / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe")
+    if local_appdata is not None:
+        extras.append(local_appdata / "Microsoft" / "WinGet" / "Links" / "ffmpeg.exe")
     extras.extend([
         Path(r"C:\Program Files\ffmpeg\bin\ffmpeg.exe"),
         Path(r"C:\ffmpeg\bin\ffmpeg.exe"),
@@ -1631,10 +1793,10 @@ def get_ffmpeg_bin() -> str:
 
 
 def get_ffprobe_bin() -> str:
-    local_appdata = os.environ.get("LOCALAPPDATA", "")
+    local_appdata = _nonempty_abs_env_path("LOCALAPPDATA")
     extras: List[Path] = []
-    if local_appdata:
-        extras.append(Path(local_appdata) / "Microsoft" / "WinGet" / "Links" / "ffprobe.exe")
+    if local_appdata is not None:
+        extras.append(local_appdata / "Microsoft" / "WinGet" / "Links" / "ffprobe.exe")
     extras.extend([
         Path(r"C:\Program Files\ffmpeg\bin\ffprobe.exe"),
         Path(r"C:\ffmpeg\bin\ffprobe.exe"),
@@ -1647,32 +1809,34 @@ _STREAMLINK_VER_RE = re.compile(r"(\d+)\.(\d+)(?:\.(\d+))?")
 
 def find_streamlink_executable(project_root: Optional[Path] = None) -> Optional[str]:
     """
-    尋找隔離版或系統版 Streamlink 執行檔：
-    1. 優先查找專案隔離目錄 bin/streamlink/bin/streamlink.exe 與 bin/streamlink/streamlink.exe
-    2. 其次才查找系統 PATH 中的 streamlink
+    尋找隔離版或系統版 Streamlink 執行檔（套用絕對路徑／Windows .exe／防重解析點／排除 CWD 與相對 PATH 檢核）：
+    1. 環境變數 VTCLIP_STREAMLINK_BIN
+    2. 專案隔離目錄 bin/streamlink/bin/streamlink.exe 與 bin/streamlink/streamlink.exe
+    3. 安全系統 PATH 中的 streamlink.exe
     """
     env_override = os.environ.get("VTCLIP_STREAMLINK_BIN", "").strip()
     if env_override:
         p_env = Path(env_override)
-        if p_env.is_file():
+        if _is_safe_tool_executable(p_env):
             return str(p_env)
 
-    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
-    exe_names = ("streamlink.exe", "streamlink") if os.name == "nt" else ("streamlink",)
-    candidates: List[Path] = []
-    for name in exe_names:
-        candidates.append(root / "bin" / "streamlink" / "bin" / name)
-        candidates.append(root / "bin" / "streamlink" / name)
+    try:
+        root = Path(project_root).resolve() if project_root is not None else Path(__file__).resolve().parent
+    except OSError:
+        root = Path(__file__).resolve().parent
+    exe_name = "streamlink.exe" if os.name == "nt" else "streamlink"
+    candidates: List[Path] = [
+        root / "bin" / "streamlink" / "bin" / exe_name,
+        root / "bin" / "streamlink" / exe_name,
+    ]
     for cand in candidates:
-        try:
-            if cand.is_file():
-                return str(cand)
-        except OSError:
-            continue
+        if _is_safe_tool_executable(cand):
+            return str(cand)
 
-    which_path = shutil.which("streamlink")
-    if which_path:
-        return which_path
+    for entry_path in _iter_safe_path_dirs():
+        cand = entry_path / exe_name
+        if _is_safe_tool_executable(cand):
+            return str(cand)
     return None
 
 
@@ -1691,17 +1855,16 @@ def get_streamlink_version(
     streamlink_bin: Optional[str] = None,
     timeout_sec: float = 4.0,
 ) -> Tuple[str, Optional[Tuple[int, int, int]]]:
-    """輕量查詢 Streamlink 版本（帶 CREATE_NO_WINDOW、UTF-8 環境變數與短逾時）。"""
+    """輕量查詢 Streamlink 版本（帶 CREATE_NO_WINDOW、剝離機密之 UTF-8 環境變數與短逾時）。"""
     exe = streamlink_bin or find_streamlink_executable()
     if not exe:
         return "", None
     c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _build_tool_subprocess_env()
     try:
         proc = subprocess.run(
             [exe, "--version"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -1996,10 +2159,12 @@ def _probe_media_duration_sec(media_path: Path, timeout_sec: float = 10.0) -> fl
                 "-of", "default=noprint_wrappers=1:nokey=1",
                 str(media_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=timeout_sec,
             **_win_no_window_kwargs(),
         )
@@ -2064,10 +2229,12 @@ def inject_mkv_ad_cut_chapters(
         ]
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=120.0,
             **_win_no_window_kwargs(),
         )
@@ -2130,6 +2297,7 @@ def record_twitch_live_with_streamlink(
     - 若有廣告跳接，於轉正後無損寫入 MKV 章節並產出同目錄 <stem>_ad_cuts.txt。
     - 回傳 (returncode, combined_stderr, finalized_mkv_path_or_None)。
     """
+    _assert_network_allowed()
     sl_bin = streamlink_bin or find_streamlink_executable()
     if not sl_bin:
         return 1, "streamlink not found", None
@@ -2148,9 +2316,7 @@ def record_twitch_live_with_streamlink(
         str(target_part_path),
     ]
 
-    env = os.environ.copy()
-    env["PYTHONUTF8"] = "1"
-    env["PYTHONIOENCODING"] = "utf-8"
+    env = _build_tool_subprocess_env()
     popen_kw = _live_popen_kwargs()
 
     if log:
@@ -2159,8 +2325,22 @@ def record_twitch_live_with_streamlink(
 
     sl_proc: Optional[subprocess.Popen] = None
     ff_proc: Optional[subprocess.Popen] = None
+    ff_stderr_thread: Optional[threading.Thread] = None
+    ff_stderr_buf: collections.deque = collections.deque(maxlen=64)
     stderr_lines: List[str] = []
     ad_tracker = TwitchAdCutTracker()
+
+    def _drain_ff_stderr(stream: Any) -> None:
+        try:
+            for raw_b in stream:
+                if isinstance(raw_b, bytes):
+                    txt = raw_b.decode("utf-8", errors="replace").strip()
+                else:
+                    txt = str(raw_b).strip()
+                if txt:
+                    ff_stderr_buf.append(txt[:240])
+        except Exception:
+            pass
 
     def _has_written_video_data() -> bool:
         try:
@@ -2171,6 +2351,7 @@ def record_twitch_live_with_streamlink(
     try:
         sl_proc = subprocess.Popen(
             sl_cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             env=env,
@@ -2184,6 +2365,15 @@ def record_twitch_live_with_streamlink(
             env=env,
             **popen_kw,
         )
+        # 背景排空 ff_proc.stderr 至有界緩衝，杜絕 Windows 4 KB Pipe 緩衝區填滿導致長台側錄死鎖
+        if ff_proc.stderr is not None:
+            ff_stderr_thread = threading.Thread(
+                target=_drain_ff_stderr,
+                args=(ff_proc.stderr,),
+                name="vtpulse-ff-stderr-drain",
+                daemon=True,
+            )
+            ff_stderr_thread.start()
         # 關閉父行程對 sl_proc.stdout 的參照，確保 ff_proc 結束時管線正確關閉
         if sl_proc.stdout is not None:
             try:
@@ -2230,6 +2420,10 @@ def record_twitch_live_with_streamlink(
                 if progress_cb:
                     progress_cb(-1.0, tr_log("🔴 直播即時側錄中（MKV，按停止即可安全存檔）..."))
 
+        # 若由外部觸發取消，先等待 _kill_proc 完成優雅訊號與寫尾，避免搶先關閉 Pipe
+        if cancel_token is not None and cancel_token.is_cancelled():
+            cancel_token.wait_cancel_settled(timeout=8.0)
+
         # 先停止 Streamlink 供流，讓 FFmpeg 收到 pipe EOF 自然寫完 MKV 檔尾
         if sl_proc.poll() is None:
             DownloadCancelToken._kill_proc(sl_proc, graceful=True)
@@ -2242,6 +2436,8 @@ def record_twitch_live_with_streamlink(
             except subprocess.TimeoutExpired:
                 DownloadCancelToken._kill_proc(ff_proc, graceful=True)
         _finish_proc_safely(ff_proc, wait_timeout=3.0)
+        if ff_stderr_thread is not None:
+            ff_stderr_thread.join(timeout=1.5)
     except Exception as exc:
         if sl_proc is not None and sl_proc.poll() is None:
             DownloadCancelToken._kill_proc(sl_proc, graceful=False)
@@ -2251,7 +2447,9 @@ def record_twitch_live_with_streamlink(
             _finish_proc_safely(sl_proc, wait_timeout=3.0)
         if ff_proc is not None:
             _finish_proc_safely(ff_proc, wait_timeout=3.0)
-        stderr_lines.append(str(exc))
+        if ff_stderr_thread is not None:
+            ff_stderr_thread.join(timeout=1.0)
+        stderr_lines.append(_sanitize_bot_error_text(exc, max_len=240))
     finally:
         if cancel_token is not None:
             if sl_proc is not None:
@@ -2319,7 +2517,9 @@ def detect_best_h264_encoder(
         try:
             proc = subprocess.run(
                 probe_cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
+                env=_build_tool_subprocess_env(),
                 timeout=6,
                 creationflags=c_flags,
             )
@@ -2342,12 +2542,12 @@ def check_runtime_dependencies() -> List[str]:
     """啟動時檢查 yt-dlp、ffmpeg 與 JS Runtime 是否可用，若在新電腦缺少或退回舊版則回傳友善提醒"""
     missing: List[str] = []
     yt = _get_yt_dlp_bin()
-    yt_found = Path(yt).is_file() or bool(shutil.which(yt))
+    yt_found = _is_safe_tool_executable(Path(yt))
     if not yt_found:
         missing.append("找不到 yt-dlp（影片下載引擎），請執行：winget install yt-dlp.yt-dlp 或將 yt-dlp.exe 放進程式資料夾。")
     else:
         try:
-            yt_resolved = Path(shutil.which(yt) or yt).resolve()
+            yt_resolved = Path(yt).resolve()
             if any(part.lower() == ".venv" for part in yt_resolved.parts):
                 missing.append(t("log.ytdlp_venv_fallback_warn"))
         except OSError:
@@ -2355,28 +2555,29 @@ def check_runtime_dependencies() -> List[str]:
         if not _get_js_runtime_args():
             missing.append(t("log.ytdlp_js_runtime_missing_warn"))
     ff = get_ffmpeg_bin()
-    if not (Path(ff).is_file() or shutil.which(ff)):
+    if not _is_safe_tool_executable(Path(ff)):
         missing.append("找不到 FFmpeg（影音合併／轉檔引擎），請執行：winget install Gyan.FFmpeg 或將 ffmpeg.exe 放進程式資料夾。")
     return missing
 
 
 def cleanup_stale_temp_dirs(folders: List[Path], max_age_hours: float = 24.0) -> int:
-    """清理舊影音暫存資料夾及逾六小時的暫存登入 Cookie 檔。"""
+    """清理舊影音暫存資料夾及逾六小時的暫存登入 Cookie 檔（全面防範符號連結與 NTFS 接合點）。"""
     cutoff = time.time() - max(0.0, max_age_hours) * 3600.0
     removed = 0
     for folder in folders:
-        if not folder or not folder.is_dir():
+        if not folder or is_symlink_or_reparse_point(folder) or not folder.is_dir():
             continue
         try:
             for p in folder.iterdir():
-                if not p.is_dir():
+                if is_symlink_or_reparse_point(p) or not p.is_dir():
                     continue
                 if not (p.name.startswith(".merge_tmp_") or p.name.startswith(".avfix_")):
                     continue
                 try:
-                    if p.stat().st_mtime <= cutoff:
-                        shutil.rmtree(p, ignore_errors=True)
-                        removed += 1
+                    st = os.lstat(str(p))
+                    if st.st_mtime <= cutoff:
+                        if _safe_rmtree_no_reparse(p):
+                            removed += 1
                 except OSError:
                     pass
         except OSError:
@@ -2386,14 +2587,18 @@ def cleanup_stale_temp_dirs(folders: List[Path], max_age_hours: float = 24.0) ->
     cookie_cutoff = time.time() - 6 * 3600.0
     try:
         temp_root = Path(tempfile.gettempdir())
-        for pattern in ("vtclip_ck_*.txt", "vtclip_guestck_*.txt"):
-            for cookie_file in temp_root.glob(pattern):
-                try:
-                    if cookie_file.is_file() and cookie_file.stat().st_mtime <= cookie_cutoff:
-                        cookie_file.unlink()
-                        removed += 1
-                except OSError:
-                    pass
+        if not is_symlink_or_reparse_point(temp_root) and temp_root.is_dir():
+            for pattern in ("vtclip_ck_*.txt", "vtclip_guestck_*.txt"):
+                for cookie_file in temp_root.glob(pattern):
+                    if is_symlink_or_reparse_point(cookie_file):
+                        continue
+                    try:
+                        st = os.lstat(str(cookie_file))
+                        if stat.S_ISREG(st.st_mode) and st.st_mtime <= cookie_cutoff:
+                            if secure_remove_temp_cookie_file(cookie_file, retries=2, base_delay=0.02):
+                                removed += 1
+                    except OSError:
+                        pass
     except OSError:
         pass
     return removed
@@ -2409,12 +2614,15 @@ def _yt_dlp_supports_js_runtimes(yt_bin: str) -> bool:
     try:
         proc = subprocess.run(
             [yt_bin, "--help"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=6,
-        **_win_no_window_kwargs())
+            **_win_no_window_kwargs(),
+        )
         ok = "--js-runtimes" in (proc.stdout or "")
     except Exception:
         ok = False
@@ -2423,19 +2631,28 @@ def _yt_dlp_supports_js_runtimes(yt_bin: str) -> bool:
 
 
 def _get_js_runtime_args() -> List[str]:
-    """自動偵測本機已安裝的 JS Runtime（deno / node），僅於 yt-dlp 支援 --js-runtimes 時附加"""
+    """自動偵測本機已安裝的 JS Runtime（deno / node，僅接受安全絕對路徑執行檔），於 yt-dlp 支援 --js-runtimes 時附加"""
     if not _yt_dlp_supports_js_runtimes(_get_yt_dlp_bin()):
         return []
-    deno_path = shutil.which("deno")
-    if deno_path:
-        return ["--js-runtimes", f"deno:{deno_path}"]
-    prog_files = os.environ.get("ProgramFiles", "")
-    extras: List[Path] = []
-    if prog_files:
-        extras.append(Path(prog_files) / "nodejs" / "node.exe")
-    extras.append(Path(r"D:\node.js\node.exe"))
-    node_bin = _resolve_tool_bin("node", "VTCLIP_NODE_BIN", extras)
-    if Path(node_bin).is_file() or shutil.which(node_bin):
+    deno_extras: List[Path] = []
+    local_appdata = _nonempty_abs_env_path("LOCALAPPDATA")
+    user_profile = _nonempty_abs_env_path("USERPROFILE")
+    if local_appdata is not None:
+        deno_extras.append(local_appdata / "Microsoft" / "WinGet" / "Links" / "deno.exe")
+    if user_profile is not None:
+        deno_extras.append(user_profile / ".deno" / "bin" / "deno.exe")
+    deno_bin = _resolve_tool_bin("deno", "VTCLIP_DENO_BIN", deno_extras)
+    if _is_safe_tool_executable(Path(deno_bin)):
+        return ["--js-runtimes", f"deno:{deno_bin}"]
+
+    node_extras: List[Path] = []
+    prog_files = _nonempty_abs_env_path("ProgramFiles")
+    if prog_files is not None:
+        node_extras.append(prog_files / "nodejs" / "node.exe")
+    if local_appdata is not None:
+        node_extras.append(local_appdata / "Microsoft" / "WinGet" / "Links" / "node.exe")
+    node_bin = _resolve_tool_bin("node", "VTCLIP_NODE_BIN", node_extras)
+    if _is_safe_tool_executable(Path(node_bin)):
         return ["--js-runtimes", f"node:{node_bin}"]
     return []
 
@@ -2520,19 +2737,20 @@ def _check_firefox_platform_logins() -> Optional[tuple[bool, str]]:
 
 from auth_cdp import (  # noqa: E402
     CDP_DEBUG_PORT,
-    _CDP_COOKIE_CACHE,
-    _CDP_COOKIE_CACHE_TTL,
-    _CDP_COOKIE_DOMAINS,
-    _cdp_ws_call,
-    _cookies_to_netscape,
-    _find_free_port,
-    _http_get_json,
+    build_sanitized_browser_env,
     fetch_cdp_cookies,
     find_chromium_executable,
     get_cdp_profile_dir,
+    get_system_taskkill_exe,
+    has_warm_cdp_cookie_cache,
     is_cdp_browser_mode,
+    is_safe_executable_file,
+    is_symlink_or_reparse_point,
     launch_cdp_login_browser,
     resolve_browser_auth as _auth_resolve_browser_auth,
+    sanitize_cdp_log_text,
+    secure_remove_temp_cookie_file,
+    tighten_cookie_file_acl,
 )
 from public_extractors import (  # noqa: E402
     fetch_guest_cookies_via_cdp,
@@ -2563,6 +2781,7 @@ def test_browser_yt_login(browser: str) -> tuple[bool, str]:
     測試指定瀏覽器的登入狀態（Firefox 與 Chrome/Edge 專屬模式皆可一次檢測 YouTube / B站 / 圖奇三平台；免存 cookies.txt）。
     回傳 (是否至少有一個平台已登入, 中文說明訊息)。
     """
+    _assert_network_allowed()
     b = browser.strip().lower()
     if not b:
         return False, "目前設定為「不使用登入」，僅能下載公開或不公開影片。"
@@ -2572,7 +2791,8 @@ def test_browser_yt_login(browser: str) -> tuple[bool, str]:
         try:
             _, status, label = fetch_cdp_cookies(prefer=prefer, use_cache=False)
         except Exception as exc:
-            return False, f"檢查 {prefer.upper()} 專屬登入失敗：{exc}"
+            safe_exc = _sanitize_bot_error_text(exc, max_len=240)
+            return False, f"檢查 {prefer.upper()} 專屬登入失敗：{safe_exc}"
         any_ok = any(status.values())
         summary = (
             f"{label} 專屬登入視窗三平台狀態（免裝其他瀏覽器、無明文 cookies.txt）：\n"
@@ -2602,39 +2822,45 @@ def test_browser_yt_login(browser: str) -> tuple[bool, str]:
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=30,
-        **_win_no_window_kwargs())
+            **_win_no_window_kwargs(),
+        )
     except subprocess.TimeoutExpired:
         return False, f"讀取 {b} 登入狀態逾時，請確認網路連線或稍後重試。"
     except Exception as exc:
-        return False, f"執行 yt-dlp 測試失敗：{exc}"
+        safe_exc = _sanitize_bot_error_text(exc, max_len=240)
+        return False, f"執行 yt-dlp 測試失敗：{safe_exc}"
 
     stdout = (proc.stdout or "").strip()
     stderr = (proc.stderr or "").strip()
     combined = f"{stdout}\n{stderr}".lower()
+    safe_stderr_tail = _sanitize_bot_error_text(stderr.splitlines()[-1] if stderr else "", max_len=240)
 
     if any(m in combined for m in _BROWSER_NOT_FOUND_MARKERS):
         return (
             False,
             f"這台電腦找不到 {b} 的設定檔（尚未安裝或尚未開啟過 {b}）。\n"
             f"請先安裝並開啟 {b} 登入 YouTube，或改選其他瀏覽器。\n"
-            f"詳細訊息：{stderr.splitlines()[-1] if stderr else ''}",
+            f"詳細訊息：{safe_stderr_tail}",
         )
     if any(m in combined for m in _BROWSER_LOCK_MARKERS):
         return (
             False,
             f"無法讀取 {b} 的瀏覽器憑證（Windows 新版 Chrome/Edge 常因加密或鎖檔受限）。\n"
-            f"建議改用 Firefox 登入 YouTube 後，於選單選擇 firefox！\n詳細訊息：{stderr.splitlines()[-1] if stderr else ''}",
+            f"建議改用 Firefox 登入 YouTube 後，於選單選擇 firefox！\n詳細訊息：{safe_stderr_tail}",
         )
     if "you need to be logged in" in combined or "sign in" in combined or "login required" in combined:
         return False, f"已讀取 {b}，但該瀏覽器目前尚未登入 YouTube，請先於 {b} 登入後再試。"
     if proc.returncode == 0:
         return True, f"成功讀取 {b} 的 YouTube 登入狀態！現在可直接下載會限、不公開與私人影片（免存 cookies.txt）。"
-    tail = stderr.splitlines()[-1] if stderr else (stdout.splitlines()[-1] if stdout else "未知錯誤")
+    raw_tail = stderr.splitlines()[-1] if stderr else (stdout.splitlines()[-1] if stdout else "未知錯誤")
+    tail = _sanitize_bot_error_text(raw_tail, max_len=240) or "未知錯誤"
     return False, f"測試 {b} 登入失敗：{tail}"
 
 
@@ -2643,6 +2869,7 @@ def _probe_html_page_metadata(url: str, download_dir: str | Path) -> Optional[di
     輕量 HTML 中繼資料探測備援（針對 Threads 或 yt-dlp 暫時讀不到資訊的網頁）：
     快速擷取 og:title / <title>、來源網站／帳號，並對 Threads 影片 HEAD 取得真實檔案大小。
     """
+    _assert_network_allowed()
     try:
         req = urllib.request.Request(
             url,
@@ -2658,7 +2885,9 @@ def _probe_html_page_metadata(url: str, download_dir: str | Path) -> Optional[di
 
         with _open_public_url(req, timeout=12) as resp:
             final_url = resp.geturl()
-            html_txt = resp.read().decode("utf-8", errors="ignore")
+            html_txt = _read_bounded_response(resp, _MAX_HTML_HTTP_BYTES, label="網頁 HTML").decode(
+                "utf-8", errors="ignore"
+            )
     except Exception:
         return None
 
@@ -2735,6 +2964,7 @@ def probe_vod_metadata(
     下載前快速探測網址中繼資料（不下載影片），取得標題、頻道、片長與預期存檔資料夾／檔名；
     針對 Threads 或 yt-dlp 無法直接讀取的網站，自動備援從網頁 HTML 擷取真實標題與大小。
     """
+    _assert_network_allowed()
     url = extract_first_url(url) or url.strip()
     # Threads 直接走輕量 HTML 探測，免等 yt-dlp 報錯（速度快且免登入即可讀到正確中文標題）
     if "threads.com" in url.lower() or "threads.net" in url.lower():
@@ -2765,12 +2995,15 @@ def probe_vod_metadata(
         cmd.extend(["--", url])
         return subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=timeout_sec,
-        **_win_no_window_kwargs())
+            **_win_no_window_kwargs(),
+        )
 
     # 效能最佳化：若為 CDP 專屬瀏覽器但目前沒有熱快取、且目標為一般公開可讀網站（非抖音／IG／微博），
     # 先以公開模式直接探測（省去背景冷啟動無頭 Chrome 的 3~5 秒），僅於失敗時才喚起 CDP 認證重試
@@ -2778,9 +3011,8 @@ def probe_vod_metadata(
     always_auth_site = any(d in low_u for d in ("douyin.com", "instagram.com", "weibo.com", "weibo.cn", "facebook.com"))
     cdp_warm = False
     if is_cdp_browser_mode(cookies_from_browser):
-        ck_key = "edge" if "edge" in (cookies_from_browser or "").lower() else "chrome"
-        cached_ck = _CDP_COOKIE_CACHE.get(ck_key)
-        cdp_warm = bool(cached_ck and (time.time() - cached_ck[0]) < _CDP_COOKIE_CACHE_TTL)
+        prefer_cdp = "edge" if "edge" in (cookies_from_browser or "").lower() else "chrome"
+        cdp_warm = has_warm_cdp_cookie_cache(prefer_cdp)
 
     proc: Optional[subprocess.CompletedProcess] = None
     if is_cdp_browser_mode(cookies_from_browser) and (not cdp_warm) and (not always_auth_site):
@@ -2824,7 +3056,7 @@ def probe_vod_metadata(
             if html_meta is not None:
                 return html_meta
             err_tail = (proc.stderr or "").strip().splitlines()
-            msg = err_tail[-1] if err_tail else "無法取得影片資訊"
+            msg = _sanitize_bot_error_text(err_tail[-1] if err_tail else "", max_len=240) or "無法取得影片資訊"
             raise RuntimeError(tr_log(f"探測影片資訊失敗：{msg}"))
 
     # 取最後一行合法 JSON（避免偶發前置輸出干擾）
@@ -2873,6 +3105,7 @@ def download_missing_vod_assets(
     當本機已下載過同網址但「有缺其中之一（缺原片或缺彈幕）」時，
     僅自動補下載缺少的那一項並歸檔至原資料夾，絕不重下已存在的檔案。
     """
+    _assert_network_allowed()
     result = dict(existing)
     folder_name = str(result.get("folder_name") or "").strip()
     folder_path = Path(result["folder_path"]) if result.get("folder_path") else None
@@ -2943,11 +3176,13 @@ def download_missing_vod_assets(
                     ]
                     proc = subprocess.Popen(
                         cmd,
+                        stdin=subprocess.DEVNULL,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.STDOUT,
                         text=True,
                         encoding="utf-8",
                         errors="replace",
+                        env=_build_tool_subprocess_env(),
                         **_win_no_window_kwargs(),
                     )
                     if cancel_token is not None:
@@ -3230,9 +3465,11 @@ def _check_av_duration_ok(fpath: Path) -> tuple[bool, float, float]:
                 "-show_entries", "stream=codec_type,duration",
                 "-of", "json", str(fpath),
             ],
+            stdin=subprocess.DEVNULL,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=10,
             **_win_no_window_kwargs(),
         )
@@ -3306,12 +3543,15 @@ def concat_media_segments(
     def _run_ffmpeg(cmd: List[str]) -> tuple[int, str]:
         proc = subprocess.Popen(
             cmd,
+            stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
-        **_win_no_window_kwargs())
+            env=_build_tool_subprocess_env(),
+            **_win_no_window_kwargs(),
+        )
         if cancel_token is not None:
             cancel_token.register_proc(proc)
         try:
@@ -3449,10 +3689,12 @@ def detect_actual_range_start_sec(
                 "-show_entries", "format=start_time,duration:stream=codec_type,start_time,duration",
                 "-of", "json", str(video_path),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=_build_tool_subprocess_env(),
             timeout=15,
             creationflags=c_flags,
         )
@@ -3772,6 +4014,7 @@ def download_vod_audio_only(
     免載整片模式專用：僅下載輕量純音訊檔（.m4a，4 小時約 150MB，比 8GB 影片小 40 倍），
     供無彈幕且無熱力圖時掃描全片音量突波，或無 CC 字幕時進行 Whisper 語音轉錄。
     """
+    _assert_network_allowed()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     existing_audio = find_vod_audio_fallback(out_dir, prefix, start_sec=start_sec, end_sec=end_sec)
@@ -3843,6 +4086,7 @@ def download_remote_clip_segment(
     免載整片（雲端直切）專用：直接從遠端串流無損擷取指定 [start_sec, end_sec] 片段為精華 Clip，
     檔名格式與本機切片完全一致（如 01_(001551-001848)標題.mp4），並內建音軌完整度自動修復。
     """
+    _assert_network_allowed()
     s_int = max(0, int(round(start_sec)))
     e_int = max(s_int + 1, int(round(end_sec)))
     s_tag = _fmt_hhmmss_compact(s_int)
@@ -3907,6 +4151,7 @@ def download_vod_assets(
     支援透過 --cookies-from-browser 直接讀取瀏覽器登入狀態（免存明文 cookies.txt）。
     回傳實際找到的檔案路徑字典：{"video", "chat", "subtitle", "title", "upload_mmdd", "video_id", "folder_name"}。
     """
+    _assert_network_allowed()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     out_template = str(out_dir / f"{prefix}.%(ext)s")
@@ -3996,12 +4241,13 @@ def download_vod_assets(
             popen_kw = _live_popen_kwargs() if live_record_mode else _win_no_window_kwargs()
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.PIPE if live_record_mode else None,
+                stdin=subprocess.PIPE if live_record_mode else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_tool_subprocess_env(),
                 **popen_kw,
             )
             if cancel_token is not None:
@@ -4026,6 +4272,11 @@ def download_vod_assets(
                                 progress_cb(pct, tr_log(f"下載中... {pct:.1f}%"))
                             elif "[Merger]" in line:
                                 progress_cb(99.0, tr_log("正在合併影片與音訊..."))
+                if live_record_mode and cancel_token is not None and cancel_token.is_cancelled():
+                    # 直播側錄手動停止：不搶先關 stdin／stdout，先等待 _kill_proc 完成優雅送 'q'/CTRL_BREAK 與寫尾
+                    cancel_token.wait_cancel_settled(timeout=8.0)
+                    if proc.poll() is None:
+                        DownloadCancelToken._kill_proc(proc, graceful=True)
                 _finish_proc_safely(proc, wait_timeout=10.0)
             except Exception:
                 if proc.poll() is None:
@@ -4090,7 +4341,8 @@ def download_vod_assets(
                 else:
                     if log:
                         from i18n import t as _t
-                        reason = (sl_err.strip().splitlines()[-1][:160] if sl_err.strip() else f"exit={sl_rc}")
+                        raw_reason = sl_err.strip().splitlines()[-1][:160] if sl_err.strip() else f"exit={sl_rc}"
+                        reason = _sanitize_bot_error_text(raw_reason, max_len=160) or f"exit={sl_rc}"
                         log(_t("log.streamlink_fallback_ytdlp", reason=reason))
 
         if not streamlink_handled:
@@ -4168,7 +4420,10 @@ def download_vod_assets(
                     )
             else:
                 if log:
-                    first_tail = "\n".join(combined_output.strip().splitlines()[-5:])
+                    first_tail = "\n".join(
+                        _sanitize_bot_error_text(ln, max_len=240)
+                        for ln in combined_output.strip().splitlines()[-5:]
+                    )
                     log(tr_log(f"[yt-dlp] 帶入 {auth_label} 下載失敗：\n{first_tail}\n改為不帶登入憑證自動重試..."))
                 if progress_cb:
                     progress_cb(0.0, tr_log("不帶登入憑證自動重試下載中..."))
@@ -4179,7 +4434,8 @@ def download_vod_assets(
 
         tail = filter_ytdlp_tail_lines(combined_output, returncode=returncode, max_lines=10)
         if tail:
-            log(f"[yt-dlp]\n{tail}")
+            safe_tail = "\n".join(_sanitize_bot_error_text(ln, max_len=260) for ln in tail.splitlines())
+            log(f"[yt-dlp]\n{safe_tail}")
 
     # 嚴格排除 yt-dlp 未合併分軌檔（如 .f299.mp4、.temp.mp4），支援 .mp4 / .mkv / .ts（直播抗損毀錄製容器）
     vid_candidates = [
@@ -4236,12 +4492,17 @@ def download_vod_assets(
                 vod_uploader = str(info_data.get("uploader") or info_data.get("channel") or "").strip()
         except Exception as info_exc:
             if log:
-                log(tr_log(f"[警告] 解析下載資訊檔 {info_file.name} 失敗：{info_exc}"))
+                safe_info_exc = _sanitize_bot_error_text(info_exc, max_len=240)
+                log(tr_log(f"[警告] 解析下載資訊檔 {info_file.name} 失敗：{safe_info_exc}"))
             vod_title = ""
             vod_uploader = ""
 
     if returncode != 0 and not (video_file or chat_file or sub_file):
-        raise RuntimeError(tr_log(f"yt-dlp 執行失敗 (exit {returncode})：\n{combined_output.strip()}"))
+        safe_out = "\n".join(
+            _sanitize_bot_error_text(ln, max_len=260)
+            for ln in combined_output.strip().splitlines()[-12:]
+        )
+        raise RuntimeError(tr_log(f"yt-dlp 執行失敗 (exit {returncode})：\n{safe_out}"))
 
     # 依直播標題建立專屬子資料夾，若不同網址但同名則自動在前面加上月份與日期（MMDD_）
     cur_vid = str(info_data.get("id", "")).strip() or extract_video_id(url) or ""
@@ -4280,7 +4541,8 @@ def download_vod_assets(
             return target
         except OSError as exc:
             if log:
-                log(tr_log(f"[警告] 無法將 {path.name} 移動至 {target}：{exc}"))
+                safe_exc = _sanitize_bot_error_text(exc, max_len=240)
+                log(tr_log(f"[警告] 無法移動 {path.name} 至 {target.name}：{safe_exc}"))
             return path
 
     video_file = _move_and_rename(video_file, protect_existing_video=True)
@@ -4370,9 +4632,17 @@ def _download_direct_social_video(
     cancel_token: Optional[DownloadCancelToken] = None,
     log: Optional[Callable[[str], None]] = None,
 ) -> Optional[Path]:
-    """透過 FFmpeg 直接下載免登入公開解析出的社群影片直連 URL（抖音／IG／FB）"""
+    """透過 FFmpeg 直接下載免登入公開解析出的社群影片直連 URL（抖音／IG／FB，含 SSRF／標頭 CRLF／協定白名單防護）"""
+    _assert_network_allowed()
+    from local_bridge import _is_valid_bridge_url_resolved
+
     video_url = str(pub_info.get("video_url") or "").strip()
-    if not video_url:
+    if (
+        not video_url
+        or video_url.startswith("-")
+        or not video_url.lower().startswith(("http://", "https://"))
+        or not _is_valid_bridge_url_resolved(video_url)
+    ):
         return None
     safe_custom = sanitize_download_title(custom_filename)[:76] if custom_filename.strip() else ""
     stem = safe_custom if safe_custom else (sanitize_download_title(str(pub_info.get("title") or "")) or f"video_{int(time.time())}")
@@ -4381,13 +4651,18 @@ def _download_direct_social_video(
         stem = f"{tag_prefix}{stem[:52]}"
     out_path = _unique_save_path(output_dir, stem, ".mp3" if audio_only else ".mp4")
 
-    ua = str(pub_info.get("user_agent") or "Mozilla/5.0")
-    ref = str(pub_info.get("referer") or "")
+    ua = _sanitize_http_header_value(pub_info.get("user_agent") or "", 512) or "Mozilla/5.0"
+    ref = _sanitize_http_header_value(pub_info.get("referer") or "", 2048)
+    if ref and not ref.lower().startswith(("http://", "https://")):
+        ref = ""
     hdr = f"User-Agent: {ua}\r\n" + (f"Referer: {ref}\r\n" if ref else "")
     if log:
         log(tr_log(f"[免登入公開解析] 已取得直連串流，下載至 {out_path.name}..."))
 
-    cmd = [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "warning"]
+    cmd = [
+        get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "warning",
+        "-protocol_whitelist", "http,https,tcp,tls,crypto",
+    ]
     if start_sec is not None and start_sec > 0:
         cmd.extend(["-ss", str(int(start_sec))])
     cmd.extend(["-headers", hdr, "-i", video_url])
@@ -4400,7 +4675,17 @@ def _download_direct_social_video(
         cmd.extend(["-c", "copy", "-movflags", "+faststart"])
     cmd.append(str(out_path))
 
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace", **_win_no_window_kwargs())
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_build_tool_subprocess_env(),
+        **_win_no_window_kwargs(),
+    )
     if cancel_token is not None:
         cancel_token.register_proc(proc)
     try:
@@ -4447,6 +4732,11 @@ def _try_download_threads_fallback(
     當 yt-dlp 無法直接解析 Threads（threads.com / threads.net / /share/...）時，
     補上瀏覽器導覽標頭抓取頁面內嵌 JSON 的 video_versions 直連 MP4，並透過 FFmpeg 下載。
     """
+    _assert_network_allowed()
+    from local_bridge import _is_valid_bridge_url_resolved, open_public_url as _open_public_url
+
+    if not _is_valid_bridge_url_resolved(url):
+        return None
     try:
         req = urllib.request.Request(
             url,
@@ -4458,11 +4748,11 @@ def _try_download_threads_fallback(
                 "Sec-Fetch-Dest": "document",
             },
         )
-        from local_bridge import open_public_url as _open_public_url
-
         with _open_public_url(req, timeout=20) as resp:
             final_url = resp.geturl()
-            html = resp.read().decode("utf-8", errors="ignore")
+            html = _read_bounded_response(resp, _MAX_HTML_HTTP_BYTES, label="Threads 網頁").decode(
+                "utf-8", errors="ignore"
+            )
     except Exception:
         return None
 
@@ -4491,7 +4781,14 @@ def _try_download_threads_fallback(
     if not video_url:
         return None
 
-    video_url = video_url.replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&")
+    video_url = video_url.replace(r"\/", "/").replace(r"\u0026", "&").replace("&amp;", "&").strip()
+    if (
+        not video_url
+        or video_url.startswith("-")
+        or not video_url.lower().startswith(("http://", "https://"))
+        or not _is_valid_bridge_url_resolved(video_url)
+    ):
+        return None
     safe_custom = sanitize_download_title(custom_filename)[:60] if custom_filename.strip() else ""
     if safe_custom:
         stem = safe_custom
@@ -4506,7 +4803,10 @@ def _try_download_threads_fallback(
 
     if log:
         log(tr_log(f"[Threads 專用解析] 已擷取原檔直連網址，透過 FFmpeg 下載至 {out_path.name}..."))
-    cmd = [get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "warning"]
+    cmd = [
+        get_ffmpeg_bin(), "-y", "-hide_banner", "-loglevel", "warning",
+        "-protocol_whitelist", "http,https,tcp,tls,crypto",
+    ]
     if start_sec is not None and start_sec > 0:
         cmd.extend(["-ss", str(int(start_sec))])
     cmd.extend([
@@ -4575,10 +4875,15 @@ def _is_fast_fail_ytdlp_error(output_text: str) -> bool:
 
 
 def format_generic_download_error(output_text: str) -> str:
-    """將 yt-dlp 常見錯誤（Unsupported URL／No video formats found／逾時等）轉為明確四語失敗原因。"""
+    """將 yt-dlp 常見錯誤（Unsupported URL／No video formats found／逾時等）轉為明確四語失敗原因（並脫敏敏感資訊與路徑）。"""
     raw = str(output_text or "").strip()
     low = raw.lower()
-    tail = "\n".join(raw.splitlines()[-5:]) if raw else "未知錯誤"
+    tail_lines = [
+        _sanitize_bot_error_text(ln, max_len=260)
+        for ln in raw.splitlines()[-5:]
+        if ln.strip()
+    ]
+    tail = "\n".join(ln for ln in tail_lines if ln) if tail_lines else "未知錯誤"
     if "unsupported url" in low:
         return tr_log(f"不支援此網址或目標不是可下載的影片頁面（Unsupported URL）：\n{tail}")
     if "no video formats found" in low or "no media" in low:
@@ -4595,6 +4900,7 @@ def probe_is_live_stream(
     cancel_token: Optional[DownloadCancelToken] = None,
 ) -> tuple[bool, dict[str, Any]]:
     """快速前置探測網址是否為正在進行中的直播（is_live == True），零黑窗、支援取消與逾時保護且不下載檔案。"""
+    _assert_network_allowed()
     target = str(url or "").strip()
     if not target or is_non_live_social_post_url(target):
         return False, {}
@@ -4632,10 +4938,12 @@ def probe_is_live_stream(
             else:
                 proc = subprocess.run(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=_build_tool_subprocess_env(),
                     timeout=timeout_sec,
                     **_win_no_window_kwargs(),
                 )
@@ -4691,6 +4999,7 @@ def download_generic_video(
     支援畫質選擇、僅音訊 MP3、指定時間範圍下載（--download-sections）、多段下載並合併輸出、
     YouTube 播放清單／整個頻道自動建資料夾下載，以及中途停止並自動清理還原至下載前狀態。
     """
+    _assert_network_allowed()
     url = extract_first_url(url) or url.strip()
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -4842,7 +5151,7 @@ def download_generic_video(
             / f"%(playlist_index&{{:02d}}_|)s{tag_prefix}%(title).60s.%(ext)s"
         )
     elif safe_custom:
-        ext_guess = ".mp3" if audio_only else ".mp4"
+        collision_exts = (".mp3", ".mp3.part") if audio_only else (".mkv", ".ts", ".mp4", ".mkv.part", ".ts.part", ".mp4.part")
         cust_base = (
             safe_custom
             if (
@@ -4853,7 +5162,7 @@ def download_generic_video(
             )
             else f"{tag_prefix}{safe_custom[:52]}"
         )
-        unique_base = _unique_save_path(out_dir, cust_base, ext_guess).stem
+        unique_base = _unique_media_stem(out_dir, cust_base, collision_exts)
         expected_live_stem = unique_base
         out_template = str(out_dir / f"{unique_base}.%(ext)s")
     else:
@@ -4932,12 +5241,13 @@ def download_generic_video(
             popen_kw = _live_popen_kwargs() if live_record_mode else _win_no_window_kwargs()
             proc = subprocess.Popen(
                 cmd,
-                stdin=subprocess.PIPE if live_record_mode else None,
+                stdin=subprocess.PIPE if live_record_mode else subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_tool_subprocess_env(),
                 **popen_kw,
             )
             if cancel_token is not None:
@@ -4969,6 +5279,10 @@ def download_generic_video(
                             saved_list.append(cand)
                         except ValueError:
                             pass
+                if live_record_mode and cancel_token is not None and cancel_token.is_cancelled():
+                    cancel_token.wait_cancel_settled(timeout=8.0)
+                    if proc.poll() is None:
+                        DownloadCancelToken._kill_proc(proc, graceful=True)
                 _finish_proc_safely(proc, wait_timeout=10.0)
             except Exception:
                 if proc.poll() is None:
@@ -5019,7 +5333,8 @@ def download_generic_video(
                 else:
                     if log:
                         from i18n import t as _t
-                        reason = (sl_err.strip().splitlines()[-1][:160] if sl_err.strip() else f"exit={sl_rc}")
+                        raw_reason = sl_err.strip().splitlines()[-1][:160] if sl_err.strip() else f"exit={sl_rc}"
+                        reason = _sanitize_bot_error_text(raw_reason, max_len=160) or f"exit={sl_rc}"
                         log(_t("log.streamlink_fallback_ytdlp", reason=reason))
 
         if not streamlink_handled:
@@ -5193,7 +5508,8 @@ def download_generic_video(
 
         tail = filter_ytdlp_tail_lines(out_txt, returncode=rc, max_lines=8)
         if tail:
-            log(tr_log(f"[全平台下載]\n{tail}"))
+            safe_tail = "\n".join(_sanitize_bot_error_text(ln, max_len=260) for ln in tail.splitlines())
+            log(tr_log(f"[全平台下載]\n{safe_tail}"))
 
     if (rc != 0 and not saved_list) or saved_file is None:
         raise RuntimeError(format_generic_download_error(out_txt))
@@ -5233,7 +5549,8 @@ def download_generic_video(
                         log(tr_log(f"[音軌自動修復] 已完成音畫完整修復：{saved_file.name}"))
             except Exception as fix_exc:
                 if log:
-                    log(tr_log(f"[音軌自動修復] 修復嘗試未完成（保留原檔）：{fix_exc}"))
+                    safe_fix = _sanitize_bot_error_text(fix_exc, max_len=240)
+                    log(tr_log(f"[音軌自動修復] 修復嘗試未完成（保留原檔）：{safe_fix}"))
             finally:
                 shutil.rmtree(fix_tmp, ignore_errors=True)
 
@@ -5300,7 +5617,17 @@ def convert_webp_file(
     else:
         cmd.append(str(out_path))
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **_win_no_window_kwargs())
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=_build_tool_subprocess_env(),
+        timeout=60,
+        **_win_no_window_kwargs(),
+    )
     if proc.returncode != 0 or not out_path.is_file() or out_path.stat().st_size == 0:
         # 若 FFmpeg 不支援某些動態 WebP，改試 Pillow（若有安裝）
         try:
@@ -5327,8 +5654,13 @@ def convert_webp_file(
 
 
 def _build_cookie_opener(cookies_file: Optional[Path]) -> urllib.request.OpenerDirector:
-    handlers: List[Any] = []
-    if cookies_file and cookies_file.is_file():
+    from local_bridge import _SafePublicRedirectHandler
+
+    handlers: List[Any] = [
+        urllib.request.ProxyHandler({}),
+        _SafePublicRedirectHandler(),
+    ]
+    if cookies_file and not is_symlink_or_reparse_point(cookies_file) and cookies_file.is_file():
         try:
             cj = http.cookiejar.MozillaCookieJar()
             cj.load(str(cookies_file), ignore_discard=True, ignore_expires=True)
@@ -5336,6 +5668,17 @@ def _build_cookie_opener(cookies_file: Optional[Path]) -> urllib.request.OpenerD
         except Exception:
             pass
     return urllib.request.build_opener(*handlers)
+
+
+def _unique_media_stem(out_dir: Path, stem: str, exts: Sequence[str]) -> str:
+    """回傳在 out_dir 中與指定全部副檔名（含 .mkv/.ts/.mp4）皆不重名的唯一主檔名。"""
+    safe = sanitize_download_title(stem)[:60] or f"media_{int(time.time())}"
+    cand_stem = safe
+    idx = 2
+    while any((out_dir / f"{cand_stem}{ext}").exists() for ext in exts):
+        cand_stem = f"{safe}_{idx}"
+        idx += 1
+    return cand_stem
 
 
 def _unique_save_path(out_dir: Path, stem: str, ext: str) -> Path:
@@ -5356,7 +5699,14 @@ def _mp4_to_gif(mp4_path: Path, gif_path: Path) -> bool:
         "-vf", "fps=15,scale='min(720,iw)':-1:flags=lanczos,split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
         str(gif_path),
     ]
-    proc = subprocess.run(cmd, capture_output=True, timeout=120, **_win_no_window_kwargs())
+    proc = subprocess.run(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        env=_build_tool_subprocess_env(),
+        timeout=120,
+        **_win_no_window_kwargs(),
+    )
     return proc.returncode == 0 and gif_path.is_file() and gif_path.stat().st_size > 0
 
 
@@ -5372,18 +5722,26 @@ def _fetch_x_status_media(url: str, opener: urllib.request.OpenerDirector, heade
     回傳 [(media_type, media_url), ...]（media_type 為 'gif' | 'photo' | 'video'），
     徹底杜絕抓到封面縮圖、重複尺寸圖或其他推薦推文的圖片。
     """
+    _assert_network_allowed()
+    from local_bridge import _is_valid_bridge_url_resolved
+
     m = _X_STATUS_RE.search(url)
     if not m:
         return None
     tweet_id = m.group(1)
     only_index = int(m.group(3)) if m.group(3) else None
+    safe_ua = _sanitize_http_header_value(headers.get("User-Agent") or "", 512) or "Mozilla/5.0"
 
     items: List[tuple[str, str]] = []
     # 1. 優先查詢 api.fxtwitter.com
+    fx_url = f"https://api.fxtwitter.com/status/{tweet_id}"
     try:
-        req = urllib.request.Request(f"https://api.fxtwitter.com/status/{tweet_id}", headers={"User-Agent": headers["User-Agent"]})
+        if not _is_valid_bridge_url_resolved(fx_url):
+            raise ValueError("Blocked non-public X API endpoint")
+        req = urllib.request.Request(fx_url, headers={"User-Agent": safe_ua})
         with opener.open(req, timeout=15) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            raw_fx = _read_bounded_response(resp, _MAX_API_JSON_BYTES, label="fxtwitter API")
+            data = json.loads(raw_fx.decode("utf-8", errors="replace"))
         media = (data.get("tweet") or {}).get("media") or {}
         raw_list = media.get("all") or []
         if not raw_list:
@@ -5394,7 +5752,7 @@ def _fetch_x_status_media(url: str, opener: urllib.request.OpenerDirector, heade
         for entry in raw_list:
             u = str(entry.get("url") or "").strip()
             t = str(entry.get("type") or "photo").lower()
-            if not u:
+            if not u or not _is_valid_bridge_url_resolved(u):
                 continue
             if t == "gif" or "tweet_video" in u.lower():
                 items.append(("gif", u))
@@ -5409,14 +5767,18 @@ def _fetch_x_status_media(url: str, opener: urllib.request.OpenerDirector, heade
 
     # 2. 備援查詢 api.vxtwitter.com
     if not items:
+        vx_url = f"https://api.vxtwitter.com/status/{tweet_id}"
         try:
-            req = urllib.request.Request(f"https://api.vxtwitter.com/status/{tweet_id}", headers={"User-Agent": headers["User-Agent"]})
+            if not _is_valid_bridge_url_resolved(vx_url):
+                raise ValueError("Blocked non-public X API endpoint")
+            req = urllib.request.Request(vx_url, headers={"User-Agent": safe_ua})
             with opener.open(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                raw_vx = _read_bounded_response(resp, _MAX_API_JSON_BYTES, label="vxtwitter API")
+                data = json.loads(raw_vx.decode("utf-8", errors="replace"))
             for entry in data.get("media_extended") or []:
                 u = str(entry.get("url") or "").strip()
                 t = str(entry.get("type") or "image").lower()
-                if not u:
+                if not u or not _is_valid_bridge_url_resolved(u):
                     continue
                 if t == "gif" or "tweet_video" in u.lower():
                     items.append(("gif", u))
@@ -5504,18 +5866,23 @@ def _probe_public_image_url(
     timeout_sec: float = 3.0,
 ) -> bool:
     """短逾時確認公開 http(s):// 圖片網址回傳 HTTP 2xx 且 Content-Type 為 image/*（防 SSRF 與重導向繞過）。"""
+    _assert_network_allowed()
     from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url, _is_valid_bridge_url_resolved
 
     target = str(image_url or "").strip()
     if not target or not _is_valid_bridge_url_resolved(target):
         return False
+    safe_ua = _sanitize_http_header_value(user_agent, 512) or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
     headers = {
-        "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent": safe_ua,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
     }
-    if referer and _is_valid_bridge_url(referer):
-        headers["Referer"] = referer
-    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    safe_ref = _sanitize_http_header_value(referer, 2048)
+    if safe_ref and _is_valid_bridge_url(safe_ref):
+        headers["Referer"] = safe_ref
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafePublicRedirectHandler())
     eff_timeout = max(0.5, min(float(timeout_sec), 5.0))
     try:
         req = urllib.request.Request(target, headers=headers, method="HEAD")
@@ -5557,6 +5924,7 @@ def resolve_video_thumbnail_url(
     3. 本機 yt-dlp --dump-single-json --skip-download 備援（挑解析度最高之有效圖片）。
     三層皆無有效封面時回傳 ("", "")。
     """
+    _assert_network_allowed()
     from local_bridge import _is_valid_bridge_url
 
     target = str(url or "").strip()
@@ -5614,10 +5982,12 @@ def resolve_video_thumbnail_url(
             cmd.extend(["--", target])
             proc = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                env=_build_tool_subprocess_env(),
                 timeout=timeout_sec,
                 **_win_no_window_kwargs(),
             )
@@ -5728,6 +6098,7 @@ def resolve_twitch_avatar_high_res_url(
     - 已達 >= 600x600 時直接回傳原網址不重複探測。
     - 探測時嚴格套用公開 http(s):// 防 SSRF 與重導向檢查，失敗則優雅退回原網址。
     """
+    _assert_network_allowed()
     from local_bridge import _is_valid_bridge_url
 
     raw = str(url or "").strip()
@@ -5763,6 +6134,7 @@ def resolve_twitch_channel_avatar_url(
     timeout_sec: float = 6.0,
 ) -> tuple[str, str]:
     """從 Twitch 頻道首頁安全擷取頭像（og:image 或 profile_image）並自動升格高畫質，回傳 (avatar_url, channel_name)。"""
+    _assert_network_allowed()
     from local_bridge import _SafePublicRedirectHandler, _is_valid_bridge_url, _is_valid_bridge_url_resolved
 
     target = str(channel_url or "").strip()
@@ -5770,12 +6142,15 @@ def resolve_twitch_channel_avatar_url(
     if not channel or not _is_valid_bridge_url_resolved(target):
         return "", ""
 
+    safe_ua = _sanitize_http_header_value(user_agent, 512) or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    )
     headers = {
-        "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        "User-Agent": safe_ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9,zh-TW;q=0.8",
     }
-    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafePublicRedirectHandler())
     eff_timeout = max(1.0, min(float(timeout_sec), 10.0))
     html_text = ""
     try:
@@ -5830,7 +6205,12 @@ def download_image_or_gif(
     - webp_action: 'png'（若為 WebP 直接轉 PNG 下載）| 'jpg'（轉 JPEG）| 'keep'（保留原檔）
     回傳實際儲存的檔案路徑清單（精準去重，不重複抓取縮圖，支援中途停止還原）。
     """
+    _assert_network_allowed()
+    from local_bridge import _is_valid_bridge_url_resolved
+
     url = extract_first_url(url) or url.strip()
+    if not url or not _is_valid_bridge_url_resolved(url):
+        raise ValueError(tr_log("不允許的圖片或網頁網址（僅允許公開 http/https 網址）。"))
     out_dir = Path(output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     before_snapshot = set(out_dir.rglob("*"))
@@ -5858,10 +6238,12 @@ def download_image_or_gif(
 
         def _download_direct(media_url: str, fallback_stem: str, force_gif: bool = False) -> Optional[Path]:
             _check_cancel()
+            if not media_url or not _is_valid_bridge_url_resolved(media_url):
+                return None
             req = urllib.request.Request(media_url, headers=headers)
             with opener.open(req, timeout=25) as resp:
                 ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-                raw = resp.read()
+                raw = _read_bounded_response(resp, _MAX_IMAGE_HTTP_BYTES, label="圖片／媒體下載")
             _check_cancel()
             if not raw:
                 return None
@@ -5924,7 +6306,8 @@ def download_image_or_gif(
         req0 = urllib.request.Request(url, headers=headers)
         with opener.open(req0, timeout=25) as resp0:
             ctype0 = (resp0.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-            data0 = resp0.read()
+            max_b0 = _MAX_IMAGE_HTTP_BYTES if ctype0.startswith("image/") else _MAX_HTML_HTTP_BYTES
+            data0 = _read_bounded_response(resp0, max_b0, label="圖片／網頁下載")
 
         if ctype0.startswith("image/"):
             ext = _MIME_TO_EXT.get(ctype0, ".png")
@@ -6432,7 +6815,17 @@ def measure_audio_volume(
         "-",
     ]
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60, **_win_no_window_kwargs())
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_build_tool_subprocess_env(),
+            timeout=60,
+            **_win_no_window_kwargs(),
+        )
         stderr = proc.stderr or ""
         m_mean = _MEAN_VOL_RE.search(stderr)
         m_max = _MAX_VOL_RE.search(stderr)
@@ -6520,6 +6913,7 @@ def scan_audio_hotspots(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
+        env=_build_tool_subprocess_env(),
         **_win_no_window_kwargs(),
     )
     assert proc.stdout is not None
