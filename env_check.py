@@ -4,10 +4,16 @@ from __future__ import annotations
 
 import hashlib
 import importlib.util
+import ipaddress
+import logging
+import math
 import os
 import platform
 import re
+import secrets
 import shutil
+import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -15,12 +21,13 @@ import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from i18n import apply_i18n_to_widget_tree, get_language, t, tr_log
 from ui_theme import THEME_PALETTES, create_scrollable_frame, resolve_theme_name
@@ -45,7 +52,7 @@ _STATUS_ICON = {
     STATUS_ERROR: "❌",
 }
 
-_SENSITIVE_ENV_NAMES = {
+_SENSITIVE_ENV_NAMES = frozenset({
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENAI_API_KEY",
@@ -55,7 +62,27 @@ _SENSITIVE_ENV_NAMES = {
     "HF_TOKEN",
     "HUGGING_FACE_HUB_TOKEN",
     "HUGGINGFACEHUB_API_TOKEN",
-}
+})
+
+_SENSITIVE_ENV_SUBSTRINGS = (
+    "TOKEN",
+    "SECRET",
+    "APIKEY",
+    "API_KEY",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "COOKIE",
+    "PRIVATE_KEY",
+    "AUTH",
+)
+
+_SENSITIVE_ENV_PREFIXES = (
+    "VTPULSE_",
+    "CLIPPER_",
+)
+
+_ENV_CHECK_LOGGER = logging.getLogger("vtpulse.env_check")
 
 _URL_YTDLP_RELEASES = "https://github.com/yt-dlp/yt-dlp/releases/latest"
 _URL_YTDLP_OFFICIAL_EXE = "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe"
@@ -65,6 +92,254 @@ _URL_STREAMLINK_API_LATEST = "https://api.github.com/repos/streamlink/windows-bu
 _URL_FFMPEG_BUILDS = "https://www.gyan.dev/ffmpeg/builds/"
 _URL_NODEJS = "https://nodejs.org/"
 _URL_DENO = "https://deno.com/"
+
+_OFFICIAL_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "api.github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "github-releases.githubusercontent.com",
+})
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({
+    "authorization",
+    "proxy-authorization",
+    "cookie",
+    "x-clipper-token",
+})
+_MAX_OFFICIAL_REDIRECTS = 5
+_YTDLP_MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024
+_STREAMLINK_MAX_DOWNLOAD_BYTES = 250 * 1024 * 1024
+_ZIP_MAX_TOTAL_BYTES = 512 * 1024 * 1024
+_ZIP_MAX_FILE_BYTES = 256 * 1024 * 1024
+_ZIP_MAX_FILES = 8000
+_WIN_FILE_ATTRIBUTE_REPARSE_POINT = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+_WIN_RESERVED_DEVICE_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NETWORK = ipaddress.IPv6Network("64:ff9b:1::/48")
+
+
+def _normalize_timeout_sec(
+    value: Any,
+    default: float,
+    *,
+    min_val: float = 0.05,
+    max_val: float = 600.0,
+) -> float:
+    """驗證並夾限逾時秒數為有限正數（拒絕 bool / None / NaN / Inf / 非正數）。"""
+    if isinstance(value, bool) or value is None:
+        return float(default)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if not math.isfinite(num) or num <= 0.0:
+        return float(default)
+    return max(float(min_val), min(float(max_val), num))
+
+
+def _is_symlink_or_reparse_point(path: Path) -> bool:
+    """檢查路徑是否為符號連結或 Windows 重解析點（含 NTFS 目錄接合點 Junction）。"""
+    p = Path(path)
+    try:
+        if p.is_symlink():
+            return True
+    except OSError:
+        return True
+    try:
+        st = os.lstat(str(p))
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    if attrs and (attrs & _WIN_FILE_ATTRIBUTE_REPARSE_POINT):
+        return True
+    return False
+
+
+def _is_disallowed_ip(ip_obj: Any) -> bool:
+    """檢查 IP 是否為非公網位址（封鎖私有、迴環、鏈路本地、CGNAT、NAT64、site-local 等）。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_disallowed_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_disallowed_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            teredo_server, teredo_client = ip_obj.teredo
+            if _is_disallowed_ip(teredo_server) or _is_disallowed_ip(teredo_client):
+                return True
+        if ip_obj in _NAT64_WELL_KNOWN_NETWORK or ip_obj in _NAT64_LOCAL_USE_NETWORK:
+            return True
+        if getattr(ip_obj, "is_site_local", False):
+            return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+    if not getattr(ip_obj, "is_global", False):
+        return True
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return True
+    return False
+
+
+def _host_resolves_to_disallowed_ip(host: str) -> bool:
+    """以 DNS 解析檢查主機 IP（Fail-Closed：解析失敗或任一結果落於私有／迴環／非公網即拒絕）。"""
+    raw_h = str(host or "").strip().lower()
+    if not raw_h or "%" in raw_h or raw_h.startswith(".") or ".." in raw_h:
+        return True
+    h = raw_h[:-1] if raw_h.endswith(".") else raw_h
+    if not h:
+        return True
+    try:
+        import local_bridge
+
+        if hasattr(local_bridge, "_host_resolves_to_disallowed_ip"):
+            return bool(local_bridge._host_resolves_to_disallowed_ip(h))
+    except Exception:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return True
+    if not infos:
+        return True
+    for info in infos:
+        try:
+            addr = str(info[4][0]).split("%", 1)[0]
+            ip_obj = ipaddress.ip_address(addr)
+        except (ValueError, IndexError, TypeError):
+            return True
+        if _is_disallowed_ip(ip_obj):
+            return True
+    return False
+
+
+def _url_origin_tuple(raw_url: str) -> Tuple[str, str, int]:
+    try:
+        p = urllib.parse.urlsplit(str(raw_url or "").strip())
+        scheme = (p.scheme or "").lower()
+        host = (p.hostname or "").rstrip(".").lower()
+        port = p.port if p.port is not None else (443 if scheme == "https" else 80)
+        return scheme, host, int(port)
+    except ValueError:
+        return "", "", 0
+
+
+def _validate_official_https_url(raw_url: str, *, check_dns: bool = True) -> bool:
+    """驗證網址必為官方下載白名單 HTTPS 網址，並可選執行 Fail-Closed IP／DNS 防護。"""
+    u = str(raw_url or "").strip()
+    if not u or "\\" in u:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in u):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(u)
+    except ValueError:
+        return False
+    if (parsed.scheme or "").lower() != "https":
+        return False
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and port != 443:
+        return False
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host or "%" in raw_host or "%" in (parsed.netloc or ""):
+        return False
+    if raw_host.startswith(".") or ".." in raw_host:
+        return False
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
+    try:
+        host_ascii = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    if host_ascii not in _OFFICIAL_DOWNLOAD_HOSTS:
+        return False
+    if check_dns and _host_resolves_to_disallowed_ip(host_ascii):
+        return False
+    return True
+
+
+class _OfficialHttpsRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """官方下載專用重導向守門員：最多 5 跳、攔截前關 fp、強制 HTTPS 官方白名單與 DNS/IP 檢查、跨 origin 清機密標頭。"""
+
+    max_redirections = _MAX_OFFICIAL_REDIRECTS
+    max_repeats = 2
+
+    @staticmethod
+    def _close_fp(fp: Any) -> None:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+
+    def redirect_request(
+        self,
+        req: Any,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> Any:
+        visited = getattr(req, "redirect_dict", None)
+        if isinstance(visited, dict) and sum(int(v) for v in visited.values()) >= self.max_redirections:
+            self._close_fp(fp)
+            raise urllib.error.URLError("Too many redirects")
+
+        old_url = str(getattr(req, "full_url", "") or "")
+        resolved_newurl = urllib.parse.urljoin(old_url, str(newurl or "").strip())
+        if not _validate_official_https_url(resolved_newurl, check_dns=True):
+            self._close_fp(fp)
+            raise urllib.error.URLError("Blocked untrusted redirect target")
+
+        new_req = super().redirect_request(req, fp, code, msg, headers, resolved_newurl)
+        if new_req is None:
+            return None
+
+        if _url_origin_tuple(old_url) != _url_origin_tuple(resolved_newurl):
+            for hdr_map in (
+                getattr(new_req, "headers", None),
+                getattr(new_req, "unredirected_hdrs", None),
+            ):
+                if isinstance(hdr_map, dict):
+                    for k in list(hdr_map.keys()):
+                        if str(k).lower() in _CROSS_ORIGIN_STRIP_HEADERS:
+                            hdr_map.pop(k, None)
+        return new_req
+
+
+def _build_official_https_opener() -> urllib.request.OpenerDirector:
+    """建立受控的官方 HTTPS 下載 OpenerDirector。"""
+    return urllib.request.build_opener(_OfficialHttpsRedirectHandler())
+
+
+_OFFICIAL_HTTPS_OPENER = _build_official_https_opener()
+
+
+def _open_official_https_url(req: urllib.request.Request, *, timeout: float) -> Any:
+    """以官方白名單驗證＋受控重導向 Opener 開啟 HTTPS 下載請求。"""
+    target_url = str(getattr(req, "full_url", req) or "")
+    if not _validate_official_https_url(target_url, check_dns=True):
+        raise urllib.error.URLError("Blocked untrusted official download URL")
+    return _OFFICIAL_HTTPS_OPENER.open(req, timeout=timeout)
 
 
 @dataclass
@@ -108,8 +383,8 @@ def resolve_isolated_uninstall_dir(
 ) -> Path:
     """
     嚴格白名單路徑解析與雙重 resolve() 邊界驗證：
-    - 僅接受 ISOLATED_UNINSTALL_WHITELIST 內鍵名，拒絕任何外部路徑、相對跳層（..）或符號連結逃逸。
-    - 強制驗證目標必為 <project_root>/bin/ 之直屬隔離子資料夾。
+    - 僅接受 ISOLATED_UNINSTALL_WHITELIST 內鍵名，拒絕任何外部路徑、相對跳層（..）、符號連結或 Windows 重解析點（含 NTFS Junction）。
+    - 強制驗證 bin_root == raw_bin.resolve() 且 resolved_target == (bin_root / rel_parts[1])。
     """
     if not isinstance(component, str):
         raise ValueError(t("env_check.uninstall_not_allowed"))
@@ -120,19 +395,27 @@ def resolve_isolated_uninstall_dir(
 
     root = (Path(project_root) if project_root is not None else Path(__file__).resolve().parent).resolve()
     raw_bin = root / "bin"
-    if raw_bin.is_symlink():
+    if _is_symlink_or_reparse_point(raw_bin):
         raise ValueError(t("env_check.uninstall_not_allowed"))
     bin_root = raw_bin.resolve()
+    if bin_root != raw_bin:
+        raise ValueError(t("env_check.uninstall_not_allowed"))
     try:
         bin_root.relative_to(root)
     except ValueError as exc:
         raise ValueError(t("env_check.uninstall_not_allowed")) from exc
 
     raw_target = root.joinpath(*rel_parts)
-    if raw_target.is_symlink():
+    if _is_symlink_or_reparse_point(raw_target):
         raise ValueError(t("env_check.uninstall_not_allowed"))
     resolved_target = raw_target.resolve()
-    if resolved_target == bin_root or resolved_target == root or resolved_target.parent != bin_root:
+    expected_target = bin_root / rel_parts[1]
+    if (
+        resolved_target != expected_target
+        or resolved_target == bin_root
+        or resolved_target == root
+        or resolved_target.parent != bin_root
+    ):
         raise ValueError(t("env_check.uninstall_not_allowed"))
     try:
         resolved_target.relative_to(bin_root)
@@ -142,18 +425,25 @@ def resolve_isolated_uninstall_dir(
 
 
 def compute_directory_size_bytes(directory: Path) -> int:
-    """計算指定目錄實際磁碟佔用位元組數（不追蹤符號連結，避免越界或迴圈）。"""
+    """計算指定目錄實際磁碟佔用位元組數（不追蹤符號連結與 Windows 重解析點，避免越界或迴圈）。"""
     total = 0
     try:
         p = Path(directory)
-        if not p.is_dir() or p.is_symlink():
+        if not p.is_dir() or _is_symlink_or_reparse_point(p):
             return 0
-        for dirpath, _dirnames, filenames in os.walk(p, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(p, followlinks=False):
+            # 原地剪枝：排除符號連結與 Windows NTFS 接合點／重解析點
+            dirnames[:] = [
+                d for d in dirnames if not _is_symlink_or_reparse_point(Path(dirpath) / d)
+            ]
             for fname in filenames:
                 fp = Path(dirpath) / fname
                 try:
+                    if _is_symlink_or_reparse_point(fp):
+                        continue
                     st = fp.lstat()
-                    total += int(st.st_size)
+                    if stat.S_ISREG(st.st_mode):
+                        total += int(st.st_size)
                 except OSError:
                     continue
     except OSError:
@@ -190,6 +480,48 @@ def _release_resident_handles_for_uninstall(component: str) -> None:
             pass
 
 
+def _safe_rmtree_no_reparse(target_dir: Path) -> None:
+    """安全遞迴刪除目錄：絕不進入符號連結或 Windows 重解析點（NTFS Junction），且 chmod 前強制覆驗非重解析點。"""
+    cur = Path(target_dir)
+    if _is_symlink_or_reparse_point(cur):
+        raise PermissionError("Refusing to traverse symlink or reparse point")
+
+    def _remove_entry(path: Path) -> None:
+        if _is_symlink_or_reparse_point(path):
+            # 僅移除連結／接合點本身，絕不遞迴進入目標且絕不對連結執行 chmod
+            try:
+                os.unlink(str(path))
+            except (PermissionError, IsADirectoryError, OSError):
+                os.rmdir(str(path))
+            return
+        try:
+            st = os.lstat(str(path))
+        except FileNotFoundError:
+            return
+        if stat.S_ISDIR(st.st_mode):
+            with os.scandir(str(path)) as it:
+                children = [Path(ent.path) for ent in it]
+            for ch in children:
+                _remove_entry(ch)
+            try:
+                os.rmdir(str(path))
+            except PermissionError:
+                if _is_symlink_or_reparse_point(path):
+                    raise PermissionError("Refusing to chmod symlink or reparse point")
+                os.chmod(str(path), 0o700)
+                os.rmdir(str(path))
+        else:
+            try:
+                os.unlink(str(path))
+            except PermissionError:
+                if _is_symlink_or_reparse_point(path):
+                    raise PermissionError("Refusing to chmod symlink or reparse point")
+                os.chmod(str(path), 0o700)
+                os.unlink(str(path))
+
+    _remove_entry(cur)
+
+
 def uninstall_isolated_component(
     component: Any,
     *,
@@ -200,9 +532,9 @@ def uninstall_isolated_component(
 ) -> Dict[str, Any]:
     """
     安全卸載專案 bin/ 內白名單隔離選配元件：
-    1. 嚴格驗證白名單鍵名與 resolve() 位於 <project_root>/bin/ 內（絕不誤刪外部檔案）。
+    1. 嚴格驗證白名單鍵名、非重解析點與 resolve() 精確等於 <project_root>/bin/<comp>（絕不誤刪外部檔案）。
     2. 檢查是否有任務執行中（is_busy 或 active_tasks_check()），忙碌時拒絕移除防止鎖檔。
-    3. 與安裝共用全域互斥鎖，釋放常駐模型句柄後以 rmtree 移除並回傳釋放空間與結果。
+    3. 與安裝共用全域互斥鎖，釋放常駐模型句柄後安全移除並回傳相對路徑、釋放空間與去敏感化結果。
     """
     comp = str(component or "").strip().lower() if isinstance(component, str) else ""
     try:
@@ -217,14 +549,21 @@ def uninstall_isolated_component(
             "message": t("env_check.uninstall_not_allowed"),
         }
 
-    # 若外部測試或呼叫端額外傳入路徑覆寫，仍強制驗證其 resolve() 必須精確等於白名單目標，防路徑逃逸
+    safe_rel_target = "/".join(ISOLATED_UNINSTALL_WHITELIST[comp])
+
+    # 若外部測試或呼叫端額外傳入路徑覆寫，仍強制驗證其非重解析點且 resolve() 精確等於白名單目標，防路徑逃逸
     if target_path_override is not None:
         try:
             root = (Path(project_root) if project_root is not None else Path(__file__).resolve().parent).resolve()
-            bin_root = (root / "bin").resolve()
+            raw_bin = root / "bin"
+            if _is_symlink_or_reparse_point(raw_bin):
+                raise ValueError("bin reparse point not allowed")
+            bin_root = raw_bin.resolve()
+            if bin_root != raw_bin:
+                raise ValueError("bin path mismatch")
             override_p = Path(target_path_override)
-            if override_p.is_symlink():
-                raise ValueError("symlink not allowed")
+            if _is_symlink_or_reparse_point(override_p):
+                raise ValueError("symlink or reparse point not allowed")
             resolved_ov = override_p.resolve()
             resolved_ov.relative_to(bin_root)
             if resolved_ov != target_dir:
@@ -251,7 +590,7 @@ def uninstall_isolated_component(
             "component": comp,
             "status": "busy",
             "freed_bytes": 0,
-            "target_path": str(target_dir),
+            "target_path": safe_rel_target,
             "message": t("env_check.uninstall_busy_msg"),
         }
 
@@ -261,41 +600,45 @@ def uninstall_isolated_component(
             "component": comp,
             "status": "busy",
             "freed_bytes": 0,
-            "target_path": str(target_dir),
+            "target_path": safe_rel_target,
             "message": t("env_check.uninstall_busy_msg"),
         }
 
     try:
+        # 取得鎖後再次驗證路徑非符號連結／重解析點，防 TOCTOU
+        try:
+            target_dir = resolve_isolated_uninstall_dir(comp, project_root=project_root)
+        except ValueError:
+            return {
+                "ok": False,
+                "component": comp,
+                "status": "not_allowed",
+                "freed_bytes": 0,
+                "target_path": "",
+                "message": t("env_check.uninstall_not_allowed"),
+            }
         if not target_dir.exists():
             return {
                 "ok": False,
                 "component": comp,
                 "status": "not_found",
                 "freed_bytes": 0,
-                "target_path": str(target_dir),
+                "target_path": safe_rel_target,
                 "message": t("env_check.uninstall_not_found"),
             }
-        if not target_dir.is_dir() or target_dir.is_symlink():
+        if not target_dir.is_dir() or _is_symlink_or_reparse_point(target_dir):
             return {
                 "ok": False,
                 "component": comp,
                 "status": "not_allowed",
                 "freed_bytes": 0,
-                "target_path": str(target_dir),
+                "target_path": "",
                 "message": t("env_check.uninstall_not_allowed"),
             }
 
         freed_bytes = compute_directory_size_bytes(target_dir)
         _release_resident_handles_for_uninstall(comp)
-
-        def _handle_readonly(func: Callable[..., Any], path: str, _exc_info: Any) -> None:
-            try:
-                os.chmod(path, 0o700)
-                func(path)
-            except Exception:
-                raise
-
-        shutil.rmtree(str(target_dir), onerror=_handle_readonly)
+        _safe_rmtree_no_reparse(target_dir)
         _refresh_env_caches_after_install()
         disp_name = t(_ISOLATED_UNINSTALL_TITLE_KEYS.get(comp, comp))
         size_txt = format_approx_disk_size(freed_bytes)
@@ -304,18 +647,19 @@ def uninstall_isolated_component(
             "component": comp,
             "status": "removed",
             "freed_bytes": freed_bytes,
-            "target_path": str(target_dir),
+            "target_path": safe_rel_target,
             "message": t("env_check.uninstall_success", name=disp_name, size=size_txt),
         }
     except Exception as exc:
         disp_name = t(_ISOLATED_UNINSTALL_TITLE_KEYS.get(comp, comp))
+        safe_err = sanitize_env_api_text(exc, 180)
         return {
             "ok": False,
             "component": comp,
             "status": "failed",
             "freed_bytes": 0,
-            "target_path": str(target_dir),
-            "message": t("env_check.uninstall_fail_msg", name=disp_name, error=str(exc)[:180]),
+            "target_path": safe_rel_target,
+            "message": t("env_check.uninstall_fail_msg", name=disp_name, error=safe_err),
         }
     finally:
         try:
@@ -426,19 +770,34 @@ def _parse_ytdlp_sha256_sums(sums_text: str, filename: str = "yt-dlp.exe") -> st
     return ""
 
 
+def _make_unique_temp_suffix() -> str:
+    """產生含 PID、執行緒 ID 與隨機十六進位 Token 的唯一暫存識別碼，防並發互踩。"""
+    return f"{os.getpid()}_{threading.get_ident()}_{secrets.token_hex(4)}"
+
+
+def _remaining_deadline_timeout(deadline: float, per_call_cap: float) -> float:
+    rem = deadline - time.monotonic()
+    if rem <= 0.0:
+        raise TimeoutError("Download timed out")
+    return max(0.05, min(per_call_cap, rem))
+
+
 def download_standalone_yt_dlp(
     target_dir: Optional[Path] = None,
     *,
     progress_cb: Optional[Callable[[str], None]] = None,
     local_only: Optional[bool] = None,
     timeout_sec: float = 60.0,
+    total_timeout_sec: Optional[float] = None,
     min_size_bytes: int = 1024 * 1024,
+    max_size_bytes: int = _YTDLP_MAX_DOWNLOAD_BYTES,
 ) -> Tuple[bool, str]:
     """
     從 yt-dlp 官方 GitHub Releases 單鍵下載獨立版 yt-dlp.exe 至 bin/yt-dlp.exe：
     - 嚴格遵守僅本機模式（VTCLIP_LOCAL_ONLY_PRIVACY=1 時立即攔截）。
-    - 下載至 .tmp 暫存檔，驗證檔案大小、Windows PE 標頭（b'MZ'）與官方 SHA2-256SUMS 雜湊。
-    - 驗證通過後以 os.replace() 原子替換目標檔（含短暫鎖檔重試），不污染主 .venv。
+    - 全程經受控 HTTPS 官方白名單與重導向守門員下載，限制大小上限與總逾時。
+    - 寫入具唯一名稱之 .tmp 暫存檔、拒絕符號連結／重解析點、驗證 PE 標頭（b'MZ'）與官方 SHA2-256SUMS，
+      fsync 後以 os.replace() 原子替換目標檔（含短暫鎖檔重試），不污染主 .venv。
     """
     eff_local_only = (
         bool(local_only) if local_only is not None else False
@@ -446,17 +805,31 @@ def download_standalone_yt_dlp(
     if eff_local_only:
         return False, t("env_check.ytdlp_dl_local_only")
 
+    eff_timeout = _normalize_timeout_sec(timeout_sec, 60.0, min_val=0.05, max_val=300.0)
+    eff_total_timeout = (
+        _normalize_timeout_sec(total_timeout_sec, eff_timeout * 2.0, min_val=0.05, max_val=600.0)
+        if total_timeout_sec is not None
+        else max(eff_timeout, eff_timeout * 2.0)
+    )
+    eff_max_bytes = max(int(min_size_bytes), int(max_size_bytes))
+    deadline = time.monotonic() + eff_total_timeout
+
     dest_dir = Path(target_dir) if target_dir is not None else (Path(__file__).resolve().parent / "bin")
     dest_exe = dest_dir / "yt-dlp.exe"
-    tmp_exe = dest_dir / "yt-dlp.exe.tmp"
+    tmp_exe = dest_dir / f".yt-dlp.exe.{_make_unique_temp_suffix()}.tmp"
 
     headers = {"User-Agent": "VTPulse/2.0 (Windows; Python urllib)"}
     try:
+        if _is_symlink_or_reparse_point(dest_dir):
+            return False, t("env_check.ytdlp_dl_failed", error="unsafe target directory")
         dest_dir.mkdir(parents=True, exist_ok=True)
+        if _is_symlink_or_reparse_point(dest_dir) or _is_symlink_or_reparse_point(dest_exe) or _is_symlink_or_reparse_point(tmp_exe):
+            return False, t("env_check.ytdlp_dl_failed", error="unsafe symlink or reparse point")
+
         if progress_cb:
             progress_cb(t("env_check.ytdlp_dl_fetching_sha"))
         sha_req = urllib.request.Request(_URL_YTDLP_OFFICIAL_SHA256, headers=headers, method="GET")
-        with urllib.request.urlopen(sha_req, timeout=timeout_sec) as sha_resp:
+        with _open_official_https_url(sha_req, timeout=_remaining_deadline_timeout(deadline, eff_timeout)) as sha_resp:
             sha_text = sha_resp.read(256 * 1024).decode("utf-8", errors="replace")
         expected_sha = _parse_ytdlp_sha256_sums(sha_text, "yt-dlp.exe")
         if not expected_sha:
@@ -468,16 +841,25 @@ def download_standalone_yt_dlp(
         hasher = hashlib.sha256()
         total_written = 0
         header_bytes = b""
-        with urllib.request.urlopen(exe_req, timeout=timeout_sec) as resp, tmp_exe.open("wb") as fp:
+        with _open_official_https_url(exe_req, timeout=_remaining_deadline_timeout(deadline, eff_timeout)) as resp, tmp_exe.open("wb") as fp:
             while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Download timed out")
                 chunk = resp.read(256 * 1024)
                 if not chunk:
                     break
+                if total_written + len(chunk) > eff_max_bytes:
+                    raise ValueError("Download size exceeds safety limit")
                 if len(header_bytes) < 2:
                     header_bytes += chunk[: 2 - len(header_bytes)]
                 fp.write(chunk)
                 hasher.update(chunk)
                 total_written += len(chunk)
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
 
         if progress_cb:
             progress_cb(t("env_check.ytdlp_dl_verifying"))
@@ -491,6 +873,10 @@ def download_standalone_yt_dlp(
             tmp_exe.unlink(missing_ok=True)
             return False, t("env_check.ytdlp_dl_sha_mismatch")
 
+        if _is_symlink_or_reparse_point(dest_dir) or _is_symlink_or_reparse_point(dest_exe) or _is_symlink_or_reparse_point(tmp_exe):
+            tmp_exe.unlink(missing_ok=True)
+            return False, t("env_check.ytdlp_dl_failed", error="unsafe symlink or reparse point")
+
         last_err: Optional[OSError] = None
         for attempt in range(4):
             try:
@@ -503,7 +889,7 @@ def download_standalone_yt_dlp(
                     time.sleep(0.08)
         if last_err is not None:
             tmp_exe.unlink(missing_ok=True)
-            return False, t("env_check.ytdlp_dl_replace_failed", error=str(last_err))
+            return False, t("env_check.ytdlp_dl_replace_failed", error=sanitize_env_api_text(last_err, 180))
 
         return True, t("env_check.ytdlp_dl_success")
     except Exception as exc:
@@ -511,39 +897,109 @@ def download_standalone_yt_dlp(
             tmp_exe.unlink(missing_ok=True)
         except OSError:
             pass
-        return False, t("env_check.ytdlp_dl_failed", error=str(exc)[:180])
+        return False, t("env_check.ytdlp_dl_failed", error=sanitize_env_api_text(exc, 180))
 
 
-def _safe_extract_zip_no_slip(zip_path: Path, dest_dir: Path) -> None:
-    """安全解壓 ZIP 並嚴格防範 Zip Slip 路徑穿越（禁止絕對路徑、磁碟機代號與 .. 越界）。"""
-    dest_root = Path(dest_dir).resolve()
+def _is_windows_reserved_segment(segment: str) -> bool:
+    """檢查單一路徑段是否為 Windows 保留裝置名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）。"""
+    cleaned = segment.rstrip(" .")
+    if not cleaned:
+        return True
+    stem = cleaned.split(".", 1)[0].upper()
+    return stem in _WIN_RESERVED_DEVICE_NAMES
+
+
+def _safe_extract_zip_no_slip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    max_total_bytes: int = _ZIP_MAX_TOTAL_BYTES,
+    max_file_bytes: int = _ZIP_MAX_FILE_BYTES,
+    max_files: int = _ZIP_MAX_FILES,
+) -> None:
+    """
+    安全解壓 ZIP 並嚴格防範：
+    - Zip Slip 路徑穿越（絕對路徑、磁碟機代號、.. 越界）
+    - Zip Bomb（總解壓位元組數、單檔位元組數與檔案數量上限，實際串流計數）
+    - NTFS ADS（:）、NUL／控制字元、Windows 保留裝置名（CON/PRN/AUX/NUL/COM1..9/LPT1..9）
+    - ZIP Unix symlink／特殊裝置節點與目標端符號連結／重解析點
+    """
+    dest_p = Path(dest_dir)
+    if _is_symlink_or_reparse_point(dest_p):
+        raise ValueError("Unsafe destination symlink or reparse point")
+    dest_root = dest_p.resolve()
     dest_root.mkdir(parents=True, exist_ok=True)
+    if _is_symlink_or_reparse_point(dest_root):
+        raise ValueError("Unsafe destination symlink or reparse point")
+
+    total_extracted = 0
+    file_count = 0
     with zipfile.ZipFile(zip_path, "r") as zf:
         for info in zf.infolist():
             raw_name = str(info.filename or "")
             if not raw_name:
                 continue
+            if "\x00" in raw_name or any(ord(ch) < 32 for ch in raw_name):
+                raise ValueError(f"Unsafe control character in zip entry: {sanitize_env_api_text(raw_name, 120)}")
+            if ":" in raw_name:
+                raise ValueError(f"Unsafe NTFS ADS or drive colon in zip entry: {sanitize_env_api_text(raw_name, 120)}")
+
+            # 拒絕 ZIP Unix symlink（0o120000）與非一般檔案／目錄的特殊裝置節點
+            unix_mode = (int(info.external_attr) >> 16) & 0o170000
+            if unix_mode == 0o120000:
+                raise ValueError(f"Refusing symlink entry in zip: {sanitize_env_api_text(raw_name, 120)}")
+            if unix_mode not in (0, 0o100000, 0o040000):
+                raise ValueError(f"Refusing special file mode in zip: {sanitize_env_api_text(raw_name, 120)}")
+
             norm_posix = raw_name.replace("\\", "/")
-            if norm_posix.startswith("/") or ":" in norm_posix.split("/")[0]:
-                raise ValueError(f"Unsafe zip entry path: {raw_name}")
+            if norm_posix.startswith("/"):
+                raise ValueError(f"Unsafe absolute zip entry path: {sanitize_env_api_text(raw_name, 120)}")
             parts = [p for p in norm_posix.split("/") if p and p != "."]
             if any(p == ".." for p in parts):
-                raise ValueError(f"Zip Slip path traversal detected: {raw_name}")
+                raise ValueError(f"Zip Slip path traversal detected: {sanitize_env_api_text(raw_name, 120)}")
+            for seg in parts:
+                if ":" in seg or "\x00" in seg or _is_windows_reserved_segment(seg):
+                    raise ValueError(f"Unsafe zip path segment: {sanitize_env_api_text(raw_name, 120)}")
+
             target_path = (dest_root / Path(*parts)).resolve() if parts else dest_root
             try:
                 target_path.relative_to(dest_root)
             except ValueError as exc:
-                raise ValueError(f"Zip Slip target escapes destination: {raw_name}") from exc
+                raise ValueError(f"Zip Slip target escapes destination: {sanitize_env_api_text(raw_name, 120)}") from exc
+
             if info.is_dir() or raw_name.endswith(("/", "\\")):
+                if _is_symlink_or_reparse_point(target_path):
+                    raise ValueError("Refusing to extract into symlink or reparse point")
                 target_path.mkdir(parents=True, exist_ok=True)
-            else:
-                target_path.parent.mkdir(parents=True, exist_ok=True)
-                with zf.open(info, "r") as src, target_path.open("wb") as dst:
-                    shutil.copyfileobj(src, dst)
+                continue
+
+            file_count += 1
+            if file_count > int(max_files):
+                raise ValueError("Zip entry count exceeds safety limit")
+            if int(info.file_size or 0) > int(max_file_bytes):
+                raise ValueError("Zip entry declared size exceeds safety limit")
+
+            target_path.parent.mkdir(parents=True, exist_ok=True)
+            if _is_symlink_or_reparse_point(target_path.parent) or _is_symlink_or_reparse_point(target_path):
+                raise ValueError("Refusing to write to symlink or reparse point")
+
+            written_this_file = 0
+            with zf.open(info, "r") as src, target_path.open("wb") as dst:
+                while True:
+                    chunk = src.read(64 * 1024)
+                    if not chunk:
+                        break
+                    written_this_file += len(chunk)
+                    total_extracted += len(chunk)
+                    if written_this_file > int(max_file_bytes):
+                        raise ValueError("Zip entry uncompressed size exceeds safety limit")
+                    if total_extracted > int(max_total_bytes):
+                        raise ValueError("Zip total uncompressed size exceeds safety limit")
+                    dst.write(chunk)
 
 
 def _select_streamlink_portable_asset(release_data: Dict[str, Any]) -> Tuple[str, str, str]:
-    """從 streamlink/windows-builds Release JSON 挑選 x86_64 可攜式 ZIP，回傳 (name, url, expected_sha256)。"""
+    """從 streamlink/windows-builds Release JSON 挑選 x86_64 可攜式 ZIP（urlsplit 嚴格官方白名單），回傳 (name, url, expected_sha256)。"""
     assets = release_data.get("assets")
     if not isinstance(assets, list):
         return "", "", ""
@@ -554,7 +1010,7 @@ def _select_streamlink_portable_asset(release_data: Dict[str, Any]) -> Tuple[str
         name = str(asset.get("name") or "").strip()
         dl_url = str(asset.get("browser_download_url") or "").strip()
         low = name.lower()
-        if low.endswith("x86_64.zip") and dl_url.startswith("https://"):
+        if low.endswith("x86_64.zip") and _validate_official_https_url(dl_url, check_dns=False):
             picked = asset
             break
     if picked is None:
@@ -572,18 +1028,69 @@ def _select_streamlink_portable_asset(release_data: Dict[str, Any]) -> Tuple[str
     return name, dl_url, expected_sha
 
 
+def _find_streamlink_checksum_asset_url(release_data: Dict[str, Any], asset_name: str) -> Tuple[str, str]:
+    """在 Release assets 中尋找對應官方白名單 checksum 資產，回傳 (checksum_asset_name, url)。"""
+    assets = release_data.get("assets")
+    if not isinstance(assets, list) or not asset_name:
+        return "", ""
+    target_low = asset_name.strip().lower()
+    preferred_names = (
+        f"{target_low}.sha256",
+        f"{target_low}.sha256sum",
+        "sha256sums",
+        "sha2-256sums",
+        "sha256sums.txt",
+        "checksums.txt",
+        "checksums.sha256",
+    )
+    fallback_pair: Tuple[str, str] = ("", "")
+    for asset in assets:
+        if not isinstance(asset, dict):
+            continue
+        cname = str(asset.get("name") or "").strip()
+        curl = str(asset.get("browser_download_url") or "").strip()
+        clow = cname.lower()
+        if not cname or not _validate_official_https_url(curl, check_dns=False):
+            continue
+        if clow in preferred_names:
+            return cname, curl
+        if not fallback_pair[1] and (clow.endswith(".sha256") or clow.endswith(".sha256sum") or "sha256" in clow):
+            fallback_pair = (cname, curl)
+    return fallback_pair
+
+
+def _parse_single_or_multi_sha256(text: str, asset_name: str, *, allow_bare_hash: bool = False) -> str:
+    found = _parse_ytdlp_sha256_sums(text, asset_name)
+    if found:
+        return found
+    if allow_bare_hash:
+        for raw_line in str(text or "").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            m = re.match(r"^([0-9a-fA-F]{64})(?:\s|$)", line)
+            if m:
+                return m.group(1).lower()
+            break
+    return ""
+
+
 def download_standalone_streamlink(
     target_dir: Optional[Path] = None,
     *,
     progress_cb: Optional[Callable[[str], None]] = None,
     local_only: Optional[bool] = None,
     timeout_sec: float = 90.0,
+    total_timeout_sec: Optional[float] = None,
+    max_size_bytes: int = _STREAMLINK_MAX_DOWNLOAD_BYTES,
 ) -> Tuple[bool, str]:
     """
     從官方 streamlink/windows-builds 下載最新穩定版 Windows x86_64 可攜式 ZIP 至 bin/streamlink/：
     - 嚴格遵守「🔒 僅本機模式（VTCLIP_LOCAL_ONLY_PRIVACY=1）」。
-    - 若 Release 提供 SHA-256 摘要則強制驗證；解壓一律防範 Zip Slip 路徑穿越。
-    - 驗證內含 streamlink.exe 後才替換至 bin/streamlink/，完全不污染主 .venv。
+    - 全程經受控 HTTPS 官方白名單與重導向守門員下載，限制大小上限與總逾時。
+    - 強制要求有效 SHA-256 摘要（Fail-Closed：依序檢查 asset digest／body／checksum 資產，缺失即拒裝）。
+    - 解壓嚴格防範 Zip Slip、Zip Bomb、NTFS ADS、保留裝置名與 symlink；驗證 streamlink.exe 為 b'MZ' PE 執行檔。
+    - 替換含短暫鎖檔重試，finally 確實清理暫存檔與未回滾之備份目錄。
     """
     eff_local_only = (
         bool(local_only) if local_only is not None else False
@@ -593,21 +1100,37 @@ def download_standalone_streamlink(
 
     import json as _json
 
+    eff_timeout = _normalize_timeout_sec(timeout_sec, 90.0, min_val=0.05, max_val=300.0)
+    eff_total_timeout = (
+        _normalize_timeout_sec(total_timeout_sec, eff_timeout * 2.0, min_val=0.05, max_val=600.0)
+        if total_timeout_sec is not None
+        else max(eff_timeout, eff_timeout * 2.0)
+    )
+    eff_max_bytes = max(1024 * 64, int(max_size_bytes))
+    deadline = time.monotonic() + eff_total_timeout
+
     dest_dir = Path(target_dir) if target_dir is not None else (Path(__file__).resolve().parent / "bin" / "streamlink")
     parent_dir = dest_dir.parent
-    tmp_zip = parent_dir / f".streamlink_dl_{os.getpid()}.zip.tmp"
-    stage_dir = parent_dir / f".streamlink_stage_{os.getpid()}"
-    backup_dir = parent_dir / f".streamlink_bak_{os.getpid()}"
+    uniq = _make_unique_temp_suffix()
+    tmp_zip = parent_dir / f".streamlink_dl_{uniq}.zip.tmp"
+    stage_dir = parent_dir / f".streamlink_stage_{uniq}"
+    backup_dir = parent_dir / f".streamlink_bak_{uniq}"
     headers = {
         "User-Agent": "VTPulse/2.0 (Windows; Python urllib)",
         "Accept": "application/vnd.github+json",
     }
+    swapped_old_to_backup = False
     try:
+        if _is_symlink_or_reparse_point(parent_dir) or _is_symlink_or_reparse_point(dest_dir):
+            return False, t("env_check.streamlink_dl_failed", error="unsafe target path")
         parent_dir.mkdir(parents=True, exist_ok=True)
+        if _is_symlink_or_reparse_point(parent_dir) or _is_symlink_or_reparse_point(dest_dir):
+            return False, t("env_check.streamlink_dl_failed", error="unsafe target path")
+
         if progress_cb:
             progress_cb(t("env_check.streamlink_dl_fetching_meta"))
         meta_req = urllib.request.Request(_URL_STREAMLINK_API_LATEST, headers=headers, method="GET")
-        with urllib.request.urlopen(meta_req, timeout=timeout_sec) as resp:
+        with _open_official_https_url(meta_req, timeout=_remaining_deadline_timeout(deadline, eff_timeout)) as resp:
             release_data = _json.loads(resp.read(1024 * 1024).decode("utf-8", errors="replace"))
         if not isinstance(release_data, dict):
             return False, t("env_check.streamlink_dl_asset_missing")
@@ -616,78 +1139,154 @@ def download_standalone_streamlink(
         if not dl_url:
             return False, t("env_check.streamlink_dl_asset_missing")
 
+        if not expected_sha:
+            cs_name, cs_url = _find_streamlink_checksum_asset_url(release_data, asset_name)
+            if cs_url:
+                cs_req = urllib.request.Request(cs_url, headers={"User-Agent": headers["User-Agent"]}, method="GET")
+                with _open_official_https_url(cs_req, timeout=_remaining_deadline_timeout(deadline, eff_timeout)) as cs_resp:
+                    cs_text = cs_resp.read(256 * 1024).decode("utf-8", errors="replace")
+                expected_sha = _parse_single_or_multi_sha256(
+                    cs_text,
+                    asset_name,
+                    allow_bare_hash=cs_name.lower().startswith(asset_name.lower()),
+                )
+
+        # Fail-Closed：完整檢查 digest／body／checksum 資產後仍無有效 SHA-256 即拒裝
+        if not expected_sha or not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            return False, t("env_check.streamlink_dl_sha_mismatch")
+
         if progress_cb:
             progress_cb(t("env_check.streamlink_dl_downloading", name=asset_name))
         dl_req = urllib.request.Request(dl_url, headers={"User-Agent": headers["User-Agent"]}, method="GET")
         hasher = hashlib.sha256()
         total_written = 0
-        with urllib.request.urlopen(dl_req, timeout=timeout_sec) as resp, tmp_zip.open("wb") as fp:
+        if _is_symlink_or_reparse_point(tmp_zip):
+            return False, t("env_check.streamlink_dl_failed", error="unsafe temp path")
+        with _open_official_https_url(dl_req, timeout=_remaining_deadline_timeout(deadline, eff_timeout)) as resp, tmp_zip.open("wb") as fp:
             while True:
+                if time.monotonic() > deadline:
+                    raise TimeoutError("Download timed out")
                 chunk = resp.read(256 * 1024)
                 if not chunk:
                     break
+                if total_written + len(chunk) > eff_max_bytes:
+                    raise ValueError("Download size exceeds safety limit")
                 fp.write(chunk)
                 hasher.update(chunk)
                 total_written += len(chunk)
+            fp.flush()
+            try:
+                os.fsync(fp.fileno())
+            except OSError:
+                pass
 
         if total_written < 1024 * 64:
             return False, t("env_check.streamlink_dl_invalid_zip")
 
         if progress_cb:
             progress_cb(t("env_check.streamlink_dl_verifying"))
-        if expected_sha and hasher.hexdigest().lower() != expected_sha:
+        if hasher.hexdigest().lower() != expected_sha:
             return False, t("env_check.streamlink_dl_sha_mismatch")
 
         if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            _safe_rmtree_no_reparse(stage_dir)
         _safe_extract_zip_no_slip(tmp_zip, stage_dir)
 
         # 若可攜式 ZIP 內包有一層版本資料夾（如 streamlink-7.x.x-py313-x86_64/），自動展平至 bin/streamlink/
         top_entries = list(stage_dir.iterdir())
         effective_root = stage_dir
-        if len(top_entries) == 1 and top_entries[0].is_dir():
+        if len(top_entries) == 1 and top_entries[0].is_dir() and not _is_symlink_or_reparse_point(top_entries[0]):
             effective_root = top_entries[0]
 
-        found_exe = (
-            (effective_root / "bin" / "streamlink.exe").is_file()
-            or (effective_root / "streamlink.exe").is_file()
-        )
-        if not found_exe:
+        exe_candidates = [
+            effective_root / "bin" / "streamlink.exe",
+            effective_root / "streamlink.exe",
+        ]
+        found_exe: Optional[Path] = None
+        for cand in exe_candidates:
+            if cand.is_file() and not _is_symlink_or_reparse_point(cand):
+                found_exe = cand
+                break
+        if found_exe is None:
             return False, t("env_check.streamlink_dl_exe_missing")
+        with found_exe.open("rb") as exe_fp:
+            pe_hdr = exe_fp.read(2)
+        if pe_hdr != b"MZ":
+            return False, t("env_check.streamlink_dl_failed", error="invalid PE header")
 
+        if _is_symlink_or_reparse_point(dest_dir) or _is_symlink_or_reparse_point(backup_dir):
+            return False, t("env_check.streamlink_dl_failed", error="unsafe symlink or reparse point")
         if backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-        had_old = dest_dir.exists()
-        if had_old:
-            os.replace(str(dest_dir), str(backup_dir))
-        try:
-            os.replace(str(effective_root), str(dest_dir))
-        except Exception:
-            if had_old and backup_dir.exists() and not dest_dir.exists():
+            _safe_rmtree_no_reparse(backup_dir)
+
+        def _replace_with_retry(src_p: Path, dst_p: Path) -> None:
+            last_exc: Optional[OSError] = None
+            for attempt in range(4):
                 try:
-                    os.replace(str(backup_dir), str(dest_dir))
+                    os.replace(str(src_p), str(dst_p))
+                    return
+                except OSError as exc:
+                    last_exc = exc
+                    if attempt < 3:
+                        time.sleep(0.1)
+            if last_exc is not None:
+                raise last_exc
+
+        if dest_dir.exists():
+            _replace_with_retry(dest_dir, backup_dir)
+            swapped_old_to_backup = True
+        try:
+            _replace_with_retry(effective_root, dest_dir)
+        except Exception:
+            if swapped_old_to_backup and backup_dir.exists() and not dest_dir.exists():
+                try:
+                    _replace_with_retry(backup_dir, dest_dir)
+                    swapped_old_to_backup = False
                 except OSError:
                     pass
             raise
         if backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
+            try:
+                _safe_rmtree_no_reparse(backup_dir)
+            except OSError:
+                pass
+            swapped_old_to_backup = False
         return True, t("env_check.streamlink_dl_success")
     except Exception as exc:
-        return False, t("env_check.streamlink_dl_failed", error=str(exc)[:180])
+        return False, t("env_check.streamlink_dl_failed", error=sanitize_env_api_text(exc, 180))
     finally:
         try:
             tmp_zip.unlink(missing_ok=True)
         except OSError:
             pass
         if stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            try:
+                _safe_rmtree_no_reparse(stage_dir)
+            except OSError:
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        # 清理未被回滾之 backup_dir（若 dest_dir 不存在則優先嘗試回滾，絕不刪除唯一備份）
+        if backup_dir.exists():
+            if not dest_dir.exists() and swapped_old_to_backup:
+                try:
+                    os.replace(str(backup_dir), str(dest_dir))
+                except OSError:
+                    pass
+            elif dest_dir.exists():
+                try:
+                    _safe_rmtree_no_reparse(backup_dir)
+                except OSError:
+                    shutil.rmtree(backup_dir, ignore_errors=True)
 
 
 def _sanitized_probe_env() -> Dict[str, str]:
     env = os.environ.copy()
     for key in list(env):
         upper = key.upper()
-        if upper in _SENSITIVE_ENV_NAMES or "API_KEY" in upper or upper.endswith("_SECRET"):
+        if (
+            upper in _SENSITIVE_ENV_NAMES
+            or any(sub in upper for sub in _SENSITIVE_ENV_SUBSTRINGS)
+            or any(upper.startswith(pref) for pref in _SENSITIVE_ENV_PREFIXES)
+        ):
             env.pop(key, None)
     env["PYTHONUTF8"] = "1"
     env["PYTHONIOENCODING"] = "utf-8"
@@ -699,6 +1298,7 @@ def _probe_cmd_first_line(cmd: List[str], timeout_sec: float = 4.0) -> str:
     try:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -717,56 +1317,128 @@ def _probe_cmd_first_line(cmd: List[str], timeout_sec: float = 4.0) -> str:
     return ""
 
 
+_DIAG_APPS_SCRIPT_RE = re.compile(
+    r"(https?://script\.google(?:usercontent)?\.com/(?:a/(?:[^/\s\"'<>]+/)?)?macros/s/)([^/\s\"'<>]+)",
+    re.IGNORECASE,
+)
+_DIAG_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:secret|key|api_key|apikey|token|access_token|auth|password|sig|signature|x-amz-signature|x-amz-credential|x-amz-security-token|client_secret|refresh_token)=)([^&\s\"'<>]+)"
+)
+_DIAG_AUTH_HEADER_RE = re.compile(
+    r"(?i)(\bAuthorization\s*[:=]\s*(?:(?:Bearer|Basic|Token|Digest)\s+)?)([^\s\"'<>|;,}\]]+)"
+)
+_DIAG_COOKIE_HEADER_RE = re.compile(
+    r"(?i)(\b(?:Set-)?Cookie\s*[:=]\s*)([^\r\n\"'<>|}\]]+)"
+)
+_DIAG_QUOTED_WIN_PATH_RE = re.compile(r"(['\"])[A-Za-z]:[\\/][^'\"\r\n<>|]+\1")
+_DIAG_WIN_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"(?:(?:[^:\\/\r\n\"'<>|;,()\[\]]|\([^\\/\r\n\"'<>|;,()]+\)|\[[^\\/\r\n\"'<>|;,\[\]]+\])+[\\/])*"
+    r"[^\s:\\/\"'<>|;,)\]]+"
+    r"(?:[ \t]+[^\s:\\/\"'<>|;,)\]]+\.[A-Za-z0-9]{1,8})*[\\/]?"
+)
+_DIAG_UNC_PATH_RE = re.compile(
+    r"\\\\[^\s\\/'\"<>|;,)\]]+"
+    r"(?:[\\/](?:(?:[^:\\/\r\n\"'<>|;,()\[\]]|\([^\\/\r\n\"'<>|;,()]+\)|\[[^\\/\r\n\"'<>|;,\[\]]+\])+[\\/])*"
+    r"[^\s:\\/\"'<>|;,)\]]+(?:[ \t]+[^\s:\\/\"'<>|;,)\]]+\.[A-Za-z0-9]{1,8})*[\\/]?)?"
+)
+_DIAG_UNIX_HOME_RE = re.compile(
+    r"(?i)/(?:Users|home)/(?:[^:/\r\n\"'<>|;,()\[\]]+/)*[^\s:/\"'<>|;,)\]]+[\\/]?"
+)
+
+
 def sanitize_diagnostic_text(text: str) -> str:
-    """移除或遮罩診斷文字中的 API Key、Token、Webhook 網址、密鑰與使用者本機帳號路徑。"""
+    """移除或遮罩診斷文字中的 API Key、Token、GitHub PAT、Authorization/Cookie、Webhook 網址與專案／家目錄路徑。"""
     s = str(text or "")
     if not s:
         return ""
 
-    # 遮罩使用者家目錄與常見帳號路徑
-    home_variants: List[str] = []
-    for raw_home in (
-        str(Path.home()),
-        os.environ.get("USERPROFILE", ""),
-        os.environ.get("HOME", ""),
-    ):
-        cleaned = raw_home.strip()
-        if cleaned and len(cleaned) >= 4 and cleaned not in home_variants:
-            home_variants.append(cleaned)
-    for home_dir in sorted(home_variants, key=len, reverse=True):
-        s = re.sub(re.escape(home_dir), "<USER_HOME>", s, flags=re.IGNORECASE)
-        slash_home = home_dir.replace("\\", "/")
-        if slash_home != home_dir:
-            s = re.sub(re.escape(slash_home), "<USER_HOME>", s, flags=re.IGNORECASE)
+    # 優先替換專案根目錄與使用者家目錄（由長到短，避免巢狀路徑殘留）
+    path_replacements: List[Tuple[str, str]] = []
+    seen_norm: Set[str] = set()
 
-    s = re.sub(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\s\"'<>]+)", r"\1<USER>", s)
-    s = re.sub(r"(?i)(/(?:Users|home)/)([^/\s\"'<>]+)", r"\1<USER>", s)
+    def _add_path_replacement(raw_path: str, token: str) -> None:
+        cleaned = str(raw_path or "").strip()
+        if len(cleaned) < 4:
+            return
+        for variant in (cleaned, cleaned.replace("\\", "/")):
+            low = variant.lower()
+            if low not in seen_norm:
+                seen_norm.add(low)
+                path_replacements.append((variant, token))
 
-    # 遮罩 Apps Script / Webhook ID 與敏感查詢參數
-    s = re.sub(
-        r"(https?://script\.google(?:usercontent)?\.com/(?:a/)?macros/s/)([^/\s\"'<>]+)",
-        r"\1<REDACTED>",
-        s,
-        flags=re.IGNORECASE,
-    )
-    s = re.sub(
-        r"(?i)([?&](?:secret|key|api_key|apikey|token|access_token|auth|password)=)([^&\s\"'<>]+)",
-        r"\1***",
-        s,
-    )
+    try:
+        _add_path_replacement(str(Path(__file__).resolve().parent), "<PROJECT_ROOT>")
+    except (RuntimeError, OSError):
+        pass
+
+    home_raws: List[str] = []
+    try:
+        home_raws.append(str(Path.home()))
+    except (RuntimeError, OSError):
+        pass
+    home_raws.append(os.environ.get("USERPROFILE", ""))
+    home_raws.append(os.environ.get("HOME", ""))
+    for raw_home in home_raws:
+        _add_path_replacement(raw_home, "<USER_HOME>")
+
+    for target_path, repl_token in sorted(path_replacements, key=lambda kv: len(kv[0]), reverse=True):
+        s = re.sub(re.escape(target_path), repl_token, s, flags=re.IGNORECASE)
+
+    # 遮罩含空白與一般格式的使用者帳號路徑段（線性時間，無 ReDoS）
+    s = re.sub(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\r\n\"'<>|]+?)([\\/])", r"\1<USER>\3", s)
+    s = re.sub(r"(?i)([A-Za-z]:[\\/]+Users[\\/]+)([^\\/\s\"'<>|]+)", r"\1<USER>", s)
+    s = re.sub(r"(?i)(/(?:Users|home)/)([^/\r\n\"'<>|]+?)(/)", r"\1<USER>\3", s)
+    s = re.sub(r"(?i)(/(?:Users|home)/)([^/\s\"'<>|]+)", r"\1<USER>", s)
+
+    # 遮罩 Apps Script（含 Workspace /a/<domain>/macros/s/...）與敏感查詢參數／URL 帳密
+    s = _DIAG_APPS_SCRIPT_RE.sub(r"\1<REDACTED>", s)
+    s = _DIAG_QUERY_SECRET_RE.sub(r"\1***", s)
     s = re.sub(r"://[^/@\s]+@", "://***@", s)
 
-    # 遮罩常見金鑰格式與鍵值對
+    # 遮罩常見金鑰、GitHub PAT、Authorization、Cookie、Bearer 與鍵值對
     s = re.sub(r"\bAIza[0-9A-Za-z\-_]{12,}\b", "<REDACTED_KEY>", s)
     s = re.sub(r"\bsk-[0-9A-Za-z\-_]{10,}\b", "<REDACTED_KEY>", s)
     s = re.sub(r"\bhf_[0-9A-Za-z]{10,}\b", "<REDACTED_KEY>", s)
+    s = re.sub(r"\b(?:gh[pousr]_[0-9A-Za-z]{16,}|github_pat_[0-9A-Za-z_]{16,})\b", "<REDACTED_KEY>", s)
+    s = re.sub(r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----", "<REDACTED_KEY>", s)
+    s = _DIAG_AUTH_HEADER_RE.sub(r"\1***", s)
+    s = _DIAG_COOKIE_HEADER_RE.sub(r"\1***", s)
     s = re.sub(r"(?i)(Bearer\s+)([0-9A-Za-z\-_\.]{6,})", r"\1***", s)
+    s = re.sub(r"(?i)(X-Clipper-Token['\":\s=]+)([^\s\"'<>|;,}\]]+)", r"\1***", s)
     s = re.sub(
-        r"""(?i)(["']?\b(?:[A-Za-z0-9_]*_)?(?:api_key|apikey|token|secret|password)["']?\s*[=:]\s*)(["']?)([^\s&'",;}\]]+)\2""",
+        r"""(?i)(["']?\b(?:[A-Za-z0-9_]*_)?(?:api_key|apikey|token|secret|password|passwd)["']?\s*[=:]\s*)(["']?)([^\s&'",;}\]]+)\2""",
         r"\1\2***\2",
         s,
     )
     return s
+
+
+def _resolve_winget_exe() -> str:
+    """安全解析 Windows WinGet 執行檔路徑：優先 %LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe，並拒 CWD 劫持與非 .exe。"""
+    if os.name != "nt":
+        return ""
+    local_appdata = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_appdata:
+        try:
+            cand = Path(local_appdata) / "Microsoft" / "WindowsApps" / "winget.exe"
+            if cand.is_file() and cand.suffix.lower() == ".exe":
+                return str(cand)
+        except OSError:
+            pass
+    found = shutil.which("winget.exe")
+    if not found:
+        return ""
+    try:
+        found_p = Path(found).resolve()
+        if not found_p.is_file() or found_p.suffix.lower() != ".exe":
+            return ""
+        cwd_p = Path.cwd().resolve()
+        if os.path.normcase(str(found_p.parent)) == os.path.normcase(str(cwd_p)):
+            return ""
+        return str(found_p)
+    except OSError:
+        return ""
 
 
 def _detect_js_runtime_info() -> Tuple[bool, str, str]:
@@ -779,14 +1451,10 @@ def _detect_js_runtime_info() -> Tuple[bool, str, str]:
     node_path = shutil.which("node")
     if not node_path:
         prog_files = os.environ.get("ProgramFiles", "")
-        cands: List[Path] = []
         if prog_files:
-            cands.append(Path(prog_files) / "nodejs" / "node.exe")
-        cands.append(Path(r"D:\node.js\node.exe"))
-        for c in cands:
-            if c.is_file():
-                node_path = str(c)
-                break
+            cand = Path(prog_files) / "nodejs" / "node.exe"
+            if cand.is_file():
+                node_path = str(cand)
     if node_path:
         ver_line = _probe_cmd_first_line([node_path, "--version"])
         return True, "Node.js", ver_line.lstrip("v")
@@ -810,14 +1478,18 @@ def collect_env_health_report(
 
     root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
     # 掃描前先重讀 Windows 註冊表 PATH 並清除舊探測快取，確保 WinGet 新裝元件免重開即被偵測
-    refresh_windows_process_path()
+    try:
+        refresh_windows_process_path()
+    except Exception:
+        pass
     try:
         bot._YTDLP_SUPPORTS_JS_RT.clear()
     except Exception:
         pass
-    winget_ok = bool(os.name == "nt" and shutil.which("winget"))
+    winget_ok = bool(os.name == "nt" and _resolve_winget_exe())
     py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
     os_info = f"{platform.system()} {platform.release()} ({platform.machine()})"
+    bin_dir_safe = not _is_symlink_or_reparse_point(root / "bin")
 
     items: List[EnvCheckItem] = []
 
@@ -834,92 +1506,124 @@ def collect_env_health_report(
         )
     )
 
-    # 2. yt-dlp（區分獨立版 / .venv 舊版 / 完全缺失）
-    yt_bin = bot._get_yt_dlp_bin()
-    yt_resolved_raw = shutil.which(yt_bin) or (yt_bin if Path(yt_bin).is_file() else "")
-    if not yt_resolved_raw:
-        items.append(
-            EnvCheckItem(
-                key="yt_dlp",
-                group=GROUP_REQUIRED,
-                title_key="env_check.item_ytdlp",
-                status=STATUS_ERROR,
-                summary=t("env_check.ytdlp_missing"),
-                detail=t("env_check.ytdlp_missing_hint"),
-                action_kind="download_ytdlp",
-                action_label_key="env_check.btn_download_ytdlp",
-                action_target=_URL_YTDLP_RELEASES,
-            )
-        )
-    else:
-        yt_ver = _probe_cmd_first_line([yt_resolved_raw, "--version"])
-        is_venv_ytdlp = False
-        try:
-            resolved_p = Path(yt_resolved_raw).resolve()
-            is_venv_ytdlp = any(part.lower() == ".venv" for part in resolved_p.parts)
-        except OSError:
-            pass
-        if is_venv_ytdlp:
+    # 2. yt-dlp（區分獨立版 / .venv 舊版 / 完全缺失，單項容錯隔離）
+    try:
+        yt_bin = bot._get_yt_dlp_bin()
+        yt_resolved_raw = shutil.which(yt_bin) or (yt_bin if Path(yt_bin).is_file() else "")
+        if not yt_resolved_raw:
             items.append(
                 EnvCheckItem(
                     key="yt_dlp",
                     group=GROUP_REQUIRED,
                     title_key="env_check.item_ytdlp",
-                    status=STATUS_WARN,
-                    summary=t("env_check.ytdlp_venv_warn", version=yt_ver or "unknown"),
-                    detail=t("env_check.ytdlp_venv_hint"),
-                    version=yt_ver,
+                    status=STATUS_ERROR,
+                    summary=t("env_check.ytdlp_missing"),
+                    detail=t("env_check.ytdlp_missing_hint"),
                     action_kind="download_ytdlp",
                     action_label_key="env_check.btn_download_ytdlp",
                     action_target=_URL_YTDLP_RELEASES,
                 )
             )
         else:
-            items.append(
-                EnvCheckItem(
-                    key="yt_dlp",
-                    group=GROUP_REQUIRED,
-                    title_key="env_check.item_ytdlp",
-                    status=STATUS_OK,
-                    summary=t("env_check.ytdlp_ok", version=yt_ver or "OK"),
-                    detail=t("env_check.ytdlp_ok_detail"),
-                    version=yt_ver,
+            yt_ver = _probe_cmd_first_line([yt_resolved_raw, "--version"])
+            is_venv_ytdlp = False
+            try:
+                resolved_p = Path(yt_resolved_raw).resolve()
+                is_venv_ytdlp = any(part.lower() == ".venv" for part in resolved_p.parts)
+            except OSError:
+                pass
+            if is_venv_ytdlp:
+                items.append(
+                    EnvCheckItem(
+                        key="yt_dlp",
+                        group=GROUP_REQUIRED,
+                        title_key="env_check.item_ytdlp",
+                        status=STATUS_WARN,
+                        summary=t("env_check.ytdlp_venv_warn", version=yt_ver or "unknown"),
+                        detail=t("env_check.ytdlp_venv_hint"),
+                        version=yt_ver,
+                        action_kind="download_ytdlp",
+                        action_label_key="env_check.btn_download_ytdlp",
+                        action_target=_URL_YTDLP_RELEASES,
+                    )
                 )
-            )
-
-    # 3. FFmpeg 與 FFprobe
-    ff_bin = bot.get_ffmpeg_bin()
-    fp_bin = bot.get_ffprobe_bin()
-    ff_found = Path(ff_bin).is_file() or bool(shutil.which(ff_bin))
-    fp_found = Path(fp_bin).is_file() or bool(shutil.which(fp_bin))
-    if ff_found and fp_found:
-        ff_line = _probe_cmd_first_line([ff_bin, "-version"])
-        m_ff = re.search(r"ffmpeg\s+version\s+([^\s]+)", ff_line, re.IGNORECASE)
-        ff_ver = m_ff.group(1) if m_ff else ""
+            else:
+                items.append(
+                    EnvCheckItem(
+                        key="yt_dlp",
+                        group=GROUP_REQUIRED,
+                        title_key="env_check.item_ytdlp",
+                        status=STATUS_OK,
+                        summary=t("env_check.ytdlp_ok", version=yt_ver or "OK"),
+                        detail=t("env_check.ytdlp_ok_detail"),
+                        version=yt_ver,
+                    )
+                )
+    except Exception as exc:
         items.append(
             EnvCheckItem(
-                key="ffmpeg",
+                key="yt_dlp",
                 group=GROUP_REQUIRED,
-                title_key="env_check.item_ffmpeg",
-                status=STATUS_OK,
-                summary=t("env_check.ffmpeg_ok", version=ff_ver or "OK"),
-                detail=t("env_check.ffmpeg_ok_detail"),
-                version=ff_ver,
+                title_key="env_check.item_ytdlp",
+                status=STATUS_WARN,
+                summary=t("env_check.scan_failed", error=sanitize_env_api_text(exc, 120)),
+                detail=t("env_check.ytdlp_missing_hint"),
+                action_kind="download_ytdlp",
+                action_label_key="env_check.btn_download_ytdlp",
+                action_target=_URL_YTDLP_RELEASES,
             )
         )
-    else:
-        missing_names = []
-        if not ff_found:
-            missing_names.append("ffmpeg")
-        if not fp_found:
-            missing_names.append("ffprobe")
+
+    # 3. FFmpeg 與 FFprobe（單項容錯隔離）
+    ff_found = False
+    try:
+        ff_bin = bot.get_ffmpeg_bin()
+        fp_bin = bot.get_ffprobe_bin()
+        ff_found = Path(ff_bin).is_file() or bool(shutil.which(ff_bin))
+        fp_found = Path(fp_bin).is_file() or bool(shutil.which(fp_bin))
+        if ff_found and fp_found:
+            ff_line = _probe_cmd_first_line([ff_bin, "-version"])
+            m_ff = re.search(r"ffmpeg\s+version\s+([^\s]+)", ff_line, re.IGNORECASE)
+            ff_ver = m_ff.group(1) if m_ff else ""
+            items.append(
+                EnvCheckItem(
+                    key="ffmpeg",
+                    group=GROUP_REQUIRED,
+                    title_key="env_check.item_ffmpeg",
+                    status=STATUS_OK,
+                    summary=t("env_check.ffmpeg_ok", version=ff_ver or "OK"),
+                    detail=t("env_check.ffmpeg_ok_detail"),
+                    version=ff_ver,
+                )
+            )
+        else:
+            missing_names = []
+            if not ff_found:
+                missing_names.append("ffmpeg")
+            if not fp_found:
+                missing_names.append("ffprobe")
+            items.append(
+                EnvCheckItem(
+                    key="ffmpeg",
+                    group=GROUP_REQUIRED,
+                    title_key="env_check.item_ffmpeg",
+                    status=STATUS_ERROR,
+                    summary=t("env_check.ffmpeg_missing", missing=", ".join(missing_names)),
+                    detail=t("env_check.ffmpeg_missing_hint"),
+                    action_kind="winget_ffmpeg" if winget_ok else "open_url",
+                    action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
+                    action_target="Gyan.FFmpeg" if winget_ok else _URL_FFMPEG_BUILDS,
+                )
+            )
+    except Exception as exc:
+        ff_found = False
         items.append(
             EnvCheckItem(
                 key="ffmpeg",
                 group=GROUP_REQUIRED,
                 title_key="env_check.item_ffmpeg",
-                status=STATUS_ERROR,
-                summary=t("env_check.ffmpeg_missing", missing=", ".join(missing_names)),
+                status=STATUS_WARN,
+                summary=t("env_check.scan_failed", error=sanitize_env_api_text(exc, 120)),
                 detail=t("env_check.ffmpeg_missing_hint"),
                 action_kind="winget_ffmpeg" if winget_ok else "open_url",
                 action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
@@ -927,35 +1631,52 @@ def collect_env_health_report(
             )
         )
 
-    # 4. JS Runtime（Deno / Node.js）
-    js_found, js_name, js_ver = _detect_js_runtime_info()
-    if js_found:
-        ver_disp = f"{js_name} {js_ver}".strip()
-        items.append(
-            EnvCheckItem(
-                key="js_runtime",
-                group=GROUP_REQUIRED,
-                title_key="env_check.item_js_runtime",
-                status=STATUS_OK,
-                summary=t("env_check.js_ok", runtime=ver_disp),
-                detail=t("env_check.js_ok_detail"),
-                version=ver_disp,
-            )
-        )
-    else:
+    # 4. JS Runtime（Deno / Node.js，單項容錯隔離）
+    try:
+        js_found, js_name, js_ver = _detect_js_runtime_info()
+    except Exception as exc:
+        js_found, js_name, js_ver = False, "", ""
         items.append(
             EnvCheckItem(
                 key="js_runtime",
                 group=GROUP_REQUIRED,
                 title_key="env_check.item_js_runtime",
                 status=STATUS_WARN,
-                summary=t("env_check.js_missing"),
+                summary=t("env_check.scan_failed", error=sanitize_env_api_text(exc, 120)),
                 detail=t("env_check.js_missing_hint"),
                 action_kind="winget_deno" if winget_ok else "open_url",
                 action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
                 action_target="DenoLand.Deno" if winget_ok else _URL_NODEJS,
             )
         )
+    else:
+        if js_found:
+            ver_disp = f"{js_name} {js_ver}".strip()
+            items.append(
+                EnvCheckItem(
+                    key="js_runtime",
+                    group=GROUP_REQUIRED,
+                    title_key="env_check.item_js_runtime",
+                    status=STATUS_OK,
+                    summary=t("env_check.js_ok", runtime=ver_disp),
+                    detail=t("env_check.js_ok_detail"),
+                    version=ver_disp,
+                )
+            )
+        else:
+            items.append(
+                EnvCheckItem(
+                    key="js_runtime",
+                    group=GROUP_REQUIRED,
+                    title_key="env_check.item_js_runtime",
+                    status=STATUS_WARN,
+                    summary=t("env_check.js_missing"),
+                    detail=t("env_check.js_missing_hint"),
+                    action_kind="winget_deno" if winget_ok else "open_url",
+                    action_label_key="env_check.btn_winget_install" if winget_ok else "env_check.btn_open_download",
+                    action_target="DenoLand.Deno" if winget_ok else _URL_NODEJS,
+                )
+            )
 
     # 5. FFmpeg 硬體編碼器
     if ff_found:
@@ -1008,7 +1729,7 @@ def collect_env_health_report(
     has_nv = bool(cuda_status.get("has_nvidia"))
     rt_ready = bool(cuda_status.get("runtime_ready"))
     cuda_isolated_dir = root / "bin" / "cuda_runtime"
-    cuda_isolated_exists = cuda_isolated_dir.is_dir() and not cuda_isolated_dir.is_symlink()
+    cuda_isolated_exists = bin_dir_safe and cuda_isolated_dir.is_dir() and not _is_symlink_or_reparse_point(cuda_isolated_dir)
     cuda_disk_bytes = compute_directory_size_bytes(cuda_isolated_dir) if cuda_isolated_exists else 0
     cuda_size_suffix = (
         t("env_check.size_suffix", size=format_approx_disk_size(cuda_disk_bytes))
@@ -1106,7 +1827,7 @@ def collect_env_health_report(
 
     # 9a. 隔離人聲分離環境（bin/audio_separator/）
     sep_dir = root / "bin" / "audio_separator"
-    sep_exists = sep_dir.is_dir() and not sep_dir.is_symlink()
+    sep_exists = bin_dir_safe and sep_dir.is_dir() and not _is_symlink_or_reparse_point(sep_dir)
     sep_bytes = compute_directory_size_bytes(sep_dir) if sep_exists else 0
     if sep_exists and root.resolve() == Path(__file__).resolve().parent.resolve():
         try:
@@ -1160,7 +1881,7 @@ def collect_env_health_report(
 
     # 9b. 隔離 Cohere Transcribe 轉錄環境（bin/cohere_transcribe/）
     cohere_dir = root / "bin" / "cohere_transcribe"
-    cohere_exists = cohere_dir.is_dir() and not cohere_dir.is_symlink()
+    cohere_exists = bin_dir_safe and cohere_dir.is_dir() and not _is_symlink_or_reparse_point(cohere_dir)
     cohere_bytes = compute_directory_size_bytes(cohere_dir) if cohere_exists else 0
     if cohere_exists and root.resolve() == Path(__file__).resolve().parent.resolve():
         try:
@@ -1215,7 +1936,7 @@ def collect_env_health_report(
 
     # 9c. 隔離離線語者分離環境（bin/diarization/）
     diar_dir = root / "bin" / "diarization"
-    diar_exists = diar_dir.is_dir() and not diar_dir.is_symlink()
+    diar_exists = bin_dir_safe and diar_dir.is_dir() and not _is_symlink_or_reparse_point(diar_dir)
     diar_bytes = compute_directory_size_bytes(diar_dir) if diar_exists else 0
     diar_ok = False
     if diar_exists:
@@ -1270,41 +1991,59 @@ def collect_env_health_report(
             )
         )
 
-    # 9.5 Streamlink（選配：Twitch 進行中直播側錄去廣告引擎）
-    sl_exe = bot.find_streamlink_executable(root)
+    # 9.5 Streamlink（選配：Twitch 進行中直播側錄去廣告引擎，單項容錯隔離）
     sl_isolated_dir = root / "bin" / "streamlink"
-    sl_isolated_exists = sl_isolated_dir.is_dir() and not sl_isolated_dir.is_symlink()
+    sl_isolated_exists = bin_dir_safe and sl_isolated_dir.is_dir() and not _is_symlink_or_reparse_point(sl_isolated_dir)
     sl_disk_bytes = compute_directory_size_bytes(sl_isolated_dir) if sl_isolated_exists else 0
     sl_size_suffix = (
         t("env_check.size_suffix", size=format_approx_disk_size(sl_disk_bytes))
         if sl_isolated_exists
         else ""
     )
-    if sl_exe:
-        sl_ver, _sl_tuple = bot.get_streamlink_version(sl_exe)
-        items.append(
-            EnvCheckItem(
-                key="streamlink",
-                group=GROUP_OPTIONAL,
-                title_key="env_check.item_streamlink",
-                status=STATUS_OK,
-                summary=t("env_check.streamlink_ok", version=sl_ver or "OK") + sl_size_suffix,
-                detail=t("env_check.streamlink_ok_detail", path=sl_exe),
-                version=sl_ver or "installed",
-                uninstall_component="streamlink" if sl_isolated_exists else "",
-                disk_size_bytes=sl_disk_bytes,
+    try:
+        sl_exe = bot.find_streamlink_executable(root)
+        if sl_exe:
+            sl_ver, _sl_tuple = bot.get_streamlink_version(sl_exe)
+            items.append(
+                EnvCheckItem(
+                    key="streamlink",
+                    group=GROUP_OPTIONAL,
+                    title_key="env_check.item_streamlink",
+                    status=STATUS_OK,
+                    summary=t("env_check.streamlink_ok", version=sl_ver or "OK") + sl_size_suffix,
+                    detail=t("env_check.streamlink_ok_detail", path=sl_exe),
+                    version=sl_ver or "installed",
+                    uninstall_component="streamlink" if sl_isolated_exists else "",
+                    disk_size_bytes=sl_disk_bytes,
+                )
             )
-        )
-    else:
+        else:
+            items.append(
+                EnvCheckItem(
+                    key="streamlink",
+                    group=GROUP_OPTIONAL,
+                    title_key="env_check.item_streamlink",
+                    status=STATUS_WARN,
+                    summary=t("env_check.streamlink_missing") + sl_size_suffix,
+                    detail=t("env_check.streamlink_missing_hint"),
+                    version="not installed",
+                    action_kind="download_streamlink",
+                    action_label_key="env_check.btn_download_streamlink",
+                    action_target=_URL_STREAMLINK_RELEASES,
+                    uninstall_component="streamlink" if sl_isolated_exists else "",
+                    disk_size_bytes=sl_disk_bytes,
+                )
+            )
+    except Exception as exc:
         items.append(
             EnvCheckItem(
                 key="streamlink",
                 group=GROUP_OPTIONAL,
                 title_key="env_check.item_streamlink",
                 status=STATUS_WARN,
-                summary=t("env_check.streamlink_missing") + sl_size_suffix,
+                summary=t("env_check.scan_failed", error=sanitize_env_api_text(exc, 120)) + sl_size_suffix,
                 detail=t("env_check.streamlink_missing_hint"),
-                version="not installed",
+                version="probe_error",
                 action_kind="download_streamlink",
                 action_label_key="env_check.btn_download_streamlink",
                 action_target=_URL_STREAMLINK_RELEASES,
@@ -1313,38 +2052,51 @@ def collect_env_health_report(
             )
         )
 
-    # 10. 設定就緒摘要（AI 模型後端與 Google 試算表同步狀態，不含任何金鑰或網址）
+    # 10. 設定就緒摘要（AI 模型後端與 Google 試算表同步狀態，不含任何金鑰或網址，單項容錯隔離）
     prov = (llm_provider or "gemini").strip().lower()
-    if prov in ("openai_compat", "openai", "ollama"):
-        has_oai_key = bool(llm_client.get_openai_api_key())
-        is_local_oai = llm_client.is_strict_loopback_url(llm_base_url or llm_client.DEFAULT_OPENAI_BASE_URL)
-        ai_ready = has_oai_key or is_local_oai
-        ai_desc = (
-            t("env_check.ai_local_ready")
-            if is_local_oai
-            else (t("env_check.ai_openai_ready") if has_oai_key else t("env_check.ai_not_configured"))
-        )
-    else:
-        ai_ready = bool(llm_client.get_gemini_api_key())
-        ai_desc = t("env_check.ai_gemini_ready") if ai_ready else t("env_check.ai_not_configured")
-
     sheet_desc = (
         t("env_check.sheet_configured", count=int(sheet_profiles_count))
         if (sheet_profiles_count > 0 or sheet_has_webhook)
         else t("env_check.sheet_not_configured")
     )
-    items.append(
-        EnvCheckItem(
-            key="config_summary",
-            group=GROUP_OPTIONAL,
-            title_key="env_check.item_config_summary",
-            status=STATUS_OK if ai_ready else STATUS_WARN,
-            summary=t("env_check.config_summary_line", ai=ai_desc, sheet=sheet_desc),
-            detail=t("env_check.config_summary_detail"),
-            version=f"provider={prov}, ai_ready={ai_ready}, sheet_profiles={int(sheet_profiles_count)}",
-            action_kind="open_ai_and_sheet",
+    try:
+        if prov in ("openai_compat", "openai", "ollama"):
+            has_oai_key = bool(llm_client.get_openai_api_key())
+            is_local_oai = llm_client.is_strict_loopback_url(llm_base_url or llm_client.DEFAULT_OPENAI_BASE_URL)
+            ai_ready = has_oai_key or is_local_oai
+            ai_desc = (
+                t("env_check.ai_local_ready")
+                if is_local_oai
+                else (t("env_check.ai_openai_ready") if has_oai_key else t("env_check.ai_not_configured"))
+            )
+        else:
+            ai_ready = bool(llm_client.get_gemini_api_key())
+            ai_desc = t("env_check.ai_gemini_ready") if ai_ready else t("env_check.ai_not_configured")
+        items.append(
+            EnvCheckItem(
+                key="config_summary",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_config_summary",
+                status=STATUS_OK if ai_ready else STATUS_WARN,
+                summary=t("env_check.config_summary_line", ai=ai_desc, sheet=sheet_desc),
+                detail=t("env_check.config_summary_detail"),
+                version=f"provider={prov}, ai_ready={ai_ready}, sheet_profiles={int(sheet_profiles_count)}",
+                action_kind="open_ai_and_sheet",
+            )
         )
-    )
+    except Exception as exc:
+        items.append(
+            EnvCheckItem(
+                key="config_summary",
+                group=GROUP_OPTIONAL,
+                title_key="env_check.item_config_summary",
+                status=STATUS_WARN,
+                summary=t("env_check.scan_failed", error=sanitize_env_api_text(exc, 120)),
+                detail=t("env_check.config_summary_detail"),
+                version=f"provider={prov}, ai_ready=False, sheet_profiles={int(sheet_profiles_count)}",
+                action_kind="open_ai_and_sheet",
+            )
+        )
 
     has_req_missing = any(it.group == GROUP_REQUIRED and it.status == STATUS_ERROR for it in items)
     return EnvCheckReport(
@@ -1397,18 +2149,35 @@ _WINGET_WHITELIST_PKG_IDS: Dict[str, str] = {
     "deno": "DenoLand.Deno",
 }
 
-_ENV_API_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
-_ENV_API_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|;,)\]]+")
 _ENV_INSTALL_MUTEX = threading.Lock()
+_LAST_ENV_INSTALL_LOCK = threading.Lock()
+_LAST_ENV_INSTALL_RESULT: Optional[Dict[str, Any]] = None
+
+
+def get_last_env_install_result() -> Optional[Dict[str, Any]]:
+    """回傳最近一次 install_env_component 的去敏感化安裝結果快照（無紀錄時回傳 None）。"""
+    with _LAST_ENV_INSTALL_LOCK:
+        return dict(_LAST_ENV_INSTALL_RESULT) if _LAST_ENV_INSTALL_RESULT is not None else None
 
 
 def sanitize_env_api_text(text: Any, max_len: int = 500) -> str:
-    """將環境健檢／安裝回應文字嚴格去敏感化並清除控制字元（遮罩使用者路徑、實體磁碟路徑、API Key、Token 與 Webhook ID）。"""
-    s = sanitize_diagnostic_text(str(text or ""))
-    s = _ENV_API_WIN_PATH_RE.sub("<LOCAL_PATH>", s)
-    s = _ENV_API_UNC_PATH_RE.sub("<LOCAL_PATH>", s)
-    s = "".join(ch for ch in s if ord(ch) >= 32 and ord(ch) != 127)
-    return s.strip()[:max_len]
+    """將環境健檢／安裝回應文字嚴格去敏感化並清除控制字元（含空白 Windows／UNC 路徑、API Key、Token 與 Webhook ID）。"""
+    raw = str(text or "")
+    if not raw:
+        return ""
+    # 先遮罩完整 Windows／UNC／Unix 家目錄路徑（含空白段），避免先套 <USER> 標籤後阻斷完整路徑匹配
+    s = _DIAG_QUOTED_WIN_PATH_RE.sub(lambda m: f"{m.group(1)}<LOCAL_PATH>{m.group(1)}", raw)
+    s = _DIAG_WIN_PATH_RE.sub("<LOCAL_PATH>", s)
+    s = _DIAG_UNC_PATH_RE.sub("<LOCAL_PATH>", s)
+    s = _DIAG_UNIX_HOME_RE.sub("<LOCAL_PATH>", s)
+    s = sanitize_diagnostic_text(s)
+    out_chars: List[str] = []
+    for ch in s:
+        if ch in ("\r", "\n", "\t"):
+            out_chars.append(" ")
+        elif ord(ch) >= 32 and ord(ch) != 127:
+            out_chars.append(ch)
+    return "".join(out_chars).strip()[:max_len]
 
 
 def _refresh_env_caches_after_install() -> None:
@@ -1506,41 +2275,47 @@ def build_env_status_summary(
 
 
 def _run_winget_whitelist_install(component: str, timeout_sec: float = 600.0) -> Tuple[bool, str]:
-    """透過 WinGet 安裝嚴格白名單內的官方套件（僅 Windows、帶 CREATE_NO_WINDOW、禁用 shell=True）。"""
-    pkg_id = _WINGET_WHITELIST_PKG_IDS.get(component, "")
+    """透過 WinGet 安裝嚴格白名單內的官方套件（僅 Windows、完整 .exe 解析、帶 --source winget／CREATE_NO_WINDOW／stdin=DEVNULL、禁用 shell=True）。"""
+    comp = str(component or "").strip().lower()
+    pkg_id = _WINGET_WHITELIST_PKG_IDS.get(comp, "")
     if not pkg_id:
         return False, "不支援的 WinGet 白名單元件。"
     if os.name != "nt":
         return False, "目前作業系統不支援 WinGet 自動安裝。"
-    if not shutil.which("winget"):
+    winget_exe = _resolve_winget_exe()
+    if not winget_exe:
         return False, "系統未偵測到 WinGet，請改由官方網站手動下載安裝。"
     c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
+    eff_timeout = _normalize_timeout_sec(timeout_sec, 600.0, min_val=10.0, max_val=1800.0)
     try:
         proc = subprocess.run(
             [
-                "winget",
+                winget_exe,
                 "install",
                 "--id",
                 pkg_id,
                 "-e",
+                "--source",
+                "winget",
                 "--accept-source-agreements",
                 "--accept-package-agreements",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=max(10.0, float(timeout_sec)),
+            timeout=eff_timeout,
             env=_sanitized_probe_env(),
             creationflags=c_flags,
         )
         if proc.returncode == 0:
             return True, f"已透過 WinGet 安裝 {pkg_id}。"
         tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-        err_line = tail[-1][:180] if tail else f"exit={proc.returncode}"
+        err_line = sanitize_env_api_text(tail[-1], 180) if tail else f"exit={proc.returncode}"
         return False, f"WinGet 安裝 {pkg_id} 失敗：{err_line}"
     except Exception as exc:
-        return False, f"WinGet 安裝 {pkg_id} 失敗：{str(exc)[:180]}"
+        return False, f"WinGet 安裝 {pkg_id} 失敗：{sanitize_env_api_text(exc, 180)}"
 
 
 def install_env_component(
@@ -1555,9 +2330,8 @@ def install_env_component(
     嚴格白名單一鍵補齊缺失環境元件（供 POST /api/env_install 與 MCP vtpulse_install_env_component 使用）：
     - 僅接受 ENV_INSTALL_WHITELIST 內之元件鍵名；拒絕任何自訂網址、路徑或任意指令。
     - 嚴格遵守「🔒 僅本機模式」：啟用時直接攔截拒絕，絕不發起網路下載。
-    - 具備全域非阻塞安裝互斥鎖（防並發重複下載或互踩 bin/）。
-    - 於背景執行緒執行安裝並設等待逾時保護，絕不阻塞主執行緒或本機橋接伺服器。
-    - 完成後自動重整 PATH 並清除舊探測快取，回傳去敏感化結果。
+    - 具備全域非阻塞安裝互斥鎖（防並發重複下載或互踩 bin/，啟動失敗必釋放鎖）。
+    - 於背景執行緒執行安裝並設有限正數等待逾時保護；完成結果同步寫入去敏感化模組狀態與安全日誌。
     """
     if not isinstance(component, str):
         return {
@@ -1589,6 +2363,8 @@ def install_env_component(
             "message": "🔒 目前已啟用「僅本機模式」，已攔截並拒絕所有網路環境下載請求。",
         }
 
+    eff_wait = _normalize_timeout_sec(wait_timeout_sec, 45.0, min_val=0.05, max_val=300.0)
+
     if not _ENV_INSTALL_MUTEX.acquire(blocking=False):
         return {
             "ok": False,
@@ -1598,84 +2374,123 @@ def install_env_component(
             "message": "目前已有另一個環境元件安裝作業正在進行中，請稍候完成後再重試。",
         }
 
-    root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
     done_event = threading.Event()
     result_box: Dict[str, Any] = {}
 
-    def _worker() -> None:
-        ok = False
-        raw_msg = ""
-        try:
-            if comp == "yt_dlp":
-                ok, raw_msg = download_standalone_yt_dlp(
-                    target_dir=root / "bin",
-                    local_only=False,
-                )
-            elif comp == "streamlink":
-                ok, raw_msg = download_standalone_streamlink(
-                    target_dir=root / "bin" / "streamlink",
-                    local_only=False,
-                )
-            elif comp in _WINGET_WHITELIST_PKG_IDS:
-                ok, raw_msg = _run_winget_whitelist_install(comp)
-            elif comp == "cuda_runtime":
-                import whisper_engine
+    try:
+        root = Path(project_root) if project_root is not None else Path(__file__).resolve().parent
 
-                res_cuda = whisper_engine.install_cuda_runtime(
-                    project_root=root,
-                    local_only=False,
-                )
-                ok = bool(res_cuda.get("runtime_ready", True)) if isinstance(res_cuda, dict) else True
-                raw_msg = (
-                    "已完成 Whisper CUDA 執行期隔離安裝。"
-                    if ok
-                    else "CUDA 執行期安裝已完成，但尚未偵測到就緒狀態，請重新檢視環境健檢。"
-                )
-            elif comp == "speaker_diarization":
-                import speaker_diarization
-
-                speaker_diarization.install_diarization_backend(
-                    project_root=root,
-                    local_only=False,
-                )
-                ok = bool(speaker_diarization.is_diarization_installed(root))
-                raw_msg = (
-                    t("env_check.diar_install_success")
-                    if ok
-                    else t("env_check.diar_install_failed", error="verification failed")
-                )
-            else:
-                ok = False
-                raw_msg = "不支援的環境元件。"
-            if ok:
-                _refresh_env_caches_after_install()
-        except Exception as exc:
+        def _worker() -> None:
+            global _LAST_ENV_INSTALL_RESULT
             ok = False
-            raw_msg = f"安裝 {comp} 失敗：{str(exc)[:180]}"
-        finally:
-            final_res: Dict[str, Any] = {
-                "ok": bool(ok),
-                "component": comp,
-                "status": "installed" if ok else "failed",
-                "http_status": 200 if ok else 500,
-                "message": sanitize_env_api_text(raw_msg, 300),
-            }
-            result_box["res"] = final_res
+            raw_msg = ""
             try:
-                _ENV_INSTALL_MUTEX.release()
-            except RuntimeError:
-                pass
-            done_event.set()
-            if on_complete is not None:
+                if comp == "yt_dlp":
+                    ok, raw_msg = download_standalone_yt_dlp(
+                        target_dir=root / "bin",
+                        local_only=False,
+                    )
+                elif comp == "streamlink":
+                    ok, raw_msg = download_standalone_streamlink(
+                        target_dir=root / "bin" / "streamlink",
+                        local_only=False,
+                    )
+                elif comp in _WINGET_WHITELIST_PKG_IDS:
+                    ok, raw_msg = _run_winget_whitelist_install(comp)
+                elif comp == "cuda_runtime":
+                    import whisper_engine
+
+                    res_cuda = whisper_engine.install_cuda_runtime(
+                        project_root=root,
+                        local_only=False,
+                    )
+                    # Fail-Closed：僅當回傳 dict 明確標示 runtime_ready=True 時判定成功
+                    ok = bool(res_cuda.get("runtime_ready", False)) if isinstance(res_cuda, dict) else False
+                    raw_msg = (
+                        "已完成 Whisper CUDA 執行期隔離安裝。"
+                        if ok
+                        else "CUDA 執行期安裝已完成，但尚未偵測到就緒狀態，請重新檢視環境健檢。"
+                    )
+                elif comp == "speaker_diarization":
+                    import speaker_diarization
+
+                    speaker_diarization.install_diarization_backend(
+                        project_root=root,
+                        local_only=False,
+                    )
+                    ok = bool(speaker_diarization.is_diarization_installed(root))
+                    raw_msg = (
+                        t("env_check.diar_install_success")
+                        if ok
+                        else t("env_check.diar_install_failed", error="verification failed")
+                    )
+                else:
+                    ok = False
+                    raw_msg = "不支援的環境元件。"
+                if ok:
+                    _refresh_env_caches_after_install()
+            except Exception as exc:
+                ok = False
+                raw_msg = f"安裝 {comp} 失敗：{sanitize_env_api_text(exc, 180)}"
+            finally:
+                safe_msg = sanitize_env_api_text(raw_msg, 300)
+                final_res: Dict[str, Any] = {
+                    "ok": bool(ok),
+                    "component": comp,
+                    "status": "installed" if ok else "failed",
+                    "http_status": 200 if ok else 500,
+                    "message": safe_msg,
+                }
+                result_box["res"] = final_res
+                with _LAST_ENV_INSTALL_LOCK:
+                    _LAST_ENV_INSTALL_RESULT = {
+                        **final_res,
+                        "finished_at": time.time(),
+                    }
                 try:
-                    on_complete(dict(final_res))
+                    if ok:
+                        _ENV_CHECK_LOGGER.info("[env_install] component=%s status=installed msg=%s", comp, safe_msg)
+                    else:
+                        _ENV_CHECK_LOGGER.warning("[env_install] component=%s status=failed msg=%s", comp, safe_msg)
                 except Exception:
                     pass
+                try:
+                    _ENV_INSTALL_MUTEX.release()
+                except RuntimeError:
+                    pass
+                done_event.set()
+                if on_complete is not None:
+                    try:
+                        on_complete(dict(final_res))
+                    except Exception:
+                        pass
 
-    worker = threading.Thread(target=_worker, daemon=True, name=f"vtp-env-install-{comp}")
-    worker.start()
+        worker = threading.Thread(target=_worker, daemon=True, name=f"vtp-env-install-{comp}")
+        worker.start()
+    except Exception as exc:
+        try:
+            _ENV_INSTALL_MUTEX.release()
+        except RuntimeError:
+            pass
+        safe_err = sanitize_env_api_text(exc, 180)
+        fail_res: Dict[str, Any] = {
+            "ok": False,
+            "component": comp,
+            "status": "failed",
+            "http_status": 500,
+            "message": f"啟動 {comp} 安裝背景作業失敗：{safe_err}",
+        }
+        with _LAST_ENV_INSTALL_LOCK:
+            _LAST_ENV_INSTALL_RESULT = {
+                **fail_res,
+                "finished_at": time.time(),
+            }
+        try:
+            _ENV_CHECK_LOGGER.warning("[env_install] component=%s status=start_failed msg=%s", comp, safe_err)
+        except Exception:
+            pass
+        return fail_res
 
-    eff_wait = max(0.05, float(wait_timeout_sec))
     if done_event.wait(timeout=eff_wait):
         return dict(result_box.get("res") or {
             "ok": False,
@@ -1715,6 +2530,8 @@ class EnvCheckDialog(tk.Toplevel):
         self._installing_diarization = False
         self._uninstalling = False
         self._checking_update = False
+        self._busy_op_count = 0
+        self._item_action_buttons: List[ttk.Button] = []
         self._pending_post_notice_success = False
         self._dismiss_var = tk.BooleanVar(value=bool(getattr(app, "env_check_dismissed", False)))
 
@@ -1822,8 +2639,95 @@ class EnvCheckDialog(tk.Toplevel):
         except Exception:
             pass
 
+    def _is_local_only_now(self) -> bool:
+        """同時檢查主程式 Tk 變數與環境變數 VTCLIP_LOCAL_ONLY_PRIVACY。"""
+        tk_local = False
+        try:
+            var = getattr(getattr(self, "app", None), "local_only_privacy_var", None)
+            if var is not None:
+                tk_local = bool(var.get())
+        except Exception:
+            tk_local = False
+        env_local = os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
+        return bool(tk_local or env_local)
+
+    def _set_item_buttons_state(self, state: str) -> None:
+        for btn in list(getattr(self, "_item_action_buttons", ()) or ()):
+            try:
+                if btn.winfo_exists():
+                    btn.configure(state=state)
+            except Exception:
+                pass
+
+    def _is_busy_now(self) -> bool:
+        if int(getattr(self, "_busy_op_count", 0)) > 0:
+            return True
+        return any(
+            bool(getattr(self, flag, False))
+            for flag in (
+                "_scanning",
+                "_downloading_ytdlp",
+                "_downloading_streamlink",
+                "_installing_winget",
+                "_installing_diarization",
+                "_uninstalling",
+            )
+        )
+
+    def _begin_busy_op(self, *, indeterminate: bool = True) -> None:
+        self._busy_op_count = int(getattr(self, "_busy_op_count", 0)) + 1
+        rescan_btn = getattr(self, "rescan_btn", None)
+        if rescan_btn is not None:
+            try:
+                if rescan_btn.winfo_exists():
+                    rescan_btn.configure(state="disabled")
+            except Exception:
+                pass
+        self._set_item_buttons_state("disabled")
+        if indeterminate:
+            try:
+                self._set_action_progress(-1.0)
+            except Exception:
+                pass
+
+    def _end_busy_op(self) -> None:
+        cur = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
+        self._busy_op_count = cur
+        if cur > 0 or bool(getattr(self, "_scanning", False)):
+            return
+        try:
+            if not self.winfo_exists():
+                return
+        except Exception:
+            return
+        try:
+            self._stop_action_progress()
+        except Exception:
+            pass
+        rescan_btn = getattr(self, "rescan_btn", None)
+        if rescan_btn is not None:
+            try:
+                if rescan_btn.winfo_exists():
+                    rescan_btn.configure(state="normal")
+            except Exception:
+                pass
+        self._set_item_buttons_state("normal")
+
+    def _show_busy_warning(self) -> None:
+        busy_msg = t("env_check.uninstall_busy_msg")
+        try:
+            self._set_header_status(busy_msg, success=False)
+        except Exception:
+            if hasattr(self, "header_status_var"):
+                self.header_status_var.set(busy_msg)
+        messagebox.showwarning(
+            t("env_check.uninstall_busy_title"),
+            busy_msg,
+            parent=self,
+        )
+
     def refresh_i18n(self) -> None:
-        """語系切換時即時刷新環境健檢精靈標題、按鈕與已載入項目文字。"""
+        """語系切換時即時刷新標題、按鈕，並在未掃描／未忙碌時觸發非阻塞重掃使 summary／detail 同步為新語系。"""
         if not self.winfo_exists():
             return
         try:
@@ -1837,6 +2741,8 @@ class EnvCheckDialog(tk.Toplevel):
                 self._render_report(self._report)
             else:
                 self._set_header_status(t("env_check.scanning"), success=False)
+            if not self._is_busy_now():
+                self._start_scan()
         except Exception:
             pass
 
@@ -1926,14 +2832,13 @@ class EnvCheckDialog(tk.Toplevel):
             bar.pack_forget()
 
     def _start_scan(self, *, post_notice: str = "", post_notice_success: bool = False) -> None:
-        if self._scanning:
+        if getattr(self, "_scanning", False):
             return
         self._scanning = True
         self._pending_post_notice = str(post_notice or "").strip()
         self._pending_post_notice_success = bool(post_notice_success)
         self._set_header_status(t("env_check.scanning"), success=False)
-        self.rescan_btn.configure(state="disabled")
-        self._set_action_progress(-1.0)
+        self._begin_busy_op(indeterminate=True)
         snap = self._snapshot_app_inputs()
 
         def _worker() -> None:
@@ -1943,38 +2848,48 @@ class EnvCheckDialog(tk.Toplevel):
                     **snap,
                 )
             except Exception as exc:
-                err_txt = str(exc)
+                err_txt = sanitize_env_api_text(exc, 180)
 
                 def _on_err() -> None:
                     self._scanning = False
+                    self._end_busy_op()
                     if self.winfo_exists():
-                        self._stop_action_progress()
-                        self.rescan_btn.configure(state="normal")
                         self._set_header_status(t("env_check.scan_failed", error=err_txt), success=False)
 
                 try:
                     self.after(0, _on_err)
                 except (tk.TclError, RuntimeError):
-                    pass
+                    self._scanning = False
+                    self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
                 return
 
             def _on_done() -> None:
                 self._scanning = False
+                self._end_busy_op()
                 if not self.winfo_exists():
                     return
-                self._stop_action_progress()
-                self.rescan_btn.configure(state="normal")
                 self._render_report(report)
 
             try:
                 self.after(0, _on_done)
             except (tk.TclError, RuntimeError):
-                pass
+                self._scanning = False
+                self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
 
-        threading.Thread(target=_worker, daemon=True, name="vtp-env-check").start()
+        try:
+            threading.Thread(target=_worker, daemon=True, name="vtp-env-check").start()
+        except Exception as exc:
+            self._scanning = False
+            self._end_busy_op()
+            if self.winfo_exists():
+                self._set_header_status(
+                    t("env_check.scan_failed", error=sanitize_env_api_text(exc, 180)),
+                    success=False,
+                )
 
     def _render_report(self, report: EnvCheckReport) -> None:
         self._report = report
+        self._item_action_buttons = []
         for child in list(self._content.winfo_children()):
             child.destroy()
 
@@ -2009,6 +2924,9 @@ class EnvCheckDialog(tk.Toplevel):
     def _build_group_section(self, title: str, items: List[EnvCheckItem]) -> None:
         frame = ttk.LabelFrame(self._content, text=title)
         frame.pack(fill="x", padx=6, pady=(4, 6))
+        busy_now = self._is_busy_now()
+        if not hasattr(self, "_item_action_buttons") or self._item_action_buttons is None:
+            self._item_action_buttons = []
         for it in items:
             row = ttk.Frame(frame)
             row.pack(fill="x", padx=8, pady=4)
@@ -2034,18 +2952,24 @@ class EnvCheckDialog(tk.Toplevel):
                 right = ttk.Frame(row)
                 right.pack(side="right", anchor="n", padx=(8, 0))
                 if it.action_kind and it.action_label_key:
-                    ttk.Button(
+                    act_btn = ttk.Button(
                         right,
                         text=t(it.action_label_key),
                         command=lambda item=it: self._run_item_action(item),
-                    ).pack(side="left", padx=(0, 4) if has_uninstall else (0, 0))
+                        state="disabled" if busy_now else "normal",
+                    )
+                    act_btn.pack(side="left", padx=(0, 4) if has_uninstall else (0, 0))
+                    self._item_action_buttons.append(act_btn)
                 if has_uninstall:
-                    ttk.Button(
+                    uninst_btn = ttk.Button(
                         right,
                         text=t("env_check.btn_uninstall"),
                         style="Danger.TButton",
                         command=lambda item=it: self._run_item_uninstall(item),
-                    ).pack(side="left")
+                        state="disabled" if busy_now else "normal",
+                    )
+                    uninst_btn.pack(side="left")
+                    self._item_action_buttons.append(uninst_btn)
 
             left = ttk.Frame(row)
             left.pack(side="left", fill="x", expand=True)
@@ -2068,10 +2992,7 @@ class EnvCheckDialog(tk.Toplevel):
 
     def _is_any_task_busy_for_uninstall(self) -> bool:
         """於主執行緒檢查是否有進行中的側錄、人聲分離、字幕轉錄、下載或環境安裝任務。"""
-        if any(
-            bool(getattr(self, flag, False))
-            for flag in ("_downloading_ytdlp", "_downloading_streamlink", "_installing_winget", "_installing_diarization", "_uninstalling")
-        ):
+        if self._is_busy_now() or _ENV_INSTALL_MUTEX.locked():
             return True
         try:
             if hasattr(self.app, "_has_any_active_background_task") and self.app._has_any_active_background_task():
@@ -2202,9 +3123,8 @@ class EnvCheckDialog(tk.Toplevel):
             return
 
         self._uninstalling = True
-        self.rescan_btn.configure(state="disabled")
+        self._begin_busy_op(indeterminate=True)
         self._set_header_status(t("env_check.uninstall_running", name=disp_name), success=False)
-        self._set_action_progress(-1.0)
 
         def _worker() -> None:
             res = uninstall_isolated_component(
@@ -2215,11 +3135,10 @@ class EnvCheckDialog(tk.Toplevel):
 
             def _on_done() -> None:
                 self._uninstalling = False
+                self._end_busy_op()
                 if not self.winfo_exists():
                     return
-                self._stop_action_progress()
-                self.rescan_btn.configure(state="normal")
-                msg = str(res.get("message") or "")
+                msg = sanitize_env_api_text(res.get("message") or "", 300)
                 if res.get("ok"):
                     self._set_header_status(f"✓ {msg}", success=True)
                     if hasattr(self.app, "log"):
@@ -2237,20 +3156,28 @@ class EnvCheckDialog(tk.Toplevel):
                 self.after(0, _on_done)
             except (tk.TclError, RuntimeError):
                 self._uninstalling = False
+                self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
 
-        threading.Thread(target=_worker, daemon=True, name=f"vtp-env-uninstall-{comp}").start()
+        try:
+            threading.Thread(target=_worker, daemon=True, name=f"vtp-env-uninstall-{comp}").start()
+        except Exception as exc:
+            self._uninstalling = False
+            self._end_busy_op()
+            err_msg = sanitize_env_api_text(exc, 180)
+            self._set_header_status(err_msg, success=False)
+            messagebox.showwarning(t("env_check.uninstall_fail_title"), err_msg, parent=self)
 
     def _run_item_action(self, item: EnvCheckItem) -> None:
         if item.action_kind == "install_cuda":
+            if self._is_busy_now() or _ENV_INSTALL_MUTEX.locked():
+                self._show_busy_warning()
+                return
             self.app._start_cuda_runtime_installation()
             return
         if item.action_kind == "install_diarization":
-            if self._installing_diarization:
+            if getattr(self, "_installing_diarization", False):
                 return
-            local_only_now = bool(
-                getattr(self.app, "local_only_privacy_var", None)
-                and self.app.local_only_privacy_var.get()
-            ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+            local_only_now = self._is_local_only_now()
             if local_only_now:
                 msg = t("env_check.diar_install_local_only")
                 self._set_header_status(msg, success=False)
@@ -2260,10 +3187,13 @@ class EnvCheckDialog(tk.Toplevel):
                     parent=self,
                 )
                 return
+            if self._is_busy_now() or not _ENV_INSTALL_MUTEX.acquire(blocking=False):
+                self._show_busy_warning()
+                return
             self._installing_diarization = True
-            self.rescan_btn.configure(state="disabled")
+            self._begin_busy_op(indeterminate=True)
             self._set_header_status(t("env_check.diar_installing"), success=False)
-            self._set_action_progress(-1.0)
+            project_root = Path(__file__).resolve().parent
 
             def _diar_progress(pct: float, msg: str) -> None:
                 def _ui_prog() -> None:
@@ -2285,25 +3215,36 @@ class EnvCheckDialog(tk.Toplevel):
                         pass
 
             def _diar_worker() -> None:
+                ok = False
+                msg = ""
                 try:
                     import speaker_diarization
 
                     speaker_diarization.install_diarization_backend(
                         log_cb=_diar_log,
                         progress_cb=_diar_progress,
-                        project_root=Path(__file__).resolve().parent,
+                        project_root=project_root,
                         local_only=local_only_now,
                     )
-                    ok, msg = True, t("env_check.diar_install_success")
+                    ok = bool(speaker_diarization.is_diarization_installed(project_root))
+                    if ok:
+                        _refresh_env_caches_after_install()
+                        msg = t("env_check.diar_install_success")
+                    else:
+                        msg = t("env_check.diar_install_failed", error="verification failed")
                 except Exception as exc:
-                    ok, msg = False, t("env_check.diar_install_failed", error=str(exc)[:180])
+                    ok, msg = False, t("env_check.diar_install_failed", error=sanitize_env_api_text(exc, 180))
+                finally:
+                    try:
+                        _ENV_INSTALL_MUTEX.release()
+                    except RuntimeError:
+                        pass
 
                 def _diar_done() -> None:
                     self._installing_diarization = False
+                    self._end_busy_op()
                     if not self.winfo_exists():
                         return
-                    self._stop_action_progress()
-                    self.rescan_btn.configure(state="normal")
                     if ok:
                         self._set_header_status(f"✓ {msg}", success=True)
                         if hasattr(self.app, "log"):
@@ -2321,17 +3262,44 @@ class EnvCheckDialog(tk.Toplevel):
                     self.after(0, _diar_done)
                 except (tk.TclError, RuntimeError):
                     self._installing_diarization = False
+                    self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
 
-            threading.Thread(target=_diar_worker, daemon=True, name="vtp-diar-install").start()
+            try:
+                threading.Thread(target=_diar_worker, daemon=True, name="vtp-diar-install").start()
+            except Exception as exc:
+                try:
+                    _ENV_INSTALL_MUTEX.release()
+                except RuntimeError:
+                    pass
+                self._installing_diarization = False
+                self._end_busy_op()
+                err_msg = t("env_check.diar_install_failed", error=sanitize_env_api_text(exc, 180))
+                self._set_header_status(err_msg, success=False)
+                messagebox.showwarning(t("env_check.diar_install_fail_title"), err_msg, parent=self)
             return
         if item.action_kind == "download_ytdlp":
-            if self._downloading_ytdlp:
+            if getattr(self, "_downloading_ytdlp", False):
+                return
+            local_only_now = self._is_local_only_now()
+            if local_only_now:
+                msg = t("env_check.ytdlp_dl_local_only")
+                try:
+                    self._set_header_status(msg, success=False)
+                except Exception:
+                    if hasattr(self, "header_status_var"):
+                        self.header_status_var.set(msg)
+                messagebox.showwarning(
+                    t("env_check.ytdlp_dl_fail_title"),
+                    msg,
+                    parent=self,
+                )
+                return
+            if self._is_busy_now() or not _ENV_INSTALL_MUTEX.acquire(blocking=False):
+                self._show_busy_warning()
                 return
             self._downloading_ytdlp = True
-            local_only_now = bool(getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get())
-            self.rescan_btn.configure(state="disabled")
+            self._begin_busy_op(indeterminate=True)
             self.header_status_var.set(t("env_check.ytdlp_dl_downloading"))
-            self._set_action_progress(-1.0)
 
             def _progress(msg: str) -> None:
                 from progress_utils import extract_progress_percent
@@ -2348,6 +3316,8 @@ class EnvCheckDialog(tk.Toplevel):
                     pass
 
             def _dl_worker() -> None:
+                ok = False
+                msg = ""
                 try:
                     ok, msg = download_standalone_yt_dlp(
                         target_dir=Path(__file__).resolve().parent / "bin",
@@ -2355,26 +3325,41 @@ class EnvCheckDialog(tk.Toplevel):
                         local_only=local_only_now,
                     )
                 except Exception as exc:
-                    ok, msg = False, t("env_check.ytdlp_dl_failed", error=str(exc)[:180])
+                    ok, msg = False, t("env_check.ytdlp_dl_failed", error=sanitize_env_api_text(exc, 180))
+                finally:
+                    try:
+                        _ENV_INSTALL_MUTEX.release()
+                    except RuntimeError:
+                        pass
 
                 def _dl_done() -> None:
                     self._downloading_ytdlp = False
+                    self._end_busy_op()
                     if not self.winfo_exists():
                         return
-                    self._stop_action_progress()
-                    self.rescan_btn.configure(state="normal")
                     if ok:
-                        refresh_windows_process_path()
+                        _refresh_env_caches_after_install()
                         self._set_header_status(f"✓ {msg}", success=True)
                         if hasattr(self.app, "log"):
                             self.app.log(tr_log(f"[環境健檢] {msg}"))
                         self._start_scan(post_notice=msg, post_notice_success=True)
                     else:
-                        self.header_status_var.set(msg)
-                        if item.action_target and messagebox.askyesno(
-                            t("env_check.ytdlp_dl_fail_title"),
-                            t("env_check.ytdlp_dl_fail_fallback_msg", error=msg),
-                            parent=self,
+                        safe_msg = sanitize_env_api_text(msg, 300)
+                        self.header_status_var.set(safe_msg)
+                        if self._is_local_only_now():
+                            messagebox.showwarning(
+                                t("env_check.ytdlp_dl_fail_title"),
+                                safe_msg,
+                                parent=self,
+                            )
+                        elif (
+                            item.action_target
+                            and str(item.action_target).startswith("https://")
+                            and messagebox.askyesno(
+                                t("env_check.ytdlp_dl_fail_title"),
+                                t("env_check.ytdlp_dl_fail_fallback_msg", error=safe_msg),
+                                parent=self,
+                            )
                         ):
                             webbrowser.open(item.action_target)
 
@@ -2382,17 +3367,44 @@ class EnvCheckDialog(tk.Toplevel):
                     self.after(0, _dl_done)
                 except (tk.TclError, RuntimeError):
                     self._downloading_ytdlp = False
+                    self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
 
-            threading.Thread(target=_dl_worker, daemon=True, name="vtp-ytdlp-dl").start()
+            try:
+                threading.Thread(target=_dl_worker, daemon=True, name="vtp-ytdlp-dl").start()
+            except Exception as exc:
+                try:
+                    _ENV_INSTALL_MUTEX.release()
+                except RuntimeError:
+                    pass
+                self._downloading_ytdlp = False
+                self._end_busy_op()
+                err_msg = t("env_check.ytdlp_dl_failed", error=sanitize_env_api_text(exc, 180))
+                self.header_status_var.set(err_msg)
+                messagebox.showwarning(t("env_check.ytdlp_dl_fail_title"), err_msg, parent=self)
             return
         if item.action_kind == "download_streamlink":
-            if self._downloading_streamlink:
+            if getattr(self, "_downloading_streamlink", False):
+                return
+            local_only_now = self._is_local_only_now()
+            if local_only_now:
+                msg = t("env_check.streamlink_dl_local_only")
+                try:
+                    self._set_header_status(msg, success=False)
+                except Exception:
+                    if hasattr(self, "header_status_var"):
+                        self.header_status_var.set(msg)
+                messagebox.showwarning(
+                    t("env_check.streamlink_dl_fail_title"),
+                    msg,
+                    parent=self,
+                )
+                return
+            if self._is_busy_now() or not _ENV_INSTALL_MUTEX.acquire(blocking=False):
+                self._show_busy_warning()
                 return
             self._downloading_streamlink = True
-            local_only_now = bool(getattr(self.app, "local_only_privacy_var", None) and self.app.local_only_privacy_var.get())
-            self.rescan_btn.configure(state="disabled")
+            self._begin_busy_op(indeterminate=True)
             self.header_status_var.set(t("env_check.streamlink_dl_fetching_meta"))
-            self._set_action_progress(-1.0)
 
             def _sl_progress(msg: str) -> None:
                 from progress_utils import extract_progress_percent
@@ -2409,6 +3421,8 @@ class EnvCheckDialog(tk.Toplevel):
                     pass
 
             def _sl_worker() -> None:
+                ok = False
+                msg = ""
                 try:
                     ok, msg = download_standalone_streamlink(
                         target_dir=Path(__file__).resolve().parent / "bin" / "streamlink",
@@ -2416,26 +3430,41 @@ class EnvCheckDialog(tk.Toplevel):
                         local_only=local_only_now,
                     )
                 except Exception as exc:
-                    ok, msg = False, t("env_check.streamlink_dl_failed", error=str(exc)[:180])
+                    ok, msg = False, t("env_check.streamlink_dl_failed", error=sanitize_env_api_text(exc, 180))
+                finally:
+                    try:
+                        _ENV_INSTALL_MUTEX.release()
+                    except RuntimeError:
+                        pass
 
                 def _sl_done() -> None:
                     self._downloading_streamlink = False
+                    self._end_busy_op()
                     if not self.winfo_exists():
                         return
-                    self._stop_action_progress()
-                    self.rescan_btn.configure(state="normal")
                     if ok:
-                        refresh_windows_process_path()
+                        _refresh_env_caches_after_install()
                         self._set_header_status(f"✓ {msg}", success=True)
                         if hasattr(self.app, "log"):
                             self.app.log(tr_log(f"[環境健檢] {msg}"))
                         self._start_scan(post_notice=msg, post_notice_success=True)
                     else:
-                        self.header_status_var.set(msg)
-                        if item.action_target and messagebox.askyesno(
-                            t("env_check.streamlink_dl_fail_title"),
-                            t("env_check.streamlink_dl_fail_fallback_msg", error=msg),
-                            parent=self,
+                        safe_msg = sanitize_env_api_text(msg, 300)
+                        self.header_status_var.set(safe_msg)
+                        if self._is_local_only_now():
+                            messagebox.showwarning(
+                                t("env_check.streamlink_dl_fail_title"),
+                                safe_msg,
+                                parent=self,
+                            )
+                        elif (
+                            item.action_target
+                            and str(item.action_target).startswith("https://")
+                            and messagebox.askyesno(
+                                t("env_check.streamlink_dl_fail_title"),
+                                t("env_check.streamlink_dl_fail_fallback_msg", error=safe_msg),
+                                parent=self,
+                            )
                         ):
                             webbrowser.open(item.action_target)
 
@@ -2443,79 +3472,102 @@ class EnvCheckDialog(tk.Toplevel):
                     self.after(0, _sl_done)
                 except (tk.TclError, RuntimeError):
                     self._downloading_streamlink = False
+                    self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
 
-            threading.Thread(target=_sl_worker, daemon=True, name="vtp-streamlink-dl").start()
+            try:
+                threading.Thread(target=_sl_worker, daemon=True, name="vtp-streamlink-dl").start()
+            except Exception as exc:
+                try:
+                    _ENV_INSTALL_MUTEX.release()
+                except RuntimeError:
+                    pass
+                self._downloading_streamlink = False
+                self._end_busy_op()
+                err_msg = t("env_check.streamlink_dl_failed", error=sanitize_env_api_text(exc, 180))
+                self.header_status_var.set(err_msg)
+                messagebox.showwarning(t("env_check.streamlink_dl_fail_title"), err_msg, parent=self)
             return
         if item.action_kind == "open_url" and item.action_target:
-            webbrowser.open(item.action_target)
+            if self._is_local_only_now():
+                msg = t("ai.preset_local_only_msg")
+                if hasattr(self, "header_status_var"):
+                    self.header_status_var.set(msg.splitlines()[0])
+                messagebox.showwarning(
+                    t("env_check.title"),
+                    msg,
+                    parent=self,
+                )
+                return
+            if str(item.action_target).startswith("https://"):
+                webbrowser.open(item.action_target)
             return
-        if item.action_kind.startswith("winget_") and item.action_target:
+        if item.action_kind.startswith("winget_"):
             if getattr(self, "_installing_winget", False):
                 return
-            local_only_now = bool(
-                getattr(self.app, "local_only_privacy_var", None)
-                and self.app.local_only_privacy_var.get()
-            ) or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
-            if local_only_now:
+            if self._is_local_only_now():
                 msg = t("ai.preset_local_only_msg")
-                self.header_status_var.set(msg.splitlines()[0])
+                if hasattr(self, "header_status_var"):
+                    self.header_status_var.set(msg.splitlines()[0])
                 messagebox.showwarning(
                     t("env_check.winget_fail_title"),
                     msg,
                     parent=self,
                 )
                 return
-            pkg_id = item.action_target
-            cmd_preview = f"winget install --id {pkg_id} -e --accept-source-agreements --accept-package-agreements"
+            comp = _ACTION_KIND_TO_INSTALL_TARGET.get(str(item.action_kind or "").strip(), "")
+            pkg_id = _WINGET_WHITELIST_PKG_IDS.get(comp, "")
+            if not pkg_id:
+                messagebox.showwarning(
+                    t("env_check.winget_fail_title"),
+                    t("env_check.winget_fail_msg", pkg=sanitize_env_api_text(item.action_target, 64), error="not in whitelist"),
+                    parent=self,
+                )
+                return
+            if self._is_busy_now() or _ENV_INSTALL_MUTEX.locked():
+                self._show_busy_warning()
+                return
+            cmd_preview = f"winget install --id {pkg_id} -e --source winget --accept-source-agreements --accept-package-agreements"
             if not messagebox.askyesno(
                 t("env_check.winget_confirm_title"),
                 t("env_check.winget_confirm_msg", command=cmd_preview),
                 parent=self,
             ):
                 return
+            if self._is_local_only_now():
+                msg = t("ai.preset_local_only_msg")
+                if hasattr(self, "header_status_var"):
+                    self.header_status_var.set(msg.splitlines()[0])
+                messagebox.showwarning(t("env_check.winget_fail_title"), msg, parent=self)
+                return
+            if self._is_busy_now() or not _ENV_INSTALL_MUTEX.acquire(blocking=False):
+                self._show_busy_warning()
+                return
             self._installing_winget = True
+            self._begin_busy_op(indeterminate=True)
             self.header_status_var.set(t("env_check.winget_running", pkg=pkg_id))
-            self.rescan_btn.configure(state="disabled")
-            self._set_action_progress(-1.0)
 
             def _run_winget() -> None:
-                c_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
                 ok = False
                 err_line = ""
                 try:
-                    proc = subprocess.run(
-                        [
-                            "winget",
-                            "install",
-                            "--id",
-                            pkg_id,
-                            "-e",
-                            "--accept-source-agreements",
-                            "--accept-package-agreements",
-                        ],
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        timeout=600,
-                        env=_sanitized_probe_env(),
-                        creationflags=c_flags,
-                    )
-                    ok = proc.returncode == 0
+                    ok, res_msg = _run_winget_whitelist_install(comp, timeout_sec=600.0)
                     if not ok:
-                        tail = (proc.stderr or proc.stdout or "").strip().splitlines()
-                        err_line = tail[-1][:180] if tail else f"exit={proc.returncode}"
+                        err_line = sanitize_env_api_text(res_msg, 180)
                 except Exception as exc:
-                    err_line = str(exc)[:180]
+                    err_line = sanitize_env_api_text(exc, 180)
+                finally:
+                    try:
+                        _ENV_INSTALL_MUTEX.release()
+                    except RuntimeError:
+                        pass
 
                 def _finish() -> None:
                     self._installing_winget = False
+                    self._end_busy_op()
                     if not self.winfo_exists():
                         return
-                    self._stop_action_progress()
-                    self.rescan_btn.configure(state="normal")
                     if ok:
-                        refresh_windows_process_path()
+                        _refresh_env_caches_after_install()
                         done_msg = t("env_check.winget_done_msg", pkg=pkg_id)
                         self._set_header_status(f"✓ {done_msg}", success=True)
                         if hasattr(self.app, "log"):
@@ -2532,8 +3584,22 @@ class EnvCheckDialog(tk.Toplevel):
                     self.after(0, _finish)
                 except (tk.TclError, RuntimeError):
                     self._installing_winget = False
+                    self._busy_op_count = max(0, int(getattr(self, "_busy_op_count", 0)) - 1)
 
-            threading.Thread(target=_run_winget, daemon=True, name="vtp-winget").start()
+            try:
+                threading.Thread(target=_run_winget, daemon=True, name="vtp-winget").start()
+            except Exception as exc:
+                try:
+                    _ENV_INSTALL_MUTEX.release()
+                except RuntimeError:
+                    pass
+                self._installing_winget = False
+                self._end_busy_op()
+                messagebox.showwarning(
+                    t("env_check.winget_fail_title"),
+                    t("env_check.winget_fail_msg", pkg=pkg_id, error=sanitize_env_api_text(exc, 180)),
+                    parent=self,
+                )
 
     def _copy_diagnostics(self) -> None:
         if self._report is None:
@@ -2547,19 +3613,14 @@ class EnvCheckDialog(tk.Toplevel):
         except Exception as exc:
             messagebox.showwarning(
                 t("env_check.title"),
-                t("env_check.copy_fail_msg", error=str(exc)),
+                t("env_check.copy_fail_msg", error=sanitize_env_api_text(exc, 180)),
                 parent=self,
             )
 
     def _check_update(self) -> None:
-        if self._checking_update:
+        if getattr(self, "_checking_update", False):
             return
-        local_only_now = bool(
-            getattr(self.app, "local_only_privacy_var", None)
-            and self.app.local_only_privacy_var.get()
-        ) or (
-            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
-        )
+        local_only_now = self._is_local_only_now()
         if local_only_now:
             messagebox.showinfo(
                 t("env_check.update_title"),
@@ -2573,7 +3634,12 @@ class EnvCheckDialog(tk.Toplevel):
         self.header_status_var.set(t("env_check.update_checking"))
 
         def _worker() -> None:
-            res = check_github_update(current_version=APP_VERSION, local_only=local_only_now)
+            res: Any = None
+            unexpected_err = ""
+            try:
+                res = check_github_update(current_version=APP_VERSION, local_only=local_only_now)
+            except Exception as exc:
+                unexpected_err = sanitize_env_api_text(exc, 180) or "unknown"
 
             def _done() -> None:
                 self._checking_update = False
@@ -2582,6 +3648,13 @@ class EnvCheckDialog(tk.Toplevel):
                 self.update_btn.configure(state="normal")
                 if self._report is not None:
                     self._render_report(self._report)
+                if unexpected_err or res is None:
+                    messagebox.showwarning(
+                        t("env_check.update_title"),
+                        t("env_check.update_error_msg", error=unexpected_err or "unknown"),
+                        parent=self,
+                    )
+                    return
                 if res.status == STATUS_LOCAL_ONLY:
                     messagebox.showinfo(
                         t("env_check.update_title"),
@@ -2602,15 +3675,29 @@ class EnvCheckDialog(tk.Toplevel):
                         parent=self,
                     )
                 else:
+                    safe_err = sanitize_env_api_text(res.error or "unknown", 180) or "unknown"
                     messagebox.showwarning(
                         t("env_check.update_title"),
-                        t("env_check.update_error_msg", error=res.error or "unknown"),
+                        t("env_check.update_error_msg", error=safe_err),
                         parent=self,
                     )
 
             try:
                 self.after(0, _done)
             except (tk.TclError, RuntimeError):
-                pass
+                self._checking_update = False
 
-        threading.Thread(target=_worker, daemon=True, name="vtp-update-check").start()
+        try:
+            threading.Thread(target=_worker, daemon=True, name="vtp-update-check").start()
+        except Exception as exc:
+            self._checking_update = False
+            try:
+                if self.winfo_exists():
+                    self.update_btn.configure(state="normal")
+            except Exception:
+                pass
+            messagebox.showwarning(
+                t("env_check.update_title"),
+                t("env_check.update_error_msg", error=sanitize_env_api_text(exc, 180)),
+                parent=self,
+            )

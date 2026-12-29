@@ -8764,6 +8764,7 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         # 1. 僅本機模式立即攔截且不呼叫網路
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}), \
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=AssertionError("不得連網")), \
                  mock.patch.object(env_check.urllib.request, "urlopen", side_effect=AssertionError("不得連網")):
                 ok, msg = env_check.download_standalone_yt_dlp(target_dir=Path(td))
             self.assertFalse(ok)
@@ -8787,7 +8788,7 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         valid_sha = hashlib.sha256(valid_pe).hexdigest()
         sums_ok = f"{valid_sha}  yt-dlp.exe\n".encode("utf-8")
 
-        def _fake_open_ok(req, timeout=60.0):
+        def _fake_open_ok(req, *, timeout=60.0):
             url = req.full_url if hasattr(req, "full_url") else str(req)
             if url.endswith("SHA2-256SUMS"):
                 return _BytesResp(sums_ok)
@@ -8797,7 +8798,7 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             dst_dir = Path(td) / "bin"
             progress_events: list[str] = []
             with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
-                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=_fake_open_ok):
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_open_ok):
                 ok, _msg = env_check.download_standalone_yt_dlp(
                     target_dir=dst_dir,
                     progress_cb=progress_events.append,
@@ -8805,13 +8806,13 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             self.assertTrue(ok)
             self.assertTrue((dst_dir / "yt-dlp.exe").is_file())
             self.assertEqual((dst_dir / "yt-dlp.exe").read_bytes()[:2], b"MZ")
-            self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
+            self.assertEqual(list(dst_dir.glob("*.tmp")), [])
             self.assertGreaterEqual(len(progress_events), 2)
 
         # 3. SHA-256 雜湊不符：失敗、刪 .tmp、不寫入目標檔
         bad_sums = ("0" * 64 + "  yt-dlp.exe\n").encode("utf-8")
 
-        def _fake_open_bad_sha(req, timeout=60.0):
+        def _fake_open_bad_sha(req, *, timeout=60.0):
             url = req.full_url if hasattr(req, "full_url") else str(req)
             if url.endswith("SHA2-256SUMS"):
                 return _BytesResp(bad_sums)
@@ -8820,18 +8821,18 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dst_dir = Path(td) / "bin"
             with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
-                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=_fake_open_bad_sha):
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_open_bad_sha):
                 ok, _msg = env_check.download_standalone_yt_dlp(target_dir=dst_dir)
             self.assertFalse(ok)
             self.assertFalse((dst_dir / "yt-dlp.exe").exists())
-            self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
+            self.assertEqual(list(dst_dir.glob("*.tmp")), [])
 
         # 4. 非 PE 標頭（即使 SHA-256 相符）：失敗、刪 .tmp、不寫入目標檔
         non_pe = b"PK" + (b"\x00" * (1024 * 1024))
         non_pe_sha = hashlib.sha256(non_pe).hexdigest()
         sums_non_pe = f"{non_pe_sha}  yt-dlp.exe\n".encode("utf-8")
 
-        def _fake_open_non_pe(req, timeout=60.0):
+        def _fake_open_non_pe(req, *, timeout=60.0):
             url = req.full_url if hasattr(req, "full_url") else str(req)
             if url.endswith("SHA2-256SUMS"):
                 return _BytesResp(sums_non_pe)
@@ -8840,11 +8841,11 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             dst_dir = Path(td) / "bin"
             with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
-                 mock.patch.object(env_check.urllib.request, "urlopen", side_effect=_fake_open_non_pe):
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_open_non_pe):
                 ok, _msg = env_check.download_standalone_yt_dlp(target_dir=dst_dir)
             self.assertFalse(ok)
             self.assertFalse((dst_dir / "yt-dlp.exe").exists())
-            self.assertFalse((dst_dir / "yt-dlp.exe.tmp").exists())
+            self.assertEqual(list(dst_dir.glob("*.tmp")), [])
 
     def test_phase2_mcp_server_protocol_guardrails_and_real_stdio_subprocess(self) -> None:
         """階段二：vtpulse_mcp_server.py JSON-RPC 協定、白名單工具、防注入護欄、Token 遮罩與真實子程序 stdio 驗證"""
@@ -26985,6 +26986,731 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             bad_hits = prc._validate_undefined_names_builtin([f_bad_sym], troot)
             for sym_name in ("UNDEF_GLOBAL_ONLY", "UNDEF_MOD_DEL", "UNDEF_MOD_AUG", "UNDEF_LOC_DEL", "UNDEF_LOC_AUG"):
                 self.assertTrue(any(sym_name in h for h in bad_hits), f"漏抓 {sym_name}: {bad_hits}")
+
+    def test_s13_env_check_download_redirect_sha_pe_and_zip_hardening(self) -> None:
+        """S13（#87/#89/#90）：受控 HTTPS 重導向與官方白名單、Streamlink Fail-Closed SHA-256 與 MZ 驗證、串流大小／總逾時／fsync／Zip Bomb／ADS／保留名／symlink 與唯一暫存名"""
+        import hashlib
+        import io
+        import json
+        import tempfile
+        import time
+        import urllib.error
+        import urllib.request
+        import zipfile
+        from unittest import mock
+
+        import env_check
+
+        # --- #87: 受控重導向守門員（最多 5 跳、攔截關 fp、強制 HTTPS 官方白名單與 DNS/IP、跨 origin 清敏感標頭）---
+        handler = env_check._OfficialHttpsRedirectHandler()
+        base_req = urllib.request.Request(
+            "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe",
+            headers={
+                "Authorization": "Bearer should-strip",
+                "Cookie": "sid=strip_me",
+                "X-Clipper-Token": "tok-strip",
+                "User-Agent": "VTPulse/2.0",
+            },
+        )
+
+        # 1. HTTP 降級重導向必須拒絕並關閉 fp
+        fp_http = mock.MagicMock()
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(base_req, fp_http, 302, "Found", {}, "http://github.com/yt-dlp.exe")
+        fp_http.close.assert_called_once()
+
+        # 2. 非官方白名單網域（含 lookalike / userinfo）必須拒絕並關閉 fp
+        for bad_redir in (
+            "https://evil.example.com/yt-dlp.exe",
+            "https://github.com.evil.com/yt-dlp.exe",
+            "https://github.com@evil.com/yt-dlp.exe",
+            "https://github.com:8443/yt-dlp.exe",
+            "file:///C:/Windows/System32/cmd.exe",
+        ):
+            fp_bad = mock.MagicMock()
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(base_req, fp_bad, 302, "Found", {}, bad_redir)
+            fp_bad.close.assert_called_once()
+
+        # 3. DNS 解析為私網／迴環 IP 必須拒絕並關閉 fp
+        fp_ssrf = mock.MagicMock()
+        with mock.patch.object(env_check, "_host_resolves_to_disallowed_ip", return_value=True):
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(
+                    base_req,
+                    fp_ssrf,
+                    302,
+                    "Found",
+                    {},
+                    "https://objects.githubusercontent.com/file.bin",
+                )
+        fp_ssrf.close.assert_called_once()
+
+        # 4. 超過 5 跳必須拒絕並關閉 fp
+        hop_req = urllib.request.Request("https://github.com/a")
+        hop_req.redirect_dict = {"https://github.com/1": 3, "https://github.com/2": 2}
+        fp_hop = mock.MagicMock()
+        with mock.patch.object(env_check, "_host_resolves_to_disallowed_ip", return_value=False):
+            with self.assertRaises(urllib.error.URLError):
+                handler.redirect_request(hop_req, fp_hop, 302, "Found", {}, "https://github.com/6")
+        fp_hop.close.assert_called_once()
+
+        # 5. 合法跨 origin 官方重導向應清除 Authorization / Cookie / X-Clipper-Token
+        fp_ok = mock.MagicMock()
+        with mock.patch.object(env_check, "_host_resolves_to_disallowed_ip", return_value=False):
+            new_req = handler.redirect_request(
+                base_req,
+                fp_ok,
+                302,
+                "Found",
+                {},
+                "https://objects.githubusercontent.com/github-production-release-asset/yt-dlp.exe",
+            )
+        self.assertIsNotNone(new_req)
+        hdrs_low = {k.lower() for k in list(new_req.headers.keys()) + list(new_req.unredirected_hdrs.keys())}
+        for stripped in ("authorization", "proxy-authorization", "cookie", "x-clipper-token"):
+            self.assertNotIn(stripped, hdrs_low)
+
+        # --- #87: _select_streamlink_portable_asset 嚴格 urlsplit 白名單 ---
+        evil_rel = {
+            "assets": [
+                {"name": "streamlink-7.0-x86_64.zip", "browser_download_url": "https://github.com.evil.org/s.zip"},
+                {"name": "streamlink-7.1-x86_64.zip", "browser_download_url": "https://github.com@evil.org/s.zip"},
+                {"name": "streamlink-7.2-x86_64.zip", "browser_download_url": "http://github.com/s.zip"},
+            ]
+        }
+        self.assertEqual(env_check._select_streamlink_portable_asset(evil_rel), ("", "", ""))
+
+        # --- #87 & #89: download_standalone_streamlink Fail-Closed SHA-256、checksum 資產、MZ 驗證與 backup_dir 清理 ---
+        class _BytesResp:
+            def __init__(self, data: bytes) -> None:
+                self._bio = io.BytesIO(data)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+        def _make_sl_zip(exe_bytes: bytes) -> bytes:
+            bio = io.BytesIO()
+            with zipfile.ZipFile(bio, "w", compression=zipfile.ZIP_STORED) as zf:
+                zf.writestr("streamlink-7.5.0-x86_64/bin/streamlink.exe", exe_bytes)
+                zf.writestr("streamlink-7.5.0-x86_64/pad.bin", b"\x00" * (70 * 1024))
+            return bio.getvalue()
+
+        good_zip_bytes = _make_sl_zip(b"MZ" + b"\x90" * 128)
+        good_zip_sha = hashlib.sha256(good_zip_bytes).hexdigest()
+        bad_pe_zip_bytes = _make_sl_zip(b"NOPE_NOT_PE" + b"\x00" * 128)
+        bad_pe_zip_sha = hashlib.sha256(bad_pe_zip_bytes).hexdigest()
+
+        # Case A: 無 digest、無 body SHA、無 checksum 資產 -> Fail-Closed 拒裝
+        rel_no_sha = {
+            "body": "Release notes without checksum",
+            "assets": [
+                {
+                    "name": "streamlink-7.5.0-x86_64.zip",
+                    "browser_download_url": "https://github.com/streamlink/windows-builds/releases/download/v7.5.0/streamlink-7.5.0-x86_64.zip",
+                }
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "bin" / "streamlink"
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(
+                     env_check,
+                     "_open_official_https_url",
+                     return_value=_BytesResp(json.dumps(rel_no_sha).encode("utf-8")),
+                 ):
+                ok_no_sha, _msg = env_check.download_standalone_streamlink(target_dir=dest)
+            self.assertFalse(ok_no_sha)
+            self.assertFalse(dest.exists())
+
+        # Case B: checksum 資產提供 SHA-256 + 有效 MZ + 鎖檔重試 + 舊目錄備份清理 + fsync 呼叫
+        rel_cs_asset = {
+            "body": "",
+            "assets": [
+                {
+                    "name": "streamlink-7.5.0-x86_64.zip",
+                    "browser_download_url": "https://github.com/streamlink/windows-builds/releases/download/v7.5.0/streamlink-7.5.0-x86_64.zip",
+                },
+                {
+                    "name": "SHA256SUMS",
+                    "browser_download_url": "https://github.com/streamlink/windows-builds/releases/download/v7.5.0/SHA256SUMS",
+                },
+            ],
+        }
+
+        def _fake_sl_open(req, *, timeout=90.0):
+            u = req.full_url
+            if u.endswith("/releases/latest"):
+                return _BytesResp(json.dumps(rel_cs_asset).encode("utf-8"))
+            if u.endswith("SHA256SUMS"):
+                return _BytesResp(f"{good_zip_sha}  streamlink-7.5.0-x86_64.zip\n".encode("utf-8"))
+            return _BytesResp(good_zip_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "bin" / "streamlink"
+            dest.mkdir(parents=True)
+            (dest / "old.txt").write_text("old", encoding="utf-8")
+            real_replace = env_check.os.replace
+            replace_calls = {"n": 0}
+
+            def _flaky_replace(src, dst):
+                replace_calls["n"] += 1
+                if replace_calls["n"] == 1:
+                    raise PermissionError("transient lock")
+                return real_replace(src, dst)
+
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_sl_open), \
+                 mock.patch.object(env_check.os, "replace", side_effect=_flaky_replace), \
+                 mock.patch.object(env_check.os, "fsync", wraps=env_check.os.fsync) as m_fsync:
+                ok_sl, msg_sl = env_check.download_standalone_streamlink(target_dir=dest)
+            self.assertTrue(ok_sl, msg_sl)
+            self.assertTrue((dest / "bin" / "streamlink.exe").is_file())
+            self.assertGreaterEqual(m_fsync.call_count, 1)
+            self.assertEqual([p.name for p in dest.parent.glob(".streamlink_*")], [])
+
+        # Case C: SHA-256 正確但 streamlink.exe 非 MZ 標頭 -> 拒裝
+        rel_bad_pe = {
+            "assets": [
+                {
+                    "name": "streamlink-7.5.0-x86_64.zip",
+                    "browser_download_url": "https://github.com/streamlink/windows-builds/releases/download/v7.5.0/streamlink-7.5.0-x86_64.zip",
+                    "digest": f"sha256:{bad_pe_zip_sha}",
+                }
+            ],
+        }
+
+        def _fake_sl_bad_pe(req, *, timeout=90.0):
+            if req.full_url.endswith("/releases/latest"):
+                return _BytesResp(json.dumps(rel_bad_pe).encode("utf-8"))
+            return _BytesResp(bad_pe_zip_bytes)
+
+        with tempfile.TemporaryDirectory() as td:
+            dest = Path(td) / "bin" / "streamlink"
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_sl_bad_pe):
+                ok_bad_pe, _msg_bad_pe = env_check.download_standalone_streamlink(target_dir=dest)
+            self.assertFalse(ok_bad_pe)
+            self.assertFalse(dest.exists())
+
+        # --- #89: download_standalone_yt_dlp max_size_bytes 與 total_timeout_sec 上限 ---
+        big_pe = b"MZ" + b"A" * (64 * 1024)
+        big_sha = hashlib.sha256(big_pe).hexdigest()
+
+        def _fake_big_yt(req, *, timeout=60.0):
+            if req.full_url.endswith("SHA2-256SUMS"):
+                return _BytesResp(f"{big_sha}  yt-dlp.exe\n".encode("utf-8"))
+            return _BytesResp(big_pe)
+
+        with tempfile.TemporaryDirectory() as td:
+            dst = Path(td) / "bin"
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_big_yt):
+                ok_sz, _ = env_check.download_standalone_yt_dlp(
+                    target_dir=dst,
+                    min_size_bytes=1024,
+                    max_size_bytes=8192,
+                )
+            self.assertFalse(ok_sz)
+            self.assertFalse((dst / "yt-dlp.exe").exists())
+            self.assertEqual(list(dst.glob("*.tmp")), [])
+
+            # 總逾時防護（monotonic 超過 deadline）
+            mono_vals = iter([100.0, 100.0, 100.0, 200.0])
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check, "_open_official_https_url", side_effect=_fake_big_yt), \
+                 mock.patch.object(env_check.time, "monotonic", side_effect=lambda: next(mono_vals, 200.0)):
+                ok_to, _ = env_check.download_standalone_yt_dlp(
+                    target_dir=dst,
+                    min_size_bytes=1024,
+                    total_timeout_sec=5.0,
+                )
+            self.assertFalse(ok_to)
+
+        # --- #89: _safe_extract_zip_no_slip 防 Zip Bomb / ADS / NUL / Windows 保留名 / Unix Symlink ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            for label, entry_name, payload in (
+                ("ads", "dir/file.txt:evil", b"x"),
+                ("ctrl_char", "dir/bad\x07name.txt", b"x"),
+                ("win_con", "sub/CON/a.txt", b"x"),
+                ("win_nul_ext", "NUL.txt", b"x"),
+                ("win_com1", "sub/COM1.exe", b"x"),
+                ("win_lpt9", "LPT9", b"x"),
+            ):
+                zp = base / f"{label}.zip"
+                with zipfile.ZipFile(zp, "w") as zf:
+                    zf.writestr(entry_name, payload)
+                with self.assertRaises(ValueError, msg=f"應拒絕 {label}: {entry_name!r}"):
+                    env_check._safe_extract_zip_no_slip(zp, base / f"out_{label}")
+
+            # 含 NUL 位元組之 ZipInfo（繞過 zipfile.ZipInfo 寫入截斷以驗證防護）
+            fake_nul_info = zipfile.ZipInfo("placeholder")
+            fake_nul_info.filename = "dir/bad\x00name.txt"
+            fake_zf = mock.MagicMock()
+            fake_zf.__enter__.return_value = fake_zf
+            fake_zf.__exit__.return_value = False
+            fake_zf.infolist.return_value = [fake_nul_info]
+            with mock.patch.object(env_check.zipfile, "ZipFile", return_value=fake_zf):
+                with self.assertRaises(ValueError):
+                    env_check._safe_extract_zip_no_slip(base / "dummy.zip", base / "out_nul")
+
+            # Unix symlink entry
+            sym_zip = base / "sym.zip"
+            with zipfile.ZipFile(sym_zip, "w") as zf:
+                zi = zipfile.ZipInfo("link_to_etc")
+                zi.external_attr = (0o120777 << 16)
+                zf.writestr(zi, "/etc/passwd")
+            with self.assertRaises(ValueError):
+                env_check._safe_extract_zip_no_slip(sym_zip, base / "out_sym")
+
+            # Zip Bomb（檔案數、單檔大小與總解壓大小上限）
+            bomb_zip = base / "bomb.zip"
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("a.bin", b"0" * 4096)
+                zf.writestr("b.bin", b"0" * 4096)
+            with self.assertRaises(ValueError):
+                env_check._safe_extract_zip_no_slip(bomb_zip, base / "out_b1", max_files=1)
+            with self.assertRaises(ValueError):
+                env_check._safe_extract_zip_no_slip(bomb_zip, base / "out_b2", max_file_bytes=2048)
+            with self.assertRaises(ValueError):
+                env_check._safe_extract_zip_no_slip(bomb_zip, base / "out_b3", max_total_bytes=6000)
+
+        # --- #90: 唯一暫存命名包含 PID / TID / 隨機 token ---
+        s1 = env_check._make_unique_temp_suffix()
+        s2 = env_check._make_unique_temp_suffix()
+        self.assertNotEqual(s1, s2)
+        self.assertIn(str(os.getpid()), s1)
+
+    def test_s13_env_check_reparse_concurrency_winget_sanitize_and_gui_resilience(self) -> None:
+        """S13（#88/#90/#91/#92/#93/#94/#95）：Reparse Point 防護、鎖與 Fail-Closed、WinGet 白名單與環境剝離、機密與空白路徑遮罩、GUI 忙碌計數／僅本機／更新復原／語系重掃／單項容錯"""
+        import ast
+        import tempfile
+        import threading
+        import time
+        from unittest import mock
+
+        import bot
+        import env_check
+        import llm_client
+        import speaker_diarization
+        import whisper_engine
+
+        # --- #88: Reparse Point（FILE_ATTRIBUTE_REPARSE_POINT）防護 ---
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "proj"
+            sl_dir = root / "bin" / "streamlink"
+            cuda_dir = root / "bin" / "cuda_runtime"
+            sl_dir.mkdir(parents=True)
+            cuda_dir.mkdir(parents=True)
+            (sl_dir / "a.bin").write_bytes(b"X" * 100)
+            (cuda_dir / "b.bin").write_bytes(b"Y" * 200)
+            sub_junc = sl_dir / "junc_sub"
+            sub_junc.mkdir()
+            (sub_junc / "external_huge.bin").write_bytes(b"Z" * 5000)
+
+            fake_rep_stat = mock.MagicMock(st_mode=0o040755, st_file_attributes=0x0400)
+            with mock.patch.object(Path, "is_symlink", return_value=False), \
+                 mock.patch.object(env_check.os, "lstat", return_value=fake_rep_stat):
+                self.assertTrue(env_check._is_symlink_or_reparse_point(sl_dir))
+
+            orig_is_rep = env_check._is_symlink_or_reparse_point
+
+            # target 為重解析點時，resolve_isolated_uninstall_dir 與 uninstall_isolated_component 必拒刪
+            with mock.patch.object(
+                env_check,
+                "_is_symlink_or_reparse_point",
+                side_effect=lambda p: Path(p).name == "streamlink" or orig_is_rep(p),
+            ):
+                with self.assertRaises(ValueError):
+                    env_check.resolve_isolated_uninstall_dir("streamlink", project_root=root)
+                r_rep = env_check.uninstall_isolated_component("streamlink", project_root=root, is_busy=False)
+                self.assertFalse(r_rep["ok"])
+                self.assertEqual(r_rep["status"], "not_allowed")
+                self.assertTrue((sl_dir / "a.bin").is_file())
+
+            # compute_directory_size_bytes 原地剪枝排除重解析點子目錄
+            with mock.patch.object(
+                env_check,
+                "_is_symlink_or_reparse_point",
+                side_effect=lambda p: Path(p).name == "junc_sub" or orig_is_rep(p),
+            ):
+                sz = env_check.compute_directory_size_bytes(sl_dir)
+                self.assertEqual(sz, 100)
+
+            # #92: 正常卸載回傳相對路徑 bin/streamlink（不含實體磁碟路徑）
+            ok_u = env_check.uninstall_isolated_component("streamlink", project_root=root, is_busy=False)
+            self.assertTrue(ok_u["ok"])
+            self.assertEqual(ok_u["target_path"], "bin/streamlink")
+            self.assertNotRegex(ok_u["target_path"], r"[A-Za-z]:[\\/]")
+
+        # --- #90 & #94: install_env_component 鎖不洩漏、非法逾時正規化、cuda_runtime Fail-Closed 與 HTTP 202 可觀測性 ---
+        self.assertEqual(env_check._normalize_timeout_sec(True, 45.0), 45.0)
+        self.assertEqual(env_check._normalize_timeout_sec(float("nan"), 45.0), 45.0)
+        self.assertEqual(env_check._normalize_timeout_sec(float("inf"), 45.0), 45.0)
+        self.assertEqual(env_check._normalize_timeout_sec(-10, 45.0), 45.0)
+
+        # 執行緒啟動失敗必釋放 _ENV_INSTALL_MUTEX
+        with mock.patch.object(env_check.threading.Thread, "start", side_effect=RuntimeError("cannot start thread")):
+            r_start_fail = env_check.install_env_component("yt_dlp", local_only=False, wait_timeout_sec=True)
+        self.assertFalse(r_start_fail["ok"])
+        self.assertFalse(env_check._ENV_INSTALL_MUTEX.locked())
+
+        # cuda_runtime Fail-Closed（缺 runtime_ready 或非 dict 必須判 False）
+        for bad_cuda_ret in ({}, {"runtime_ready": False}, None, "ok"):
+            with mock.patch.object(whisper_engine, "install_cuda_runtime", return_value=bad_cuda_ret):
+                r_cuda = env_check.install_env_component("cuda_runtime", local_only=False, wait_timeout_sec=5.0)
+            self.assertFalse(r_cuda["ok"], f"cuda_runtime 應 Fail-Closed：{bad_cuda_ret!r}")
+            self.assertEqual(r_cuda["status"], "failed")
+
+        # HTTP 202 背景失敗結果必須記錄於 get_last_env_install_result() 且經去敏感化
+        slow_done = threading.Event()
+
+        def _slow_fail_yt(**_kw):
+            time.sleep(0.15)
+            raise RuntimeError(r"boom at C:\Users\Alice Secret\bin\yt-dlp.exe")
+
+        with mock.patch.object(env_check, "download_standalone_yt_dlp", side_effect=_slow_fail_yt):
+            r_202 = env_check.install_env_component(
+                "yt_dlp",
+                local_only=False,
+                wait_timeout_sec=0.05,
+                on_complete=lambda _res: slow_done.set(),
+            )
+            self.assertEqual(r_202["http_status"], 202)
+            self.assertEqual(r_202["status"], "running")
+            self.assertTrue(slow_done.wait(timeout=3.0))
+        last_res = env_check.get_last_env_install_result()
+        self.assertIsNotNone(last_res)
+        self.assertFalse(last_res["ok"])
+        self.assertEqual(last_res["status"], "failed")
+        self.assertNotIn("Alice Secret", last_res["message"])
+
+        # --- #91: 無硬編碼 D:\node.js、_resolve_winget_exe 防 CWD 劫持、--source winget、全檔 stdin=DEVNULL 與 _sanitized_probe_env ---
+        env_src = (PROJECT_ROOT / "env_check.py").read_text(encoding="utf-8")
+        self.assertNotIn(r"D:\node.js\node.exe", env_src)
+
+        # AST 驗證 env_check.py 所有 subprocess.run 皆帶 stdin=subprocess.DEVNULL
+        env_tree = ast.parse(env_src, filename="env_check.py")
+        sub_run_count = 0
+        for node in ast.walk(env_tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "subprocess"
+                and node.func.attr == "run"
+            ):
+                sub_run_count += 1
+                self.assertTrue(
+                    any(kw.arg == "stdin" for kw in node.keywords),
+                    f"env_check.py:{node.lineno} subprocess.run 缺少 stdin=subprocess.DEVNULL",
+                )
+        self.assertGreaterEqual(sub_run_count, 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_local = Path(td) / "LocalAppData"
+            wa_dir = fake_local / "Microsoft" / "WindowsApps"
+            wa_dir.mkdir(parents=True)
+            wa_wg = wa_dir / "winget.exe"
+            wa_wg.write_bytes(b"MZ")
+            with mock.patch.object(env_check.os, "name", "nt"), \
+                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(fake_local)}, clear=False):
+                self.assertEqual(Path(env_check._resolve_winget_exe()).resolve(), wa_wg.resolve())
+
+            # CWD 內偽造 winget.exe 必被拒絕
+            cwd_wg = Path(td) / "winget.exe"
+            cwd_wg.write_bytes(b"MZ")
+            with mock.patch.object(env_check.os, "name", "nt"), \
+                 mock.patch.dict(os.environ, {"LOCALAPPDATA": str(Path(td) / "empty_la")}, clear=False), \
+                 mock.patch.object(env_check.shutil, "which", return_value=str(cwd_wg)), \
+                 mock.patch.object(env_check.Path, "cwd", return_value=Path(td)):
+                self.assertEqual(env_check._resolve_winget_exe(), "")
+
+            # _run_winget_whitelist_install 帶 --source winget、stdin=DEVNULL 且拒非白名單
+            ok_bad_wg, _ = env_check._run_winget_whitelist_install("evil_pkg")
+            self.assertFalse(ok_bad_wg)
+            fake_proc = mock.MagicMock(returncode=0, stdout="ok", stderr="")
+            with mock.patch.object(env_check.os, "name", "nt"), \
+                 mock.patch.object(env_check, "_resolve_winget_exe", return_value=str(wa_wg)), \
+                 mock.patch.object(env_check.subprocess, "run", return_value=fake_proc) as m_wg_run:
+                ok_wg, _ = env_check._run_winget_whitelist_install("ffmpeg")
+            self.assertTrue(ok_wg)
+            wg_cmd = m_wg_run.call_args[0][0]
+            wg_kw = m_wg_run.call_args[1]
+            self.assertEqual(wg_cmd[0], str(wa_wg))
+            self.assertIn("--source", wg_cmd)
+            self.assertIn("winget", wg_cmd)
+            self.assertEqual(wg_kw.get("stdin"), env_check.subprocess.DEVNULL)
+
+        # _sanitized_probe_env 完整剝離規則
+        dirty_env = {
+            "MY_CUSTOM_TOKEN": "1",
+            "APP_SECRET_VAL": "2",
+            "FOO_APIKEY": "3",
+            "BAR_API_KEY": "4",
+            "DB_PASSWORD": "5",
+            "USER_PASSWD": "6",
+            "CLOUD_CREDENTIAL": "7",
+            "BROWSER_COOKIE": "8",
+            "RSA_PRIVATE_KEY": "9",
+            "OAUTH_AUTH_HDR": "10",
+            "VTPULSE_BRIDGE_TOK": "11",
+            "CLIPPER_INTERNAL": "12",
+            "SAFE_NORMAL_VAR": "keep_me",
+        }
+        with mock.patch.dict(os.environ, dirty_env, clear=False):
+            clean_env = env_check._sanitized_probe_env()
+        for k in list(dirty_env.keys()):
+            if k == "SAFE_NORMAL_VAR":
+                self.assertEqual(clean_env.get(k), "keep_me")
+            else:
+                self.assertNotIn(k, clean_env, f"應剝離敏感環境變數：{k}")
+
+        # --- #92: Path.home() 容錯、動態組裝假金鑰遮罩、含空白 Windows/UNC 路徑與無 ReDoS ---
+        dyn_ghp = "ghp_" + "A" * 36
+        dyn_pat = "github_" + "pat_" + "B" * 36
+        dyn_gkey = "AIza" + "Sy" + "C" * 34
+        dyn_oai = "sk-" + "proj-" + "D" * 28
+        raw_leak = (
+            f"gh={dyn_ghp} pat={dyn_pat} g={dyn_gkey} o={dyn_oai} "
+            "ws=https://script.google.com/a/corp.example.com/macros/s/AKfycbWorkspaceDeploy999/exec?x-amz-signature=SigSecret77 "
+            "Authorization: Bearer TopSecretBearer999\n"
+            "Cookie: sid=CookieSecret111; csrf=CsrfSecret222\n"
+            r'win="C:\Users\John Doe\My Secret Folder\file.txt" '
+            r"unc=\\fileserver\shared folder\secret doc.txt "
+            f"proj={PROJECT_ROOT}"
+        )
+        with mock.patch.object(env_check.Path, "home", side_effect=RuntimeError("no home")):
+            diag_safe = env_check.sanitize_diagnostic_text(raw_leak)
+            api_safe = env_check.sanitize_env_api_text(raw_leak, max_len=2000)
+
+        for secret_frag in (
+            dyn_ghp,
+            dyn_pat,
+            dyn_gkey,
+            dyn_oai,
+            "AKfycbWorkspaceDeploy999",
+            "SigSecret77",
+            "TopSecretBearer999",
+            "CookieSecret111",
+            "CsrfSecret222",
+            "John Doe",
+            str(PROJECT_ROOT),
+        ):
+            self.assertNotIn(secret_frag, diag_safe, f"sanitize_diagnostic_text 外洩：{secret_frag}")
+            self.assertNotIn(secret_frag, api_safe, f"sanitize_env_api_text 外洩：{secret_frag}")
+        self.assertNotIn("My Secret Folder", api_safe)
+        self.assertNotIn("shared folder", api_safe)
+
+        # 線性時間（無 ReDoS）驗證
+        t0 = time.monotonic()
+        _ = env_check.sanitize_env_api_text("C:\\" + ("a " * 10000), max_len=200)
+        self.assertLess(time.monotonic() - t0, 1.0)
+
+        # --- #93 & #94 & #95: EnvCheckDialog（_check_update 復原、僅本機阻擋不開瀏覽器、GUI install_diarization 驗證、忙碌計數與 refresh_i18n 重掃）---
+        class _BoolVar:
+            def __init__(self, v: bool) -> None:
+                self._v = v
+
+            def get(self) -> bool:
+                return self._v
+
+        class _StrVar:
+            def __init__(self) -> None:
+                self.val = ""
+
+            def set(self, v: str) -> None:
+                self.val = v
+
+        class _FakeBtn:
+            def __init__(self) -> None:
+                self.state = "normal"
+                self.text = ""
+
+            def winfo_exists(self) -> bool:
+                return True
+
+            def configure(self, **kw) -> None:
+                if "state" in kw:
+                    self.state = kw["state"]
+                if "text" in kw:
+                    self.text = kw["text"]
+
+        def _make_stub_dlg(*, local_only_tk: bool = False) -> env_check.EnvCheckDialog:
+            d = env_check.EnvCheckDialog.__new__(env_check.EnvCheckDialog)
+            d.app = mock.MagicMock()
+            d.app.local_only_privacy_var = _BoolVar(local_only_tk)
+            d._report = None
+            d._scanning = False
+            d._downloading_ytdlp = False
+            d._downloading_streamlink = False
+            d._installing_winget = False
+            d._installing_diarization = False
+            d._uninstalling = False
+            d._checking_update = False
+            d._busy_op_count = 0
+            d._item_action_buttons = [_FakeBtn(), _FakeBtn()]
+            d.rescan_btn = _FakeBtn()
+            d.update_btn = _FakeBtn()
+            d.dismiss_chk = _FakeBtn()
+            d.copy_btn = _FakeBtn()
+            d.close_btn = _FakeBtn()
+            d.header_status_var = _StrVar()
+            d.winfo_exists = lambda: True  # type: ignore[assignment]
+            d.after = lambda _ms, fn: fn()  # type: ignore[assignment]
+            d._set_action_progress = mock.MagicMock()  # type: ignore[assignment]
+            d._stop_action_progress = mock.MagicMock()  # type: ignore[assignment]
+            d._set_header_status = lambda txt, **_kw: d.header_status_var.set(txt)  # type: ignore[assignment]
+            d.title = mock.MagicMock()  # type: ignore[assignment]
+            return d
+
+        # #93: _check_update 背景拋例外必還原 _checking_update 與 update_btn 且遮罩路徑
+        d_upd = _make_stub_dlg(local_only_tk=False)
+        upd_done = threading.Event()
+        orig_after = d_upd.after
+
+        def _after_sig(_ms, fn):
+            orig_after(_ms, fn)
+            upd_done.set()
+
+        d_upd.after = _after_sig  # type: ignore[assignment]
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(
+                 env_check,
+                 "check_github_update",
+                 side_effect=RuntimeError(r"net fail at C:\Users\BobPrivate\secret.cfg"),
+             ), \
+             mock.patch.object(env_check.messagebox, "showwarning") as m_upd_warn:
+            env_check.EnvCheckDialog._check_update(d_upd)
+            self.assertTrue(upd_done.wait(timeout=3.0))
+        self.assertFalse(d_upd._checking_update)
+        self.assertEqual(d_upd.update_btn.state, "normal")
+        m_upd_warn.assert_called_once()
+        self.assertNotIn("BobPrivate", m_upd_warn.call_args[0][1])
+
+        # #93: download_ytdlp / download_streamlink / open_url 僅本機模式攔截且絕不呼叫 webbrowser.open
+        d_loc = _make_stub_dlg(local_only_tk=True)
+        for ak, tgt in (
+            ("download_ytdlp", env_check._URL_YTDLP_RELEASES),
+            ("download_streamlink", env_check._URL_STREAMLINK_RELEASES),
+            ("open_url", env_check._URL_FFMPEG_BUILDS),
+        ):
+            it_loc = env_check.EnvCheckItem(
+                key="k",
+                group=env_check.GROUP_REQUIRED,
+                title_key="env_check.item_ytdlp",
+                status=env_check.STATUS_ERROR,
+                summary="s",
+                action_kind=ak,
+                action_target=tgt,
+            )
+            with mock.patch.object(env_check.messagebox, "showwarning") as m_w, \
+                 mock.patch.object(env_check.webbrowser, "open", side_effect=AssertionError("僅本機模式不得開瀏覽器")):
+                env_check.EnvCheckDialog._run_item_action(d_loc, it_loc)
+            m_w.assert_called_once()
+
+        # #93: GUI install_diarization 必驗 is_diarization_installed 且失敗回報警告、成功重整快取
+        d_diar = _make_stub_dlg(local_only_tk=False)
+        diar_done = threading.Event()
+        d_diar.after = lambda _ms, fn: (fn(), diar_done.set())  # type: ignore[assignment]
+        d_diar._start_scan = mock.MagicMock()  # type: ignore[assignment]
+        it_diar = env_check.EnvCheckItem(
+            key="speaker_diarization",
+            group=env_check.GROUP_OPTIONAL,
+            title_key="env_check.item_speaker_diarization",
+            status=env_check.STATUS_WARN,
+            summary="missing",
+            action_kind="install_diarization",
+            action_label_key="env_check.btn_install_diarization",
+        )
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(speaker_diarization, "install_diarization_backend", return_value=None), \
+             mock.patch.object(speaker_diarization, "is_diarization_installed", return_value=False) as m_diar_chk, \
+             mock.patch.object(env_check.messagebox, "showwarning") as m_diar_warn:
+            env_check.EnvCheckDialog._run_item_action(d_diar, it_diar)
+            self.assertTrue(diar_done.wait(timeout=3.0))
+        m_diar_chk.assert_called_once()
+        m_diar_warn.assert_called_once()
+        self.assertFalse(env_check._ENV_INSTALL_MUTEX.locked())
+
+        # #90: 全域 _ENV_INSTALL_MUTEX 已鎖定時，GUI _run_item_action 必須阻擋並提示忙碌
+        d_mtx = _make_stub_dlg(local_only_tk=False)
+        it_yt = env_check.EnvCheckItem(
+            key="yt_dlp",
+            group=env_check.GROUP_REQUIRED,
+            title_key="env_check.item_ytdlp",
+            status=env_check.STATUS_ERROR,
+            summary="missing",
+            action_kind="download_ytdlp",
+            action_target=env_check._URL_YTDLP_RELEASES,
+        )
+        self.assertTrue(env_check._ENV_INSTALL_MUTEX.acquire(blocking=False))
+        try:
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+                 mock.patch.object(env_check.messagebox, "showwarning") as m_busy_w, \
+                 mock.patch.object(env_check, "download_standalone_yt_dlp", side_effect=AssertionError("互斥鎖應阻擋")):
+                env_check.EnvCheckDialog._run_item_action(d_mtx, it_yt)
+            m_busy_w.assert_called_once()
+        finally:
+            env_check._ENV_INSTALL_MUTEX.release()
+
+        # #91: GUI winget_* 拒非白名單 action_kind
+        d_wg = _make_stub_dlg(local_only_tk=False)
+        bad_wg_item = env_check.EnvCheckItem(
+            key="evil",
+            group=env_check.GROUP_OPTIONAL,
+            title_key="env_check.item_ffmpeg",
+            status=env_check.STATUS_WARN,
+            summary="s",
+            action_kind="winget_evil_arbitrary",
+            action_target="Evil.Malware",
+        )
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}), \
+             mock.patch.object(env_check.messagebox, "showwarning") as m_wg_rej, \
+             mock.patch.object(env_check.messagebox, "askyesno", side_effect=AssertionError("非白名單不得詢問執行")):
+            env_check.EnvCheckDialog._run_item_action(d_wg, bad_wg_item)
+        m_wg_rej.assert_called_once()
+
+        # #94: 忙碌計數器重疊作業結束前不提前恢復 rescan_btn 與項目按鈕
+        d_busy = _make_stub_dlg()
+        d_busy._begin_busy_op()
+        d_busy._begin_busy_op()
+        self.assertEqual(d_busy.rescan_btn.state, "disabled")
+        self.assertTrue(all(b.state == "disabled" for b in d_busy._item_action_buttons))
+        d_busy._end_busy_op()
+        self.assertEqual(d_busy.rescan_btn.state, "disabled")
+        self.assertTrue(all(b.state == "disabled" for b in d_busy._item_action_buttons))
+        d_busy._stop_action_progress.assert_not_called()
+        d_busy._end_busy_op()
+        self.assertEqual(d_busy.rescan_btn.state, "normal")
+        self.assertTrue(all(b.state == "normal" for b in d_busy._item_action_buttons))
+        d_busy._stop_action_progress.assert_called_once()
+
+        # #95: refresh_i18n 在未忙碌時觸發非阻塞 _start_scan()
+        d_i18n = _make_stub_dlg()
+        d_i18n._start_scan = mock.MagicMock()  # type: ignore[assignment]
+        env_check.EnvCheckDialog.refresh_i18n(d_i18n)
+        d_i18n._start_scan.assert_called_once()
+
+        # #95: collect_env_health_report 單項探測拋錯容錯隔離（降級為 STATUS_WARN 不拖垮整份健檢）
+        with mock.patch.object(bot, "_get_yt_dlp_bin", side_effect=RuntimeError("yt boom")), \
+             mock.patch.object(bot, "get_ffmpeg_bin", side_effect=RuntimeError("ff boom")), \
+             mock.patch.object(bot, "find_streamlink_executable", side_effect=RuntimeError("sl boom")), \
+             mock.patch.object(llm_client, "get_gemini_api_key", side_effect=RuntimeError("llm boom")), \
+             mock.patch.object(env_check, "_detect_js_runtime_info", side_effect=RuntimeError("js boom")), \
+             mock.patch.object(whisper_engine, "get_nvidia_cuda_runtime_status", return_value={"has_nvidia": False, "runtime_ready": False}):
+            rep_resilient = env_check.collect_env_health_report(project_root=PROJECT_ROOT)
+        by_k = {it.key: it for it in rep_resilient.items}
+        for isolated_k in ("yt_dlp", "ffmpeg", "js_runtime", "streamlink", "config_summary"):
+            self.assertIn(isolated_k, by_k)
+            self.assertEqual(by_k[isolated_k].status, env_check.STATUS_WARN)
 
 
 if __name__ == "__main__":
