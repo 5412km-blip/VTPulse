@@ -26319,6 +26319,673 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
         finally:
             bridge.stop()
 
+    def test_s12_mcp_client_http_security_and_limits(self) -> None:
+        """S12（#76/#79/#80/#81/#82）：MCP HTTP 重導向與代理封鎖、URL/Session 驗證、SSE/大小/逾時上限、JSON-RPC 2.0 嚴格校驗與遮罩"""
+        import http.server
+        import io
+        import json
+        import os
+        import threading
+        import time
+        import urllib.error
+        from unittest import mock
+
+        import mcp_client
+
+        # 動態組裝假金鑰，避免靜態寫死觸發 pre_release_check 自檢
+        fake_gemini = "AIza" + "Sy" + "A" * 34
+        fake_openai = "sk-" + "proj-" + "B" * 32
+        hits = {"mcp_called": 0}
+        sse_release = threading.Event()
+
+        class _MockMcpHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or 0)
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    req = json.loads(raw.decode("utf-8", errors="replace"))
+                except Exception:
+                    req = {}
+                req_id = req.get("id", 1)
+                method = req.get("method", "")
+
+                if self.path == "/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/mcp")
+                    self.end_headers()
+                    return
+
+                if self.path == "/mcp":
+                    hits["mcp_called"] += 1
+                    if method == "initialize":
+                        body = json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"serverInfo": {"name": "LocalTestMCP", "version": "1.2"}},
+                        }).encode("utf-8")
+                    else:
+                        body = json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"tools": [{"name": "ping_tool"}]},
+                        }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Mcp-Session-Id", "valid-session-01")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/bad-session":
+                    body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {"serverInfo": {"name": "BadSid"}},
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Mcp-Session-Id", "x" * 300)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/sse-keepalive":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    if method == "initialize":
+                        chunk = (
+                            "data: "
+                            + json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"serverInfo": {"name": "SSE-MCP", "version": "2.0"}},
+                            })
+                            + "\n\n"
+                        ).encode("utf-8")
+                    else:
+                        chunk = (
+                            "data: "
+                            + json.dumps({
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"tools": [{"name": "sse_tool"}]},
+                            })
+                            + "\n\n"
+                        ).encode("utf-8")
+                    self.wfile.write(chunk)
+                    self.wfile.flush()
+                    # 模擬伺服器不立即關閉 SSE 連線，客戶端命中 id 後必須立即返回
+                    sse_release.wait(timeout=4.0)
+                    return
+
+                if self.path == "/oversize":
+                    big = b'{"jsonrpc":"2.0","id":1,"result":{"pad":"' + (b"A" * (mcp_client.MAX_HTTP_RESPONSE_BYTES + 1024)) + b'"}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(big)))
+                    self.end_headers()
+                    try:
+                        self.wfile.write(big)
+                    except OSError:
+                        pass
+                    return
+
+                if self.path == "/not-mcp":
+                    body = b'{"ok": true, "hello": "world"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/bool-id":
+                    body = b'{"jsonrpc":"2.0","id":true,"result":{"serverInfo":{"name":"FakeBool"}}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/bad-result":
+                    body = b'{"jsonrpc":"2.0","id":1,"result":"not-a-dict"}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/bad-error":
+                    body = json.dumps({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "error": f"boom at C:\\Users\\Alice\\secret.json key={fake_openai}",
+                    }).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                if self.path == "/bom-and-many-tools":
+                    if method == "initialize":
+                        payload = "\ufeff" + json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"serverInfo": {"name": "BOM\x07\x1bServer", "version": "3.0\r\n"}},
+                        })
+                    else:
+                        payload = "\ufeff" + json.dumps({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {"tools": [{"name": f"tool_{i}\x07"} for i in range(600)]},
+                        })
+                    body = payload.encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                self.send_response(500)
+                self.end_headers()
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _MockMcpHandler)
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            # #76：3xx 重導向一律封鎖且不跳轉至 /mcp
+            r_redir = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/redirect", timeout_sec=3.0)
+            self.assertFalse(r_redir.ok)
+            self.assertIn("重導向", r_redir.message)
+            self.assertEqual(hits["mcp_called"], 0)
+
+            # _NoRedirectHandler 攔截前必須關閉 fp
+            closed_flag = {"closed": False}
+
+            class _FakeFp:
+                def close(self) -> None:
+                    closed_flag["closed"] = True
+
+            handler = mcp_client._NoRedirectHandler()
+            req_dummy = mock.MagicMock(full_url="http://127.0.0.1/redirect")
+            with self.assertRaises(urllib.error.HTTPError):
+                handler.redirect_request(req_dummy, _FakeFp(), 302, "Found", {}, "http://evil.example/")
+            self.assertTrue(closed_flag["closed"])
+
+            # #76：loopback 與僅本機模式皆繞過系統代理，且支援大小寫不敏感 scheme
+            with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://198.51.100.1:9999", "VTCLIP_LOCAL_ONLY_PRIVACY": "1"}):
+                r_ok = mcp_client.test_mcp_http_connection(f"HTTP://127.0.0.1:{port}/mcp", timeout_sec=4.0)
+                self.assertTrue(r_ok.ok, r_ok.message)
+                self.assertEqual(r_ok.server_name, "LocalTestMCP")
+                self.assertEqual(r_ok.tools, ["ping_tool"])
+
+                # 僅本機模式攔截外網且遮罩 URL 帳密與查詢金鑰（#82）
+                r_block = mcp_client.test_mcp_http_connection(
+                    f"https://alice:topsecret@example.com/mcp?api_key={fake_gemini}",
+                    timeout_sec=4.0,
+                )
+                self.assertFalse(r_block.ok)
+                self.assertNotIn("topsecret", r_block.message)
+                self.assertNotIn(fake_gemini, r_block.message)
+
+            # #76：非法網址（控制字元、非法埠號、非 http/https）與超長/含控制字元 Mcp-Session-Id 拒絕
+            for bad_url in (
+                f"http://127.0.0.1:{port}/mcp\r\nX-Injected: 1",
+                f"http://127.0.0.1:{port}/mcp\x00",
+                "http://127.0.0.1:99999/mcp",
+                "http:///mcp",
+                "file:///C:/Windows/win.ini",
+            ):
+                self.assertFalse(mcp_client.test_mcp_http_connection(bad_url).ok, bad_url)
+
+            r_bad_sid = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/bad-session", timeout_sec=3.0)
+            self.assertFalse(r_bad_sid.ok)
+            with self.assertRaises(ValueError):
+                mcp_client._post_http_jsonrpc(
+                    f"http://127.0.0.1:{port}/mcp",
+                    {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+                    session_id="bad\r\nheader",
+                )
+
+            # #80：SSE 命中目標 id 即返回（不阻塞等 4 秒 EOF）、非 SSE 超 2MB 拒絕、timeout_sec 驗證與 HTTPError.close()
+            t_sse0 = time.monotonic()
+            r_sse = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/sse-keepalive", timeout_sec=5.0)
+            t_sse_elapsed = time.monotonic() - t_sse0
+            self.assertTrue(r_sse.ok, r_sse.message)
+            self.assertEqual(r_sse.server_name, "SSE-MCP")
+            self.assertEqual(r_sse.tools, ["sse_tool"])
+            self.assertLess(t_sse_elapsed, 2.5)
+
+            r_big = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/oversize", timeout_sec=4.0)
+            self.assertFalse(r_big.ok)
+
+            self.assertEqual(mcp_client._normalize_timeout_sec(0.1, 6.0), 1.0)
+            self.assertEqual(mcp_client._normalize_timeout_sec(-5, 6.0), 1.0)
+            self.assertEqual(mcp_client._normalize_timeout_sec(999.0, 6.0), 60.0)
+            self.assertEqual(mcp_client._normalize_timeout_sec(True, 6.0), 6.0)
+            self.assertEqual(mcp_client._normalize_timeout_sec(False, 6.0), 6.0)
+            self.assertEqual(mcp_client._normalize_timeout_sec(float("nan"), 6.0), 6.0)
+            self.assertEqual(mcp_client._normalize_timeout_sec(float("inf"), 6.0), 6.0)
+
+            http_err_closed = {"closed": False}
+
+            class _TrackedHttpError(urllib.error.HTTPError):
+                def close(self) -> None:
+                    http_err_closed["closed"] = True
+                    super().close()
+
+            with mock.patch.object(
+                mcp_client,
+                "_post_http_jsonrpc",
+                side_effect=_TrackedHttpError(f"http://127.0.0.1:{port}/mcp", 502, "Bad Gateway", {}, io.BytesIO(b"err")),
+            ):
+                r_502 = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/mcp", timeout_sec=3.0)
+            self.assertFalse(r_502.ok)
+            self.assertTrue(http_err_closed["closed"])
+
+            # #81：嚴格 JSON-RPC 2.0、拒 bool==1、非 dict result/error、BOM、控制字元與 500 工具上限、未知 transport
+            self.assertFalse(mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/not-mcp").ok)
+            self.assertFalse(mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/bool-id").ok)
+            self.assertFalse(mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/bad-result").ok)
+            r_bad_err = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/bad-error")
+            self.assertFalse(r_bad_err.ok)
+            # #82：error 訊息中的本機路徑與 API Key 已遮罩
+            self.assertNotIn("Alice", r_bad_err.message)
+            self.assertNotIn(fake_openai, r_bad_err.message)
+
+            r_bom = mcp_client.test_mcp_http_connection(f"http://127.0.0.1:{port}/bom-and-many-tools")
+            self.assertTrue(r_bom.ok, r_bom.message)
+            self.assertEqual(r_bom.server_name, "BOMServer")
+            self.assertEqual(r_bom.server_version, "3.0")
+            self.assertEqual(len(r_bom.tools), 500)
+            self.assertTrue(all("\x07" not in tn for tn in r_bom.tools))
+
+            self.assertFalse(mcp_client.test_mcp_connection("websocket", f"http://127.0.0.1:{port}/mcp").ok)
+            self.assertFalse(mcp_client.test_mcp_connection("", f"http://127.0.0.1:{port}/mcp").ok)
+
+            # #79：cancel_event 預先觸發立即取消
+            cancel_evt = threading.Event()
+            cancel_evt.set()
+            r_cancel = mcp_client.test_mcp_connection("http", f"http://127.0.0.1:{port}/mcp", cancel_event=cancel_evt)
+            self.assertFalse(r_cancel.ok)
+            self.assertIn("取消", r_cancel.message)
+        finally:
+            sse_release.set()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_s12_mcp_client_stdio_security_lifecycle_and_limits(self) -> None:
+        """S12（#77/#79/#80/#81/#82）：Stdio 環境變數剝離、Windows 引數解析、.bat/.cmd 阻擋、stderr 排空防死鎖、行程樹清理與遮罩"""
+        import ast
+        import os
+        import subprocess
+        import sys
+        import tempfile
+        import threading
+        import time
+        from pathlib import Path
+        from unittest import mock
+
+        import mcp_client
+
+        # #79：確認 mcp_client.py 不含任何 assert 語句
+        mcp_src = (Path(__file__).resolve().parent.parent / "mcp_client.py").read_text(encoding="utf-8")
+        mcp_tree = ast.parse(mcp_src, filename="mcp_client.py")
+        self.assertFalse(any(isinstance(n, ast.Assert) for n in ast.walk(mcp_tree)))
+
+        # #77：敏感環境變數剝離與 UTF-8 強制注入
+        fake_env = {
+            "PATH": os.environ.get("PATH", ""),
+            "GEMINI_API_KEY": "AIza" + "Sy" + "Z" * 34,
+            "OPENAI_API_KEY": "sk-" + "proj-" + "Y" * 32,
+            "CLIPPER_OPENAI_API_KEY": "sk-" + "X" * 30,
+            "HF_TOKEN": "hf_" + "W" * 30,
+            "HUGGING_FACE_HUB_TOKEN": "hf_" + "V" * 30,
+            "VTPULSE_BRIDGE_TOKEN": "tok_secret_12345",
+            "CUSTOM_MY_SECRET": "sec_1",
+            "OTHER_API_KEY": "key_1",
+            "SERVICE_TOKEN": "tok_1",
+            "SAFE_FLAG": "keep_me",
+        }
+        sanitized = mcp_client._build_sanitized_stdio_env(fake_env)
+        for dropped in (
+            "GEMINI_API_KEY",
+            "OPENAI_API_KEY",
+            "CLIPPER_OPENAI_API_KEY",
+            "HF_TOKEN",
+            "HUGGING_FACE_HUB_TOKEN",
+            "VTPULSE_BRIDGE_TOKEN",
+            "CUSTOM_MY_SECRET",
+            "OTHER_API_KEY",
+            "SERVICE_TOKEN",
+        ):
+            self.assertNotIn(dropped, sanitized)
+        self.assertEqual(sanitized["SAFE_FLAG"], "keep_me")
+        self.assertEqual(sanitized["PYTHONUTF8"], "1")
+        self.assertEqual(sanitized["PYTHONIOENCODING"], "utf-8")
+
+        # #77：Windows 引數解析正確處理 --flag="a b" 與路徑反斜線，且拒 \r/\n/\x00 與 .bat/.cmd 元字元
+        win_args = mcp_client._parse_stdio_command_line(
+            '"C:\\My Tools\\python.exe" --flag="a b" --path="C:\\Dir\\file.py"',
+            is_windows=True,
+        )
+        self.assertEqual(win_args, ["C:\\My Tools\\python.exe", "--flag=a b", "--path=C:\\Dir\\file.py"])
+        for bad_cmd in ("python -V\nwhoami", "python -V\rwhoami", "python\x00arg"):
+            self.assertFalse(mcp_client.test_mcp_stdio_connection(bad_cmd).ok)
+
+        with mock.patch.object(mcp_client.shutil, "which", return_value="C:\\nodejs\\npx.cmd"):
+            r_cmd_meta = mcp_client.test_mcp_stdio_connection("npx server & calc")
+            self.assertFalse(r_cmd_meta.ok)
+            self.assertIn(".bat/.cmd", r_cmd_meta.message)
+        self.assertFalse(mcp_client.test_mcp_stdio_connection("run_mcp.bat --x=a|b").ok)
+
+        # #77/#79/#81/#82：真實離線 Python 子行程測試（stderr 狂噴 128 KB 不死鎖 + 環境剝離 + BOM 回應 + cancel_event + stderr 遮罩）
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # 1) stderr 大量輸出（>64KB）＋確認敏感環境變數未繼承＋BOM JSON-RPC 2.0 回應
+            srv_ok_script = tdir / "stdio_ok.py"
+            srv_ok_script.write_text(
+                "import json, os, sys\n"
+                "sys.stderr.write('X' * 131072)\n"
+                "sys.stderr.flush()\n"
+                "leaked = [k for k in ('GEMINI_API_KEY','OPENAI_API_KEY','VTPULSE_SECRET_X','HF_TOKEN') if k in os.environ]\n"
+                "utf8_ok = (os.environ.get('PYTHONUTF8') == '1' and os.environ.get('PYTHONIOENCODING') == 'utf-8')\n"
+                "for line in sys.stdin:\n"
+                "    req = json.loads(line)\n"
+                "    m = req.get('method')\n"
+                "    if m == 'initialize':\n"
+                "        name = 'StdioOK' if (not leaked and utf8_ok) else f'LEAK:{leaked}'\n"
+                "        sys.stdout.write('\\ufeff' + json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'serverInfo':{'name':name,'version':'1.0'}}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "    elif m == 'tools/list':\n"
+                "        sys.stdout.write(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'tools':[{'name':'alpha_tool'}]}}) + '\\n')\n"
+                "        sys.stdout.flush()\n"
+                "        break\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "GEMINI_API_KEY": "AIza" + "Sy" + "K" * 34,
+                    "OPENAI_API_KEY": "sk-" + "proj-" + "L" * 32,
+                    "VTPULSE_SECRET_X": "hidden_vtpulse",
+                    "HF_TOKEN": "hf_" + "M" * 30,
+                },
+            ):
+                cmd_ok = f'"{sys.executable}" "{srv_ok_script}"'
+                r_ok = mcp_client.test_mcp_stdio_connection(cmd_ok, timeout_sec=6.0)
+            self.assertTrue(r_ok.ok, r_ok.message)
+            self.assertEqual(r_ok.server_name, "StdioOK")
+            self.assertEqual(r_ok.tools, ["alpha_tool"])
+
+            # 2) 子行程於 stderr 印出金鑰與本機路徑後結束，錯誤訊息必須完整遮罩（#82）
+            fake_key_err = "sk-" + "ant-" + "Q" * 30
+            srv_err_script = tdir / "stdio_err.py"
+            srv_err_script.write_text(
+                "import sys\n"
+                f"sys.stderr.write('Failed loading C:\\\\Users\\\\Bob\\\\vault.json token={fake_key_err}\\n')\n"
+                "sys.stderr.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            r_err = mcp_client.test_mcp_stdio_connection(f'"{sys.executable}" "{srv_err_script}"', timeout_sec=4.0)
+            self.assertFalse(r_err.ok)
+            self.assertNotIn("Bob", r_err.message)
+            self.assertNotIn(fake_key_err, r_err.message)
+
+            # 3) cancel_event 中斷阻塞中的 Stdio 子行程（#79）
+            srv_hang_script = tdir / "stdio_hang.py"
+            srv_hang_script.write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            cancel_evt = threading.Event()
+            threading.Timer(0.25, cancel_evt.set).start()
+            t0 = time.monotonic()
+            r_canceled = mcp_client.test_mcp_stdio_connection(
+                f'"{sys.executable}" "{srv_hang_script}"',
+                timeout_sec=10.0,
+                cancel_event=cancel_evt,
+            )
+            self.assertFalse(r_canceled.ok)
+            self.assertIn("取消", r_canceled.message)
+            self.assertLess(time.monotonic() - t0, 4.0)
+
+        # #79：驗證 _terminate_process_tree 逾時後於 Windows 呼叫帶 CREATE_NO_WINDOW 與 timeout 的 taskkill、proc.kill 與三條 Pipe 關閉
+        fake_proc = mock.MagicMock()
+        fake_proc.pid = 43210
+        fake_proc.poll.side_effect = [None, None]
+        fake_proc.wait.side_effect = [subprocess.TimeoutExpired(cmd="x", timeout=1.5), 0]
+        fake_proc.stdin = mock.MagicMock()
+        fake_proc.stdout = mock.MagicMock()
+        fake_proc.stderr = mock.MagicMock()
+        with mock.patch.object(mcp_client.subprocess, "run") as m_run:
+            mcp_client._terminate_process_tree(fake_proc)
+        if os.name == "nt":
+            m_run.assert_called_once()
+            tk_args = m_run.call_args[0][0]
+            tk_kw = m_run.call_args[1]
+            self.assertEqual(tk_args, ["taskkill", "/F", "/T", "/PID", "43210"])
+            self.assertIn("creationflags", tk_kw)
+            self.assertIn("timeout", tk_kw)
+            self.assertNotEqual(tk_kw.get("shell"), True)
+        fake_proc.kill.assert_called_once()
+        fake_proc.stdin.close.assert_called()
+        fake_proc.stdout.close.assert_called()
+        fake_proc.stderr.close.assert_called()
+
+    def test_s12_pre_release_check_hardening(self) -> None:
+        """S12（#78/#83/#84/#85/#86）：Symlink/Reparse 防護、原子 ZIP 自排、大小寫與擴充排除、機密與 UTF-16 掃描、剪枝例外補收、F821 強化"""
+        import os
+        import subprocess
+        import tempfile
+        import zipfile
+        from pathlib import Path
+        from unittest import mock
+
+        from scripts import pre_release_check as prc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            troot = Path(tmp)
+            (troot / "app.py").write_text("x = 1\n", encoding="utf-8")
+            (troot / "test.py").write_text("UNDEFINED_IN_EXCLUDED_TEST_PY\n", encoding="utf-8")
+            (troot / "README.md").write_text("# Demo\n", encoding="utf-8")
+            (troot / "bin" / "cohere_transcribe").mkdir(parents=True)
+            (troot / "bin" / "cohere_transcribe" / "README.md").write_text("# Cohere Guide\n", encoding="utf-8")
+            (troot / "bin" / "cohere_transcribe" / "weights.bin").write_bytes(b"\x00\x01\x02")
+            (troot / "build").mkdir()
+            (troot / "build" / "gen.py").write_text("UNDEF_IN_BUILD\n", encoding="utf-8")
+            (troot / ".pytest_cache").mkdir()
+            (troot / ".pytest_cache" / "cached.py").write_text("UNDEF_IN_PYTEST\n", encoding="utf-8")
+            (troot / ".ruff_cache").mkdir()
+            (troot / ".ruff_cache" / "cached.py").write_text("UNDEF_IN_RUFF\n", encoding="utf-8")
+
+            # #83：擴充排除清單與大小寫不敏感比對
+            for excluded_rel in (
+                ".env.local",
+                ".env.production",
+                "config.json.corrupt",
+                "config.json.corrupt.20261230",
+                "search_index.db-journal",
+                "native/libfoo.so",
+                "release_vtpulse_src.zip",
+                "BUILD/output.txt",
+                "DIST/wheel.whl",
+                ".PYTEST_CACHE/state",
+                ".RUFF_CACHE/state",
+                "CONFIG.JSON",
+                "Browser_Extension/Bridge_Config.JSON",
+                "TEST.PY",
+            ):
+                self.assertTrue(prc.is_excluded_from_release(excluded_rel), excluded_rel)
+            self.assertFalse(prc.is_excluded_from_release(".env.example"))
+            self.assertFalse(prc.is_excluded_from_release("bin/cohere_transcribe/README.md"))
+
+            # #83：collect_python_source_files 排除 test.py、build/、.pytest_cache/、.ruff_cache/
+            py_rels = [p.relative_to(troot).as_posix() for p in prc.collect_python_source_files(troot)]
+            self.assertEqual(py_rels, ["app.py"])
+
+            # #85：剪枝目錄下的 ALLOWED_EXCEPTIONS（bin/cohere_transcribe/README.md）必須補收進 included 且排除同目錄其餘檔案
+            included, _ = prc.collect_release_files(troot)
+            inc_rels = sorted(p.relative_to(troot).as_posix() for p in included)
+            self.assertIn("bin/cohere_transcribe/README.md", inc_rels)
+            self.assertNotIn("bin/cohere_transcribe/weights.bin", inc_rels)
+
+            # 實際專案根目錄亦須包含 bin/cohere_transcribe/README.md（若檔案存在）
+            if (prc.PROJECT_ROOT / "bin" / "cohere_transcribe" / "README.md").is_file():
+                proj_inc, _ = prc.collect_release_files(prc.PROJECT_ROOT)
+                proj_rels = {p.relative_to(prc.PROJECT_ROOT).as_posix() for p in proj_inc}
+                self.assertIn("bin/cohere_transcribe/README.md", proj_rels)
+
+            # #78：Windows Reparse Point（st_file_attributes & 0x0400）偵測與攔截、export_clean_zip 自排＋拒 Symlink＋原子落盤
+            evil_link = troot / "evil_junction.txt"
+            evil_link.write_text("outside secret", encoding="utf-8")
+            orig_is_rep = prc._is_symlink_or_reparse_point
+
+            def _fake_reparse(path: Path) -> bool:
+                if path.name == "evil_junction.txt":
+                    return True
+                return orig_is_rep(path)
+
+            with mock.patch.object(prc, "_is_symlink_or_reparse_point", side_effect=_fake_reparse):
+                unsafe = prc.detect_unsafe_links(troot)
+                self.assertTrue(any("evil_junction.txt" in u for u in unsafe), unsafe)
+                inc_safe, _ = prc.collect_release_files(troot)
+                self.assertNotIn("evil_junction.txt", [p.relative_to(troot).as_posix() for p in inc_safe])
+                with self.assertRaises(ValueError):
+                    prc.export_clean_zip(inc_safe, evil_link, troot)
+
+            # 驗證 _is_symlink_or_reparse_point 直接識別 st_file_attributes & 0x0400
+            fake_stat = mock.MagicMock(st_mode=0, st_file_attributes=0x0400)
+            with mock.patch.object(Path, "is_symlink", return_value=False), mock.patch.object(os, "lstat", return_value=fake_stat):
+                self.assertTrue(prc._is_symlink_or_reparse_point(troot / "README.md"))
+
+            evil_link.unlink()
+
+            # 同路徑兩次 export_clean_zip（含 output_zip 落於 troot 內）絕不自包且無殘留 .tmp
+            out_zip = troot / "release_out.zip"
+            for _ in range(2):
+                inc_now, _ = prc.collect_release_files(troot)
+                # 刻意把 out_zip 混入 files 清單，驗證 export_clean_zip 雙重防護自排
+                written = prc.export_clean_zip(list(inc_now) + ([out_zip] if out_zip.exists() else []), out_zip, troot)
+                self.assertGreaterEqual(written, 3)
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("app.py", names)
+                self.assertIn("bin/cohere_transcribe/README.md", names)
+                self.assertNotIn("release_out.zip", names)
+            self.assertEqual([p.name for p in troot.glob("*.tmp")], [])
+
+            # #84：強化機密正則（動態拼接樣本）、UTF-16 BOM 與非白名單副檔名掃描、bridge_config.example.json 與 locales/*.json 檢核
+            sec_dir = troot / "sec_samples"
+            sec_dir.mkdir()
+            dyn_samples = {
+                "oai.txt": "key=" + "sk-" + "proj-" + "A" * 28,
+                "ant.txt": "key=" + "sk-" + "ant-" + "B" * 28,
+                "ghp.txt": "tok=" + "ghp" + "_" + "C" * 30,
+                "ghpat.txt": "tok=" + "github_" + "pat_" + "D" * 30,
+                "pem.txt": "-----BEGIN " + "PRIVATE KEY-----\nMIIE\n",
+                "non_whitelist_ext": "secret=" + "AIza" + "Sy" + "E" * 34,
+            }
+            scan_targets = []
+            for fname, content in dyn_samples.items():
+                p = sec_dir / fname
+                p.write_text(content, encoding="utf-8")
+                scan_targets.append(p)
+            utf16_file = sec_dir / "utf16_secret.custom"
+            utf16_file.write_bytes(("token=" + "sk-" + "proj-" + "F" * 28).encode("utf-16"))
+            scan_targets.append(utf16_file)
+            bin_file = sec_dir / "binary.dat"
+            bin_file.write_bytes(b"\x00\x01\x02\x03\x04\x05binary")
+            scan_targets.append(bin_file)
+
+            sec_hits = prc.scan_text_for_secrets(scan_targets, troot)
+            for expected_name in list(dyn_samples.keys()) + ["utf16_secret.custom"]:
+                self.assertTrue(any(expected_name in h for h in sec_hits), f"漏抓 {expected_name}: {sec_hits}")
+            self.assertFalse(any("binary.dat" in h for h in sec_hits))
+
+            # validate_json_files：bridge_config.example.json 殘留真實 token 與 locales/*.json 壞語法
+            (troot / "browser_extension").mkdir()
+            ex_cfg = troot / "browser_extension" / "bridge_config.example.json"
+            ex_cfg.write_text('{"port": 18765, "token": "REPLACE_WITH_LOCAL_BRIDGE_TOKEN"}', encoding="utf-8")
+            (troot / "locales").mkdir()
+            (troot / "locales" / "zh-TW.json").write_text('{"ok": true}', encoding="utf-8")
+            self.assertEqual(prc.validate_json_files(troot), [])
+
+            ex_cfg.write_text('{"port": 18765, "token": "real_leaked_token_987654321"}', encoding="utf-8")
+            (troot / "locales" / "broken.json").write_text('{"bad": ', encoding="utf-8")
+            j_errs = prc.validate_json_files(troot)
+            self.assertTrue(any("bridge_config.example.json" in e for e in j_errs), j_errs)
+            self.assertTrue(any("locales/broken.json" in e for e in j_errs), j_errs)
+
+            # #86：validate_undefined_names 空清單直返、ruff --isolated/timeout/CREATE_NO_WINDOW/分批/例外處理、symtable+AST 備援
+            with mock.patch.object(prc.shutil, "which", return_value="ruff.exe"), mock.patch.object(prc.subprocess, "run") as m_ruff:
+                self.assertEqual(prc.validate_undefined_names([], troot), [])
+                m_ruff.assert_not_called()
+
+                # 分批測試（50 支檔案分成 2 批）＋驗證參數
+                many_py = [troot / f"m_{i}.py" for i in range(50)]
+                m_ruff.return_value = mock.MagicMock(returncode=0, stdout="", stderr="")
+                self.assertEqual(prc.validate_undefined_names(many_py, troot), [])
+                self.assertEqual(m_ruff.call_count, 2)
+                for call in m_ruff.call_args_list:
+                    cmd_list = call[0][0]
+                    kw = call[1]
+                    self.assertIn("--isolated", cmd_list)
+                    self.assertEqual(kw.get("timeout"), prc._RUFF_TIMEOUT_SEC)
+                    if os.name == "nt":
+                        self.assertIn("creationflags", kw)
+
+                # TimeoutExpired 明確回錯
+                m_ruff.side_effect = subprocess.TimeoutExpired(cmd="ruff", timeout=60)
+                t_res = prc.validate_undefined_names([troot / "app.py"], troot)
+                self.assertTrue(any("逾時" in x for x in t_res), t_res)
+
+                # OSError 退回內建 symtable + AST 檢查
+                m_ruff.side_effect = OSError("ruff broken")
+                self.assertEqual(prc.validate_undefined_names([troot / "app.py"], troot), [])
+
+            # 內建 symtable + AST：UTF-8 BOM、魔術變數、global UNDEF、del UNDEF、UNDEF += 1
+            f_bom_magic = troot / "ok_magic.py"
+            f_bom_magic.write_text(
+                "\ufeffdef info():\n"
+                "    return (__file__, __cached__, __annotations__, __builtins__, __path__)\n"
+                "def init_g():\n"
+                "    global SHARED_G\n"
+                "    SHARED_G = 1\n"
+                "def use_g():\n"
+                "    return SHARED_G\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(prc._validate_undefined_names_builtin([f_bom_magic], troot), [])
+
+            f_bad_sym = troot / "bad_f821.py"
+            f_bad_sym.write_text(
+                "def f_glob():\n"
+                "    global UNDEF_GLOBAL_ONLY\n"
+                "    return UNDEF_GLOBAL_ONLY\n"
+                "del UNDEF_MOD_DEL\n"
+                "UNDEF_MOD_AUG += 1\n"
+                "def f_loc():\n"
+                "    del UNDEF_LOC_DEL\n"
+                "def f_loc2():\n"
+                "    UNDEF_LOC_AUG += 1\n",
+                encoding="utf-8",
+            )
+            bad_hits = prc._validate_undefined_names_builtin([f_bad_sym], troot)
+            for sym_name in ("UNDEF_GLOBAL_ONLY", "UNDEF_MOD_DEL", "UNDEF_MOD_AUG", "UNDEF_LOC_DEL", "UNDEF_LOC_AUG"):
+                self.assertTrue(any(sym_name in h for h in bad_hits), f"漏抓 {sym_name}: {bad_hits}")
+
 
 if __name__ == "__main__":
     unittest.main()
