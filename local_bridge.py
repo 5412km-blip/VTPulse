@@ -2731,6 +2731,39 @@ def _validate_bridge_identifier(value: Any, *, max_len: int = 120) -> Optional[s
     return s
 
 
+def _validate_bridge_glossary_category(
+    value: Any,
+    *,
+    max_len: int = 120,
+    max_depth: int = 5,
+) -> Optional[str]:
+    """驗證邏輯專名詞庫階層分類（允許有限層數的 ' / ' 分隔，嚴禁空段、前導／尾隨 /、\\、..、:、$、控制字元與 Windows 保留裝置名）。"""
+    if not isinstance(value, str):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    s = value.strip()
+    if not s or len(s) > max_len:
+        return None
+    if s.startswith("/") or s.endswith("/") or "\\" in s or ".." in s or ":" in s or "$" in s:
+        return None
+    raw_segments = s.split(" / ")
+    if not raw_segments or len(raw_segments) > max_depth:
+        return None
+    clean_segments: list[str] = []
+    for raw_seg in raw_segments:
+        seg = raw_seg.strip()
+        if not seg or seg in (".", "..") or "/" in seg or "\\" in seg or ".." in seg or ":" in seg or "$" in seg:
+            return None
+        if _is_windows_reserved_device_name(seg):
+            return None
+        clean_segments.append(seg)
+    normalized = " / ".join(clean_segments)
+    if len(normalized) > max_len:
+        return None
+    return normalized
+
+
 def _is_scheme_like_target(raw_target: str) -> bool:
     s = str(raw_target or "").strip()
     if not s:
@@ -4159,7 +4192,7 @@ class LocalBridgeServer:
                         return
                     clean_tr: dict[str, Any] = {"stream_key": sk_str}
                     if body.get("glossary_category") is not None and str(body.get("glossary_category")).strip() != "":
-                        gc = _validate_bridge_identifier(body.get("glossary_category"), max_len=120)
+                        gc = _validate_bridge_glossary_category(body.get("glossary_category"), max_len=120)
                         if gc is None:
                             self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
                             return
@@ -4222,7 +4255,7 @@ class LocalBridgeServer:
                     if g_act not in ("add_group", "add_entries"):
                         self._send_json(400, {"ok": False, "error": _bt("invalid_glossary_action")})
                         return
-                    cat = _validate_bridge_identifier(body.get("category"), max_len=120)
+                    cat = _validate_bridge_glossary_category(body.get("category"), max_len=120)
                     if cat is None:
                         self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
                         return
@@ -4445,7 +4478,7 @@ class LocalBridgeServer:
                         return
                     clean_gcat = ""
                     if body.get("glossary_category") is not None and str(body.get("glossary_category")).strip() != "":
-                        valid_gcat = _validate_bridge_identifier(body.get("glossary_category"), max_len=120)
+                        valid_gcat = _validate_bridge_glossary_category(body.get("glossary_category"), max_len=120)
                         if valid_gcat is None:
                             self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
                             return

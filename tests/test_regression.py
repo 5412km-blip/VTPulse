@@ -15252,17 +15252,28 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                     encoding="utf-8",
                 )
                 client = mcp.BridgeClient(config_path=cfg_path, timeout_sec=5.0)
-                srv = mcp.VTPulseMCPServer(client, allow_stop=False)
+                srv = mcp.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=False)
+                srv_pipe = mcp.VTPulseMCPServer(client, allow_stop=False, allow_pipeline=True)
 
-                # 1. MCP tools/list 必須暴露 3 支新工具
+                # 1. MCP tools/list：唯讀工具預設暴露；vtpulse_install_env_component 須受 --allow-pipeline 保護
                 r_tools = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
                 t_names = [t_def["name"] for t_def in r_tools["result"]["tools"]]
                 for expected_tool in (
                     "vtpulse_list_library",
                     "vtpulse_check_env",
-                    "vtpulse_install_env_component",
                 ):
                     self.assertIn(expected_tool, t_names)
+                self.assertNotIn("vtpulse_install_env_component", t_names)
+                r_inst_deny = srv.handle_message({
+                    "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                    "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "yt_dlp"}},
+                })
+                self.assertTrue(r_inst_deny["result"]["isError"])
+                self.assertIn("--allow-pipeline", r_inst_deny["result"]["content"][0]["text"])
+
+                r_tools_pipe = srv_pipe.handle_message({"jsonrpc": "2.0", "id": 102, "method": "tools/list"})
+                t_names_pipe = [t_def["name"] for t_def in r_tools_pipe["result"]["tools"]]
+                self.assertIn("vtpulse_install_env_component", t_names_pipe)
 
                 # 2. vtpulse_list_library：去重、最新排序、清洗截斷、絕不含本機磁碟路徑
                 r_lib = srv.handle_message({
@@ -15353,7 +15364,7 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                     ) as m_sl,
                     mock.patch.object(env_check, "_refresh_env_caches_after_install") as m_ref,
                 ):
-                    r_inst_yt = srv.handle_message({
+                    r_inst_yt = srv_pipe.handle_message({
                         "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                         "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "yt_dlp"}},
                     })
@@ -15367,7 +15378,7 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                     self.assertEqual(yt_res["component"], "yt_dlp")
                     self.assertEqual(yt_res["status"], "installed")
 
-                    r_inst_sl = srv.handle_message({
+                    r_inst_sl = srv_pipe.handle_message({
                         "jsonrpc": "2.0", "id": 7, "method": "tools/call",
                         "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "streamlink"}},
                     })
@@ -15382,7 +15393,7 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                     mock.patch.object(env_check, "download_standalone_streamlink") as m_sl_bad,
                 ):
                     for bad_comp in ("; calc", "http://evil.example/a.exe", "unknown", ""):
-                        r_bad = srv.handle_message({
+                        r_bad = srv_pipe.handle_message({
                             "jsonrpc": "2.0", "id": 8, "method": "tools/call",
                             "params": {"name": "vtpulse_install_env_component", "arguments": {"component": bad_comp}},
                         })
@@ -15412,7 +15423,7 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                     })
                     self.assertTrue(json.loads(r_env_loc["result"]["content"][0]["text"])["local_only"])
 
-                    r_inst_loc = srv.handle_message({
+                    r_inst_loc = srv_pipe.handle_message({
                         "jsonrpc": "2.0", "id": 10, "method": "tools/call",
                         "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "yt_dlp"}},
                     })
@@ -15432,7 +15443,7 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                 first_result: dict = {}
 
                 def _run_first():
-                    first_result["resp"] = srv.handle_message({
+                    first_result["resp"] = srv_pipe.handle_message({
                         "jsonrpc": "2.0", "id": 11, "method": "tools/call",
                         "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "yt_dlp"}},
                     })
@@ -15445,7 +15456,7 @@ class TestSrtGlossaryAndGenericProgress(unittest.TestCase):
                     t1 = threading.Thread(target=_run_first, daemon=True)
                     t1.start()
                     self.assertTrue(entered.wait(timeout=3.0), "第一個安裝呼叫未進入 worker")
-                    r_busy = srv.handle_message({
+                    r_busy = srv_pipe.handle_message({
                         "jsonrpc": "2.0", "id": 12, "method": "tools/call",
                         "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "streamlink"}},
                     })
@@ -21208,9 +21219,15 @@ class TestInAppAutoUpdater(unittest.TestCase):
                 })
                 self.assertTrue(r_gl_over["result"]["isError"])
 
+                r_gl_ctrl = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 310, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_group", "category": "遊戲詞庫\x00", "entries": ["法環"]}},
+                })
+                self.assertTrue(r_gl_ctrl["result"]["isError"])
+
                 r_gl_grp = srv_pipe.handle_message({
                     "jsonrpc": "2.0", "id": 32, "method": "tools/call",
-                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_group", "category": "遊戲詞庫\x00", "entries": ["法環\x07", "大樹守衛 C:\\leak\\a.txt"]}},
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_group", "category": "遊戲詞庫", "entries": ["法環\x07", "大樹守衛 C:\\leak\\a.txt"]}},
                 })
                 self.assertFalse(r_gl_grp["result"]["isError"], r_gl_grp)
                 raw_gl = r_gl_grp["result"]["content"][0]["text"]
@@ -25792,6 +25809,515 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             with mock.patch.object(Path, "is_symlink", return_value=True):
                 self.assertFalse(local_bridge.save_browser_extension_fingerprint(cache_p, fp_bom))
                 self.assertEqual(local_bridge.load_browser_extension_fingerprint(cache_p), "")
+
+    def test_s11_mcp_server_security_hardening_68_to_75(self) -> None:
+        """離線回歸驗證 S11 vtpulse_mcp_server.py #68～#75（含 [H25] 詞庫階層與 [H26] 環境安裝閘道）。"""
+        import http.client
+        import http.server
+        import io
+        import ipaddress
+        import json
+        import math
+        import socket
+        import tempfile
+        import threading
+        import urllib.error
+        from unittest import mock
+
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        def _free_port() -> int:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.bind(("127.0.0.1", 0))
+                return int(s.getsockname()[1])
+
+        # --- #68: 禁止 3xx HTTP 重導向與防 token 控制字元注入 ---
+        redirect_hits = {"steal": 0}
+
+        class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                if self.path == "/api/redirect":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://127.0.0.1:{self.server.server_port}/steal")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                if self.path == "/steal":
+                    redirect_hits["steal"] += 1
+                    self.send_response(200)
+                    self.send_header("Content-Length", "11")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(b'{"ok":true}')
+                    return
+                if self.path == "/api/big_ok":
+                    body = json.dumps({"ok": True, "blob": "A" * (400 * 1024)}).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/huge_over":
+                    body = (b'{"ok":true,"blob":"' + (b"B" * (mcp.MAX_BRIDGE_RESPONSE_BYTES + 128)) + b'"}')
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    try:
+                        self.wfile.write(body)
+                    except OSError:
+                        pass
+                    return
+                if self.path == "/api/nonjson":
+                    body = (
+                        r"HTML error at C:\Program Files (x86)\VTPulse\bin\my tool.exe "
+                        r"with X-Clipper-Token: tok_s11_secret_999 and https://u:p@example.com/a"
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if self.path == "/api/err_leak":
+                    body = (
+                        r"Crash at 'C:\Users\My User\My Folder' X-Clipper-Token: tok_s11_secret_999 "
+                        r"https://admin:hunter2@host.example/x"
+                    ).encode("utf-8")
+                    self.send_response(500)
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+
+            def log_message(self, *_args: object) -> None:
+                return
+
+        r_port = _free_port()
+        r_httpd = http.server.ThreadingHTTPServer(("127.0.0.1", r_port), _RedirectHandler)
+        r_thread = threading.Thread(target=r_httpd.serve_forever, daemon=True)
+        r_thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                td_p = Path(td)
+                tok = "tok_s11_secret_999"
+                cfg_p = td_p / "bridge_config.json"
+                # #71: utf-8-sig BOM 支援
+                cfg_p.write_bytes(b"\xef\xbb\xbf" + json.dumps({"port": r_port, "token": tok}).encode("utf-8"))
+                client = mcp.BridgeClient(config_path=cfg_p, timeout_sec=5.0)
+                self.assertEqual(client.load_config(), (r_port, tok))
+
+                # #68: 302 必被攔截且不得跟隨到 /steal
+                with self.assertRaises(RuntimeError) as ctx_redir:
+                    client.request_json("GET", "/api/redirect")
+                self.assertIn("redirect", str(ctx_redir.exception).lower())
+                self.assertEqual(redirect_hits["steal"], 0)
+
+                # #71: 400 KB (>256 KB) 合法回應不被截斷；>2 MB 超限必拒
+                st_big, d_big = client.request_json("GET", "/api/big_ok")
+                self.assertEqual(st_big, 200)
+                self.assertEqual(len(d_big["blob"]), 400 * 1024)
+                with self.assertRaises(RuntimeError) as ctx_huge:
+                    client.request_json("GET", "/api/huge_over")
+                self.assertIn("2 MB", str(ctx_huge.exception))
+
+                # #70: 非 JSON 與 HTTP 500 錯誤去敏感化（遮含空白路徑、X-Clipper-Token、URL 帳密）
+                with self.assertRaises(RuntimeError) as ctx_nonjson:
+                    client.request_json("GET", "/api/nonjson")
+                nj_msg = str(ctx_nonjson.exception)
+                self.assertNotIn(tok, nj_msg)
+                self.assertNotIn("Program Files", nj_msg)
+                self.assertNotIn("my tool.exe", nj_msg)
+                self.assertNotIn("u:p@", nj_msg)
+
+                st_err, d_err = client.request_json("GET", "/api/err_leak")
+                self.assertEqual(st_err, 500)
+                err_txt = d_err["error"]
+                self.assertNotIn(tok, err_txt)
+                self.assertNotIn("My User", err_txt)
+                self.assertNotIn("My Folder", err_txt)
+                self.assertNotIn("hunter2", err_txt)
+
+                # #68: token 含 \r/\n/控制字元必拒
+                for bad_tok in ("abc\r\nX-Evil: 1", "abc\n", "abc\x00def"):
+                    bad_cfg = td_p / "bad_tok.json"
+                    bad_cfg.write_text(json.dumps({"port": r_port, "token": bad_tok}), encoding="utf-8")
+                    with self.assertRaises(RuntimeError):
+                        mcp.BridgeClient(config_path=bad_cfg).load_config()
+
+                # #71 & #70: load_config 拒 symlink、拒 >64 KB、PermissionError 重試、OSError 不洩路徑
+                with mock.patch.object(Path, "is_symlink", return_value=True):
+                    with self.assertRaises(RuntimeError) as ctx_sym:
+                        mcp.BridgeClient(config_path=cfg_p).load_config()
+                    self.assertNotIn(str(td_p), str(ctx_sym.exception))
+
+                over_cfg = td_p / "over_cfg.json"
+                over_cfg.write_text(" " * (mcp.MAX_BRIDGE_CONFIG_BYTES + 10), encoding="utf-8")
+                with self.assertRaises(RuntimeError) as ctx_sz:
+                    mcp.BridgeClient(config_path=over_cfg).load_config()
+                self.assertNotIn(str(td_p), str(ctx_sz.exception))
+
+                real_open = open
+                perm_state = {"calls": 0}
+
+                def _flaky_open(file_arg, *args, **kwargs):
+                    if Path(file_arg) == cfg_p:
+                        perm_state["calls"] += 1
+                        if perm_state["calls"] < 3:
+                            raise PermissionError(13, "locked", str(cfg_p))
+                    return real_open(file_arg, *args, **kwargs)
+
+                c_retry = mcp.BridgeClient(config_path=cfg_p)
+                with mock.patch("builtins.open", side_effect=_flaky_open), mock.patch.object(mcp.time, "sleep"):
+                    self.assertEqual(c_retry.load_config(), (r_port, tok))
+                self.assertEqual(perm_state["calls"], 3)
+
+                c_fail = mcp.BridgeClient(config_path=cfg_p)
+                with mock.patch("builtins.open", side_effect=OSError(13, "denied", str(cfg_p))):
+                    with self.assertRaises(RuntimeError) as ctx_io:
+                        c_fail.load_config()
+                    self.assertNotIn(str(td_p), str(ctx_io.exception))
+
+                # #71: request_json 捕 HTTPException / UnicodeEncodeError 並在 HTTPError finally 關閉回應
+                c_ex = mcp.BridgeClient(config_path=cfg_p)
+                with mock.patch.object(c_ex._opener, "open", side_effect=http.client.RemoteDisconnected("bye")):
+                    with self.assertRaises(RuntimeError):
+                        c_ex.request_json("GET", "/api/status")
+
+                closed_flag = {"closed": False}
+
+                class _FakeHttpErr(urllib.error.HTTPError):
+                    def read(self, *_a, **_kw):
+                        return b'{"ok":false,"error":"C:\\\\Users\\\\Bob\\\\a.txt"}'
+
+                    def close(self) -> None:
+                        closed_flag["closed"] = True
+
+                with mock.patch.object(
+                    c_ex._opener,
+                    "open",
+                    side_effect=_FakeHttpErr(f"http://127.0.0.1:{r_port}/api/status", 500, "err", {}, None),
+                ):
+                    st_f, d_f = c_ex.request_json("GET", "/api/status")
+                self.assertEqual(st_f, 500)
+                self.assertTrue(closed_flag["closed"])
+                self.assertNotIn("Bob", d_f["error"])
+        finally:
+            r_httpd.shutdown()
+            r_httpd.server_close()
+
+        # --- #69, #70, #72, #73, #74: 工具層整合與驗證器契約 ---
+        b_port = _free_port()
+        b_tok = "tok_s11_bridge_888"
+        captured_glossary: list[dict] = []
+        captured_transcribe: list[dict] = []
+        captured_relay: list[dict] = []
+
+        bridge = local_bridge.LocalBridgeServer(
+            port=b_port,
+            token=b_tok,
+            get_status=lambda: {
+                "connected": True,
+                "secret_leak": r"C:\Program Files\My App\secret.bin",
+                "hdr": f"X-Clipper-Token: {b_tok}",
+                "cred_url": "https://user:pass123@example.com/live",
+            },
+            get_detailed_status=lambda: {
+                "connected": True,
+                "secret_leak": r"C:\Program Files\My App\secret.bin",
+                "hdr": f"X-Clipper-Token: {b_tok}",
+                "cred_url": "https://user:pass123@example.com/live",
+            },
+            on_send_url=lambda _b: r"Queued from C:\Users\Alice Bob\vid.mp4 with https://u:pw@a.example/x",
+            on_add_marker=lambda _b: None,
+            on_stop_task=lambda _t: {"ok": True, "detail": r"Stopped C:\Users\Alice Bob\live.ts"},
+            get_highlights=lambda: {
+                "ok": True,
+                "title": r"Title C:\Users\Alice Bob\x.mp4",
+                "url": "https://u:p@example.com/watch?v=1",
+                "video_path": r"D:\secret\video.mp4",
+                "api_key": "AIzaSySecretKey1234567890",
+                "highlights": [
+                    {
+                        "index": "bad",
+                        "start_sec": float("nan"),
+                        "end_sec": float("inf"),
+                        "title": "OK",
+                        "reason": r"from C:\Program Files\App\a.txt",
+                        "selected": True,
+                        "extra_secret_path": r"D:\leak\clip.mp4",
+                    }
+                ],
+            },
+            on_save_channel=lambda _p: {
+                "ok": True,
+                "channel": {
+                    "name": "Suisei",
+                    "channel_url": "https://www.youtube.com/@suisei",
+                    "aliases": "not_a_list",
+                    "updated": True,
+                },
+            },
+            on_edit_glossary=lambda p: (captured_glossary.append(dict(p)) or {"ok": True, "action": p["action"], "category": p["category"], "added_count": "bad", "total_entries": "nan", "entries": p.get("entries", [])}),
+            on_transcribe=lambda p: (captured_transcribe.append(dict(p)) or {"ok": True, "queued": True, "stream_key": p["stream_key"], "glossary_category": p.get("glossary_category", "")}),
+            on_start_relay=lambda p: (captured_relay.append(dict(p)) or {"ok": True, "job_id": "job1", "status": "running", "job": {"job_id": "job1", "status": "running", "glossary_category": p.get("glossary_category", ""), "items": []}}),
+        )
+        self.assertTrue(bridge.start())
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                cfg_b = Path(td) / "bridge_config.json"
+                cfg_b.write_text(json.dumps({"port": b_port, "token": b_tok}), encoding="utf-8")
+                b_client = mcp.BridgeClient(config_path=cfg_b, timeout_sec=5.0)
+                srv_ro = mcp.VTPulseMCPServer(b_client, allow_stop=True, allow_pipeline=False)
+                srv_pipe = mcp.VTPulseMCPServer(b_client, allow_stop=True, allow_pipeline=True)
+
+                # #69: vtpulse_install_env_component 納入 PIPELINE_TOOL_NAMES 雙層攔截
+                self.assertIn("vtpulse_install_env_component", mcp.PIPELINE_TOOL_NAMES)
+                self.assertNotIn("vtpulse_install_env_component", [x["name"] for x in srv_ro.get_tool_definitions()])
+                self.assertIn("vtpulse_install_env_component", [x["name"] for x in srv_pipe.get_tool_definitions()])
+                r_ie_deny = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "vtpulse_install_env_component", "arguments": {"component": "yt_dlp"}},
+                })
+                self.assertTrue(r_ie_deny["result"]["isError"])
+
+                # #70: 6 支直傳工具遞迴去敏感化 + _sanitize_highlights_payload 嚴格白名單
+                with mock.patch.object(local_bridge, "_resolve_public_host_ips", return_value=["93.184.216.34"]):
+                    for idx, (t_name, t_args) in enumerate(
+                        [
+                            ("vtpulse_status", {}),
+                            ("vtpulse_send_url", {"url": "https://example.com/v1"}),
+                            ("vtpulse_send_range", {"url": "https://example.com/v1", "start_sec": 1, "end_sec": 5}),
+                            ("vtpulse_send_urls_batch", {"urls": ["https://example.com/v1"]}),
+                            ("vtpulse_add_marker", {"url": "https://example.com/v1", "timestamp_sec": 10}),
+                            ("vtpulse_stop", {"stream_key": "yt:abc12345678"}),
+                        ],
+                        start=10,
+                    ):
+                        r_p = srv_ro.handle_message({
+                            "jsonrpc": "2.0", "id": idx, "method": "tools/call",
+                            "params": {"name": t_name, "arguments": t_args},
+                        })
+                        self.assertFalse(r_p["result"]["isError"], (t_name, r_p))
+                        txt_p = r_p["result"]["content"][0]["text"]
+                        self.assertNotIn(b_tok, txt_p)
+                        self.assertNotIn("Alice Bob", txt_p)
+                        self.assertNotIn("Program Files", txt_p)
+                        self.assertNotIn("pass123", txt_p)
+                        self.assertNotIn("u:pw@", txt_p)
+
+                r_hi = srv_ro.handle_message({
+                    "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+                    "params": {"name": "vtpulse_get_highlights", "arguments": {}},
+                })
+                self.assertFalse(r_hi["result"]["isError"])
+                hi_txt = r_hi["result"]["content"][0]["text"]
+                self.assertNotIn("video_path", hi_txt)
+                self.assertNotIn("api_key", hi_txt)
+                self.assertNotIn("extra_secret_path", hi_txt)
+                self.assertNotIn("Program Files", hi_txt)
+                self.assertNotIn("u:p@", hi_txt)
+                hi_obj = json.loads(hi_txt)
+                self.assertEqual(hi_obj["highlights"][0]["start_sec"], 0.0)
+                self.assertEqual(hi_obj["highlights"][0]["end_sec"], 0.0)
+
+                # #73: vtpulse_edit_highlights(add) 嚴格 bool selected + vtpulse_save_channel aliases 型別檢查
+                r_bad_sel = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+                    "params": {
+                        "name": "vtpulse_edit_highlights",
+                        "arguments": {"action": "add", "start_sec": 1, "end_sec": 10, "title": "T", "selected": "false"},
+                    },
+                })
+                self.assertTrue(r_bad_sel["result"]["isError"])
+
+                with mock.patch.object(local_bridge, "_resolve_public_host_ips", return_value=["93.184.216.34"]):
+                    r_sc = srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+                        "params": {"name": "vtpulse_save_channel", "arguments": {"name": "Suisei", "channel_url": "https://www.youtube.com/@suisei"}},
+                    })
+                self.assertFalse(r_sc["result"]["isError"], r_sc)
+                self.assertEqual(json.loads(r_sc["result"]["content"][0]["text"])["channel"]["aliases"], [])
+
+                # #73: _sanitize_* 數值邊界 NaN/Inf/非數字不崩潰
+                sm_clean = mcp._sanitize_streamer_memory_payload({
+                    "streamer": "S",
+                    "term_counts": {"k": "nan"},
+                    "positive_clips": [{"title": "a", "duration": float("inf")}],
+                    "trim_sample_count": "bad",
+                    "trim_calibration": {"start_delta": float("nan"), "end_delta": float("inf"), "sample_count": "x"},
+                })
+                self.assertTrue(math.isfinite(sm_clean["trim_calibration"]["start_delta"]))
+                self.assertTrue(math.isfinite(sm_clean["trim_calibration"]["end_delta"]))
+                self.assertEqual(sm_clean["trim_sample_count"], 0)
+                sched_clean = mcp._sanitize_schedule_payload({"scheduled_start_ts": "bad", "window_end_ts": float("inf")})
+                self.assertEqual(sched_clean["schedule"]["scheduled_start_ts"], 0.0)
+                self.assertEqual(sched_clean["schedule"]["window_end_ts"], 0.0)
+
+                # #72 ([H25]): 詞庫階層 ' / ' 驗證器兩端對齊
+                for good_cat in ("日常詞庫", "Hololive / 星街彗星", "A / B / C / D / E"):
+                    self.assertTrue(mcp._validate_logical_glossary_category(good_cat)[0], good_cat)
+                    self.assertIsNotNone(local_bridge._validate_bridge_glossary_category(good_cat), good_cat)
+                for bad_cat in (
+                    "",
+                    "a/b",
+                    "/Hololive",
+                    "Hololive/",
+                    "Hololive / ",
+                    " / Hololive",
+                    "Hololive /  / 星街",
+                    "Hololive / .. / 星街",
+                    "Hololive / CON",
+                    "Hololive / NUL.txt",
+                    r"Hololive\星街",
+                    "C:evil",
+                    "foo:ads",
+                    "遊戲\x00詞庫",
+                    "A / B / C / D / E / F",
+                ):
+                    self.assertFalse(mcp._validate_logical_glossary_category(bad_cat)[0], bad_cat)
+                    self.assertIsNone(local_bridge._validate_bridge_glossary_category(bad_cat), bad_cat)
+
+                # 端到端 MCP -> local_bridge 接受 'Hololive / 星街彗星' 並拒 'a/b' / 'Hololive / CON'
+                r_gl_ok = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 30, "method": "tools/call",
+                    "params": {"name": "vtpulse_glossary", "arguments": {"action": "add_group", "category": "Hololive / 星街彗星", "entries": ["彗星"]}},
+                })
+                self.assertFalse(r_gl_ok["result"]["isError"], r_gl_ok)
+                self.assertEqual(captured_glossary[-1]["category"], "Hololive / 星街彗星")
+
+                r_tr_ok = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 31, "method": "tools/call",
+                    "params": {"name": "vtpulse_transcribe", "arguments": {"stream_key": "yt:abc12345678", "glossary_category": "Hololive / 星街彗星"}},
+                })
+                self.assertFalse(r_tr_ok["result"]["isError"], r_tr_ok)
+                self.assertEqual(captured_transcribe[-1]["glossary_category"], "Hololive / 星街彗星")
+
+                r_rl_ok = srv_pipe.handle_message({
+                    "jsonrpc": "2.0", "id": 32, "method": "tools/call",
+                    "params": {"name": "vtpulse_start_relay", "arguments": {"stream_keys": ["yt:abc12345678"], "glossary_category": "Hololive / 星街彗星"}},
+                })
+                self.assertFalse(r_rl_ok["result"]["isError"], r_rl_ok)
+                self.assertEqual(captured_relay[-1]["glossary_category"], "Hololive / 星街彗星")
+
+                for bad_g in ("a/b", "Hololive / CON", "Hololive / .."):
+                    self.assertTrue(srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 33, "method": "tools/call",
+                        "params": {"name": "vtpulse_transcribe", "arguments": {"stream_key": "yt:abc12345678", "glossary_category": bad_g}},
+                    })["result"]["isError"])
+                    self.assertTrue(srv_pipe.handle_message({
+                        "jsonrpc": "2.0", "id": 34, "method": "tools/call",
+                        "params": {"name": "vtpulse_start_relay", "arguments": {"stream_keys": ["yt:abc12345678"], "glossary_category": bad_g}},
+                    })["result"]["isError"])
+
+                # #74: IPv6 6to4/NAT64/site-local、URL 解析、stream_key、vtpulse_stop 與 Scheme 偵測
+                for bad_ip_s in ("2002:7f00:0001::1", "64:ff9b::127.0.0.1", "fec0::1", "100.64.0.1", "::ffff:127.0.0.1"):
+                    self.assertTrue(mcp._is_disallowed_ip(ipaddress.ip_address(bad_ip_s)), bad_ip_s)
+                for bad_u in (
+                    "https://user:pass@example.com/v",
+                    "https://example.com/a\\b",
+                    "https://example.com/a b",
+                    "http://[fe80::1%25eth0]/",
+                    "http://2130706433/",
+                    "http://0x7f.0.0.1/",
+                    "http://0177.0.0.1/",
+                    "http://example.com:99999/",
+                ):
+                    self.assertFalse(mcp._validate_public_http_url(bad_u)[0], bad_u)
+                for bad_stop in ("https://example.com/live", "C:foo", "file.txt:ads", "CON", "all", "vod"):
+                    r_st_bad = srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 40, "method": "tools/call",
+                        "params": {"name": "vtpulse_stop", "arguments": {"stream_key": bad_stop}},
+                    })
+                    self.assertTrue(r_st_bad["result"]["isError"], bad_stop)
+                for bad_scheme in ("javascript:alert(1)", "data:text/html,hi", "gopher://127.0.0.1:70/", "//evil.example/x"):
+                    self.assertTrue(srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 41, "method": "tools/call",
+                        "params": {"name": "vtpulse_probe_channel", "arguments": {"target": bad_scheme}},
+                    })["result"]["isError"], bad_scheme)
+                    self.assertTrue(srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 42, "method": "tools/call",
+                        "params": {"name": "vtpulse_schedule_live", "arguments": {"target": bad_scheme}},
+                    })["result"]["isError"], bad_scheme)
+
+                # #71 & #75: handle_message 保留 req_id、檢核 jsonrpc/id/protocolVersion、BOM、RecursionError、單行上限與 BrokenPipeError
+                with mock.patch.object(srv_ro, "_call_tool", side_effect=RuntimeError(f"boom C:\\Users\\Alice\\a.txt {b_tok}")):
+                    r_boom = srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 777, "method": "tools/call",
+                        "params": {"name": "vtpulse_status", "arguments": {}},
+                    })
+                self.assertEqual(r_boom["id"], 777)
+                self.assertEqual(r_boom["error"]["code"], -32603)
+                self.assertNotIn(b_tok, r_boom["error"]["message"])
+                self.assertNotIn("Alice", r_boom["error"]["message"])
+
+                self.assertEqual(srv_ro.handle_message({"id": 1, "method": "ping"})["error"]["code"], -32600)
+                self.assertEqual(srv_ro.handle_message({"jsonrpc": "1.0", "id": 1, "method": "ping"})["error"]["code"], -32600)
+                self.assertEqual(srv_ro.handle_message({"jsonrpc": "2.0", "id": True, "method": "ping"})["error"]["code"], -32600)
+                self.assertEqual(srv_ro.handle_message({"jsonrpc": "2.0", "id": {"k": 1}, "method": "ping"})["error"]["code"], -32600)
+                self.assertEqual(
+                    srv_ro.handle_message({
+                        "jsonrpc": "2.0", "id": 2, "method": "initialize",
+                        "params": {"protocolVersion": "x" * 65},
+                    })["error"]["code"],
+                    -32602,
+                )
+
+                # UTF-8 BOM + RecursionError
+                r_bom = srv_ro.handle_raw_line('\ufeff{"jsonrpc":"2.0","id":8,"method":"ping"}')
+                self.assertEqual(r_bom["id"], 8)
+                self.assertEqual(r_bom["result"], {})
+                deep_json = "[" * 2500 + "]" * 2500
+                r_rec = srv_ro.handle_raw_line(deep_json)
+                self.assertEqual(r_rec["error"]["code"], -32700)
+
+                # serve_stdio 單行上限（丟棄餘字元至換行並繼續下一行）+ BrokenPipeError 優雅結束
+                with mock.patch.object(mcp, "MAX_JSONRPC_LINE_CHARS", 128):
+                    fake_in = io.StringIO(("{" + "a" * 300 + "}\n") + '{"jsonrpc":"2.0","id":9,"method":"ping"}\n')
+                    fake_out = io.StringIO()
+                    fake_err = io.StringIO()
+                    with mock.patch.object(mcp, "_configure_utf8_stdio", return_value=(fake_in, fake_out, fake_err)):
+                        rc = mcp.serve_stdio(srv_ro)
+                    self.assertEqual(rc, 0)
+                    out_lines = [json.loads(ln) for ln in fake_out.getvalue().strip().splitlines()]
+                    self.assertEqual(len(out_lines), 2)
+                    self.assertEqual(out_lines[0]["error"]["code"], -32600)
+                    self.assertEqual(out_lines[1]["id"], 9)
+                    self.assertEqual(out_lines[1]["result"], {})
+
+                class _BrokenOut:
+                    def write(self, _s: str) -> int:
+                        raise BrokenPipeError("pipe closed")
+
+                    def flush(self) -> None:
+                        return
+
+                with mock.patch.object(
+                    mcp,
+                    "_configure_utf8_stdio",
+                    return_value=(io.StringIO('{"jsonrpc":"2.0","id":1,"method":"ping"}\n'), _BrokenOut(), io.StringIO()),
+                ):
+                    self.assertEqual(mcp.serve_stdio(srv_ro), 0)
+
+                # timeout_sec 有限驗證與夾限 [1.0, 300.0]
+                self.assertEqual(mcp.BridgeClient(config_path=cfg_b, timeout_sec=0.1).timeout_sec, 1.0)
+                self.assertEqual(mcp.BridgeClient(config_path=cfg_b, timeout_sec=9999.0).timeout_sec, 300.0)
+                self.assertEqual(mcp.BridgeClient(config_path=cfg_b, timeout_sec=float("nan")).timeout_sec, mcp.BRIDGE_TIMEOUT_SEC)
+                self.assertEqual(mcp.BridgeClient(config_path=cfg_b, timeout_sec=float("inf")).timeout_sec, mcp.BRIDGE_TIMEOUT_SEC)
+        finally:
+            bridge.stop()
 
 
 if __name__ == "__main__":

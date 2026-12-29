@@ -16,6 +16,7 @@ Claude Desktop、Cursor 等支援 MCP（Model Context Protocol）的外部 AI �
 from __future__ import annotations
 
 import argparse
+import http.client
 import io
 import ipaddress
 import json
@@ -23,6 +24,7 @@ import math
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -35,6 +37,13 @@ DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_BRIDGE_PORT = 17865
 BRIDGE_HOST = "127.0.0.1"
 BRIDGE_TIMEOUT_SEC = 10.0
+MIN_BRIDGE_TIMEOUT_SEC = 1.0
+MAX_BRIDGE_TIMEOUT_SEC = 300.0
+MAX_BRIDGE_CONFIG_BYTES = 64 * 1024
+MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024
+MAX_JSONRPC_LINE_CHARS = 1024 * 1024
+MAX_PROTOCOL_VERSION_LEN = 64
+MAX_GLOSSARY_DEPTH = 5
 
 MAX_BATCH_URLS = 50
 MAX_TITLE_LEN = 200
@@ -42,6 +51,17 @@ MAX_NOTE_LEN = 500
 MAX_STREAM_KEY_LEN = 200
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
+_NUMERIC_HOST_SEGMENT_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+_WIN_RESERVED_DEVICE_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+})
+_STREAM_KEY_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}\Z")
+_STREAM_KEY_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f\x7f<>|"*?]')
+_URL_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
 
 
 def _default_bridge_config_path() -> Path:
@@ -63,8 +83,24 @@ def _mask_token(text: str, token: str = "") -> str:
 
 
 def _is_disallowed_ip(ip_obj: Any) -> bool:
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
+    """檢查 IP 是否為非公網位址（與 local_bridge.py 對齊：not is_global 疊加封鎖 site-local、內嵌 IPv4、NAT64 與 CGNAT）。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_disallowed_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_disallowed_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            teredo_server, teredo_client = ip_obj.teredo
+            if _is_disallowed_ip(teredo_server) or _is_disallowed_ip(teredo_client):
+                return True
+        if ip_obj in _NAT64_WELL_KNOWN_NETWORK or ip_obj in _NAT64_LOCAL_USE_NETWORK:
+            return True
+        if getattr(ip_obj, "is_site_local", False):
+            return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+    if not getattr(ip_obj, "is_global", False):
+        return True
     if (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -74,13 +110,159 @@ def _is_disallowed_ip(ip_obj: Any) -> bool:
         or ip_obj.is_unspecified
     ):
         return True
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+    return False
+
+
+def _try_parse_nonstandard_ipv4(host: str) -> Optional[ipaddress.IPv4Address]:
+    """解析可能用於繞過 SSRF 檢查的十進位／十六進位／八進位／簡寫 IPv4 位址。"""
+    parts = host.split(".")
+    if not parts or len(parts) > 4:
+        return None
+    nums: List[int] = []
+    for seg in parts:
+        if not seg:
+            return None
+        try:
+            if seg.startswith(("0x", "0X")):
+                val = int(seg, 16)
+            elif len(seg) > 1 and seg.startswith("0") and all(ch in "01234567" for ch in seg):
+                val = int(seg, 8)
+            elif seg.isdigit():
+                val = int(seg, 10)
+            else:
+                return None
+        except ValueError:
+            return None
+        if val < 0:
+            return None
+        nums.append(val)
+    try:
+        if len(nums) == 1:
+            addr_int = nums[0]
+        elif len(nums) == 2:
+            if nums[0] > 0xFF or nums[1] > 0xFFFFFF:
+                return None
+            addr_int = (nums[0] << 24) | nums[1]
+        elif len(nums) == 3:
+            if nums[0] > 0xFF or nums[1] > 0xFF or nums[2] > 0xFFFF:
+                return None
+            addr_int = (nums[0] << 24) | (nums[1] << 16) | nums[2]
+        else:
+            if any(v > 0xFF for v in nums):
+                return None
+            addr_int = (nums[0] << 24) | (nums[1] << 16) | (nums[2] << 8) | nums[3]
+        if 0 <= addr_int <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(addr_int)
+    except ValueError:
+        return None
+    return None
+
+
+def _is_ambiguous_nonstandard_ipv4(host: str) -> bool:
+    """判定主機名稱是否為有歧義的非標準 IPv4（八進位／十六進位／整數／簡寫／前導零／純數字 TLD）。"""
+    if _try_parse_nonstandard_ipv4(host) is not None:
+        return True
+    parts = host.split(".")
+    if not parts or any(not seg for seg in parts):
+        return True
+    if len(parts) <= 4 and all(_NUMERIC_HOST_SEGMENT_RE.match(seg) for seg in parts):
+        return True
+    if _NUMERIC_HOST_SEGMENT_RE.match(parts[-1]):
         return True
     return False
 
 
+def _is_scheme_like_target(raw_target: str) -> bool:
+    s = str(raw_target or "").strip()
+    if not s:
+        return False
+    return bool("://" in s or s.startswith("//") or _URL_SCHEME_PREFIX_RE.match(s))
+
+
+def _is_windows_reserved_device_name(name: str) -> bool:
+    base = str(name or "").strip().rstrip(". ").split(".", 1)[0].upper()
+    return base in _WIN_RESERVED_DEVICE_NAMES
+
+
+def _clamp_timeout_sec(value: Any, default: float = BRIDGE_TIMEOUT_SEC) -> float:
+    """將逾時秒數驗證為有限數值並夾限於 [1.0, 300.0]。"""
+    if isinstance(value, bool) or value is None:
+        return float(default)
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return float(default)
+    if not math.isfinite(num):
+        return float(default)
+    return max(MIN_BRIDGE_TIMEOUT_SEC, min(MAX_BRIDGE_TIMEOUT_SEC, num))
+
+
+def _safe_nonneg_int(
+    value: Any,
+    default: int = 0,
+    *,
+    min_val: int = 0,
+    max_val: Optional[int] = None,
+) -> int:
+    """安全轉換非負整數（拒 bool、捕轉型例外與 NaN/Inf）。"""
+    if value is None or isinstance(value, bool):
+        num = default
+    else:
+        try:
+            if isinstance(value, float) and not math.isfinite(value):
+                num = default
+            else:
+                num = int(value)
+        except (TypeError, ValueError, OverflowError):
+            num = default
+    if num < min_val:
+        num = min_val
+    if max_val is not None and num > max_val:
+        num = max_val
+    return num
+
+
+def _safe_finite_float(
+    value: Any,
+    default: float = 0.0,
+    *,
+    min_val: Optional[float] = None,
+    max_val: Optional[float] = None,
+    ndigits: Optional[int] = None,
+) -> float:
+    """安全轉換有限浮點數（拒 bool、捕轉型例外與 NaN/Inf）。"""
+    if value is None or isinstance(value, bool):
+        num = float(default)
+    else:
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            num = float(default)
+    if not math.isfinite(num):
+        num = float(default)
+    if min_val is not None and num < min_val:
+        num = min_val
+    if max_val is not None and num > max_val:
+        num = max_val
+    if ndigits is not None:
+        num = round(num, ndigits)
+    return num
+
+
+def _is_valid_jsonrpc_id(val: Any) -> bool:
+    if val is None or isinstance(val, str):
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, int):
+        return True
+    if isinstance(val, float):
+        return math.isfinite(val)
+    return False
+
+
 def _validate_public_http_url(raw_url: Any) -> Tuple[bool, str]:
-    """嚴格驗證僅允許公開 http:// 或 https:// 網址，拒絕 file://、本機路徑、控制字元與內網位址。"""
+    """嚴格驗證僅允許公開 http:// 或 https:// 網址（與 local_bridge.py 對齊：拒控制字元、空白、反斜線、userinfo、Zone ID、非法埠與歧義／私有 IP）。"""
     if not isinstance(raw_url, str):
         return False, "網址必須為字串。"
     u = raw_url.strip()
@@ -88,26 +270,58 @@ def _validate_public_http_url(raw_url: Any) -> Tuple[bool, str]:
         return False, "網址不可為空。"
     if len(u) > 2048:
         return False, "網址長度超過上限（2048 字元）。"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in u):
-        return False, "網址不可包含控制字元。"
+    if "\\" in u:
+        return False, "網址不可包含反斜線。"
+    if any(ch.isspace() or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in u):
+        return False, "網址不可包含空白或控制字元。"
     try:
         parsed = urllib.parse.urlsplit(u)
     except ValueError:
         return False, "網址格式無效。"
     if parsed.scheme.lower() not in ("http", "https"):
         return False, "僅允許 http:// 或 https:// 公開網址（已拒絕非 HTTP 協定或本機路徑）。"
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False, "網址不可包含帳號密碼（userinfo）。"
+    try:
+        port = parsed.port
+    except ValueError:
+        return False, "網址埠號無效。"
+    if port is not None and not (1 <= port <= 65535):
+        return False, "網址埠號必須介於 1 至 65535。"
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host or "%" in raw_host or "%" in (parsed.netloc or ""):
+        return False, "網址缺少有效主機名稱或包含非法 Zone ID。"
+    if raw_host.startswith(".") or ".." in raw_host:
+        return False, "網址主機名稱格式無效。"
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if not host:
         return False, "網址缺少有效主機名稱。"
+    if ":" in host:
+        try:
+            ip6 = ipaddress.IPv6Address(host)
+        except ValueError:
+            return False, "網址 IPv6 主機格式無效。"
+        if _is_disallowed_ip(ip6):
+            return False, "已拒絕指向本機或私有網段的 IP 位址。"
+        return True, u
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False, "網址主機名稱編碼無效。"
+    if not host or any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 for ch in host):
+        return False, "網址主機名稱包含非法字元。"
     if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
         return False, "已拒絕指向本機或區域網路的網址。"
-    ip_cand = host.split("%", 1)[0]
     try:
-        ip_obj = ipaddress.ip_address(ip_cand)
+        ip_v4 = ipaddress.IPv4Address(host)
     except ValueError:
-        ip_obj = None
-    if ip_obj is not None and _is_disallowed_ip(ip_obj):
-        return False, "已拒絕指向本機或私有網段的 IP 位址。"
+        ip_v4 = None
+    if ip_v4 is not None:
+        if _is_disallowed_ip(ip_v4):
+            return False, "已拒絕指向本機或私有網段的 IP 位址。"
+        return True, u
+    if _is_ambiguous_nonstandard_ipv4(host):
+        return False, "已拒絕非標準或有歧義的數值型 IP 主機位址。"
     return True, u
 
 
@@ -186,11 +400,24 @@ PIPELINE_TOOL_NAMES = (
     "vtpulse_create_relay_or_collab",
     "vtpulse_start_relay",
     "vtpulse_cancel_relay",
+    "vtpulse_install_env_component",
 )
 
-_MCP_WIN_PATH_RE = re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+")
-_MCP_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|;,)\]]+")
-_MCP_UNIX_HOME_RE = re.compile(r"(?i)/(?:Users|home)/[^\s\"'<>|;,)\]]+")
+_MCP_QUOTED_WIN_PATH_RE = re.compile(r"(['\"])[A-Za-z]:[\\/][^'\"\r\n<>|]+\1")
+_MCP_WIN_PATH_RE = re.compile(
+    r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]"
+    r"(?:(?:[^:\\/\r\n\"'<>|;,()\[\]]|\([^\\/\r\n\"'<>|;,()]+\)|\[[^\\/\r\n\"'<>|;,\[\]]+\])+[\\/])*"
+    r"[^\s:\\/\"'<>|;,)\]]+"
+    r"(?:[ \t]+[^\s:\\/\"'<>|;,)\]]+\.[A-Za-z0-9]{1,8})*[\\/]?"
+)
+_MCP_UNC_PATH_RE = re.compile(
+    r"\\\\[^\s\\/'\"<>|;,)\]]+"
+    r"(?:[\\/](?:(?:[^:\\/\r\n\"'<>|;,()\[\]]|\([^\\/\r\n\"'<>|;,()]+\)|\[[^\\/\r\n\"'<>|;,\[\]]+\])+[\\/])*"
+    r"[^\s:\\/\"'<>|;,)\]]+(?:[ \t]+[^\s:\\/\"'<>|;,)\]]+\.[A-Za-z0-9]{1,8})*[\\/]?)?"
+)
+_MCP_UNIX_HOME_RE = re.compile(
+    r"(?i)/(?:Users|home)/(?:[^:/\r\n\"'<>|;,()\[\]]+/)*[^\s:/\"'<>|;,)\]]+[\\/]?"
+)
 _MCP_WEBHOOK_RE = re.compile(
     r"(https?://script\.google(?:usercontent)?\.com/(?:a/)?macros/s/)([^/\s\"'<>]+)",
     re.IGNORECASE,
@@ -200,6 +427,8 @@ _MCP_SECRET_PATTERNS = (
     (re.compile(r"\bsk-[0-9A-Za-z\-_]{10,}\b"), "<REDACTED_KEY>"),
     (re.compile(r"\bhf_[0-9A-Za-z]{10,}\b"), "<REDACTED_KEY>"),
     (re.compile(r"(?i)(Bearer\s+)([0-9A-Za-z\-_\.]{6,})"), r"\1***"),
+    (re.compile(r"(?i)(X-Clipper-Token['\":\s=]+)([^\s\"'<>|;,}\]]+)"), r"\1***"),
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^:@/\s\"'<>]+):([^@/\s\"'<>]+)@"), r"\1<REDACTED>@"),
     (
         re.compile(r"(?i)([?&](?:secret|key|api_key|apikey|token|access_token|auth|password)=)([^&\s\"'<>]+)"),
         r"\1***",
@@ -221,28 +450,107 @@ def _sanitize_no_sensitive_or_path(value: Any, max_len: int, *, replace_path_wit
     s = _MCP_WEBHOOK_RE.sub(r"\1<REDACTED>", s)
     for pat, repl in _MCP_SECRET_PATTERNS:
         s = pat.sub(repl, s)
+    if replace_path_with:
+        s = _MCP_QUOTED_WIN_PATH_RE.sub(lambda m: f"{m.group(1)}{replace_path_with}{m.group(1)}", s)
+    else:
+        s = _MCP_QUOTED_WIN_PATH_RE.sub("", s)
     s = _MCP_WIN_PATH_RE.sub(replace_path_with, s)
     s = _MCP_UNC_PATH_RE.sub(replace_path_with, s)
     s = _MCP_UNIX_HOME_RE.sub(replace_path_with, s)
     return s.strip()[:max_len]
 
 
+def _sanitize_recursive_payload(obj: Any, token: str = "", *, _depth: int = 0) -> Any:
+    """遞迴清洗直傳工具回傳資料：遮罩 Token、憑證、本機磁碟路徑並阻擋 NaN/Inf。"""
+    if _depth >= 12:
+        return "<TRUNCATED>"
+    if obj is None or isinstance(obj, bool):
+        return obj
+    if isinstance(obj, int):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else 0.0
+    if isinstance(obj, str):
+        return _sanitize_no_sensitive_or_path(_mask_token(obj, token), 2048)
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_recursive_payload(it, token, _depth=_depth + 1) for it in obj[:500]]
+    if isinstance(obj, dict):
+        out: Dict[str, Any] = {}
+        for k, v in list(obj.items())[:200]:
+            ck = _clean_text_strict(k, 100)
+            if not ck:
+                continue
+            out[ck] = _sanitize_recursive_payload(v, token, _depth=_depth + 1)
+        return out
+    return _sanitize_no_sensitive_or_path(_mask_token(str(obj), token), 500)
+
+
 def _validate_logical_stream_key(raw_key: Any, *, field_name: str = "stream_key") -> Tuple[bool, str]:
-    """嚴格驗證邏輯 stream_key（允許 yt:abc 等平台命名空間，拒絕任何本機路徑、斜線、.. 或控制字元）。"""
+    """嚴格驗證邏輯 stream_key（與 local_bridge.py 對齊：允許 yt:/tw_live:/bili_live:/queue:/x:<digits>，拒絕路徑、ADS、保留裝置名與控制字元）。"""
     if not isinstance(raw_key, str):
         return False, f"{field_name} 必須為非空字串。"
     s = raw_key.strip()
     if not s or len(s) > MAX_STREAM_KEY_LEN:
         return False, f"{field_name} 不可為空或超過長度上限（{MAX_STREAM_KEY_LEN} 字元）。"
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
-        return False, f"{field_name} 不可包含控制字元。"
-    if "\\" in s or "/" in s or ".." in s:
+    if _STREAM_KEY_UNSAFE_CHARS_RE.search(s) or any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return False, f"{field_name} 不可包含控制字元或不安全符號。"
+    if s in (".", "..") or "\\" in s or "/" in s or ".." in s:
         return False, f"基於安全護欄，{field_name} 僅接受邏輯識別碼，禁止傳入本機磁碟路徑或目錄符號。"
     if _MCP_WIN_PATH_RE.search(s) or _MCP_UNC_PATH_RE.search(s) or _MCP_UNIX_HOME_RE.search(s):
         return False, f"基於安全護欄，{field_name} 禁止包含任何本機磁碟路徑。"
-    if re.match(r"^[A-Za-z]:$", s):
-        return False, f"基於安全護欄，{field_name} 禁止包含磁碟機代號。"
+    if _is_windows_reserved_device_name(s):
+        return False, f"基於安全護欄，{field_name} 禁止使用 Windows 保留裝置名稱。"
+    if ":" in s:
+        if "$" in s or "::" in s or s.startswith(":") or s.endswith(":"):
+            return False, f"基於安全護欄，{field_name} 包含非法冒號或 ADS 語法。"
+        parts = s.split(":")
+        if len(parts) > 3:
+            return False, f"基於安全護欄，{field_name} 命名空間格式無效。"
+        prefix = parts[0]
+        if len(prefix) == 1:
+            if prefix != "x" or len(parts) != 2 or not parts[1].isascii() or not parts[1].isdigit():
+                return False, f"基於安全護欄，{field_name} 禁止包含磁碟機代號或單字元前綴。"
+        else:
+            if not _STREAM_KEY_PREFIX_RE.match(prefix) or _is_windows_reserved_device_name(prefix):
+                return False, f"基於安全護欄，{field_name} 命名空間前綴格式無效。"
+            for seg in parts[1:]:
+                if not seg or any(ch.isspace() for ch in seg) or _is_windows_reserved_device_name(seg):
+                    return False, f"基於安全護欄，{field_name} 區段包含空白或保留裝置名稱。"
     return True, s
+
+
+def _validate_logical_glossary_category(
+    raw_cat: Any,
+    *,
+    field_name: str = "category",
+    max_len: int = 120,
+    max_depth: int = MAX_GLOSSARY_DEPTH,
+) -> Tuple[bool, str]:
+    """嚴格驗證邏輯專名詞庫階層分類（允許有限層數的 ' / ' 分隔，每段嚴禁空段、前導／尾隨 /、\\、..、:、$、控制字元與 Windows 保留裝置名）。"""
+    if not isinstance(raw_cat, str):
+        return False, f"{field_name} 必須為非空字串。"
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_cat):
+        return False, f"{field_name} 不可包含控制字元。"
+    s = raw_cat.strip()
+    if not s or len(s) > max_len:
+        return False, f"{field_name} 不可為空或超過長度上限（{max_len} 字元）。"
+    if s.startswith("/") or s.endswith("/") or "\\" in s or ".." in s or ":" in s or "$" in s:
+        return False, f"{field_name} 格式無效（不可包含磁碟路徑、斜線起訖、冒號或目錄穿越符號）。"
+    raw_segments = s.split(" / ")
+    if not raw_segments or len(raw_segments) > max_depth:
+        return False, f"{field_name} 階層層數超過上限（最多 {max_depth} 層）。"
+    clean_segments: List[str] = []
+    for raw_seg in raw_segments:
+        seg = raw_seg.strip()
+        if not seg or seg in (".", "..") or "/" in seg or "\\" in seg or ".." in seg or ":" in seg or "$" in seg:
+            return False, f"{field_name} 包含空階層段、非法斜線或目錄穿越符號（母子階層僅允許以 ' / ' 分隔）。"
+        if _is_windows_reserved_device_name(seg):
+            return False, f"{field_name} 階層名稱不可使用 Windows 保留裝置名稱。"
+        clean_segments.append(seg)
+    normalized = " / ".join(clean_segments)
+    if len(normalized) > max_len:
+        return False, f"{field_name} 超過長度上限（{max_len} 字元）。"
+    return True, normalized
 
 
 def _sanitize_search_transcripts_payload(data: Any, max_items: int = MAX_SEARCH_TRANSCRIPTS_LIMIT) -> Dict[str, Any]:
@@ -250,19 +558,13 @@ def _sanitize_search_transcripts_payload(data: Any, max_items: int = MAX_SEARCH_
     src = data if isinstance(data, dict) else {}
     raw_items = src.get("items")
     cleaned: List[Dict[str, Any]] = []
-    cap = max(1, min(int(max_items), MAX_SEARCH_TRANSCRIPTS_LIMIT))
+    cap = _safe_nonneg_int(max_items, default=MAX_SEARCH_TRANSCRIPTS_LIMIT, min_val=1, max_val=MAX_SEARCH_TRANSCRIPTS_LIMIT)
     if isinstance(raw_items, list):
         for it in raw_items[:cap]:
             if not isinstance(it, dict):
                 continue
-            try:
-                s_val = round(max(0.0, float(it.get("start_sec") or 0.0)), 2)
-            except (TypeError, ValueError):
-                s_val = 0.0
-            try:
-                e_val = round(max(s_val, float(it.get("end_sec") if it.get("end_sec") is not None else s_val)), 2)
-            except (TypeError, ValueError):
-                e_val = s_val
+            s_val = _safe_finite_float(it.get("start_sec"), default=0.0, min_val=0.0, ndigits=2)
+            e_val = _safe_finite_float(it.get("end_sec"), default=s_val, min_val=s_val, ndigits=2)
             raw_src = _clean_text_strict(it.get("source"), 20).lower()
             norm_src = "chat" if raw_src == "chat" else "subtitle"
             cleaned.append(
@@ -276,10 +578,7 @@ def _sanitize_search_transcripts_payload(data: Any, max_items: int = MAX_SEARCH_
                     "text": _sanitize_no_sensitive_or_path(it.get("text"), MAX_SEARCH_TEXT_LEN, replace_path_with=""),
                 }
             )
-    try:
-        total = max(len(cleaned), int(src.get("total", len(cleaned)) or len(cleaned)))
-    except (TypeError, ValueError):
-        total = len(cleaned)
+    total = _safe_nonneg_int(src.get("total"), default=len(cleaned), min_val=len(cleaned))
     return {
         "ok": True,
         "query": _sanitize_no_sensitive_or_path(src.get("query"), MAX_TITLE_LEN, replace_path_with=""),
@@ -294,19 +593,13 @@ def _sanitize_transcript_payload(data: Any, max_items: int = MAX_TRANSCRIPT_LIMI
     src = data if isinstance(data, dict) else {}
     raw_segs = src.get("segments")
     cleaned: List[Dict[str, Any]] = []
-    cap = max(1, min(int(max_items), MAX_TRANSCRIPT_LIMIT))
+    cap = _safe_nonneg_int(max_items, default=MAX_TRANSCRIPT_LIMIT, min_val=1, max_val=MAX_TRANSCRIPT_LIMIT)
     if isinstance(raw_segs, list):
         for seg in raw_segs[:cap]:
             if not isinstance(seg, dict):
                 continue
-            try:
-                s_val = round(max(0.0, float(seg.get("start_sec") or 0.0)), 2)
-            except (TypeError, ValueError):
-                s_val = 0.0
-            try:
-                e_val = round(max(s_val, float(seg.get("end_sec") if seg.get("end_sec") is not None else s_val)), 2)
-            except (TypeError, ValueError):
-                e_val = s_val
+            s_val = _safe_finite_float(seg.get("start_sec"), default=0.0, min_val=0.0, ndigits=2)
+            e_val = _safe_finite_float(seg.get("end_sec"), default=s_val, min_val=s_val, ndigits=2)
             cleaned.append(
                 {
                     "start_sec": s_val,
@@ -314,10 +607,7 @@ def _sanitize_transcript_payload(data: Any, max_items: int = MAX_TRANSCRIPT_LIMI
                     "text": _sanitize_no_sensitive_or_path(seg.get("text"), MAX_TRANSCRIPT_TEXT_LEN, replace_path_with=""),
                 }
             )
-    try:
-        total_segs = max(len(cleaned), int(src.get("total_segments", len(cleaned)) or len(cleaned)))
-    except (TypeError, ValueError):
-        total_segs = len(cleaned)
+    total_segs = _safe_nonneg_int(src.get("total_segments"), default=len(cleaned), min_val=len(cleaned))
     return {
         "ok": True,
         "stream_key": _sanitize_no_sensitive_or_path(src.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
@@ -331,10 +621,7 @@ def _sanitize_transcript_payload(data: Any, max_items: int = MAX_TRANSCRIPT_LIMI
 def _sanitize_load_vod_payload(data: Any) -> Dict[str, Any]:
     """清洗 /api/load_vod 回傳摘要（絕不含本機硬碟路徑）。"""
     src = data if isinstance(data, dict) else {}
-    try:
-        clips_cnt = max(0, int(src.get("clips_count") or 0))
-    except (TypeError, ValueError):
-        clips_cnt = 0
+    clips_cnt = _safe_nonneg_int(src.get("clips_count"), default=0, min_val=0)
     return {
         "ok": bool(src.get("ok", True)),
         "stream_key": _sanitize_no_sensitive_or_path(src.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
@@ -376,15 +663,9 @@ def _sanitize_export_clips_payload(data: Any) -> Dict[str, Any]:
         "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
     }
     if "selected_count" in src:
-        try:
-            out["selected_count"] = max(0, int(src.get("selected_count") or 0))
-        except (TypeError, ValueError):
-            out["selected_count"] = 0
+        out["selected_count"] = _safe_nonneg_int(src.get("selected_count"), default=0, min_val=0)
     if "exported_count" in src:
-        try:
-            out["exported_count"] = max(0, int(src.get("exported_count") or 0))
-        except (TypeError, ValueError):
-            out["exported_count"] = 0
+        out["exported_count"] = _safe_nonneg_int(src.get("exported_count"), default=0, min_val=0)
     return out
 
 
@@ -413,10 +694,7 @@ def _sanitize_transcribe_payload(data: Any) -> Dict[str, Any]:
     raw_fn = _sanitize_no_sensitive_or_path(src.get("filename"), MAX_TITLE_LEN, replace_path_with="")
     if raw_fn:
         raw_fn = os.path.basename(raw_fn.replace("\\", "/"))
-    try:
-        spk = max(2, min(6, int(src.get("speakers") or 2)))
-    except (TypeError, ValueError):
-        spk = 2
+    spk = _safe_nonneg_int(src.get("speakers"), default=2, min_val=2, max_val=6)
     out: Dict[str, Any] = {
         "ok": bool(src.get("ok", True)),
         "queued": bool(src.get("queued", True)),
@@ -453,10 +731,7 @@ def _sanitize_glossary_list_payload(data: Any) -> Dict[str, Any]:
                     ce = _sanitize_no_sensitive_or_path(e, MAX_GLOSSARY_ENTRY_LEN, replace_path_with="")
                     if ce:
                         entries_clean.append(ce)
-            try:
-                cnt = max(len(entries_clean), int(g.get("entry_count", len(entries_clean)) or 0))
-            except (TypeError, ValueError):
-                cnt = len(entries_clean)
+            cnt = _safe_nonneg_int(g.get("entry_count"), default=len(entries_clean), min_val=len(entries_clean))
             cleaned.append(
                 {
                     "category": _sanitize_no_sensitive_or_path(g.get("category"), 120, replace_path_with=""),
@@ -489,8 +764,8 @@ def _sanitize_glossary_edit_payload(data: Any) -> Dict[str, Any]:
         "ok": bool(src.get("ok", True)),
         "action": _clean_text_strict(src.get("action"), 20),
         "category": _sanitize_no_sensitive_or_path(src.get("category"), 120, replace_path_with=""),
-        "added_count": max(0, int(src.get("added_count") or 0)),
-        "total_entries": max(len(entries_clean), int(src.get("total_entries") or len(entries_clean))),
+        "added_count": _safe_nonneg_int(src.get("added_count"), default=0, min_val=0),
+        "total_entries": _safe_nonneg_int(src.get("total_entries"), default=len(entries_clean), min_val=len(entries_clean)),
         "entries": entries_clean,
     }
 
@@ -518,10 +793,7 @@ def _sanitize_streamer_memory_payload(data: Any) -> Dict[str, Any]:
         for k, v in list(raw_counts.items())[:60]:
             ck = _sanitize_no_sensitive_or_path(k, 60, replace_path_with="")
             if ck:
-                try:
-                    term_counts[ck] = max(0, int(v))
-                except (TypeError, ValueError):
-                    pass
+                term_counts[ck] = _safe_nonneg_int(v, default=0, min_val=0)
     pos_clips: List[Dict[str, Any]] = []
     if isinstance(src.get("positive_clips"), list):
         for c in src["positive_clips"][:20]:
@@ -530,7 +802,7 @@ def _sanitize_streamer_memory_payload(data: Any) -> Dict[str, Any]:
                     {
                         "title": _sanitize_no_sensitive_or_path(c.get("title"), 100, replace_path_with=""),
                         "summary": _sanitize_no_sensitive_or_path(c.get("summary"), 160, replace_path_with=""),
-                        "duration": max(0, int(c.get("duration") or 0)),
+                        "duration": _safe_nonneg_int(c.get("duration"), default=0, min_val=0),
                     }
                 )
     neg_clips: List[Dict[str, Any]] = []
@@ -547,9 +819,9 @@ def _sanitize_streamer_memory_payload(data: Any) -> Dict[str, Any]:
     cal_clean: Optional[Dict[str, Any]] = None
     if isinstance(cal_raw, dict):
         cal_clean = {
-            "start_delta": float(cal_raw.get("start_delta") or 0.0),
-            "end_delta": float(cal_raw.get("end_delta") or 0.0),
-            "sample_count": max(0, int(cal_raw.get("sample_count") or 0)),
+            "start_delta": _safe_finite_float(cal_raw.get("start_delta"), default=0.0),
+            "end_delta": _safe_finite_float(cal_raw.get("end_delta"), default=0.0),
+            "sample_count": _safe_nonneg_int(cal_raw.get("sample_count"), default=0, min_val=0),
         }
     out: Dict[str, Any] = {
         "ok": bool(src.get("ok", True)),
@@ -559,7 +831,7 @@ def _sanitize_streamer_memory_payload(data: Any) -> Dict[str, Any]:
         "term_counts": term_counts,
         "positive_clips": pos_clips,
         "negative_clips": neg_clips,
-        "trim_sample_count": max(0, int(src.get("trim_sample_count") or 0)),
+        "trim_sample_count": _safe_nonneg_int(src.get("trim_sample_count"), default=0, min_val=0),
         "trim_calibration": cal_clean,
     }
     if src.get("action"):
@@ -576,7 +848,7 @@ def _sanitize_relay_or_collab_payload(data: Any) -> Dict[str, Any]:
     for m in raw_members[:MAX_PROJECT_MEMBERS]:
         if not isinstance(m, dict):
             continue
-        m_url = _clean_text_strict(m.get("url"), MAX_SOURCE_URL_LEN)
+        m_url = _sanitize_no_sensitive_or_path(m.get("url"), MAX_SOURCE_URL_LEN, replace_path_with="")
         if m_url and not m_url.lower().startswith(("http://", "https://")):
             m_url = ""
         cleaned_members.append(
@@ -584,7 +856,7 @@ def _sanitize_relay_or_collab_payload(data: Any) -> Dict[str, Any]:
                 "id": _clean_text_strict(m.get("id"), 64),
                 "name": _sanitize_no_sensitive_or_path(m.get("name"), MAX_STREAMER_LEN, replace_path_with=""),
                 "url": m_url,
-                "order": max(0, int(m.get("order") or 0)),
+                "order": _safe_nonneg_int(m.get("order"), default=0, min_val=0),
                 "role": _clean_text_strict(m.get("role"), 40),
                 "start_time": _clean_text_strict(m.get("start_time"), 64),
                 "status": _clean_text_strict(m.get("status"), 40),
@@ -622,24 +894,18 @@ def _sanitize_library_payload(data: Any, max_items: int = MAX_LIBRARY_LIMIT) -> 
     src = data if isinstance(data, dict) else {}
     raw_items = src.get("items")
     cleaned: List[Dict[str, Any]] = []
-    cap = max(1, min(int(max_items), MAX_LIBRARY_LIMIT))
+    cap = _safe_nonneg_int(max_items, default=MAX_LIBRARY_LIMIT, min_val=1, max_val=MAX_LIBRARY_LIMIT)
     if isinstance(raw_items, list):
         for it in raw_items[:cap]:
             if not isinstance(it, dict):
                 continue
-            raw_url = _clean_text_strict(it.get("source_url"), MAX_SOURCE_URL_LEN)
+            raw_url = _sanitize_no_sensitive_or_path(it.get("source_url"), MAX_SOURCE_URL_LEN, replace_path_with="")
             if raw_url and not raw_url.lower().startswith(("http://", "https://")):
                 raw_url = ""
             raw_kind = _clean_text_strict(it.get("kind"), 32).lower()
             kind = raw_kind if raw_kind in VALID_LIBRARY_KINDS else "vod"
-            try:
-                seg_cnt = max(0, int(it.get("segment_count") or 0))
-            except (TypeError, ValueError):
-                seg_cnt = 0
-            try:
-                clip_cnt = max(0, int(it.get("clip_count") or 0))
-            except (TypeError, ValueError):
-                clip_cnt = 0
+            seg_cnt = _safe_nonneg_int(it.get("segment_count"), default=0, min_val=0)
+            clip_cnt = _safe_nonneg_int(it.get("clip_count"), default=0, min_val=0)
             cleaned.append(
                 {
                     "stream_key": _sanitize_no_sensitive_or_path(it.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
@@ -652,10 +918,7 @@ def _sanitize_library_payload(data: Any, max_items: int = MAX_LIBRARY_LIMIT) -> 
                     "clip_count": clip_cnt,
                 }
             )
-    try:
-        total = max(len(cleaned), int(src.get("total", len(cleaned)) or len(cleaned)))
-    except (TypeError, ValueError):
-        total = len(cleaned)
+    total = _safe_nonneg_int(src.get("total"), default=len(cleaned), min_val=len(cleaned))
     return {
         "ok": True,
         "count": len(cleaned),
@@ -723,24 +986,35 @@ def _sanitize_env_install_payload(data: Any, fallback_component: str = "") -> Di
 
 
 def _sanitize_highlights_payload(data: Any) -> Dict[str, Any]:
-    """清洗 /api/highlights 回傳：移除控制字元並截斷標題／摘要長度，降低外部網頁／LLM 輸出夥帶超長提示詞注入風險。"""
+    """清洗 /api/highlights 回傳：嚴格欄位白名單、有限數值轉換、移除控制字元與敏感路徑。"""
     src = data if isinstance(data, dict) else {}
     raw_items = src.get("highlights")
     items: List[Dict[str, Any]] = []
     if isinstance(raw_items, list):
-        for it in raw_items[:MAX_HIGHLIGHT_ITEMS]:
+        for seq_idx, it in enumerate(raw_items[:MAX_HIGHLIGHT_ITEMS], start=1):
             if not isinstance(it, dict):
                 continue
-            row = dict(it)
-            row["title"] = _clean_text_strict(it.get("title"), MAX_TITLE_LEN)
-            row["reason"] = _clean_text_strict(it.get("reason"), MAX_HIGHLIGHT_REASON_LEN)
-            items.append(row)
-    out = dict(src)
-    out["title"] = _clean_text_strict(src.get("title"), MAX_TITLE_LEN)
-    out["url"] = _clean_text_strict(src.get("url"), 2048)
-    out["highlights"] = items
-    out["count"] = len(items)
-    return out
+            s_val = _safe_finite_float(it.get("start_sec"), default=0.0, min_val=0.0, ndigits=2)
+            e_val = _safe_finite_float(it.get("end_sec"), default=s_val, min_val=s_val, ndigits=2)
+            items.append(
+                {
+                    "index": _safe_nonneg_int(it.get("index"), default=seq_idx, min_val=1),
+                    "start_sec": s_val,
+                    "end_sec": e_val,
+                    "start_time": _clean_text_strict(it.get("start_time"), 32),
+                    "end_time": _clean_text_strict(it.get("end_time"), 32),
+                    "title": _sanitize_no_sensitive_or_path(it.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+                    "reason": _sanitize_no_sensitive_or_path(it.get("reason"), MAX_HIGHLIGHT_REASON_LEN, replace_path_with=""),
+                    "selected": bool(it.get("selected", True)),
+                }
+            )
+    return {
+        "ok": bool(src.get("ok", True)),
+        "title": _sanitize_no_sensitive_or_path(src.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+        "url": _sanitize_no_sensitive_or_path(src.get("url"), 2048, replace_path_with=""),
+        "highlights": items,
+        "count": len(items),
+    }
 
 
 def _sanitize_channels_payload(data: Any) -> Dict[str, Any]:
@@ -756,7 +1030,7 @@ def _sanitize_channels_payload(data: Any) -> Dict[str, Any]:
             aliases_clean: List[str] = []
             if isinstance(raw_aliases, list):
                 for a in raw_aliases[:MAX_CHANNEL_ALIASES]:
-                    ca = _clean_text_strict(a, MAX_CHANNEL_NAME_LEN)
+                    ca = _sanitize_no_sensitive_or_path(a, MAX_CHANNEL_NAME_LEN, replace_path_with="")
                     if ca:
                         aliases_clean.append(ca)
             raw_sources = ch.get("sources")
@@ -767,8 +1041,8 @@ def _sanitize_channels_payload(data: Any) -> Dict[str, Any]:
                     if cs:
                         sources_clean.append(cs)
             entry: Dict[str, Any] = {
-                "name": _clean_text_strict(ch.get("name"), MAX_CHANNEL_NAME_LEN),
-                "channel_url": _clean_text_strict(ch.get("channel_url"), MAX_CHANNEL_URL_LEN),
+                "name": _sanitize_no_sensitive_or_path(ch.get("name"), MAX_CHANNEL_NAME_LEN, replace_path_with=""),
+                "channel_url": _sanitize_no_sensitive_or_path(ch.get("channel_url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
                 "aliases": aliases_clean,
             }
             if sources_clean:
@@ -790,25 +1064,20 @@ def _sanitize_probe_channel_payload(data: Any) -> Dict[str, Any]:
         for it in raw_items[:MAX_PROBE_ITEMS]:
             if not isinstance(it, dict):
                 continue
-            try:
-                sched_ts = float(it.get("scheduled_start_ts") or 0.0)
-                if not math.isfinite(sched_ts) or sched_ts < 0.0:
-                    sched_ts = 0.0
-            except (TypeError, ValueError):
-                sched_ts = 0.0
+            sched_ts = _safe_finite_float(it.get("scheduled_start_ts"), default=0.0, min_val=0.0)
             items_clean.append(
                 {
-                    "title": _clean_text_strict(it.get("title"), MAX_TITLE_LEN),
+                    "title": _sanitize_no_sensitive_or_path(it.get("title"), MAX_TITLE_LEN, replace_path_with=""),
                     "status": _clean_text_strict(it.get("status"), 30),
                     "scheduled_start_ts": sched_ts,
                     "scheduled_start_time": _clean_text_strict(it.get("scheduled_start_time"), 64),
-                    "url": _clean_text_strict(it.get("url"), MAX_CHANNEL_URL_LEN),
+                    "url": _sanitize_no_sensitive_or_path(it.get("url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
                 }
             )
     return {
         "ok": bool(src.get("ok", True)),
-        "channel_name": _clean_text_strict(src.get("channel_name"), MAX_CHANNEL_NAME_LEN),
-        "channel_url": _clean_text_strict(src.get("channel_url"), MAX_CHANNEL_URL_LEN),
+        "channel_name": _sanitize_no_sensitive_or_path(src.get("channel_name"), MAX_CHANNEL_NAME_LEN, replace_path_with=""),
+        "channel_url": _sanitize_no_sensitive_or_path(src.get("channel_url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
         "resolved_from": _clean_text_strict(src.get("resolved_from"), 30),
         "count": len(items_clean),
         "items": items_clean,
@@ -823,22 +1092,22 @@ def _sanitize_schedule_payload(data: Any) -> Dict[str, Any]:
         "ok": bool(src.get("ok", True)),
         "schedule": {
             "id": _clean_text_strict(sched.get("id"), 64),
-            "url": _clean_text_strict(sched.get("url"), MAX_CHANNEL_URL_LEN),
+            "url": _sanitize_no_sensitive_or_path(sched.get("url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
             "mode": _clean_text_strict(sched.get("mode"), 40),
             "status": _clean_text_strict(sched.get("status"), 40),
-            "title": _clean_text_strict(sched.get("title"), MAX_TITLE_LEN),
-            "streamer": _clean_text_strict(sched.get("streamer"), MAX_CHANNEL_NAME_LEN),
+            "title": _sanitize_no_sensitive_or_path(sched.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+            "streamer": _sanitize_no_sensitive_or_path(sched.get("streamer"), MAX_CHANNEL_NAME_LEN, replace_path_with=""),
             "quality": _clean_text_strict(sched.get("quality"), 30),
-            "category": _clean_text_strict(sched.get("category"), MAX_CHANNEL_NAME_LEN),
-            "scheduled_start_ts": float(sched.get("scheduled_start_ts") or 0.0),
+            "category": _sanitize_no_sensitive_or_path(sched.get("category"), MAX_CHANNEL_NAME_LEN, replace_path_with=""),
+            "scheduled_start_ts": _safe_finite_float(sched.get("scheduled_start_ts"), default=0.0, min_val=0.0),
             "scheduled_start_time": _clean_text_strict(sched.get("scheduled_start_time"), 64),
-            "window_end_ts": float(sched.get("window_end_ts") or 0.0),
+            "window_end_ts": _safe_finite_float(sched.get("window_end_ts"), default=0.0, min_val=0.0),
             "window_end_time": _clean_text_strict(sched.get("window_end_time"), 64),
         },
     }
     if src.get("local_only"):
         out["local_only"] = True
-    warn = _clean_text_strict(src.get("local_only_warning"), 300)
+    warn = _sanitize_no_sensitive_or_path(src.get("local_only_warning"), 300, replace_path_with="")
     if warn:
         out["local_only_warning"] = warn
     return out
@@ -847,18 +1116,14 @@ def _sanitize_schedule_payload(data: Any) -> Dict[str, Any]:
 def _sanitize_relay_evidence(raw_ev: Any) -> Dict[str, Any]:
     """清洗磁碟實測下載證據（嚴格白名單，絕不暴露任何本機磁碟路徑）。"""
     ev = raw_ev if isinstance(raw_ev, dict) else {}
-    try:
-        sb = max(0, int(ev.get("size_bytes") or 0))
-    except (TypeError, ValueError):
-        sb = 0
-    try:
-        sm = round(max(0.0, float(ev.get("size_mb") if ev.get("size_mb") is not None else sb / (1024.0 * 1024.0))), 2)
-    except (TypeError, ValueError):
-        sm = 0.0
-    try:
-        streak = max(0, int(ev.get("missing_streak") or 0))
-    except (TypeError, ValueError):
-        streak = 0
+    sb = _safe_nonneg_int(ev.get("size_bytes"), default=0, min_val=0)
+    sm = _safe_finite_float(
+        ev.get("size_mb") if ev.get("size_mb") is not None else (sb / (1024.0 * 1024.0)),
+        default=0.0,
+        min_val=0.0,
+        ndigits=2,
+    )
+    streak = _safe_nonneg_int(ev.get("missing_streak"), default=0, min_val=0)
     return {
         "file_observed": bool(ev.get("file_observed", False)),
         "active_temp_file": bool(ev.get("active_temp_file", False)),
@@ -882,24 +1147,15 @@ def _sanitize_relay_job(raw_job: Any) -> Dict[str, Any]:
         for it in raw_items[:MAX_RELAY_STREAM_KEYS]:
             if not isinstance(it, dict):
                 continue
-            try:
-                prog = round(max(0.0, min(100.0, float(it.get("progress") or 0.0))), 1)
-            except (TypeError, ValueError):
-                prog = 0.0
+            prog = _safe_finite_float(it.get("progress"), default=0.0, min_val=0.0, max_val=100.0, ndigits=1)
             raw_hits = it.get("search_hits")
             clean_hits: List[Dict[str, Any]] = []
             if isinstance(raw_hits, list):
                 for h in raw_hits[:50]:
                     if not isinstance(h, dict):
                         continue
-                    try:
-                        hs = round(max(0.0, float(h.get("start_sec") or 0.0)), 2)
-                    except (TypeError, ValueError):
-                        hs = 0.0
-                    try:
-                        he = round(max(hs, float(h.get("end_sec") if h.get("end_sec") is not None else hs)), 2)
-                    except (TypeError, ValueError):
-                        he = hs
+                    hs = _safe_finite_float(h.get("start_sec"), default=0.0, min_val=0.0, ndigits=2)
+                    he = _safe_finite_float(h.get("end_sec"), default=hs, min_val=hs, ndigits=2)
                     clean_hits.append(
                         {
                             "stream_key": _sanitize_no_sensitive_or_path(h.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
@@ -923,10 +1179,7 @@ def _sanitize_relay_job(raw_job: Any) -> Dict[str, Any]:
                     "search_hits": clean_hits,
                 }
             )
-    try:
-        overall_prog = round(max(0.0, min(100.0, float(job.get("progress") or 0.0))), 1)
-    except (TypeError, ValueError):
-        overall_prog = 0.0
+    overall_prog = _safe_finite_float(job.get("progress"), default=0.0, min_val=0.0, max_val=100.0, ndigits=1)
     return {
         "job_id": _clean_text_strict(job.get("job_id"), 64),
         "status": _clean_text_strict(job.get("status"), 40),
@@ -978,16 +1231,39 @@ def _sanitize_relay_start_payload(data: Any) -> Dict[str, Any]:
 
 def _sanitize_relay_cancel_payload(data: Any) -> Dict[str, Any]:
     src = data if isinstance(data, dict) else {}
-    try:
-        cancelled_cnt = max(0, int(src.get("cancelled_items") or 0))
-    except (TypeError, ValueError):
-        cancelled_cnt = 0
+    cancelled_cnt = _safe_nonneg_int(src.get("cancelled_items"), default=0, min_val=0)
     return {
         "ok": bool(src.get("ok", True)),
         "cancelled_items": cancelled_cnt,
         "job": _sanitize_relay_job(src.get("job")),
         "message": _sanitize_no_sensitive_or_path(src.get("message"), 300, replace_path_with=""),
     }
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """嚴格禁止所有 3xx HTTP 重導向，防止跳出 127.0.0.1 並外洩 X-Clipper-Token。"""
+
+    def _block_redirect(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.HTTPError(
+            req.full_url,
+            int(code),
+            "Redirect blocked for local bridge",
+            headers,
+            None,
+        )
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        return self._block_redirect(req, fp, code, msg, headers)
+
+    def http_error_302(self, req: Any, fp: Any, code: int, msg: str, headers: Any) -> Any:
+        return self._block_redirect(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
 
 class BridgeClient:
@@ -999,35 +1275,80 @@ class BridgeClient:
         timeout_sec: float = BRIDGE_TIMEOUT_SEC,
     ) -> None:
         self.config_path = Path(config_path) if config_path is not None else _default_bridge_config_path()
-        self.timeout_sec = float(timeout_sec)
+        self.timeout_sec = _clamp_timeout_sec(timeout_sec)
         self._cached_sig: Optional[Tuple[int, int]] = None
         self._cached_port: int = DEFAULT_BRIDGE_PORT
         self._cached_token: str = ""
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            _NoRedirectHandler(),
+        )
 
     def load_config(self) -> Tuple[int, str]:
-        """動態讀取最新 port 與 token；檔案異動時自動重讀。"""
-        if not self.config_path.is_file():
-            raise RuntimeError(
-                "VTPulse local bridge pairing file (bridge_config.json) not found. "
-                "Please start VTPulse and make sure Local Bridge is enabled."
-            )
-        st = self.config_path.stat()
+        """動態讀取最新 port 與 token；檔案異動時自動重讀（拒 Symlink、限 64 KB、支援 UTF-8 BOM 與 Windows 暫態重試）。"""
+        try:
+            if self.config_path.is_symlink():
+                raise RuntimeError("Refusing to read bridge_config.json via symbolic link.")
+            if not self.config_path.is_file():
+                raise RuntimeError(
+                    "VTPulse local bridge pairing file (bridge_config.json) not found. "
+                    "Please start VTPulse and make sure Local Bridge is enabled."
+                )
+            st = self.config_path.stat()
+        except RuntimeError:
+            raise
+        except OSError as exc:
+            raise RuntimeError("Failed to access bridge_config.json.") from exc
+
+        if int(st.st_size) > MAX_BRIDGE_CONFIG_BYTES:
+            raise RuntimeError("bridge_config.json exceeds maximum allowed size (64 KB).")
+
         sig = (int(st.st_mtime_ns), int(st.st_size))
         if self._cached_sig != sig:
+            raw_bytes: Optional[bytes] = None
+            last_os_err: Optional[OSError] = None
+            for attempt in range(3):
+                try:
+                    if self.config_path.is_symlink():
+                        raise RuntimeError("Refusing to read bridge_config.json via symbolic link.")
+                    with open(self.config_path, "rb") as fh:
+                        raw_bytes = fh.read(MAX_BRIDGE_CONFIG_BYTES + 1)
+                    last_os_err = None
+                    break
+                except RuntimeError:
+                    raise
+                except PermissionError as exc:
+                    last_os_err = exc
+                    if attempt < 2:
+                        time.sleep(0.02)
+                except OSError as exc:
+                    last_os_err = exc
+                    break
+            if last_os_err is not None or raw_bytes is None:
+                raise RuntimeError("Failed to read bridge_config.json.") from last_os_err
+            if len(raw_bytes) > MAX_BRIDGE_CONFIG_BYTES:
+                raise RuntimeError("bridge_config.json exceeds maximum allowed size (64 KB).")
             try:
-                raw = json.loads(self.config_path.read_text(encoding="utf-8"))
-            except Exception as exc:
-                raise RuntimeError(f"Failed to parse bridge_config.json: {exc}") from exc
+                raw = json.loads(raw_bytes.decode("utf-8-sig"))
+            except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+                raise RuntimeError("Failed to parse bridge_config.json (invalid JSON).") from exc
             if not isinstance(raw, dict):
                 raise RuntimeError("Invalid bridge_config.json format (expected JSON object).")
+            raw_port = raw.get("port", DEFAULT_BRIDGE_PORT)
+            if isinstance(raw_port, bool):
+                raise RuntimeError("Invalid port in bridge_config.json.")
             try:
-                port = int(raw.get("port", DEFAULT_BRIDGE_PORT))
+                port = int(raw_port)
             except (TypeError, ValueError) as exc:
                 raise RuntimeError("Invalid port in bridge_config.json.") from exc
             if not (1024 <= port <= 65535):
                 raise RuntimeError("Port in bridge_config.json must be between 1024 and 65535.")
-            token = str(raw.get("token") or "").strip()
+            raw_token = raw.get("token")
+            if not isinstance(raw_token, str):
+                raise RuntimeError("Missing valid local bridge token in bridge_config.json. Please restart VTPulse.")
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_token):
+                raise RuntimeError("Invalid local bridge token in bridge_config.json (control characters are forbidden).")
+            token = raw_token.strip()
             if not token:
                 raise RuntimeError("Missing valid local bridge token in bridge_config.json. Please restart VTPulse.")
             self._cached_port = port
@@ -1043,7 +1364,7 @@ class BridgeClient:
         *,
         timeout_sec: Optional[float] = None,
     ) -> Tuple[int, Dict[str, Any]]:
-        """強制只向 127.0.0.1 發送本機橋接 HTTP 請求，並遮罩任何可能外洩的 Token。"""
+        """強制只向 127.0.0.1 發送本機橋接 HTTP 請求，禁用重導向並遮罩任何可能外洩的 Token 與本機路徑。"""
         port, token = self.load_config()
         clean_path = "/" + str(path or "").lstrip("/")
         url = f"http://{BRIDGE_HOST}:{port}{clean_path}"
@@ -1054,43 +1375,73 @@ class BridgeClient:
         }
         data: Optional[bytes] = None
         if payload is not None:
-            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            try:
+                data = json.dumps(payload, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except (TypeError, ValueError, UnicodeEncodeError) as exc:
+                safe_err = _sanitize_no_sensitive_or_path(_mask_token(str(exc), token), 300)
+                raise RuntimeError(f"Failed to encode local bridge request payload: {safe_err}") from exc
             headers["Content-Type"] = "application/json; charset=utf-8"
 
-        req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
-        eff_timeout = float(timeout_sec) if timeout_sec is not None else self.timeout_sec
+        eff_timeout = _clamp_timeout_sec(timeout_sec, default=self.timeout_sec) if timeout_sec is not None else self.timeout_sec
         try:
+            req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
             with self._opener.open(req, timeout=eff_timeout) as resp:
-                raw_body = resp.read(256 * 1024).decode("utf-8", errors="replace")
+                raw_bytes = resp.read(MAX_BRIDGE_RESPONSE_BYTES + 1)
                 status = int(resp.status)
         except urllib.error.HTTPError as exc:
             status = int(exc.code)
             try:
-                raw_body = exc.read(65536).decode("utf-8", errors="replace")
-            except Exception:
-                raw_body = ""
-            safe_body = _mask_token(raw_body, token)
+                if 300 <= status < 400:
+                    raise RuntimeError(
+                        f"VTPulse local bridge returned unexpected redirect (HTTP {status}); redirects are blocked."
+                    ) from exc
+                try:
+                    raw_body = exc.read(65536).decode("utf-8", errors="replace")
+                except Exception:
+                    raw_body = ""
+            finally:
+                try:
+                    exc.close()
+                except Exception:
+                    pass
+            masked_body = _mask_token(raw_body, token)
             try:
-                parsed_err = json.loads(safe_body) if safe_body.strip() else {}
-            except Exception:
-                parsed_err = {"ok": False, "error": safe_body or f"HTTP {status}"}
+                parsed_err = json.loads(masked_body) if masked_body.strip() else {"ok": False, "error": f"HTTP {status}"}
+            except (json.JSONDecodeError, ValueError, RecursionError):
+                safe_txt = _sanitize_no_sensitive_or_path(masked_body, 300)
+                parsed_err = {"ok": False, "error": safe_txt or f"HTTP {status}"}
             if not isinstance(parsed_err, dict):
-                parsed_err = {"ok": False, "error": str(parsed_err)}
-            if "error" in parsed_err:
-                parsed_err["error"] = _mask_token(str(parsed_err["error"]), token)
+                safe_txt = _sanitize_no_sensitive_or_path(_mask_token(str(parsed_err), token), 300)
+                parsed_err = {"ok": False, "error": safe_txt or f"HTTP {status}"}
+            else:
+                parsed_err = _sanitize_recursive_payload(parsed_err, token)
+                if "error" in parsed_err:
+                    parsed_err["error"] = _sanitize_no_sensitive_or_path(_mask_token(str(parsed_err["error"]), token), 600)
             return status, parsed_err
-        except (ConnectionRefusedError, urllib.error.URLError, TimeoutError, OSError) as exc:
-            safe_err = _mask_token(str(exc), token)
+        except (
+            ConnectionRefusedError,
+            urllib.error.URLError,
+            http.client.HTTPException,
+            TimeoutError,
+            OSError,
+            ValueError,
+            UnicodeEncodeError,
+        ) as exc:
+            safe_err = _sanitize_no_sensitive_or_path(_mask_token(str(exc), token), 300)
             raise RuntimeError(
                 f"Unable to connect to local VTPulse bridge (127.0.0.1:{port}). "
                 f"Please make sure VTPulse is running ({safe_err})."
             ) from exc
 
+        if len(raw_bytes) > MAX_BRIDGE_RESPONSE_BYTES:
+            raise RuntimeError("VTPulse local bridge response exceeded maximum allowed size (2 MB).")
+        raw_body = raw_bytes.decode("utf-8", errors="replace")
         safe_body = _mask_token(raw_body, token)
         try:
             parsed = json.loads(safe_body) if safe_body.strip() else {}
-        except Exception as exc:
-            raise RuntimeError(f"VTPulse local bridge returned non-JSON response: {safe_body[:160]}") from exc
+        except (json.JSONDecodeError, ValueError, RecursionError) as exc:
+            safe_snippet = _sanitize_no_sensitive_or_path(safe_body[:200], 160)
+            raise RuntimeError(f"VTPulse local bridge returned non-JSON response: {safe_snippet}") from exc
         if not isinstance(parsed, dict):
             parsed = {"ok": True, "data": parsed}
         return status, parsed
@@ -1546,26 +1897,26 @@ class VTPulseMCPServer:
                     "additionalProperties": False,
                 },
             },
-            {
-                "name": "vtpulse_install_env_component",
-                "description": f"透過官方白名單單鍵補齊缺失環境元件（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}；嚴禁自訂網址、路徑或任意指令；受僅本機模式與安裝互斥鎖保護）。",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "component": {
-                            "type": "string",
-                            "enum": list(VALID_ENV_INSTALL_COMPONENTS),
-                            "description": f"官方白名單元件鍵名（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}）。",
-                        },
-                    },
-                    "required": ["component"],
-                    "additionalProperties": False,
-                },
-            },
         ]
         if self.allow_pipeline:
             tools.extend(
                 [
+                    {
+                        "name": "vtpulse_install_env_component",
+                        "description": f"透過官方白名單單鍵補齊缺失環境元件（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}；嚴禁自訂網址、路徑或任意指令；受僅本機模式、安裝互斥鎖與 --allow-pipeline 保護）。",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": {
+                                "component": {
+                                    "type": "string",
+                                    "enum": list(VALID_ENV_INSTALL_COMPONENTS),
+                                    "description": f"官方白名單元件鍵名（僅允許：{', '.join(VALID_ENV_INSTALL_COMPONENTS)}）。",
+                                },
+                            },
+                            "required": ["component"],
+                            "additionalProperties": False,
+                        },
+                    },
                     {
                         "name": "vtpulse_load_vod",
                         "description": "依邏輯 stream_key 將本機直播庫對應場次的影片與配對素材安全載入至分頁 1（若分頁 1 正在下載／分析／切片則拒絕並回報忙碌；需啟用 --allow-pipeline）。",
@@ -1706,7 +2057,7 @@ class VTPulseMCPServer:
                                 "glossary_category": {
                                     "type": ["string", "null"],
                                     "maxLength": 120,
-                                    "description": "選填專名詞庫分類名稱（省略則依既有自動／覆寫邏輯）。",
+                                    "description": "選填專名詞庫分類名稱（支援以 ' / ' 指定母子階層；省略則依既有自動／覆寫邏輯）。",
                                 },
                                 "diarize_enabled": {
                                     "type": ["boolean", "null"],
@@ -1808,7 +2159,7 @@ class VTPulseMCPServer:
                                 "glossary_category": {
                                     "type": ["string", "null"],
                                     "maxLength": 120,
-                                    "description": "選填專名詞庫分類名稱。",
+                                    "description": "選填專名詞庫分類名稱（支援以 ' / ' 指定母子階層）。",
                                 },
                                 "diarize_enabled": {
                                     "type": ["boolean", "null"],
@@ -1873,9 +2224,9 @@ class VTPulseMCPServer:
 
     def _tool_ok(self, payload: Any) -> Dict[str, Any]:
         if isinstance(payload, str):
-            text = payload
+            text = _sanitize_no_sensitive_or_path(_mask_token(payload, self.bridge._cached_token), 8192)
         else:
-            text = json.dumps(payload, ensure_ascii=False, indent=2)
+            text = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
         return {
             "content": [{"type": "text", "text": text}],
             "isError": False,
@@ -1883,6 +2234,9 @@ class VTPulseMCPServer:
 
     def _tool_err(self, message: str) -> Dict[str, Any]:
         safe_msg = _mask_token(message, self.bridge._cached_token)
+        safe_msg = _sanitize_no_sensitive_or_path(safe_msg, 600)
+        if not safe_msg:
+            safe_msg = "操作失敗（詳細原因已去敏感化）。"
         return {
             "content": [{"type": "text", "text": safe_msg}],
             "isError": True,
@@ -1896,7 +2250,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"查詢狀態失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_get_highlights":
             try:
@@ -1934,7 +2288,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"排入網址失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_send_range":
             ok_url, url_or_err = _validate_public_http_url(arguments.get("url"))
@@ -1970,7 +2324,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"排入區間失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_send_urls_batch":
             raw_urls = arguments.get("urls")
@@ -1997,7 +2351,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"批次排入失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_add_marker":
             ok_url, url_or_err = _validate_public_http_url(arguments.get("url"))
@@ -2040,7 +2394,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"新增標記失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_stop":
             if not self.allow_stop:
@@ -2048,13 +2402,10 @@ class VTPulseMCPServer:
                     "已拒絕呼叫 vtpulse_stop：為防範提示詞注入誤停直播，此工具預設停用；需以 --allow-stop 或 VTPULSE_MCP_ALLOW_STOP=1 明確啟用。"
                 )
             raw_key = arguments.get("stream_key")
-            if not isinstance(raw_key, str):
-                return self._tool_err("stream_key 必須為非空字串。")
-            stream_key = raw_key.strip()
-            if not stream_key or len(stream_key) > MAX_STREAM_KEY_LEN:
-                return self._tool_err("stream_key 不可為空或超過長度上限。")
-            if any(ord(ch) < 32 or ord(ch) == 127 for ch in stream_key):
-                return self._tool_err("stream_key 不可包含控制字元。")
+            ok_sk, sk_or_err = _validate_logical_stream_key(raw_key, field_name="stream_key")
+            if not ok_sk:
+                return self._tool_err(sk_or_err)
+            stream_key = sk_or_err
             if stream_key.lower() in ("all", "vod") or "*" in stream_key or "?" in stream_key:
                 return self._tool_err(
                     "基於安全護欄，vtpulse_stop 僅允許停止單一明確 stream_key，禁止使用 all、vod 或萬用字元。"
@@ -2065,7 +2416,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"停止任務失敗（HTTP {status}）。"))
-            return self._tool_ok(data)
+            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_list_channels":
             raw_q = arguments.get("query")
@@ -2118,17 +2469,20 @@ class VTPulseMCPServer:
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"儲存主播設定失敗（HTTP {status}）。"))
             ch_obj = data.get("channel") if isinstance(data.get("channel"), dict) else {}
+            raw_ch_aliases = ch_obj.get("aliases")
+            safe_ch_aliases: List[str] = []
+            if isinstance(raw_ch_aliases, list):
+                for a in raw_ch_aliases[:MAX_CHANNEL_ALIASES]:
+                    ca = _sanitize_no_sensitive_or_path(a, MAX_CHANNEL_NAME_LEN, replace_path_with="")
+                    if ca:
+                        safe_ch_aliases.append(ca)
             return self._tool_ok(
                 {
                     "ok": True,
                     "channel": {
-                        "name": _clean_text_strict(ch_obj.get("name"), MAX_CHANNEL_NAME_LEN),
-                        "channel_url": _clean_text_strict(ch_obj.get("channel_url"), MAX_CHANNEL_URL_LEN),
-                        "aliases": [
-                            _clean_text_strict(a, MAX_CHANNEL_NAME_LEN)
-                            for a in (ch_obj.get("aliases") or [])[:MAX_CHANNEL_ALIASES]
-                            if _clean_text_strict(a, MAX_CHANNEL_NAME_LEN)
-                        ],
+                        "name": _sanitize_no_sensitive_or_path(ch_obj.get("name"), MAX_CHANNEL_NAME_LEN, replace_path_with=""),
+                        "channel_url": _sanitize_no_sensitive_or_path(ch_obj.get("channel_url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
+                        "aliases": safe_ch_aliases,
                         "updated": bool(ch_obj.get("updated", False)),
                     },
                 }
@@ -2139,7 +2493,7 @@ class VTPulseMCPServer:
             if not isinstance(raw_target, str) or not raw_target.strip():
                 return self._tool_err("target 必須為非空字串（頻道網址或主播名稱／綽號）。")
             target_str = raw_target.strip()
-            if "://" in target_str or target_str.lower().startswith(("http:", "https:", "file:", "ftp:")):
+            if _is_scheme_like_target(target_str):
                 ok_url, url_or_err = _validate_public_http_url(target_str)
                 if not ok_url:
                     return self._tool_err(url_or_err)
@@ -2178,7 +2532,7 @@ class VTPulseMCPServer:
                 if not isinstance(raw_target, str):
                     return self._tool_err("target 必須為字串。")
                 t_str = raw_target.strip()
-                if "://" in t_str or t_str.lower().startswith(("http:", "https:", "file:", "ftp:")):
+                if _is_scheme_like_target(t_str):
                     ok_t, t_or_err = _validate_public_http_url(t_str)
                     if not ok_t:
                         return self._tool_err(t_or_err)
@@ -2433,7 +2787,13 @@ class VTPulseMCPServer:
                         return self._tool_err("新增候選精華時必須提供非空 title。")
                     payload["title"] = clean_title
                     payload["reason"] = _clean_text_strict(arguments.get("reason"), MAX_HIGHLIGHT_REASON_LEN)
-                    payload["selected"] = True if arguments.get("selected") is None else bool(arguments.get("selected"))
+                    raw_sel = arguments.get("selected")
+                    if raw_sel is None:
+                        payload["selected"] = True
+                    elif isinstance(raw_sel, bool):
+                        payload["selected"] = raw_sel
+                    else:
+                        return self._tool_err("selected 必須為布林值。")
                 else:
                     if arguments.get("title") is not None:
                         clean_title = _clean_text_strict(arguments.get("title"), MAX_TITLE_LEN)
@@ -2523,11 +2883,10 @@ class VTPulseMCPServer:
                     "請至 VTPulse「系統設定 → 進階 MCP」勾選「允許外部 AI 操控剪輯與分析管線（--allow-pipeline）」並重新寫入設定檔後再使用。"
                 )
             raw_cat = arguments.get("category")
-            if not isinstance(raw_cat, str) or not raw_cat.strip():
-                return self._tool_err("category 必須為非空字串。")
-            cat_clean = _clean_text_strict(raw_cat, 120)
-            if not cat_clean or "\\" in cat_clean or ".." in cat_clean or re.match(r"^[A-Za-z]:", cat_clean):
-                return self._tool_err("category 格式無效（不可包含磁碟路徑或目錄穿越符號）。")
+            ok_cat, cat_or_err = _validate_logical_glossary_category(raw_cat, field_name="category", max_len=120)
+            if not ok_cat:
+                return self._tool_err(cat_or_err)
+            cat_clean = cat_or_err
             raw_entries = arguments.get("entries")
             clean_entries: List[str] = []
             if raw_entries is not None:
@@ -2657,9 +3016,14 @@ class VTPulseMCPServer:
                 return self._tool_err(sk_or_err)
             payload = {"stream_key": sk_or_err}
             if arguments.get("glossary_category") is not None and str(arguments.get("glossary_category")).strip() != "":
-                gc = _clean_text_strict(arguments.get("glossary_category"), 120)
-                if gc:
-                    payload["glossary_category"] = gc
+                ok_gc, gc_or_err = _validate_logical_glossary_category(
+                    arguments.get("glossary_category"),
+                    field_name="glossary_category",
+                    max_len=120,
+                )
+                if not ok_gc:
+                    return self._tool_err(gc_or_err)
+                payload["glossary_category"] = gc_or_err
             if arguments.get("diarize_enabled") is not None:
                 if not isinstance(arguments.get("diarize_enabled"), bool):
                     return self._tool_err("diarize_enabled 必須為布林值。")
@@ -2765,9 +3129,20 @@ class VTPulseMCPServer:
             raw_diar = arguments.get("diarize_enabled")
             if raw_diar is not None and not isinstance(raw_diar, bool):
                 return self._tool_err("diarize_enabled 必須為布林值。")
+            raw_gcat = arguments.get("glossary_category")
+            clean_gcat = ""
+            if raw_gcat is not None and str(raw_gcat).strip() != "":
+                ok_gc, gc_or_err = _validate_logical_glossary_category(
+                    raw_gcat,
+                    field_name="glossary_category",
+                    max_len=120,
+                )
+                if not ok_gc:
+                    return self._tool_err(gc_or_err)
+                clean_gcat = gc_or_err
             payload_relay: Dict[str, Any] = {
                 "stream_keys": clean_keys,
-                "glossary_category": _sanitize_no_sensitive_or_path(arguments.get("glossary_category"), 120, replace_path_with=""),
+                "glossary_category": clean_gcat,
                 "diarize_enabled": bool(raw_diar) if raw_diar is not None else False,
                 "search_query": _sanitize_no_sensitive_or_path(arguments.get("search_query"), MAX_TITLE_LEN, replace_path_with=""),
                 "on_error": on_err_str,
@@ -2835,87 +3210,136 @@ class VTPulseMCPServer:
 
         has_id = "id" in msg
         req_id = msg.get("id")
-        method = msg.get("method")
 
         # 任何沒有 id 的 JSON-RPC 通知（含 notifications/initialized）皆靜默處理，不可回傳任何內容
         if not has_id:
             return None
 
-        if not isinstance(method, str) or not method.strip():
+        if not _is_valid_jsonrpc_id(req_id):
             return {
                 "jsonrpc": "2.0",
-                "id": req_id,
-                "error": {"code": -32600, "message": "Invalid Request: missing method."},
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: id must be a string, number, or null."},
             }
 
-        params = msg.get("params")
-        if params is None:
-            params = {}
-        if not isinstance(params, dict):
+        if msg.get("jsonrpc") != "2.0":
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "error": {"code": -32602, "message": "Invalid params: expected JSON object."},
+                "error": {"code": -32600, "message": "Invalid Request: jsonrpc must be '2.0'."},
             }
 
-        if method == "initialize":
-            client_proto = str(params.get("protocolVersion") or "").strip() or DEFAULT_PROTOCOL_VERSION
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {
-                    "protocolVersion": client_proto,
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {
-                        "name": SERVER_NAME,
-                        "version": SERVER_VERSION,
+        try:
+            method = msg.get("method")
+            if not isinstance(method, str) or not method.strip():
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32600, "message": "Invalid Request: missing method."},
+                }
+
+            params = msg.get("params")
+            if params is None:
+                params = {}
+            if not isinstance(params, dict):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": "Invalid params: expected JSON object."},
+                }
+
+            if method == "initialize":
+                raw_proto = params.get("protocolVersion")
+                if raw_proto is None:
+                    client_proto = DEFAULT_PROTOCOL_VERSION
+                elif not isinstance(raw_proto, str):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid params: protocolVersion must be a string."},
+                    }
+                else:
+                    stripped_proto = raw_proto.strip()
+                    if len(stripped_proto) > MAX_PROTOCOL_VERSION_LEN:
+                        return {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "error": {
+                                "code": -32602,
+                                "message": f"Invalid params: protocolVersion exceeds maximum length ({MAX_PROTOCOL_VERSION_LEN}).",
+                            },
+                        }
+                    client_proto = _clean_text_strict(stripped_proto, MAX_PROTOCOL_VERSION_LEN) or DEFAULT_PROTOCOL_VERSION
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "protocolVersion": client_proto,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {
+                            "name": SERVER_NAME,
+                            "version": SERVER_VERSION,
+                        },
                     },
-                },
-            }
+                }
 
-        if method == "ping":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+            if method == "ping":
+                return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
-        if method == "tools/list":
-            return {
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "result": {"tools": self.get_tool_definitions()},
-            }
-
-        if method == "tools/call":
-            tool_name = params.get("name")
-            if not isinstance(tool_name, str) or not tool_name.strip():
+            if method == "tools/list":
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32602, "message": "Invalid params: missing tool name."},
+                    "result": {"tools": self.get_tool_definitions()},
                 }
-            tool_args = params.get("arguments")
-            if tool_args is None:
-                tool_args = {}
-            if not isinstance(tool_args, dict):
+
+            if method == "tools/call":
+                tool_name = params.get("name")
+                if not isinstance(tool_name, str) or not tool_name.strip():
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid params: missing tool name."},
+                    }
+                tool_args = params.get("arguments")
+                if tool_args is None:
+                    tool_args = {}
+                if not isinstance(tool_args, dict):
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32602, "message": "Invalid params: arguments must be a JSON object."},
+                    }
+                call_result = self._call_tool(tool_name.strip(), tool_args)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,
-                    "error": {"code": -32602, "message": "Invalid params: arguments must be a JSON object."},
+                    "result": call_result,
                 }
-            call_result = self._call_tool(tool_name.strip(), tool_args)
+
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,
-                "result": call_result,
+                "error": {"code": -32601, "message": f"Method not found: {_clean_text_strict(method, 100)}"},
             }
-
-        return {
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "error": {"code": -32601, "message": f"Method not found: {method}"},
-        }
+        except Exception as exc:
+            safe_exc = _sanitize_no_sensitive_or_path(_mask_token(str(exc), self.bridge._cached_token), 300)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32603, "message": f"Internal error: {safe_exc}"},
+            }
 
     def handle_raw_line(self, raw_line: str) -> Optional[Dict[str, Any]]:
         """解析單行 JSON-RPC 輸入並回傳回應物件（空白行或通知回傳 None）。"""
-        line = str(raw_line or "").strip()
+        raw_str = str(raw_line or "")
+        if len(raw_str.rstrip("\r\n")) > MAX_JSONRPC_LINE_CHARS:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32600, "message": "Invalid Request: JSON-RPC line exceeds maximum allowed length (1 MB)."},
+            }
+        line = raw_str.lstrip("\ufeff").strip()
         if not line:
             return None
         try:
@@ -2925,6 +3349,12 @@ class VTPulseMCPServer:
                 "jsonrpc": "2.0",
                 "id": None,
                 "error": {"code": -32700, "message": f"Parse error: {exc.msg}"},
+            }
+        except RecursionError:
+            return {
+                "jsonrpc": "2.0",
+                "id": None,
+                "error": {"code": -32700, "message": "Parse error: JSON nesting depth exceeded."},
             }
         return self.handle_message(parsed)
 
@@ -2943,9 +3373,9 @@ def _configure_utf8_stdio() -> Tuple[Any, Any, Any]:
         pass
     try:
         if hasattr(stdout, "reconfigure"):
-            stdout.reconfigure(encoding="utf-8", line_buffering=True)
+            stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True, newline="\n")
         elif hasattr(stdout, "buffer"):
-            stdout = io.TextIOWrapper(stdout.buffer, encoding="utf-8", line_buffering=True)
+            stdout = io.TextIOWrapper(stdout.buffer, encoding="utf-8", errors="replace", line_buffering=True, newline="\n")
     except Exception:
         pass
     try:
@@ -2957,27 +3387,73 @@ def _configure_utf8_stdio() -> Tuple[Any, Any, Any]:
 
 
 def serve_stdio(server: VTPulseMCPServer) -> int:
-    """以標準 stdio 逐行讀取 JSON-RPC 2.0 請求並輸出單行 JSON 回應。"""
+    """以標準 stdio 逐行讀取 JSON-RPC 2.0 請求並輸出單行 JSON 回應（含單行上限與優雅斷線處理）。"""
     stdin, stdout, stderr = _configure_utf8_stdio()
-    for raw_line in stdin:
-        try:
-            resp = server.handle_raw_line(raw_line)
-        except Exception as exc:
-            safe_exc = _mask_token(str(exc), server.bridge._cached_token)
-            try:
-                stderr.write(f"[vtpulse-mcp] unhandled error: {safe_exc}\n")
-                stderr.flush()
-            except Exception:
-                pass
-            resp = {
+    while True:
+        raw_line = stdin.readline(MAX_JSONRPC_LINE_CHARS + 1)
+        if not raw_line:
+            break
+        oversized = False
+        if len(raw_line) > MAX_JSONRPC_LINE_CHARS:
+            if not raw_line.endswith("\n"):
+                oversized = True
+                while True:
+                    chunk = stdin.readline(65536)
+                    if not chunk or chunk.endswith("\n"):
+                        break
+            elif len(raw_line.rstrip("\r\n")) > MAX_JSONRPC_LINE_CHARS:
+                oversized = True
+
+        if oversized:
+            resp: Optional[Dict[str, Any]] = {
                 "jsonrpc": "2.0",
                 "id": None,
-                "error": {"code": -32603, "message": f"Internal error: {safe_exc}"},
+                "error": {
+                    "code": -32600,
+                    "message": "Invalid Request: JSON-RPC line exceeds maximum allowed length (1 MB).",
+                },
             }
+        else:
+            try:
+                resp = server.handle_raw_line(raw_line)
+            except Exception as exc:
+                safe_exc = _sanitize_no_sensitive_or_path(
+                    _mask_token(str(exc), server.bridge._cached_token),
+                    300,
+                )
+                try:
+                    stderr.write(f"[vtpulse-mcp] unhandled error: {safe_exc}\n")
+                    stderr.flush()
+                except Exception:
+                    pass
+                resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32603, "message": f"Internal error: {safe_exc}"},
+                }
         if resp is not None:
-            line_out = json.dumps(resp, ensure_ascii=False, separators=(",", ":"))
-            stdout.write(line_out + "\n")
-            stdout.flush()
+            try:
+                line_out = json.dumps(resp, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            except (TypeError, ValueError):
+                fallback_id = resp.get("id") if isinstance(resp, dict) and _is_valid_jsonrpc_id(resp.get("id")) else None
+                line_out = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": fallback_id,
+                        "error": {"code": -32603, "message": "Internal error: failed to serialize response."},
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+            try:
+                stdout.write(line_out + "\n")
+                stdout.flush()
+            except BrokenPipeError:
+                return 0
+            except OSError as exc:
+                if getattr(exc, "errno", None) in (22, 32):
+                    return 0
+                raise
     return 0
 
 
@@ -3000,13 +3476,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--allow-pipeline",
         action="store_true",
         default=False,
-        help="顯式啟用分頁 1 剪輯與分析管線工具（vtpulse_load_vod、vtpulse_edit_highlights、vtpulse_run_analysis、vtpulse_export_clips，預設停用）。",
+        help="顯式啟用剪輯、分析與環境安裝等寫入／觸發型管線工具（預設停用）。",
     )
     parser.add_argument(
         "--timeout",
         type=float,
         default=BRIDGE_TIMEOUT_SEC,
-        help="本機橋接 HTTP 逾時秒數（預設 10 秒）。",
+        help="本機橋接 HTTP 逾時秒數（預設 10 秒，有效範圍 1～300 秒）。",
     )
     args = parser.parse_args(argv)
 
@@ -3016,7 +3492,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     allow_pipeline = bool(args.allow_pipeline or env_allow_pipeline)
     cfg_path = Path(args.config) if str(args.config or "").strip() else _default_bridge_config_path()
 
-    client = BridgeClient(config_path=cfg_path, timeout_sec=max(1.0, float(args.timeout)))
+    eff_timeout = _clamp_timeout_sec(args.timeout, default=BRIDGE_TIMEOUT_SEC)
+    client = BridgeClient(config_path=cfg_path, timeout_sec=eff_timeout)
     server = VTPulseMCPServer(client, allow_stop=allow_stop, allow_pipeline=allow_pipeline)
     return serve_stdio(server)
 
