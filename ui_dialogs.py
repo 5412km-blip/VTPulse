@@ -4034,6 +4034,7 @@ class AppUpdateDialog(tk.Toplevel):
         self._vtp_manual_show = True
         self._wrap_labels: List[ttk.Label] = []
         self._updating = False
+        self._closed = False
         self._cancel_event: Optional[threading.Event] = None
         self._manual_guide_expanded = False
 
@@ -4324,6 +4325,16 @@ class AppUpdateDialog(tk.Toplevel):
     def _start_auto_update(self) -> None:
         if self._updating:
             return
+        # 0. 防並發重開互踩同一個 staging_dir：確認前次背景更新執行緒已結束
+        prev_worker = getattr(self.app, "_auto_update_worker_thread", None)
+        if prev_worker is not None and callable(getattr(prev_worker, "is_alive", None)) and prev_worker.is_alive():
+            messagebox.showinfo(
+                t("update_dlg.title"),
+                t("update_dlg.err_update_already_running"),
+                parent=self,
+            )
+            return
+
         # 1. 僅本機模式立即攔截
         if self._is_local_only_active():
             messagebox.showinfo(
@@ -4354,6 +4365,7 @@ class AppUpdateDialog(tk.Toplevel):
 
         # 3. 偵測 .git 工作區時跳開發者防呆確認
         import app_updater
+        from version import sanitize_update_error_message
 
         if app_updater.is_git_checkout(self.app_dir):
             if not messagebox.askyesno(
@@ -4362,6 +4374,17 @@ class AppUpdateDialog(tk.Toplevel):
                 parent=self,
             ):
                 return
+
+        # 4. 通過阻塞確認彈窗後再次確認未切換為僅本機模式，且視窗尚未關閉
+        if self._closed or not self.winfo_exists():
+            return
+        if self._is_local_only_active():
+            messagebox.showinfo(
+                t("update_dlg.title"),
+                t("update_dlg.err_local_only"),
+                parent=self,
+            )
+            return
 
         tag_raw = (
             str(getattr(self.result, "tag_name", "") or "").strip()
@@ -4383,24 +4406,40 @@ class AppUpdateDialog(tk.Toplevel):
         self.status_var.set(t("update_dlg.status_downloading_init"))
 
         def _post_ui(fn: Callable[[], None]) -> None:
+            if self._closed:
+                return
             try:
-                if self.winfo_exists():
-                    self.after(0, fn)
+                self.after(0, fn)
             except (tk.TclError, RuntimeError):
                 pass
 
+        last_progress_state: List[Any] = [-2, 0.0]
+
         def _on_progress(downloaded: int, total: int) -> None:
+            now_mono = time.monotonic()
+            pct = min(100, max(0, int(downloaded * 100 // total))) if total > 0 else -1
+            is_boundary = downloaded <= 0 or (total > 0 and downloaded >= total)
+            last_pct, last_ts = last_progress_state[0], last_progress_state[1]
+            if not is_boundary:
+                if pct >= 0:
+                    if pct == last_pct and (now_mono - last_ts) < 0.25:
+                        return
+                    if (now_mono - last_ts) < 0.08:
+                        return
+                elif (now_mono - last_ts) < 0.12:
+                    return
+            last_progress_state[0] = pct
+            last_progress_state[1] = now_mono
+
             dl_txt = app_updater.format_bytes_human(downloaded)
             if total > 0:
-                pct = min(100, max(0, int(downloaded * 100 // total)))
                 tot_txt = app_updater.format_bytes_human(total)
                 msg = t("update_dlg.status_downloading_pct", downloaded=dl_txt, total=tot_txt, pct=pct)
             else:
-                pct = -1
                 msg = t("update_dlg.status_downloading_mb", downloaded=dl_txt)
 
             def _apply() -> None:
-                if not self.winfo_exists() or not self._updating:
+                if self._closed or not self.winfo_exists() or not self._updating:
                     return
                 if pct >= 0:
                     if str(self.progress_bar.cget("mode")) != "determinate":
@@ -4417,7 +4456,7 @@ class AppUpdateDialog(tk.Toplevel):
 
         def _on_status(msg: str) -> None:
             def _apply() -> None:
-                if not self.winfo_exists() or not self._updating:
+                if self._closed or not self.winfo_exists() or not self._updating:
                     return
                 self.status_var.set(msg)
 
@@ -4425,7 +4464,7 @@ class AppUpdateDialog(tk.Toplevel):
 
         def _enter_indeterminate(msg: str) -> None:
             def _apply() -> None:
-                if not self.winfo_exists() or not self._updating:
+                if self._closed or not self.winfo_exists() or not self._updating:
                     return
                 self.progress_bar.configure(mode="indeterminate")
                 self.progress_bar.start(12)
@@ -4441,7 +4480,7 @@ class AppUpdateDialog(tk.Toplevel):
                     asset_name=asset_name,
                     expected_size=asset_size,
                     sha256_url=sha256_url,
-                    local_only=False,
+                    local_only=None,
                     cancel_event=cancel_evt,
                     progress_cb=_on_progress,
                     status_cb=_on_status,
@@ -4458,23 +4497,22 @@ class AppUpdateDialog(tk.Toplevel):
                     raise app_updater.UpdateCancelledError(t("update_dlg.status_cancelled"))
 
                 def _handoff() -> None:
-                    if not self.winfo_exists():
+                    if self._closed or not self.winfo_exists():
                         return
                     if cancel_evt.is_set():
                         self._set_updating_ui_state(False)
                         self.status_var.set(t("update_dlg.status_cancelled"))
                         return
-                    self.status_var.set(t("update_dlg.status_restarting"))
-                    self.cancel_update_btn.configure(state="disabled")
-                    try:
-                        app_updater.launch_detached_updater(
-                            staged,
-                            app_dir=self.app_dir,
-                            parent_pid=os.getpid(),
-                        )
-                    except Exception as launch_exc:
+                    quit_fn = getattr(self.app, "_quit_for_auto_update", None)
+                    fallback_quit = getattr(self.app, "_shutdown_and_exit", None)
+                    effective_quit = (
+                        quit_fn
+                        if callable(quit_fn)
+                        else (fallback_quit if callable(fallback_quit) else None)
+                    )
+                    if effective_quit is None:
                         self._set_updating_ui_state(False)
-                        err_s = str(launch_exc)
+                        err_s = "quit callback unavailable"
                         self.status_var.set(t("update_dlg.status_failed", error=err_s))
                         messagebox.showwarning(
                             t("update_dlg.title"),
@@ -4482,28 +4520,56 @@ class AppUpdateDialog(tk.Toplevel):
                             parent=self,
                         )
                         return
-                    quit_fn = getattr(self.app, "_quit_for_auto_update", None)
-                    if callable(quit_fn):
-                        quit_fn()
-                    else:
-                        fallback_quit = getattr(self.app, "_shutdown_and_exit", None)
-                        if callable(fallback_quit):
-                            fallback_quit()
+
+                    self.status_var.set(t("update_dlg.status_restarting"))
+                    self.cancel_update_btn.configure(state="disabled")
+                    try:
+                        helper_proc = app_updater.launch_detached_updater(
+                            staged,
+                            app_dir=self.app_dir,
+                            parent_pid=os.getpid(),
+                        )
+                    except Exception as launch_exc:
+                        self._set_updating_ui_state(False)
+                        err_s = sanitize_update_error_message(launch_exc)
+                        self.status_var.set(t("update_dlg.status_failed", error=err_s))
+                        messagebox.showwarning(
+                            t("update_dlg.title"),
+                            t("update_dlg.failed_msg", error=err_s),
+                            parent=self,
+                        )
+                        return
+                    try:
+                        effective_quit()
+                    except Exception as quit_exc:
+                        try:
+                            if helper_proc is not None and helper_proc.poll() is None:
+                                helper_proc.terminate()
+                        except Exception:
+                            pass
+                        self._set_updating_ui_state(False)
+                        err_s = sanitize_update_error_message(quit_exc)
+                        self.status_var.set(t("update_dlg.status_failed", error=err_s))
+                        messagebox.showwarning(
+                            t("update_dlg.title"),
+                            t("update_dlg.failed_msg", error=err_s),
+                            parent=self,
+                        )
 
                 _post_ui(_handoff)
             except app_updater.UpdateCancelledError:
                 def _cancelled() -> None:
-                    if not self.winfo_exists():
+                    if self._closed or not self.winfo_exists():
                         return
                     self._set_updating_ui_state(False)
                     self.status_var.set(t("update_dlg.status_cancelled"))
 
                 _post_ui(_cancelled)
             except Exception as exc:
-                err_text = str(exc) or exc.__class__.__name__
+                err_text = sanitize_update_error_message(str(exc) or exc.__class__.__name__)
 
                 def _failed() -> None:
-                    if not self.winfo_exists():
+                    if self._closed or not self.winfo_exists():
                         return
                     self._set_updating_ui_state(False)
                     self.status_var.set(t("update_dlg.status_failed", error=err_text))
@@ -4514,8 +4580,19 @@ class AppUpdateDialog(tk.Toplevel):
                     )
 
                 _post_ui(_failed)
+            finally:
+                if getattr(self.app, "_auto_update_worker_thread", None) is threading.current_thread():
+                    try:
+                        self.app._auto_update_worker_thread = None
+                    except Exception:
+                        pass
 
-        threading.Thread(target=_worker, name="vtp-auto-updater", daemon=True).start()
+        worker_thread = threading.Thread(target=_worker, name="vtp-auto-updater", daemon=True)
+        try:
+            self.app._auto_update_worker_thread = worker_thread
+        except Exception:
+            pass
+        worker_thread.start()
 
     def _cancel_auto_update(self) -> None:
         if not self._updating:
@@ -4527,9 +4604,22 @@ class AppUpdateDialog(tk.Toplevel):
             self.status_var.set(t("update_dlg.status_cancelling"))
 
     def _open_release_page(self) -> None:
+        from version import (
+            ALLOWED_GITHUB_PAGE_HOSTS,
+            GITHUB_RELEASES_PAGE_URL,
+            is_official_github_url,
+        )
+
         url = str(getattr(self.result, "release_url", "") or "").strip()
-        if url.lower().startswith("https://"):
-            webbrowser.open(url)
+        target_url = (
+            url
+            if is_official_github_url(url, allowed_hosts=ALLOWED_GITHUB_PAGE_HOSTS)
+            else GITHUB_RELEASES_PAGE_URL
+        )
+        try:
+            webbrowser.open(target_url)
+        except Exception:
+            pass
 
     def _open_app_dir(self) -> None:
         target = str(self.app_dir)
@@ -4562,9 +4652,17 @@ class AppUpdateDialog(tk.Toplevel):
         self._on_close()
 
     def _on_close(self) -> None:
-        if self._updating and self._cancel_event is not None:
-            self._cancel_event.set()
+        if self._updating:
+            if not messagebox.askyesno(
+                t("update_dlg.confirm_cancel_close_title"),
+                t("update_dlg.confirm_cancel_close_msg"),
+                parent=self,
+            ):
+                return
+            if self._cancel_event is not None:
+                self._cancel_event.set()
             self._updating = False
+        self._closed = True
         if getattr(self.app, "_update_dialog_window", None) is self:
             self.app._update_dialog_window = None
         if self.winfo_exists():

@@ -19154,13 +19154,12 @@ class TestInAppAutoUpdater(unittest.TestCase):
             self.assertEqual(cmd_direct[0].lower().endswith("pythonw.exe"), True)
             self.assertEqual(cmd_direct[1].endswith("converter.py"), True)
 
-            # 3. requirements.txt 變動 -> 偵測為 True 並改走平台啟動腳本同步套件
+            # 3. requirements.txt 變動 -> 偵測為 True 並改走平台啟動腳本同步套件（#11 防 cmd 引號剝除注入）
             (payload_dir / "requirements.txt").write_text("requests==2.32.0\nnewpkg==1.0.0\n", encoding="utf-8")
             res_changed = app_updater.apply_staged_update(payload_dir, app_dir, backup_dir)
             self.assertTrue(res_changed.requirements_changed)
             cmd_bat = app_updater.resolve_relaunch_command(app_dir, requirements_changed=True, platform_name="win32")
-            self.assertEqual(cmd_bat[0], "cmd.exe")
-            self.assertTrue(cmd_bat[2].endswith("00_Windows Launch Tool.bat"))
+            self.assertEqual(cmd_bat, ["cmd.exe", "/d", "/c", "call", "00_Windows Launch Tool.bat"])
 
     def test_app_update_dialog_local_only_git_and_busy_guardrails_and_quit_hook(self) -> None:
         import tkinter as tk
@@ -19257,6 +19256,528 @@ class TestInAppAutoUpdater(unittest.TestCase):
         converter.ClipperApp._quit_for_auto_update(fake_app)
         self.assertIn("shutdown_and_exit", events)
         self.assertIn("quit", events)
+
+    def test_version_security_hardening_s01_fixes(self) -> None:
+        """驗證 S01 (#01-#05)：fail-closed SSRF、SHA 配對、回應上限、GitHub 網域驗證與時鐘邊界。"""
+        import builtins
+        import io
+        import math
+        import local_bridge
+        import version
+
+        # #01: local_bridge 無法匯入時 fail-closed（拒絕解析到內網 IP 與非官方重導向）
+        real_import = builtins.__import__
+
+        def _block_local_bridge(name, *args, **kwargs):
+            if name == "local_bridge":
+                raise ImportError("simulated missing local_bridge")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_local_bridge), \
+             mock.patch.object(version, "_is_public_host_resolved", return_value=False):
+            with self.assertRaises(ValueError):
+                version._default_https_json_fetcher(version.GITHUB_RELEASES_API_URL, 3.0, "VTPulse/1.0")
+
+        redir_handler = version._SafeGitHubApiRedirectHandler()
+        with self.assertRaises(ValueError):
+            redir_handler.redirect_request(
+                version.urllib.request.Request(version.GITHUB_RELEASES_API_URL),
+                None,
+                302,
+                "Found",
+                {},
+                "https://evil.example.com/api",
+            )
+
+        # #02: 不誤配他檔 .sha256、zipball_url 不配 release asset sidecar、支援 .sha256sums
+        res_mismatch_sha = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.4.0",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.4.0",
+                "assets": [
+                    {
+                        "name": "VTPulse-1.4.0.zip",
+                        "size": 1000,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.4.0/VTPulse-1.4.0.zip",
+                    },
+                    {
+                        "name": "other-tool.tar.gz.sha256",
+                        "size": 64,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.4.0/other-tool.tar.gz.sha256",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_mismatch_sha.sha256_url, "")
+
+        res_zipball_with_sidecar = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.4.1",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.4.1",
+                "zipball_url": "https://api.github.com/repos/5412km-blip/VTPulse/zipball/v1.4.1",
+                "assets": [
+                    {
+                        "name": "VTPulse-1.4.1.zip.sha256",
+                        "size": 64,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.4.1/VTPulse-1.4.1.zip.sha256",
+                    },
+                ],
+            },
+        )
+        self.assertEqual(res_zipball_with_sidecar.sha256_url, "")
+
+        res_sha256sums_sidecar = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.4.2",
+                "html_url": "https://github.com/5412km-blip/VTPulse/releases/tag/v1.4.2",
+                "assets": [
+                    {
+                        "name": "VTPulse-1.4.2.zip",
+                        "size": 1000,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.4.2/VTPulse-1.4.2.zip",
+                    },
+                    {
+                        "name": "VTPulse-1.4.2.zip.sha256sums",
+                        "size": 64,
+                        "browser_download_url": "https://github.com/5412km-blip/VTPulse/releases/download/v1.4.2/VTPulse-1.4.2.zip.sha256sums",
+                    },
+                ],
+            },
+        )
+        self.assertTrue(res_sha256sums_sidecar.sha256_url.endswith("/VTPulse-1.4.2.zip.sha256sums"))
+
+        # #03: 超大 API 回應遭上限阻擋
+        class _HugeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        oversized = b"{" + (b" " * (version.MAX_GITHUB_API_RESPONSE_BYTES + 128)) + b"}"
+        with mock.patch.object(local_bridge, "open_public_url", return_value=_HugeResp(oversized)):
+            res_huge = version.check_github_update(current_version="1.0.0", local_only=False)
+        self.assertEqual(res_huge.status, version.STATUS_ERROR)
+        self.assertIn("response_too_large", res_huge.error)
+
+        # #04: 非官方 api_url 被拒；非官方 html_url 安全退回 GITHUB_RELEASES_PAGE_URL
+        res_bad_api = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            api_url="https://evil.example.com/repos/latest",
+            fetcher=lambda *_a: {"tag_name": "v9.9.9"},
+        )
+        self.assertEqual(res_bad_api.status, version.STATUS_ERROR)
+        self.assertEqual(res_bad_api.error, "untrusted_api_url")
+
+        res_bad_html = version.check_github_update(
+            current_version="1.0.0",
+            local_only=False,
+            fetcher=lambda *_a: {
+                "tag_name": "v1.5.0",
+                "html_url": "https://phishing.example.com/release",
+            },
+        )
+        self.assertEqual(res_bad_html.release_url, version.GITHUB_RELEASES_PAGE_URL)
+
+        # #05: Inf/NaN 與未來時間戳（時鐘回撥）不卡死自動檢查冷卻
+        now = 1_800_000_000.0
+        for weird_last in (float("nan"), float("inf"), float("-inf"), now + 3600.0, -100.0):
+            self.assertTrue(
+                version.should_auto_check_update(True, False, weird_last, now_ts=now, env={}),
+                f"expected True for last_check_ts={weird_last!r}",
+            )
+        self.assertTrue(
+            version.should_auto_check_update(True, False, now - 90000.0, now_ts=now, cooldown_sec=float("nan"), env={})
+        )
+        self.assertFalse(math.isnan(now))
+
+    def test_app_updater_security_and_windows_hardening_s02_s03_fixes(self) -> None:
+        """驗證 S02/S03 (#06-#18)：埠鎖定、ADS/保留名、Zip Bomb、BOM、唯讀覆寫、PID 逾時中止與目錄清理。"""
+        import builtins
+        import stat
+        import subprocess
+        import time
+        import zipfile
+        import app_updater
+
+        # #06: 非 443 埠拒絕；local_bridge 缺失時 fail-closed
+        self.assertFalse(
+            app_updater.is_allowed_github_update_url("https://github.com:8443/5412km-blip/VTPulse.zip", check_dns=False)
+        )
+        self.assertTrue(
+            app_updater.is_allowed_github_update_url("https://github.com:443/5412km-blip/VTPulse.zip", check_dns=False)
+        )
+        real_import = builtins.__import__
+
+        def _block_local_bridge(name, *args, **kwargs):
+            if name == "local_bridge":
+                raise ImportError("simulated missing local_bridge")
+            return real_import(name, *args, **kwargs)
+
+        with mock.patch("builtins.__import__", side_effect=_block_local_bridge), \
+             mock.patch.object(app_updater, "_is_public_host_resolved", return_value=False):
+            self.assertFalse(
+                app_updater.is_allowed_github_update_url("https://github.com/5412km-blip/VTPulse.zip", check_dns=True)
+            )
+
+        # #07: 擋次段冒號（NTFS ADS）、尾點、尾空格、控制字元與 Windows 保留裝置名
+        unsafe_names = [
+            "browser_extension/bridge_config.json:ads",
+            "config.json.",
+            "config.json ",
+            "subdir/CON",
+            "subdir/nul.txt",
+            "subdir/COM1.py",
+            "bad\x07name.py",
+        ]
+        for uname in unsafe_names:
+            zi = zipfile.ZipInfo(uname)
+            with self.assertRaises(app_updater.UpdateSecurityError, msg=f"應攔截不安全名稱: {uname!r}"):
+                app_updater._validate_and_split_zip_member(zi)
+
+        # #09: UTF-8 BOM 剝除
+        digest = "a" * 64
+        bom_text = f"\ufeff{digest}  VTPulse-1.2.0.zip\n"
+        self.assertEqual(app_updater.parse_sha256_for_asset(bom_text, "VTPulse-1.2.0.zip"), digest)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+
+            # #08: Zip Bomb 成員數與未壓縮大小上限 + 驗證可取消
+            bomb_zip = base / "bomb.zip"
+            with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("converter.py", "A" * 4096)
+                zf.writestr("version.py", "B" * 4096)
+            with self.assertRaises(app_updater.UpdateVerificationError):
+                app_updater._verify_zip_archive_safe(bomb_zip, max_members=1)
+            with self.assertRaises(app_updater.UpdateVerificationError):
+                app_updater._verify_zip_archive_safe(bomb_zip, max_uncompressed_bytes=1024)
+            with self.assertRaises(app_updater.UpdateVerificationError):
+                app_updater.stage_update_zip(bomb_zip, base / "out_bomb", max_uncompressed_bytes=1024)
+            cancel_evt = threading.Event()
+            cancel_evt.set()
+            with self.assertRaises(app_updater.UpdateCancelledError):
+                app_updater._verify_zip_archive_safe(bomb_zip, cancel_event=cancel_evt)
+
+            # #14: apply_staged_update 拒絕缺失或空 payload_dir
+            app_dir = base / "VTP (Test) & Dir"
+            app_dir.mkdir()
+            (app_dir / "converter.py").write_text("OLD", encoding="utf-8")
+            (app_dir / "version.py").write_text('APP_VERSION = "1.0.0"\n', encoding="utf-8")
+            (app_dir / "00_Windows Launch Tool.bat").write_text("@echo off\r\n", encoding="utf-8")
+            with self.assertRaises(app_updater.UpdateVerificationError):
+                app_updater.apply_staged_update(base / "nonexistent_payload", app_dir, base / "bak1")
+            empty_payload = base / "empty_payload"
+            empty_payload.mkdir()
+            with self.assertRaises(app_updater.UpdateVerificationError):
+                app_updater.apply_staged_update(empty_payload, app_dir, base / "bak2")
+
+            # #11: 含括號與 & 的安裝路徑仍產生安全的 /d /c call 相對檔名指令
+            cmd_bat = app_updater.resolve_relaunch_command(app_dir, requirements_changed=True, platform_name="win32")
+            self.assertEqual(cmd_bat, ["cmd.exe", "/d", "/c", "call", "00_Windows Launch Tool.bat"])
+
+            # #17: Windows 唯讀屬性不阻礙原子覆寫與備份清理
+            ro_target = app_dir / "converter.py"
+            os.chmod(str(ro_target), stat.S_IREAD)
+            valid_payload = base / "valid_payload"
+            valid_payload.mkdir()
+            (valid_payload / "converter.py").write_text("NEW_OVER_RO", encoding="utf-8")
+            (valid_payload / "version.py").write_text('APP_VERSION = "1.9.0"\n', encoding="utf-8")
+            res_ro = app_updater.apply_staged_update(valid_payload, app_dir, base / "bak_ro")
+            self.assertEqual((app_dir / "converter.py").read_text(encoding="utf-8"), "NEW_OVER_RO")
+            self.assertFalse((base / "bak_ro" / "rollback_manifest.json").exists())
+            self.assertIn("converter.py", res_ro.updated_files)
+
+            # #16 & #18: launch_detached_updater 驗證 cwd=app_dir、移除 DETACHED_PROCESS、含 parent_create_time
+            staging_root = app_dir / "cache" / "update_staging" / "v1.9.0"
+            staged_payload = staging_root / "payload"
+            staged_payload.mkdir(parents=True, exist_ok=True)
+            (staged_payload / "converter.py").write_text("HELPER_NEW", encoding="utf-8")
+            (staged_payload / "version.py").write_text('APP_VERSION = "1.9.0"\n', encoding="utf-8")
+            staged_obj = app_updater.StagedUpdate(
+                tag="v1.9.0",
+                staging_root=staging_root,
+                payload_dir=staged_payload,
+                zip_path=staging_root / "update.zip",
+                file_count=2,
+                skipped_protected=(),
+                sha256_verified=True,
+            )
+            captured_popen: dict[str, Any] = {}
+
+            def _capture_popen(cmd, **kwargs):
+                captured_popen["cmd"] = cmd
+                captured_popen["kwargs"] = kwargs
+                return mock.Mock()
+
+            with mock.patch.object(app_updater.subprocess, "Popen", side_effect=_capture_popen):
+                app_updater.launch_detached_updater(staged_obj, app_dir=app_dir, parent_pid=os.getpid(), wait_timeout_sec=1.0)
+
+            self.assertEqual(Path(captured_popen["kwargs"]["cwd"]).resolve(), app_dir.resolve())
+            if sys.platform == "win32":
+                cflags = int(captured_popen["kwargs"]["creationflags"])
+                self.assertTrue(cflags & getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+                self.assertTrue(cflags & getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+                self.assertFalse(cflags & getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+            job_data = json.loads((staging_root / "_vtpulse_update_job.json").read_text(encoding="utf-8"))
+            if sys.platform == "win32":
+                self.assertIsNotNone(job_data.get("parent_create_time"))
+
+            # #12: 實跑小助手，父行程存活逾時時安全中止、不覆寫目標並寫入錯誤紀錄
+            job_data["wait_timeout_sec"] = 0.5
+            job_path = staging_root / "_vtpulse_update_job.json"
+            job_path.write_text(json.dumps(job_data), encoding="utf-8")
+            helper_script = staging_root / "_vtpulse_apply_update.py"
+            proc_timeout = subprocess.run(
+                [sys.executable, str(helper_script), str(job_path)],
+                cwd=str(app_dir),
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc_timeout.returncode, 1)
+            self.assertEqual((app_dir / "converter.py").read_text(encoding="utf-8"), "NEW_OVER_RO")
+            self.assertTrue((app_dir / "cache" / "update_error.log").is_file())
+            self.assertTrue((app_dir / "cache" / "update_last_error.json").is_file())
+
+            # #18: 父行程為 0（已結束）時，小助手覆寫成功並完整移除 staging_root 空夾（不因 cwd 鎖定殘留）
+            job_data["parent_pid"] = 0
+            job_data["fallback_python"] = sys.executable
+            relaunch_marker = app_dir / "relaunched.ok"
+            # 建立無害測試 converter.py 於 payload 以驗證重啟後迅速退出，避免鎖住 TemporaryDirectory
+            (staged_payload / "converter.py").write_text(
+                "from pathlib import Path\nPath('relaunched.ok').write_text('ok', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            job_path.write_text(json.dumps(job_data), encoding="utf-8")
+            proc_ok = subprocess.run(
+                [sys.executable, str(helper_script), str(job_path)],
+                cwd=str(app_dir),
+                capture_output=True,
+                timeout=15,
+            )
+            self.assertEqual(proc_ok.returncode, 0)
+            self.assertIn("relaunched.ok", (app_dir / "converter.py").read_text(encoding="utf-8"))
+            self.assertFalse(staging_root.exists())
+            # 等待背景重啟之測試 converter.py 寫入標記並釋放 cwd Handle，確保 TemporaryDirectory 順利清理
+            wait_deadline = time.monotonic() + 5.0
+            while not relaunch_marker.is_file() and time.monotonic() < wait_deadline:
+                time.sleep(0.05)
+            self.assertTrue(relaunch_marker.is_file())
+            time.sleep(0.25)
+
+    def test_ui_update_dialog_and_manual_check_hardening_s04_fixes(self) -> None:
+        """驗證 S04 (#19-#25)：四語新鍵、錯誤脫敏、網域防護、確認後重驗本機模式、關閉防呆與手動檢查復原。"""
+        import time
+        import tkinter as tk
+        import i18n
+        import ui_dialogs
+        import version
+
+        # 四語新鍵完整對齊
+        for key in (
+            "update_dlg.confirm_cancel_close_title",
+            "update_dlg.confirm_cancel_close_msg",
+            "update_dlg.err_update_already_running",
+        ):
+            for lang in i18n.SUPPORTED_LANGUAGES:
+                val = i18n.t_for_lang(key, lang)
+                self.assertTrue(val.strip(), f"{lang} 缺少 {key}")
+                self.assertNotEqual(val, key, f"{lang} 裸露 Key: {key}")
+
+        # #23: 錯誤訊息脫敏（代理帳密與使用者家目錄路徑）
+        raw_err = r"Tunnel error via http://alice:s3cr3t@proxy.corp:8080 reading C:\Users\Alice\AppData\Local\temp.zip"
+        sanitized = version.sanitize_update_error_message(raw_err)
+        self.assertNotIn("s3cr3t", sanitized)
+        self.assertNotIn("alice:", sanitized)
+        self.assertIn("<redacted>@", sanitized)
+        self.assertNotIn("Alice", sanitized)
+        self.assertIn("<USER_HOME>", sanitized)
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                fake_app_dir = Path(td)
+                root.local_only_privacy_var = tk.BooleanVar(value=False)
+
+                # #20: _open_release_page 攔截非 GitHub 網域並安全退回官方 Releases 頁
+                evil_res = version.UpdateCheckResult(
+                    status=version.STATUS_UPDATE_AVAILABLE,
+                    current_version="1.0.0",
+                    latest_version="1.2.0",
+                    release_url="https://evil.example.com/phishing",
+                    download_url="https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/VTPulse-1.2.0.zip",
+                    asset_name="VTPulse-1.2.0.zip",
+                    tag_name="v1.2.0",
+                )
+                dlg = ui_dialogs.AppUpdateDialog(root, evil_res, parent=root, app_dir=fake_app_dir)
+                root.update()
+                try:
+                    with mock.patch.object(ui_dialogs.webbrowser, "open") as mock_open:
+                        dlg._open_release_page()
+                        mock_open.assert_called_once_with(version.GITHUB_RELEASES_PAGE_URL)
+
+                    # #21: 確認彈窗過程中切換為僅本機模式 -> 二次檢查直接攔截，不啟動執行緒
+                    (fake_app_dir / ".git").mkdir()
+
+                    def _toggle_local_only_and_confirm(*_a, **_kw):
+                        root.local_only_privacy_var.set(True)
+                        return True
+
+                    with mock.patch.object(ui_dialogs.messagebox, "askyesno", side_effect=_toggle_local_only_and_confirm), \
+                         mock.patch.object(ui_dialogs.messagebox, "showinfo") as mock_info, \
+                         mock.patch.object(ui_dialogs.threading, "Thread") as mock_thread:
+                        dlg._start_auto_update()
+                        mock_info.assert_called_once()
+                        mock_thread.assert_not_called()
+
+                    # #24: 更新進行中按關閉需確認，選「否」不關閉視窗；且舊執行緒存活時禁止重開第二條更新
+                    root.local_only_privacy_var.set(False)
+                    dlg._updating = True
+                    dlg._cancel_event = threading.Event()
+                    with mock.patch.object(ui_dialogs.messagebox, "askyesno", return_value=False) as mock_ask:
+                        dlg._on_close()
+                        mock_ask.assert_called_once()
+                        self.assertTrue(dlg.winfo_exists())
+                        self.assertTrue(dlg._updating)
+                    dlg._updating = False
+
+                    alive_thread = mock.Mock()
+                    alive_thread.is_alive.return_value = True
+                    root._auto_update_worker_thread = alive_thread
+                    with mock.patch.object(ui_dialogs.messagebox, "showinfo") as mock_busy_info, \
+                         mock.patch.object(ui_dialogs.threading, "Thread") as mock_thread:
+                        dlg._start_auto_update()
+                        mock_busy_info.assert_called_once()
+                        mock_thread.assert_not_called()
+                    root._auto_update_worker_thread = None
+                finally:
+                    dlg._updating = False
+                    if dlg.winfo_exists():
+                        dlg._on_close()
+
+                # #19 & #25: 測試背景執行緒不呼叫 winfo_exists()、進度回報節流、以及無關閉回呼時不啟動小助手
+                import app_updater as _au
+
+                root_no_quit = tk.Toplevel(root)
+                root_no_quit.withdraw()
+                root_no_quit.local_only_privacy_var = tk.BooleanVar(value=False)
+                dlg_flow = ui_dialogs.AppUpdateDialog(root_no_quit, evil_res, parent=root_no_quit, app_dir=fake_app_dir)
+                root.update()
+                try:
+                    main_tid = threading.get_ident()
+                    bg_winfo_calls: list[int] = []
+                    orig_winfo = dlg_flow.winfo_exists
+
+                    def _spy_winfo_exists():
+                        if threading.get_ident() != main_tid:
+                            bg_winfo_calls.append(threading.get_ident())
+                        return orig_winfo()
+
+                    progress_posts = [0]
+                    orig_after = dlg_flow.after
+
+                    def _spy_after(ms, func=None, *args):
+                        if func is not None:
+                            progress_posts[0] += 1
+                        return orig_after(ms, func, *args)
+
+                    def _fake_download(url, staging_dir, **kwargs):
+                        self.assertIsNone(kwargs.get("local_only"))
+                        cb = kwargs.get("progress_cb")
+                        if cb:
+                            for i in range(0, 200):
+                                cb(i * 1024, 200 * 1024)
+                            cb(200 * 1024, 200 * 1024)
+                        zp = Path(staging_dir) / "update.zip"
+                        zp.parent.mkdir(parents=True, exist_ok=True)
+                        zp.write_bytes(b"PK")
+                        return zp, True
+
+                    fake_staged = _au.StagedUpdate(
+                        tag="v1.2.0",
+                        staging_root=fake_app_dir / "cache" / "update_staging" / "v1.2.0",
+                        payload_dir=fake_app_dir / "cache" / "update_staging" / "v1.2.0" / "payload",
+                        zip_path=fake_app_dir / "cache" / "update_staging" / "v1.2.0" / "update.zip",
+                        file_count=2,
+                        skipped_protected=(),
+                        sha256_verified=True,
+                    )
+                    with mock.patch.object(dlg_flow, "winfo_exists", side_effect=_spy_winfo_exists), \
+                         mock.patch.object(dlg_flow, "after", side_effect=_spy_after), \
+                         mock.patch.object(_au, "is_git_checkout", return_value=False), \
+                         mock.patch.object(_au, "download_update_archive", side_effect=_fake_download), \
+                         mock.patch.object(_au, "stage_update_zip", return_value=fake_staged), \
+                         mock.patch.object(_au, "launch_detached_updater") as mock_launch, \
+                         mock.patch.object(ui_dialogs.messagebox, "showwarning") as mock_no_quit_warn:
+                        dlg_flow._start_auto_update()
+                        wt = getattr(root_no_quit, "_auto_update_worker_thread", None)
+                        pump_deadline = time.monotonic() + 5.0
+
+                        def _poll_done() -> None:
+                            if ((wt is None or not wt.is_alive()) and mock_no_quit_warn.call_count > 0) or (
+                                time.monotonic() >= pump_deadline
+                            ):
+                                root.quit()
+                                return
+                            root.after(20, _poll_done)
+
+                        root.after(20, _poll_done)
+                        root.mainloop()
+                        self.assertEqual(bg_winfo_calls, [])
+                        self.assertLess(progress_posts[0], 50)
+                        mock_launch.assert_not_called()
+                        mock_no_quit_warn.assert_called_once()
+                        self.assertFalse(dlg_flow._updating)
+                finally:
+                    dlg_flow._updating = False
+                    if dlg_flow.winfo_exists():
+                        dlg_flow._on_close()
+                    if root_no_quit.winfo_exists():
+                        root_no_quit.destroy()
+
+                # #22: check_for_updates_manual 背景執行緒拋出非預期例外時仍復原旗標與按鈕
+                from tkinter import ttk as _ttk
+
+                btn = _ttk.Button(root, text="Check")
+                fake_self = mock.Mock()
+                fake_self._manual_update_checking = False
+                fake_self._shutdown_started = False
+                fake_self.local_only_privacy_var = tk.BooleanVar(value=False)
+                fake_self.winfo_exists.return_value = True
+                scheduled_cbs: list[Any] = []
+                fake_self.after.side_effect = lambda _ms, cb: scheduled_cbs.append(cb)
+
+                class _ImmediateThread:
+                    def __init__(self, target, **_kw):
+                        self._target = target
+
+                    def start(self):
+                        self._target()
+
+                with mock.patch.object(version, "check_github_update", side_effect=RuntimeError("http://u:pw@p:80 boom")), \
+                     mock.patch.object(converter.threading, "Thread", _ImmediateThread), \
+                     mock.patch.object(converter.messagebox, "showwarning") as mock_warn:
+                    converter.ClipperApp.check_for_updates_manual(fake_self, parent=root, button=btn)
+                    self.assertEqual(len(scheduled_cbs), 1)
+                    scheduled_cbs[0]()
+                    self.assertFalse(fake_self._manual_update_checking)
+                    self.assertEqual(str(btn.cget("state")), "normal")
+                    mock_warn.assert_called_once()
+                    warn_msg = mock_warn.call_args[0][1]
+                    self.assertNotIn("u:pw@", warn_msg)
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
 
     def test_long_vod_trim_qt_no_false_out_of_segment_clamp_and_i18n_warn(self) -> None:
         """驗證 4 小時長片（含 Emoji／全形空白檔名）開啟 trim_qt 不誤觸 out_of_segment_warn、保留原始區間，且四語警告鍵正確翻譯。"""

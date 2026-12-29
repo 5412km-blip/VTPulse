@@ -6797,9 +6797,12 @@ class ClipperApp(tk.Tk):
 
         from version import (
             APP_VERSION,
+            STATUS_ERROR,
             STATUS_LOCAL_ONLY,
             STATUS_UP_TO_DATE,
+            UpdateCheckResult,
             check_github_update,
+            sanitize_update_error_message,
             should_notify_update,
         )
 
@@ -6812,7 +6815,14 @@ class ClipperApp(tk.Tk):
                 pass
 
         def _worker() -> None:
-            res = check_github_update(current_version=APP_VERSION, local_only=local_only_now)
+            try:
+                res = check_github_update(current_version=APP_VERSION, local_only=None)
+            except Exception as exc:
+                res = UpdateCheckResult(
+                    status=STATUS_ERROR,
+                    current_version=APP_VERSION,
+                    error=sanitize_update_error_message(exc),
+                )
 
             def _done() -> None:
                 self._manual_update_checking = False
@@ -6840,16 +6850,17 @@ class ClipperApp(tk.Tk):
                         parent=eff_parent,
                     )
                 else:
+                    safe_err = sanitize_update_error_message(res.error or "unknown")
                     messagebox.showwarning(
                         t("env_check.update_title"),
-                        t("env_check.update_error_msg", error=res.error or "unknown"),
+                        t("env_check.update_error_msg", error=safe_err),
                         parent=eff_parent,
                     )
 
             try:
                 self.after(0, _done)
             except (tk.TclError, RuntimeError):
-                pass
+                self._manual_update_checking = False
 
         threading.Thread(target=_worker, name="vtp-manual-update-check", daemon=True).start()
 

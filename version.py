@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import ipaddress
 import json
+import math
 import os
+from pathlib import Path
 import re
+import socket
 import time
-from typing import Any, Callable, Mapping, Optional, Tuple
+from typing import Any, Callable, Mapping, Optional, Sequence, Tuple
 import urllib.error
+from urllib.parse import urlsplit
 import urllib.request
 
 APP_VERSION = "1.0.0"
@@ -17,6 +22,35 @@ GITHUB_RELEASES_API_URL = f"https://api.github.com/repos/{GITHUB_REPO}/releases/
 GITHUB_RELEASES_PAGE_URL = f"https://github.com/{GITHUB_REPO}/releases"
 UPDATE_CHECK_COOLDOWN_SEC = 86400
 MAX_RELEASE_NOTES_LEN = 2500
+MAX_GITHUB_API_RESPONSE_BYTES = 1 * 1024 * 1024  # 1 MB 安全上限
+ALLOWED_GITHUB_API_HOSTS = frozenset({"api.github.com"})
+ALLOWED_GITHUB_PAGE_HOSTS = frozenset({"github.com"})
+_CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_URL_USERINFO_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^/\s@]+)@")
+_WIN_USER_HOME_RE = re.compile(r"(?i)[A-Za-z]:[\\/]Users[\\/][^\\/\s'\"<>|]+")
+_POSIX_USER_HOME_RE = re.compile(r"/(?:Users|home)/[^/\s'\"<>|]+")
+
+
+def sanitize_update_error_message(raw_error: Any, max_len: int = 240) -> str:
+    """脫敏更新網路或檔案錯誤訊息：遮罩 URL 代理帳密與本機使用者家目錄路徑，並限制顯示長度。"""
+    text = str(raw_error or "").replace("\r\n", " ").replace("\r", " ").replace("\n", " ").strip()
+    if not text:
+        return "unknown"
+    text = _URL_USERINFO_RE.sub(r"\1<redacted>@", text)
+    try:
+        home_str = str(Path.home())
+    except Exception:
+        home_str = ""
+    if home_str:
+        for variant in (home_str, home_str.replace("\\", "/"), home_str.replace("/", "\\")):
+            if variant:
+                text = re.sub(re.escape(variant), "<USER_HOME>", text, flags=re.IGNORECASE)
+    text = _WIN_USER_HOME_RE.sub("<USER_HOME>", text)
+    text = _POSIX_USER_HOME_RE.sub("<USER_HOME>", text)
+    text = re.sub(r"\s{2,}", " ", text).strip()
+    if max_len > 0 and len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
 
 STATUS_UPDATE_AVAILABLE = "update_available"
 STATUS_UP_TO_DATE = "up_to_date"
@@ -174,22 +208,23 @@ def _extract_release_download_info(
             asset_size = 0
 
     sha256_url = ""
-    if sha_candidates and download_url:
+    if sha_candidates and download_url and zip_candidates:
         target_low = asset_name.lower()
-        # 優先尋找與選中 .zip 資產完全對應的 sidecar 校驗檔
+        # 優先尋找與選中 .zip 資產完全對應的 sidecar 校驗檔（僅限 release asset）
         for cname, curl in sha_candidates:
-            if target_low and cname in (f"{target_low}.sha256", f"{target_low}.sha256sum"):
+            if target_low and cname in (
+                f"{target_low}.sha256",
+                f"{target_low}.sha256sum",
+                f"{target_low}.sha256sums",
+            ):
                 sha256_url = curl
                 break
         if not sha256_url:
-            # 其次尋找彙整型的 SHA256SUMS 檔（僅當下載的是 release asset 時才配對）
-            if zip_candidates:
-                for cname, curl in sha_candidates:
-                    if cname in ("sha256sums", "sha256sums.txt", "sha2-256sums", "sha2-256sums.txt", "checksums.txt"):
-                        sha256_url = curl
-                        break
-                if not sha256_url:
-                    sha256_url = sha_candidates[0][1]
+            # 其次僅配對彙整型的 SHA256SUMS 檔，不盲目退回其他檔案的單檔 .sha256
+            for cname, curl in sha_candidates:
+                if cname in ("sha256sums", "sha256sums.txt", "sha2-256sums", "sha2-256sums.txt", "checksums.txt"):
+                    sha256_url = curl
+                    break
 
     return download_url, asset_name, asset_size, sha256_url
 
@@ -230,15 +265,25 @@ def should_auto_check_update(
     else:
         if str(env_map.get("VTCLIP_LOCAL_ONLY_PRIVACY", "")).strip() == "1":
             return False
-    cur_ts = time.time() if now_ts is None else float(now_ts)
+    try:
+        cur_ts = time.time() if now_ts is None else float(now_ts)
+    except (TypeError, ValueError):
+        cur_ts = time.time()
+    if not math.isfinite(cur_ts):
+        cur_ts = time.time()
     try:
         last_ts = float(last_check_ts or 0.0)
     except (TypeError, ValueError):
         last_ts = 0.0
+    if not math.isfinite(last_ts) or last_ts < 0.0 or last_ts > cur_ts:
+        last_ts = 0.0
     try:
-        cd = max(0.0, float(cooldown_sec))
+        cd = float(cooldown_sec)
     except (TypeError, ValueError):
         cd = float(UPDATE_CHECK_COOLDOWN_SEC)
+    if not math.isfinite(cd):
+        cd = float(UPDATE_CHECK_COOLDOWN_SEC)
+    cd = max(0.0, cd)
     if last_ts > 0.0 and (cur_ts - last_ts) < cd:
         return False
     return True
@@ -263,9 +308,92 @@ def should_notify_update(
     return True
 
 
+def is_official_github_url(
+    raw_url: str,
+    *,
+    allowed_hosts: Sequence[str] = ("github.com",),
+) -> bool:
+    """驗證網址為合法 https:// 官方 GitHub 網域白名單（禁控制字元、userinfo 與非標準埠號）。"""
+    url = str(raw_url or "").strip()
+    if not url or any(ord(ch) < 32 or ord(ch) == 127 for ch in url):
+        return False
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme.lower() != "https":
+        return False
+    if parsed.username or parsed.password:
+        return False
+    if port not in (None, 443):
+        return False
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    allowed = {str(h).strip().lower().rstrip(".") for h in allowed_hosts}
+    return bool(host and host in allowed)
+
+
+def _is_public_ip_address(ip_obj: Any) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        ip_obj = ip_obj.ipv4_mapped
+    if (
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return False
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return False
+    return True
+
+
+def _is_public_host_resolved(host: str) -> bool:
+    """以標準庫 DNS 解析驗證目標主機僅指向公開 IP（匯入 local_bridge 失敗時之 fail-closed 防線）。"""
+    clean_host = str(host or "").strip().lower().rstrip(".")
+    if not clean_host:
+        return False
+    try:
+        infos = socket.getaddrinfo(clean_host, 443, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for _family, _socktype, _proto, _canon, sockaddr in infos:
+        raw_ip = str(sockaddr[0]).split("%", 1)[0]
+        try:
+            ip_obj = ipaddress.ip_address(raw_ip)
+        except ValueError:
+            return False
+        if not _is_public_ip_address(ip_obj):
+            return False
+    return True
+
+
+class _SafeGitHubApiRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """標準庫 fallback 使用的逐跳重導向守衛：僅放行官方 GitHub API 網域與公開 IP。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if not is_official_github_url(newurl, allowed_hosts=ALLOWED_GITHUB_API_HOSTS):
+            raise ValueError("untrusted_redirect")
+        host = (urlsplit(newurl).hostname or "").strip().lower().rstrip(".")
+        if not _is_public_host_resolved(host):
+            raise ValueError("untrusted_redirect_ip")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _read_bounded_response_text(resp: Any, max_bytes: int = MAX_GITHUB_API_RESPONSE_BYTES) -> str:
+    raw_bytes = resp.read(max_bytes + 1)
+    if len(raw_bytes) > max_bytes:
+        raise ValueError("response_too_large")
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def _default_https_json_fetcher(url: str, timeout: float, user_agent: str) -> dict:
-    if not str(url or "").lower().startswith("https://"):
-        raise ValueError("https_required")
+    if not is_official_github_url(url, allowed_hosts=ALLOWED_GITHUB_API_HOSTS):
+        raise ValueError("untrusted_api_url")
     req = urllib.request.Request(
         url,
         headers={
@@ -280,10 +408,14 @@ def _default_https_json_fetcher(url: str, timeout: float, user_agent: str) -> di
         _open_public_url = None
     if _open_public_url is not None:
         with _open_public_url(req, timeout=float(timeout)) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw = _read_bounded_response_text(resp)
     else:
-        with urllib.request.urlopen(req, timeout=float(timeout)) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+        host = (urlsplit(url).hostname or "").strip().lower().rstrip(".")
+        if not _is_public_host_resolved(host):
+            raise ValueError("untrusted_host_ip")
+        safe_opener = urllib.request.build_opener(_SafeGitHubApiRedirectHandler())
+        with safe_opener.open(req, timeout=float(timeout)) as resp:
+            raw = _read_bounded_response_text(resp)
     data = json.loads(raw)
     if not isinstance(data, dict):
         raise ValueError("invalid_json_object")
@@ -308,6 +440,14 @@ def check_github_update(
             status=STATUS_LOCAL_ONLY,
             current_version=cur,
             release_url=GITHUB_RELEASES_PAGE_URL,
+        )
+
+    if not is_official_github_url(api_url, allowed_hosts=ALLOWED_GITHUB_API_HOSTS):
+        return UpdateCheckResult(
+            status=STATUS_ERROR,
+            current_version=cur,
+            release_url=GITHUB_RELEASES_PAGE_URL,
+            error="untrusted_api_url",
         )
 
     fetch_fn = fetcher or _default_https_json_fetcher
@@ -349,7 +489,7 @@ def check_github_update(
     release_name = str(payload.get("name") or tag_name).strip()
     release_notes = _sanitize_release_notes(payload.get("body"))
     html_url = str(payload.get("html_url") or "").strip()
-    if not html_url.lower().startswith("https://"):
+    if not is_official_github_url(html_url, allowed_hosts=ALLOWED_GITHUB_PAGE_HOSTS):
         html_url = GITHUB_RELEASES_PAGE_URL
 
     if payload.get("draft") is True or payload.get("prerelease") is True:
