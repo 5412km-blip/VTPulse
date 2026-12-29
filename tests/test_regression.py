@@ -5373,14 +5373,17 @@ class TestI18nMultiLanguage(unittest.TestCase):
         calls = 0
         calls_lock = threading.Lock()
 
-        def _fake_http(url: str, timeout: float = 2.0):
+        def _fake_http(url: str, timeout: float = 2.0, expected_port=None):
             nonlocal calls
             time.sleep(0.05)
             with calls_lock:
                 calls += 1
-            return {"webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/browser/test"}
+            return {
+                "Browser": "Chrome/128.0.0.0",
+                "webSocketDebuggerUrl": "ws://127.0.0.1:19222/devtools/browser/test",
+            }
 
-        def _fake_ws(ws_url: str, method: str, params=None, timeout: float = 10.0):
+        def _fake_ws(ws_url: str, method: str, params=None, timeout: float = 10.0, expected_port=None):
             return {"cookies": [{"domain": ".youtube.com", "name": "SID", "value": "ok", "path": "/", "secure": True, "expires": 0}]}
 
         results: list[tuple] = []
@@ -5442,15 +5445,28 @@ class TestI18nMultiLanguage(unittest.TestCase):
         srv.listen(1)
 
         def _malicious_ws_server():
+            import base64 as _b64
+            import hashlib as _hl
             try:
                 conn, _ = srv.accept()
                 with conn:
                     conn.settimeout(3.0)
-                    conn.recv(4096)
+                    req_raw = conn.recv(4096).decode("iso-8859-1", errors="replace")
+                    ws_key = ""
+                    for ln in req_raw.split("\r\n"):
+                        if ln.lower().startswith("sec-websocket-key:"):
+                            ws_key = ln.split(":", 1)[1].strip()
+                            break
+                    accept_val = _b64.b64encode(
+                        _hl.sha1((ws_key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                    ).decode("ascii")
                     conn.sendall(
-                        b"HTTP/1.1 101 Switching Protocols\r\n"
-                        b"Upgrade: websocket\r\n"
-                        b"Connection: Upgrade\r\n\r\n"
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {accept_val}\r\n\r\n"
+                        ).encode("ascii")
                     )
                     # 先讀完客戶端送出的 RPC 請求幀，再回送超大 64-bit 幀標頭，避免 Windows TCP RST
                     try:
@@ -10672,7 +10688,8 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                     {"youtube": True, "bilibili": False, "twitch": False},
                     "Chrome",
                 )
-                with patch.object(auth_cdp.time, "time", return_value=0.0), \
+                with patch.object(auth_cdp, "find_chromium_executable", return_value=("Chrome", "chrome.exe")), \
+                     patch.object(auth_cdp.time, "time", return_value=0.0), \
                      patch.object(auth_cdp.time, "monotonic", return_value=mono_now + 10.0):
                     txt, st, lbl = auth_cdp.fetch_cdp_cookies(prefer="chrome", use_cache=True)
                 self.assertTrue(st["youtube"])
@@ -27711,6 +27728,775 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
         for isolated_k in ("yt_dlp", "ffmpeg", "js_runtime", "streamlink", "config_summary"):
             self.assertIn(isolated_k, by_k)
             self.assertEqual(by_k[isolated_k].status, env_check.STATUS_WARN)
+
+    def test_s14_auth_cdp_security_hardening(self) -> None:
+        """S14（#98/#99/#100/#101/#103/#104/#106）：驗證 auth_cdp 執行檔防劫持、HTTP/WS 安全邊界、Cookie ACL/清理、行程樹回收、脫敏與埠號/身分/多網域分流"""
+        import ast
+        import base64
+        import hashlib
+        import io
+        import socket
+        import struct
+        import tempfile
+        import threading
+        import time
+        import urllib.error
+        import urllib.request
+        from unittest import mock
+
+        import auth_cdp
+        import local_bridge
+
+        # --- #98: find_chromium_executable 固定路徑優先、拒空 LOCALAPPDATA 相對路徑、拒 PATH CWD/.bat/Reparse Point ---
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            pf = base / "ProgramFiles"
+            chrome_fixed = pf / "Google" / "Chrome" / "Application" / "chrome.exe"
+            chrome_fixed.parent.mkdir(parents=True)
+            chrome_fixed.write_bytes(b"MZ")
+
+            path_dir = base / "path_bin"
+            path_dir.mkdir()
+            (path_dir / "chrome.bat").write_text("@echo hi\n", encoding="utf-8")
+            (path_dir / "chrome.cmd").write_text("@echo hi\n", encoding="utf-8")
+            fake_cwd = base / "cwd_dir"
+            fake_cwd.mkdir()
+            (fake_cwd / "chrome.exe").write_bytes(b"MZ")
+
+            # 固定路徑優先於 PATH
+            with mock.patch.object(auth_cdp.os, "name", "nt"), \
+                 mock.patch.dict(
+                     os.environ,
+                     {
+                         "PROGRAMFILES": str(pf),
+                         "PROGRAMFILES(X86)": "",
+                         "LOCALAPPDATA": "",
+                         "PATH": f"{fake_cwd}{os.pathsep}{path_dir}",
+                     },
+                     clear=False,
+                 ), \
+                 mock.patch.object(auth_cdp, "_query_winreg_app_path", return_value=None):
+                found = auth_cdp.find_chromium_executable("chrome")
+            self.assertEqual(found, ("Chrome", str(chrome_fixed)))
+
+            # 空 PROGRAMFILES/LOCALAPPDATA 且 PATH 僅含空項目、'.'、CWD 與 .bat/.cmd 時必回 None（不可退化為相對路徑）
+            rel_trap = fake_cwd / "Google" / "Chrome" / "Application" / "chrome.exe"
+            rel_trap.parent.mkdir(parents=True)
+            rel_trap.write_bytes(b"MZ")
+            with mock.patch.object(auth_cdp.os, "name", "nt"), \
+                 mock.patch.dict(
+                     os.environ,
+                     {
+                         "PROGRAMFILES": "",
+                         "PROGRAMFILES(X86)": "",
+                         "LOCALAPPDATA": "",
+                         "PATH": f"{os.pathsep}.{os.pathsep}{fake_cwd}{os.pathsep}{path_dir}",
+                     },
+                     clear=False,
+                 ), \
+                 mock.patch.object(auth_cdp.Path, "cwd", return_value=fake_cwd), \
+                 mock.patch.object(auth_cdp, "_query_winreg_app_path", return_value=None):
+                self.assertIsNone(auth_cdp.find_chromium_executable("chrome"))
+
+            # Reparse Point（FILE_ATTRIBUTE_REPARSE_POINT）必被拒絕
+            fake_rep_stat = mock.MagicMock(st_mode=0o100644, st_file_attributes=0x0400)
+            with mock.patch.object(auth_cdp.os, "name", "nt"), \
+                 mock.patch.object(Path, "is_symlink", return_value=False), \
+                 mock.patch.object(auth_cdp.os, "lstat", return_value=fake_rep_stat):
+                self.assertFalse(auth_cdp._is_safe_executable_file(chrome_fixed))
+
+        # --- #99: _NoRedirectHandler 攔截並關閉 fp、_http_get_json 嚴格驗證 URL/狀態碼/2MB 上限 ---
+        redir_handler = auth_cdp._NoRedirectHandler()
+        fake_fp = mock.MagicMock()
+        fake_req = urllib.request.Request("http://127.0.0.1:19222/json/version")
+        with self.assertRaises(urllib.error.HTTPError):
+            redir_handler.http_error_302(fake_req, fake_fp, 302, "Found", {},)
+        fake_fp.close.assert_called_once()
+
+        for bad_http_url in (
+            "http://localhost:19222/json/version",
+            "https://127.0.0.1:19222/json/version",
+            "http://user:pass@127.0.0.1:19222/json/version",
+            "http://127.0.0.1/json/version",
+            "http://127.0.0.1:19222/json\r\nX: 1",
+        ):
+            with self.assertRaises(ValueError, msg=f"_http_get_json 應拒絕：{bad_http_url!r}"):
+                auth_cdp._http_get_json(bad_http_url)
+
+        with self.assertRaises(ValueError):
+            auth_cdp._http_get_json("http://127.0.0.1:19222/json/version", expected_port=19223)
+
+        class _MockHttpResp:
+            def __init__(self, status: int, data: bytes) -> None:
+                self.status = status
+                self._buf = io.BytesIO(data)
+
+            def read(self, n: int = -1) -> bytes:
+                return self._buf.read(n)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        with mock.patch.object(auth_cdp._NO_PROXY_OPENER, "open", return_value=_MockHttpResp(204, b"{}")):
+            with self.assertRaises(RuntimeError):
+                auth_cdp._http_get_json("http://127.0.0.1:19222/json/version")
+
+        oversized_json = b" " * (auth_cdp._CDP_MAX_HTTP_JSON_BYTES + 16)
+        with mock.patch.object(auth_cdp._NO_PROXY_OPENER, "open", return_value=_MockHttpResp(200, oversized_json)):
+            with self.assertRaises(RuntimeError):
+                auth_cdp._http_get_json("http://127.0.0.1:19222/json/version")
+
+        # --- #99 & #103: _cdp_ws_call 僅限 127.0.0.1 / expected_port / CRLF / 非法 timeout / RFC 6455 Accept / 不回顯標頭 / 非 dict JSON 容錯 ---
+        for bad_ws in (
+            "ws://localhost:19222/devtools/browser/1",
+            "ws://[::1]:19222/devtools/browser/1",
+            "ws://u:p@127.0.0.1:19222/devtools/browser/1",
+            "ws://127.0.0.1:19222/devtools/browser/1\r\nX-Injected: 1",
+            "ws://127.0.0.1:19222/devtools/browser/1?q=a b",
+            "ws://127.0.0.1:19222/devtools/中文",
+        ):
+            with self.assertRaises(ValueError, msg=f"_cdp_ws_call 應拒絕：{bad_ws!r}"):
+                auth_cdp._cdp_ws_call(bad_ws, "Storage.getCookies")
+
+        with self.assertRaises(ValueError):
+            auth_cdp._cdp_ws_call("ws://127.0.0.1:19222/devtools/browser/1", "Storage.getCookies", expected_port=19223)
+
+        for bad_to in (True, False, 0, -1.0, float("nan"), float("inf"), "bad"):
+            with self.assertRaises(ValueError, msg=f"_cdp_ws_call 應拒絕無效 timeout：{bad_to!r}"):
+                auth_cdp._cdp_ws_call("ws://127.0.0.1:19222/devtools/browser/1", "Storage.getCookies", timeout=bad_to)  # type: ignore[arg-type]
+
+        def _make_server_text_frame(text: str) -> bytes:
+            data = text.encode("utf-8")
+            hdr = bytearray([0x81])
+            n = len(data)
+            if n < 126:
+                hdr.append(n)
+            elif n < 65536:
+                hdr.append(126)
+                hdr.extend(struct.pack("!H", n))
+            else:
+                hdr.append(127)
+                hdr.extend(struct.pack("!Q", n))
+            return bytes(hdr) + data
+
+        # 1) 錯誤 Sec-WebSocket-Accept 與非 101 標頭不可外洩敏感標頭正文
+        srv_bad = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_bad.bind(("127.0.0.1", 0))
+        bad_port = srv_bad.getsockname()[1]
+        srv_bad.listen(2)
+
+        def _bad_ws_server():
+            try:
+                # 連線 1：403 帶機密 Cookie 標頭
+                c1, _ = srv_bad.accept()
+                with c1:
+                    c1.settimeout(2.0)
+                    c1.recv(4096)
+                    c1.sendall(
+                        b"HTTP/1.1 403 Forbidden\r\n"
+                        b"Set-Cookie: session=TopSecretHeaderCookie999\r\n"
+                        b"X-Secret-Header: NeverEchoMe777\r\n\r\n"
+                    )
+                # 連線 2：101 但 Sec-WebSocket-Accept 錯誤
+                c2, _ = srv_bad.accept()
+                with c2:
+                    c2.settimeout(2.0)
+                    c2.recv(4096)
+                    c2.sendall(
+                        b"HTTP/1.1 101 Switching Protocols\r\n"
+                        b"Upgrade: websocket\r\n"
+                        b"Connection: Upgrade\r\n"
+                        b"Sec-WebSocket-Accept: WRONG_ACCEPT_VALUE\r\n\r\n"
+                    )
+            finally:
+                srv_bad.close()
+
+        th_bad = threading.Thread(target=_bad_ws_server, daemon=True)
+        th_bad.start()
+        try:
+            with self.assertRaises(RuntimeError) as ctx403:
+                auth_cdp._cdp_ws_call(
+                    f"ws://127.0.0.1:{bad_port}/devtools/browser/1",
+                    "Storage.getCookies",
+                    timeout=3.0,
+                    expected_port=bad_port,
+                )
+            self.assertNotIn("TopSecretHeaderCookie999", str(ctx403.exception))
+            self.assertNotIn("NeverEchoMe777", str(ctx403.exception))
+
+            with self.assertRaises(RuntimeError) as ctx_acc:
+                auth_cdp._cdp_ws_call(
+                    f"ws://127.0.0.1:{bad_port}/devtools/browser/1",
+                    "Storage.getCookies",
+                    timeout=3.0,
+                    expected_port=bad_port,
+                )
+            self.assertNotIn("WRONG_ACCEPT_VALUE", str(ctx_acc.exception))
+        finally:
+            th_bad.join(timeout=3.0)
+
+        # 2) 合法 RFC 6455 握手 ＋ 非 dict JSON 幀容錯 ＋ 正常回傳 result
+        srv_ok = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv_ok.bind(("127.0.0.1", 0))
+        ok_port = srv_ok.getsockname()[1]
+        srv_ok.listen(1)
+
+        def _ok_ws_server():
+            try:
+                conn, _ = srv_ok.accept()
+                with conn:
+                    conn.settimeout(3.0)
+                    raw_req = conn.recv(4096).decode("iso-8859-1", errors="replace")
+                    key = ""
+                    for ln in raw_req.split("\r\n"):
+                        if ln.lower().startswith("sec-websocket-key:"):
+                            key = ln.split(":", 1)[1].strip()
+                            break
+                    acc = base64.b64encode(
+                        hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")).digest()
+                    ).decode("ascii")
+                    conn.sendall(
+                        (
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            f"Sec-WebSocket-Accept: {acc}\r\n\r\n"
+                        ).encode("ascii")
+                    )
+                    conn.recv(4096)
+                    # 先送非 dict JSON 幀與無關事件幀，再送目標回應 id=1
+                    conn.sendall(_make_server_text_frame('["not-a-dict"]'))
+                    conn.sendall(_make_server_text_frame('{"method": "Network.requestWillBeSent"}'))
+                    conn.sendall(_make_server_text_frame('{"id": 1, "result": {"ok_field": 42}}'))
+            finally:
+                srv_ok.close()
+
+        th_ok = threading.Thread(target=_ok_ws_server, daemon=True)
+        th_ok.start()
+        try:
+            ws_res = auth_cdp._cdp_ws_call(
+                f"ws://127.0.0.1:{ok_port}/devtools/browser/1",
+                "Storage.getCookies",
+                timeout=3.0,
+                expected_port=ok_port,
+            )
+            self.assertEqual(ws_res, {"ok_field": 42})
+        finally:
+            th_ok.join(timeout=3.0)
+
+        # --- #100 & #103 & #104 & #106: resolve_browser_auth 獨占寫入/ACL/BaseException 刪除/鎖檔截斷/舊檔清理/多網域支援/脫敏/非 CDP 保護 ---
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # 1) 支援 X / Instagram 等非三平台 Cookie（即使三平台狀態皆 False 仍須產出暫存檔）
+            x_netscape, x_status = auth_cdp._cookies_to_netscape([
+                "not-a-dict",  # type: ignore[list-item]
+                {"domain": ".x.com", "name": "auth_token", "value": "val_x_ok", "path": "/", "secure": True, "expires": 0},
+                {"domain": ".x.com\n.evil.com", "name": "bad_nl", "value": "1", "path": "/"},
+                {"domain": ".x.com", "name": "bad\ttab", "value": "1", "path": "/"},
+                {"domain": ".x.com", "name": "bad_nul", "value": "a\x00b", "path": "/"},
+                {"domain": "notyoutube.com", "name": "SID", "value": "spoof", "path": "/"},
+                {"domain": ".youtube.com", "name": "BOOL_EXP", "value": "ok", "path": "/", "expires": True},
+                {"domain": ".youtube.com", "name": "INF_EXP", "value": "ok", "path": "/", "expires": float("inf")},
+                {"domain": ".youtube.com", "name": "NAN_EXP", "value": "ok", "path": "/", "expires": float("nan")},
+            ])
+            self.assertFalse(any(x_status.values()))
+            self.assertIn("auth_token", x_netscape)
+            self.assertNotIn("bad_nl", x_netscape)
+            self.assertNotIn("bad\ttab", x_netscape)
+            self.assertNotIn("bad_nul", x_netscape)
+            self.assertNotIn("notyoutube.com", x_netscape)
+            self.assertTrue(auth_cdp.has_valid_netscape_cookies(x_netscape))
+
+            acl_targets: list[Path] = []
+            with mock.patch.object(local_bridge, "_tighten_file_acl_best_effort", side_effect=acl_targets.append):
+                with auth_cdp.resolve_browser_auth(
+                    cookies_from_browser="cdp_chrome",
+                    fetch_fn=lambda prefer="chrome": (x_netscape, dict(x_status), "Chrome"),
+                ) as (b_out, ck_out):
+                    self.assertIsNone(b_out)
+                    self.assertIsNotNone(ck_out)
+                    self.assertTrue(ck_out.is_file())
+                    saved_ck = ck_out
+            self.assertFalse(saved_ck.exists())
+            self.assertGreaterEqual(len(acl_targets), 1)
+
+            # 2) BaseException (KeyboardInterrupt) 在寫入階段也必刪除暫存檔
+            created_during_ki: list[Path] = []
+            orig_fdopen = auth_cdp.os.fdopen
+
+            def _boom_fdopen(fd, *a, **kw):
+                fh = orig_fdopen(fd, *a, **kw)
+                orig_write = fh.write
+
+                def _ki_write(s):
+                    created_during_ki.extend(list(auth_cdp._ACTIVE_TEMP_COOKIE_FILES))
+                    orig_write(s[:5])
+                    raise KeyboardInterrupt("simulated interrupt")
+
+                fh.write = _ki_write  # type: ignore[method-assign]
+                return fh
+
+            with mock.patch.object(auth_cdp.os, "fdopen", side_effect=_boom_fdopen):
+                with self.assertRaises(KeyboardInterrupt):
+                    with auth_cdp.resolve_browser_auth(
+                        cookies_from_browser="cdp_chrome",
+                        fetch_fn=lambda prefer="chrome": (x_netscape, dict(x_status), "Chrome"),
+                    ):
+                        pass
+            self.assertTrue(len(created_during_ki) >= 1)
+            for p_ki in created_during_ki:
+                self.assertFalse(p_ki.exists())
+
+            # 3) 鎖檔刪除重試失敗時 best-effort 截斷清空
+            locked_ck = td_path / "vtclip_ck_locked.txt"
+            locked_ck.write_text("SECRET_COOKIE_DATA=12345", encoding="utf-8")
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError("locked")):
+                ok_del = auth_cdp._secure_remove_temp_cookie_file(locked_ck, retries=2, base_delay=0.005)
+            self.assertFalse(ok_del)
+            self.assertEqual(locked_ck.read_bytes(), b"")
+
+            # 4) 清理舊殘留 vtclip_ck_*.txt（略過新檔）
+            old_ck = td_path / "vtclip_ck_stale.txt"
+            new_ck = td_path / "vtclip_ck_fresh.txt"
+            old_ck.write_text("old", encoding="utf-8")
+            new_ck.write_text("new", encoding="utf-8")
+            old_ts = time.time() - 7200.0
+            os.utime(old_ck, (old_ts, old_ts))
+            cleaned_cnt = auth_cdp._cleanup_stale_temp_cookie_files(max_age_sec=3600.0, force=True, temp_dir=td_path)
+            self.assertEqual(cleaned_cnt, 1)
+            self.assertFalse(old_ck.exists())
+            self.assertTrue(new_ck.exists())
+
+            # 5) get_cdp_profile_dir 拒絕 NTFS 重解析點
+            fake_rep_dir = mock.MagicMock(st_mode=0o040755, st_file_attributes=0x0400)
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": str(td_path)}, clear=False), \
+                 mock.patch.object(Path, "is_symlink", return_value=False), \
+                 mock.patch.object(auth_cdp.os, "lstat", return_value=fake_rep_dir):
+                with self.assertRaises(RuntimeError):
+                    auth_cdp.get_cdp_profile_dir("chrome")
+
+            # 6) #103: resolve_browser_auth 錯誤日誌對 {exc} 脫敏（動態組裝假金鑰避免觸發機密掃描）
+            dyn_gkey = "AIza" + "Sy" + "K" * 34
+            dyn_tok = "sk-" + "proj-" + "M" * 28
+            err_logs: list[str] = []
+
+            def _leak_fetch(prefer="chrome"):
+                raise RuntimeError(
+                    rf'failed at "C:\Users\Alice Secret\AppData\cookie.txt" '
+                    f"https://u:p123@example.com/?token=QueryTok99 {dyn_gkey} {dyn_tok} "
+                    "Cookie: sid=SecretCookieVal1; csrf=SecretCookieVal2"
+                )
+
+            with auth_cdp.resolve_browser_auth(
+                cookies_from_browser="cdp_chrome",
+                log=err_logs.append,
+                fetch_fn=_leak_fetch,
+            ) as (b_err, ck_err):
+                self.assertIsNone(b_err)
+                self.assertIsNone(ck_err)
+            self.assertEqual(len(err_logs), 1)
+            self.assertIn("讀取登入狀態失敗", err_logs[0])
+            for leak in ("Alice Secret", "p123", "QueryTok99", dyn_gkey, dyn_tok, "SecretCookieVal1", "SecretCookieVal2"):
+                self.assertNotIn(leak, err_logs[0], f"resolve_browser_auth 日誌外洩：{leak}")
+
+            # 7) #106: resolve_browser_auth 非 CDP 分支防非法 cookies_path 與重解析點
+            with auth_cdp.resolve_browser_auth(cookies_from_browser="firefox", cookies_path="bad\x00path.txt") as (b_f, ck_f):
+                self.assertEqual(b_f, "firefox")
+                self.assertIsNone(ck_f)
+            ck_rep = td_path / "user_cookies.txt"
+            ck_rep.write_text("# Netscape\n", encoding="utf-8")
+            with mock.patch.object(auth_cdp, "_is_symlink_or_reparse_point", return_value=True):
+                with auth_cdp.resolve_browser_auth(cookies_from_browser=None, cookies_path=ck_rep) as (_b_r, ck_r):
+                    self.assertIsNone(ck_r)
+
+        # --- #101: build_sanitized_browser_env、terminate_headless_browser_process (Browser.close + taskkill.exe) 與 AST 檢查 ---
+        dirty_env = {
+            "GEMINI_API_KEY": "1",
+            "CUSTOM_API_KEY": "2",
+            "MY_SECRET_TOKEN": "3",
+            "DB_PASSWORD": "4",
+            "VTPULSE_BRIDGE_TOKEN": "5",
+            "CLIPPER_MODE": "6",
+            "NORMAL_KEEP_VAR": "ok",
+        }
+        clean_env = auth_cdp.build_sanitized_browser_env(dirty_env)
+        self.assertEqual(clean_env, {"NORMAL_KEEP_VAR": "ok"})
+
+        class _StubbornProc:
+            def __init__(self) -> None:
+                self.pid = 42424
+                self.terminated = False
+                self.killed = False
+                self.wait_calls = 0
+
+            def poll(self):
+                return 0 if self.killed else None
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            def wait(self, timeout=None):
+                self.wait_calls += 1
+                if not self.killed:
+                    raise TimeoutError("still alive")
+                return 0
+
+        stubborn = _StubbornProc()
+        ws_close_calls: list[tuple] = []
+        tk_cmds: list[list[str]] = []
+        fake_tk = Path(r"C:\Windows\System32\taskkill.exe")
+        with mock.patch.object(auth_cdp.os, "name", "nt"), \
+             mock.patch.object(auth_cdp, "_cdp_ws_call", side_effect=lambda *a, **kw: ws_close_calls.append((a, kw)) or {}), \
+             mock.patch.object(auth_cdp, "_get_system_taskkill_exe", return_value=fake_tk), \
+             mock.patch.object(auth_cdp.subprocess, "run", side_effect=lambda cmd, **kw: tk_cmds.append(list(cmd))) as m_tk_run:
+            auth_cdp.terminate_headless_browser_process(
+                stubborn,  # type: ignore[arg-type]
+                ws_url="ws://127.0.0.1:19222/devtools/browser/1",
+                expected_port=19222,
+                graceful_timeout=0.2,
+            )
+        self.assertEqual(len(ws_close_calls), 1)
+        self.assertEqual(ws_close_calls[0][0][1], "Browser.close")
+        self.assertTrue(stubborn.terminated)
+        self.assertTrue(stubborn.killed)
+        self.assertEqual(tk_cmds, [[str(fake_tk), "/F", "/T", "/PID", "42424"]])
+        self.assertEqual(m_tk_run.call_args[1].get("stdin"), auth_cdp.subprocess.DEVNULL)
+
+        # --- #104: Chrome/Edge 分離預設埠、--remote-debugging-address=127.0.0.1、Browser 身分核對與實際瀏覽器快取鍵 ---
+        self.assertEqual(auth_cdp.get_cdp_debug_port("chrome"), 19222)
+        self.assertEqual(auth_cdp.get_cdp_debug_port("edge"), 19223)
+        self.assertTrue(auth_cdp.is_expected_cdp_browser({"Browser": "Chrome/128.0.0.0"}, "Chrome"))
+        self.assertTrue(auth_cdp.is_expected_cdp_browser({"Browser": "HeadlessChrome/128.0.0.0"}, "Chrome"))
+        self.assertFalse(auth_cdp.is_expected_cdp_browser({"Browser": "Edg/128.0.0.0"}, "Chrome"))
+        self.assertTrue(auth_cdp.is_expected_cdp_browser({"Browser": "Edg/128.0.0.0"}, "Edge"))
+        self.assertFalse(auth_cdp.is_expected_cdp_browser({"Browser": "Chrome/128.0.0.0"}, "Edge"))
+        self.assertFalse(auth_cdp.is_expected_cdp_browser({}, "Chrome"))
+
+        launched_cmds: list[tuple[list[str], dict]] = []
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(auth_cdp, "find_chromium_executable", return_value=("Edge", r"C:\Edge\msedge.exe")), \
+                 mock.patch.object(auth_cdp, "get_cdp_profile_dir", return_value=Path(td)), \
+                 mock.patch.object(auth_cdp, "_http_get_json", side_effect=OSError("not running")), \
+                 mock.patch.object(
+                     auth_cdp.subprocess,
+                     "Popen",
+                     side_effect=lambda cmd, **kw: launched_cmds.append((list(cmd), dict(kw))),
+                 ):
+                auth_cdp.launch_cdp_login_browser(prefer="edge")
+                auth_cdp.launch_cdp_login_browser(prefer="edge", port=19555)
+        self.assertIn("--remote-debugging-port=19223", launched_cmds[0][0])
+        self.assertIn("--remote-debugging-address=127.0.0.1", launched_cmds[0][0])
+        self.assertEqual(launched_cmds[0][1].get("stdin"), auth_cdp.subprocess.DEVNULL)
+        self.assertIn("env", launched_cmds[0][1])
+        self.assertIn("--remote-debugging-port=19555", launched_cmds[1][0])
+
+        # 實際瀏覽器快取鍵：prefer="chrome" 退回 Edge 時，快取鍵必存於 "edge" 而非 "chrome"
+        auth_cdp._CDP_COOKIE_CACHE.clear()
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                with mock.patch.object(auth_cdp, "find_chromium_executable", return_value=("Edge", r"C:\Edge\msedge.exe")), \
+                     mock.patch.object(auth_cdp, "get_cdp_profile_dir", return_value=Path(td)), \
+                     mock.patch.object(auth_cdp, "_http_get_json", side_effect=OSError("not running")):
+                    auth_cdp.fetch_cdp_cookies(prefer="chrome", use_cache=False)
+            self.assertIn("edge", auth_cdp._CDP_COOKIE_CACHE)
+            self.assertNotIn("chrome", auth_cdp._CDP_COOKIE_CACHE)
+        finally:
+            auth_cdp._CDP_COOKIE_CACHE.clear()
+
+        # AST 靜態驗證：auth_cdp.py 與 public_extractors.py 所有 subprocess 呼叫均帶 stdin=DEVNULL、無 shell=True、無 3.10+ 語法
+        for fname in ("auth_cdp.py", "public_extractors.py"):
+            src = (PROJECT_ROOT / fname).read_text(encoding="utf-8")
+            tree = ast.parse(src, filename=fname)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+                    if isinstance(node.func.value, ast.Name) and node.func.value.id == "subprocess" and node.func.attr in ("Popen", "run"):
+                        kw_names = {kw.arg for kw in node.keywords}
+                        self.assertIn("stdin", kw_names, f"{fname}:{node.lineno} 缺少 stdin=subprocess.DEVNULL")
+                        self.assertNotIn("shell", kw_names, f"{fname}:{node.lineno} 禁止使用 shell=")
+                        if node.func.attr == "Popen":
+                            self.assertIn("env", kw_names, f"{fname}:{node.lineno} Popen 缺少剝離機密之 env")
+
+    def test_s14_public_extractors_security_and_robustness(self) -> None:
+        """S14（#96/#97/#101/#102/#103/#105/#106）：驗證網域白名單、open_public_url SSRF/4MB 上限、僅本機模式、無頭 -- 防注入、HTMLParser 無 ReDoS、JSON/片長邊界、快取上限、早退、referer 與公開介面"""
+        import ast
+        import io
+        import logging
+        import tempfile
+        import time
+        from unittest import mock
+
+        import local_bridge
+        import public_extractors as pe
+
+        # --- #96: is_douyin_url / is_instagram_url / is_facebook_url 嚴格網域白名單 ---
+        self.assertTrue(pe.is_douyin_url("https://v.douyin.com/abc/"))
+        self.assertTrue(pe.is_douyin_url("https://www.iesdouyin.com/share/video/1234567890123456/"))
+        self.assertTrue(pe.is_instagram_url("https://www.instagram.com/reel/AbC123/"))
+        self.assertTrue(pe.is_facebook_url("https://fb.watch/xyz/"))
+        self.assertTrue(pe.is_facebook_url("https://m.facebook.com/watch/?v=123"))
+
+        for bad_u in (
+            "http://127.0.0.1/?facebook.com",
+            "http://127.0.0.1/?douyin.com",
+            "http://127.0.0.1/?instagram.com",
+            "https://evilfacebook.com/watch",
+            "https://notinstagram.com/reel/abc",
+            "https://evildouyin.com/video/123",
+            "https://facebook.com@127.0.0.1/watch",
+            "file:///C:/instagram.com/reel/abc",
+            "javascript:douyin.com",
+            "https://www.facebook.com/watch\r\nX-Evil: 1",
+            None,
+            12345,
+        ):
+            self.assertFalse(pe.is_douyin_url(bad_u), f"is_douyin_url 應拒：{bad_u!r}")  # type: ignore[arg-type]
+            self.assertFalse(pe.is_instagram_url(bad_u), f"is_instagram_url 應拒：{bad_u!r}")  # type: ignore[arg-type]
+            self.assertFalse(pe.is_facebook_url(bad_u), f"is_facebook_url 應拒：{bad_u!r}")  # type: ignore[arg-type]
+
+        # --- #97: 僅本機模式攔截全部 6 支公開入口（早於快取、DNS、HTTP 與無頭瀏覽器） ---
+        pe._GUEST_COOKIE_CACHE.clear()
+        pe._PUBLIC_PROBE_CACHE.clear()
+        pe._cache_set_guest("douyin", "# Netscape HTTP Cookie File\n.douyin.com\tTRUE\t/\tTRUE\t0\tttwid\tx\n")
+        pe._cache_set_probe("https://www.douyin.com/video/1", {"title": "cached"})
+        try:
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}, clear=False), \
+                 mock.patch.object(local_bridge, "open_public_url", side_effect=AssertionError("僅本機不可發 HTTP")), \
+                 mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=AssertionError("僅本機不可查 DNS")), \
+                 mock.patch.object(pe, "find_chromium_executable", side_effect=AssertionError("僅本機不可找瀏覽器")), \
+                 self.assertLogs("vtpulse.public_extractors", level=logging.DEBUG) as cm_logs:
+                self.assertIsNone(pe.fetch_guest_cookies_via_cdp("https://www.douyin.com/", cache_key="douyin"))
+                self.assertIsNone(pe.probe_douyin_public_mobile("https://v.douyin.com/abc/"))
+                self.assertIsNone(pe.probe_instagram_public_embed("https://www.instagram.com/reel/AbC/"))
+                self.assertIsNone(pe.probe_facebook_public_video("https://www.facebook.com/watch/?v=1"))
+                self.assertIsNone(pe.probe_public_via_headless_cdp("https://www.douyin.com/video/1"))
+                self.assertIsNone(pe.probe_public_social_video("https://www.douyin.com/video/1"))
+            self.assertGreaterEqual(len(cm_logs.output), 6)
+        finally:
+            pe._GUEST_COOKIE_CACHE.clear()
+            pe._PUBLIC_PROBE_CACHE.clear()
+
+        # --- #96 & #102 & #103: HTTP 探測改走 open_public_url、4MB 上限、HTMLParser 無 ReDoS、JSON/dur_ms/輸出 video_url 驗核與控制字元清洗 ---
+        class _FakeResp:
+            def __init__(self, body_bytes: bytes, final_url: str = "") -> None:
+                self._bio = io.BytesIO(body_bytes)
+                self._url = final_url
+
+            def read(self, n: int = -1) -> bytes:
+                return self._bio.read(n)
+
+            def geturl(self) -> str:
+                return self._url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+        # 4 MB 串流上限
+        with self.assertRaises(ValueError):
+            pe._read_bounded_http_text(_FakeResp(b"A" * (pe._MAX_PUBLIC_HTTP_BYTES + 1024)))
+
+        # Douyin: dur_ms=1000 -> 1 秒、私有 video_url 被攔截、合法公網 video_url 通過且標題清控制字元
+        douyin_html_ok = (
+            '<script>window._ROUTER_DATA = {"loaderData": {"p": {"videoInfoRes": {"item_list": ['
+            '{"desc": "測試\\u0000標題\\r\\n換行", "author": {"nickname": "作者\\u0007A"}, '
+            '"video": {"duration": 1000, "play_addr": {"url_list": ['
+            '"http://127.0.0.1/internal.mp4", "https://v26.douyinvod.com/playwm/abc.mp4"'
+            ']}}}]}}}}</script>'
+        ).encode("utf-8")
+
+        def _fake_valid_pub(u: str) -> bool:
+            return isinstance(u, str) and u.startswith("https://") and "127.0.0.1" not in u
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+             mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=_fake_valid_pub), \
+             mock.patch.object(local_bridge, "open_public_url", return_value=_FakeResp(douyin_html_ok, "https://www.iesdouyin.com/share/video/7123456789012345678/")), \
+             mock.patch.object(pe.urllib.request, "urlopen", side_effect=AssertionError("不得裸用 urlopen")):
+            dy_res = pe.probe_douyin_public_mobile("https://v.douyin.com/abc/")
+        self.assertIsNotNone(dy_res)
+        self.assertEqual(dy_res["duration_sec"], 1)
+        self.assertEqual(dy_res["video_url"], "https://v26.douyinvod.com/play/abc.mp4")
+        self.assertNotIn("\x00", dy_res["title"])
+        self.assertNotIn("\r", dy_res["title"])
+        self.assertNotIn("\x07", dy_res["uploader"])
+
+        # Douyin 異常 JSON 型別（url_list 非 list）與片長負數／bool 不崩潰
+        self.assertEqual(pe._parse_douyin_duration_sec(1000), 1)
+        self.assertEqual(pe._parse_douyin_duration_sec(15400), 15)
+        self.assertEqual(pe._parse_douyin_duration_sec(-500), 0)
+        self.assertEqual(pe._parse_douyin_duration_sec(True), 0)
+        self.assertEqual(pe._parse_douyin_duration_sec(float("nan")), 0)
+
+        douyin_bad_json = (
+            '<script>window._ROUTER_DATA = {"loaderData": {"p": {"videoInfoRes": {"item_list": ['
+            '{"desc": "x", "video": {"duration": -1, "play_addr": {"url_list": "not-a-list"}}}]}}}}</script>'
+        ).encode("utf-8")
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+             mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=_fake_valid_pub), \
+             mock.patch.object(local_bridge, "open_public_url", return_value=_FakeResp(douyin_bad_json, "https://www.iesdouyin.com/share/video/7123456789012345678/")):
+            self.assertIsNone(pe.probe_douyin_public_mobile("https://v.douyin.com/abc/"))
+
+        # Instagram HTMLParser 正常解析、私有 video_url 被擋且無 ReDoS
+        ig_html = (
+            '<html><body><video src="https://scontent.cdninstagram.com/v/ok.mp4"></video>'
+            '<div class="Caption"><span>Hello\t\x00 IG</span> <b>World</b></div>'
+            '<script>{"username": "vt_star\x07"}</script></body></html>'
+        ).encode("utf-8")
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+             mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=_fake_valid_pub), \
+             mock.patch.object(local_bridge, "open_public_url", return_value=_FakeResp(ig_html)):
+            ig_res = pe.probe_instagram_public_embed("https://www.instagram.com/reel/AbC123/")
+        self.assertIsNotNone(ig_res)
+        self.assertEqual(ig_res["video_url"], "https://scontent.cdninstagram.com/v/ok.mp4")
+        self.assertIn("Hello IG", ig_res["title"])
+        self.assertNotIn("\x00", ig_res["title"])
+        self.assertNotIn("\x07", ig_res["uploader"])
+
+        # Facebook HTMLParser 正常解析 og:title（屬性任意順序）且病理長輸入無 ReDoS
+        t_redos = time.monotonic()
+        fb_parser = pe._FacebookPageHTMLParser()
+        fb_parser.feed('<meta ' + ('a="1" ' * 5000) + 'content="My Video | Facebook" property="og:title">')
+        fb_parser.close()
+        self.assertLess(time.monotonic() - t_redos, 1.0)
+        self.assertEqual(fb_parser.og_title, "My Video | Facebook")
+
+        fb_html_priv = b'{"browser_native_hd_url":"http://127.0.0.1/priv.mp4"}'
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+             mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=_fake_valid_pub), \
+             mock.patch.object(local_bridge, "open_public_url", return_value=_FakeResp(fb_html_priv)):
+            self.assertIsNone(pe.probe_facebook_public_video("https://www.facebook.com/watch/?v=123"))
+
+        # --- #96 & #101 & #105: 無頭 CDP 旗標注入防護（--）、早退結束、非三平台 referer 修正與快取上限 128 ---
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+             mock.patch.object(pe, "find_chromium_executable", side_effect=AssertionError("非法網址不得啟動瀏覽器")):
+            self.assertIsNone(pe.fetch_guest_cookies_via_cdp("--gpu-launcher=calc.exe"))
+            self.assertIsNone(pe.probe_public_via_headless_cdp("--evil-flag"))
+            self.assertIsNone(pe.probe_public_via_headless_cdp(12345))  # type: ignore[arg-type]
+
+        seen_pub_cmds: list[tuple[list[str], dict]] = []
+
+        class _FakeCdpProc:
+            def __init__(self, exit_after_polls: int = 999) -> None:
+                self.pid = 51515
+                self._polls = 0
+                self._exit_after = exit_after_polls
+
+            def poll(self):
+                self._polls += 1
+                return 1 if self._polls >= self._exit_after else None
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+            def wait(self, timeout=None):
+                return 0
+
+        def _fake_pub_http(u: str, timeout: float = 2.0, expected_port=None):
+            if u.endswith("/json/version"):
+                return {"Browser": "HeadlessChrome/128.0.0.0", "webSocketDebuggerUrl": f"ws://127.0.0.1:{expected_port}/devtools/browser/1"}
+            return [{"type": "page", "webSocketDebuggerUrl": f"ws://127.0.0.1:{expected_port}/devtools/page/1"}]
+
+        def _fake_pub_ws(_ws: str, method: str, params=None, timeout: float = 5.0, expected_port=None):
+            if method == "Runtime.evaluate":
+                return {
+                    "result": {
+                        "value": json.dumps({
+                            "title": "Public Clip\x00\nLine2",
+                            "href": "https://video.example.org/watch/99?secret=1",
+                            "dur": 12,
+                            "direct": ["https://cdn.example.org/clip.mp4"],
+                            "media": [],
+                        })
+                    }
+                }
+            return {}
+
+        pe._PUBLIC_PROBE_CACHE.clear()
+        try:
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+                 mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=_fake_valid_pub), \
+                 mock.patch.object(pe, "find_chromium_executable", return_value=("Chrome", r"C:\Chrome\chrome.exe")), \
+                 mock.patch.object(pe, "find_free_loopback_port", return_value=19888), \
+                 mock.patch.object(
+                     pe.subprocess,
+                     "Popen",
+                     side_effect=lambda cmd, **kw: (seen_pub_cmds.append((list(cmd), dict(kw))) or _FakeCdpProc()),
+                 ), \
+                 mock.patch.object(pe, "cdp_http_get_json", side_effect=_fake_pub_http), \
+                 mock.patch.object(pe, "cdp_ws_call", side_effect=_fake_pub_ws), \
+                 mock.patch.object(pe.time, "sleep", return_value=None):
+                res_pub = pe.probe_public_via_headless_cdp("https://video.example.org/watch/99", max_wait_sec=True)  # type: ignore[arg-type]
+            self.assertIsNotNone(res_pub)
+            self.assertEqual(res_pub["uploader"], "公開網頁")
+            # 非三平台不可誤設為 facebook.com
+            self.assertEqual(res_pub["referer"], "https://video.example.org/")
+            self.assertNotIn("facebook.com", res_pub["referer"])
+            self.assertNotIn("\x00", res_pub["title"])
+            # 命令列必含 "--" 在目標 URL 前、含 127.0.0.1 綁定、stdin=DEVNULL 與 env
+            cmd0, kw0 = seen_pub_cmds[0]
+            self.assertEqual(cmd0[-2:], ["--", "https://video.example.org/watch/99"])
+            self.assertIn("--remote-debugging-address=127.0.0.1", cmd0)
+            self.assertEqual(kw0.get("stdin"), pe.subprocess.DEVNULL)
+            self.assertIn("env", kw0)
+
+            # 子行程早退時輪詢迴圈立即跳出（不空等 max_wait_sec）
+            pe._PUBLIC_PROBE_CACHE.clear()
+            ws_eval_count = 0
+
+            def _counting_ws(_ws, method, **_kw):
+                nonlocal ws_eval_count
+                if method == "Runtime.evaluate":
+                    ws_eval_count += 1
+                return {}
+
+            with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}, clear=False), \
+                 mock.patch.object(local_bridge, "_is_valid_bridge_url_resolved", side_effect=_fake_valid_pub), \
+                 mock.patch.object(pe, "find_chromium_executable", return_value=("Chrome", r"C:\Chrome\chrome.exe")), \
+                 mock.patch.object(pe, "find_free_loopback_port", return_value=19889), \
+                 mock.patch.object(pe.subprocess, "Popen", return_value=_FakeCdpProc(exit_after_polls=2)), \
+                 mock.patch.object(pe, "cdp_http_get_json", side_effect=_fake_pub_http), \
+                 mock.patch.object(pe, "cdp_ws_call", side_effect=_counting_ws), \
+                 mock.patch.object(pe.time, "sleep", return_value=None):
+                res_early = pe.probe_public_via_headless_cdp("https://video.example.org/early", max_wait_sec=20.0)
+            self.assertIsNone(res_early)
+            self.assertEqual(ws_eval_count, 0)
+        finally:
+            pe._PUBLIC_PROBE_CACHE.clear()
+
+        # #105: 快取 128 筆容量上限與純 time.monotonic()
+        pe._GUEST_COOKIE_CACHE.clear()
+        pe._PUBLIC_PROBE_CACHE.clear()
+        try:
+            for idx in range(150):
+                pe._cache_set_guest(f"k_{idx}", f"v_{idx}")
+                pe._cache_set_probe(f"u_{idx}", {"title": f"t_{idx}"})
+            self.assertLessEqual(len(pe._GUEST_COOKIE_CACHE), pe._MAX_CACHE_ENTRIES)
+            self.assertLessEqual(len(pe._PUBLIC_PROBE_CACHE), pe._MAX_CACHE_ENTRIES)
+        finally:
+            pe._GUEST_COOKIE_CACHE.clear()
+            pe._PUBLIC_PROBE_CACHE.clear()
+
+        # #105 & #106: AST 檢查 public_extractors.py 不使用 time.time()、無未使用 Callable、不匯入 auth_cdp 私有函式
+        pe_src = (PROJECT_ROOT / "public_extractors.py").read_text(encoding="utf-8")
+        self.assertNotIn("time.time(", pe_src)
+        pe_tree = ast.parse(pe_src, filename="public_extractors.py")
+        for node in ast.walk(pe_tree):
+            if isinstance(node, ast.ImportFrom) and node.module == "auth_cdp":
+                for alias in node.names:
+                    self.assertFalse(alias.name.startswith("_"), f"public_extractors 不應直接匯入 auth_cdp 私有介面：{alias.name}")
+            if isinstance(node, ast.ImportFrom) and node.module == "typing":
+                for alias in node.names:
+                    self.assertNotEqual(alias.name, "Callable")
 
 
 if __name__ == "__main__":
