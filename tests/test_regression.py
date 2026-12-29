@@ -295,6 +295,7 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
                 self.EnumWindows = FakeFunction(self.enum_windows)
                 self.GetWindowTextLengthW = FakeFunction(lambda hwnd: len(titles.get(self.as_int(hwnd), "")))
                 self.GetWindowTextW = FakeFunction(self.get_title)
+                self.GetClassNameW = FakeFunction(self.get_class_name)
                 self.IsWindowVisible = FakeFunction(lambda _hwnd: 1)
                 self.IsIconic = FakeFunction(lambda hwnd: int(self.as_int(hwnd) == 202))
                 self.ShowWindow = FakeFunction(lambda hwnd, cmd: calls.append(("restore", self.as_int(hwnd), cmd)) or 1)
@@ -307,6 +308,9 @@ class TestStaticAndCrossPlatform(unittest.TestCase):
                 return 1
             def get_title(self, hwnd, buffer, _size):
                 buffer.value = titles[self.as_int(hwnd)]
+                return len(buffer.value)
+            def get_class_name(self, _hwnd, buffer, _size):
+                buffer.value = "Chrome_WidgetWin_1"
                 return len(buffer.value)
 
         fake_user32 = FakeUser32()
@@ -9654,10 +9658,12 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             (root / "VTPulse.exe").write_bytes(b"MZ" + b"\x00" * 64)
 
             captured_cmds: list[str] = []
+            captured_envs: list[dict[str, str]] = []
 
-            def _fake_ps(cmd, **_kw):
+            def _fake_ps(cmd, **kw):
                 ps_text = cmd[-1]
                 captured_cmds.append(ps_text)
+                captured_envs.append(dict(kw.get("env") or {}))
                 (desk / "VTPulse.lnk").write_bytes(b"LNK")
                 return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
@@ -9671,7 +9677,8 @@ class TestWhisperCudaRecovery(unittest.TestCase):
             self.assertTrue(ok1)
             self.assertTrue((desk / "VTPulse.lnk").is_file())
             self.assertTrue(marker.is_file())
-            self.assertIn("VTPulse.exe", captured_cmds[-1])
+            self.assertIn("$env:VTPULSE_SC_TARGET", captured_cmds[-1])
+            self.assertIn("VTPulse.exe", captured_envs[-1].get("VTPULSE_SC_TARGET", ""))
 
             # 使用者刪除桌面捷徑後，因標記檔已存在，絕不重複建立
             (desk / "VTPulse.lnk").unlink()
@@ -9696,7 +9703,7 @@ class TestWhisperCudaRecovery(unittest.TestCase):
                     platform_override="win32",
                 )
             self.assertTrue(ok3)
-            self.assertIn("00_Windows Launch Tool.bat", captured_cmds[-1])
+            self.assertIn("00_Windows Launch Tool.bat", captured_envs[-1].get("VTPULSE_SC_TARGET", ""))
 
         # 2. macOS：產出 LF 換行 VTPulse.command、正確跳脫空白與單引號、標記檔生效不重複建立
         with tempfile.TemporaryDirectory() as td:
@@ -11413,48 +11420,56 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         from models import GenericDownloadTask
 
         # 1. local_bridge preflight_video_download_url：攔截圖片副檔名、頭像網域、SSRF 與 HEAD image/*
-        ok_jpg, err_jpg = local_bridge.preflight_video_download_url(
-            "https://cdn.example.com/uploads/avatar.jpg", probe_network=False
-        )
-        self.assertFalse(ok_jpg)
-        self.assertIn(".jpg", err_jpg)
+        _orig_gai = socket.getaddrinfo
 
-        ok_avatar, err_avatar = local_bridge.preflight_video_download_url(
-            "https://yt3.ggpht.com/ytc/demo_avatar=s176", probe_network=False
-        )
-        self.assertFalse(ok_avatar)
-        self.assertTrue(bool(err_avatar))
+        def _fake_public_gai(host, port, *a, **k):
+            if host in ("127.0.0.1", "localhost", "::1"):
+                return _orig_gai(host, port, *a, **k)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port or 0)))]
 
-        ok_ssrf, _ = local_bridge.preflight_video_download_url(
-            "http://127.0.0.1:17865/api/status", probe_network=False
-        )
-        self.assertFalse(ok_ssrf)
+        with patch.object(local_bridge.socket, "getaddrinfo", side_effect=_fake_public_gai):
+            ok_jpg, err_jpg = local_bridge.preflight_video_download_url(
+                "https://cdn.example.com/uploads/avatar.jpg", probe_network=False
+            )
+            self.assertFalse(ok_jpg)
+            self.assertIn(".jpg", err_jpg)
 
-        class _FakeResp:
-            def __init__(self, ct: str) -> None:
-                self.headers = {"Content-Type": ct}
+            ok_avatar, err_avatar = local_bridge.preflight_video_download_url(
+                "https://yt3.ggpht.com/ytc/demo_avatar=s176", probe_network=False
+            )
+            self.assertFalse(ok_avatar)
+            self.assertTrue(bool(err_avatar))
 
-            def __enter__(self):
-                return self
+            ok_ssrf, _ = local_bridge.preflight_video_download_url(
+                "http://127.0.0.1:17865/api/status", probe_network=False
+            )
+            self.assertFalse(ok_ssrf)
 
-            def __exit__(self, *args):
-                return False
+            class _FakeResp:
+                def __init__(self, ct: str) -> None:
+                    self.headers = {"Content-Type": ct}
 
-        class _FakeOpener:
-            def __init__(self, ct: str) -> None:
-                self._ct = ct
+                def __enter__(self):
+                    return self
 
-            def open(self, _req, timeout=3.0):
-                return _FakeResp(self._ct)
+                def __exit__(self, *args):
+                    return False
 
-        with patch.object(local_bridge.urllib.request, "build_opener", return_value=_FakeOpener("image/webp; charset=utf-8")):
-            ok_img_ct, err_img_ct = local_bridge.preflight_video_download_url("https://example.org/user/avatar/12345")
-            self.assertFalse(ok_img_ct)
-            self.assertIn("image/webp", err_img_ct)
+            class _FakeOpener:
+                def __init__(self, ct: str) -> None:
+                    self._ct = ct
 
-        with patch.object(local_bridge.urllib.request, "build_opener", return_value=_FakeOpener("text/html; charset=utf-8")):
-            ok_html_ct, _ = local_bridge.preflight_video_download_url("https://www.riyardigital.com/deep-sea-pass/healing")
-            self.assertTrue(ok_html_ct)
+                def open(self, _req, timeout=3.0):
+                    return _FakeResp(self._ct)
+
+            with patch.object(local_bridge.urllib.request, "build_opener", return_value=_FakeOpener("image/webp; charset=utf-8")):
+                ok_img_ct, err_img_ct = local_bridge.preflight_video_download_url("https://example.org/user/avatar/12345")
+                self.assertFalse(ok_img_ct)
+                self.assertIn("image/webp", err_img_ct)
+
+            with patch.object(local_bridge.urllib.request, "build_opener", return_value=_FakeOpener("text/html; charset=utf-8")):
+                ok_html_ct, _ = local_bridge.preflight_video_download_url("https://www.riyardigital.com/deep-sea-pass/healing")
+                self.assertTrue(ok_html_ct)
 
         # 2. LocalBridgeServer /api/send_url：拒絕圖片網址並透傳合法 referer／user_agent
         received_payloads: list[dict] = []
@@ -11471,40 +11486,41 @@ class TestWhisperCudaRecovery(unittest.TestCase):
         )
         self.assertTrue(srv.start(), srv.last_error)
         try:
-            # 圖片 URL 應於橋接層回傳 400 且不呼叫 on_send_url
-            req_img = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/send_url",
-                data=json.dumps({
-                    "url": "https://cdn.example.com/pic/avatar.png",
-                    "action": "download_video",
-                    "mode": "direct",
-                }).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
-                method="POST",
-            )
-            with self.assertRaises(urllib.error.HTTPError) as ctx_img:
-                urllib.request.urlopen(req_img, timeout=3)
-            self.assertEqual(ctx_img.exception.code, 400)
-            self.assertEqual(len(received_payloads), 0)
+            with patch.object(local_bridge.socket, "getaddrinfo", side_effect=_fake_public_gai):
+                # 圖片 URL 應於橋接層回傳 400 且不呼叫 on_send_url
+                req_img = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/send_url",
+                    data=json.dumps({
+                        "url": "https://cdn.example.com/pic/avatar.png",
+                        "action": "download_video",
+                        "mode": "direct",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_img:
+                    urllib.request.urlopen(req_img, timeout=3)
+                self.assertEqual(ctx_img.exception.code, 400)
+                self.assertEqual(len(received_payloads), 0)
 
-            # 合法非主流串流 URL 應透傳 referer 與 user_agent
-            req_vid = urllib.request.Request(
-                f"http://127.0.0.1:{port}/api/send_url",
-                data=json.dumps({
-                    "url": "https://cdn.riyardigital.com/deep-sea/master.m3u8",
-                    "action": "download_video",
-                    "mode": "direct",
-                    "referer": "https://www.riyardigital.com/deep-sea-pass/healing",
-                    "user_agent": "Mozilla/5.0 TestAgent",
-                }).encode("utf-8"),
-                headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
-                method="POST",
-            )
-            with urllib.request.urlopen(req_vid, timeout=3) as resp_v:
-                self.assertEqual(resp_v.status, 202)
-            self.assertEqual(len(received_payloads), 1)
-            self.assertEqual(received_payloads[0].get("referer"), "https://www.riyardigital.com/deep-sea-pass/healing")
-            self.assertEqual(received_payloads[0].get("user_agent"), "Mozilla/5.0 TestAgent")
+                # 合法非主流串流 URL 應透傳 referer 與 user_agent
+                req_vid = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/send_url",
+                    data=json.dumps({
+                        "url": "https://cdn.riyardigital.com/deep-sea/master.m3u8",
+                        "action": "download_video",
+                        "mode": "direct",
+                        "referer": "https://www.riyardigital.com/deep-sea-pass/healing",
+                        "user_agent": "Mozilla/5.0 TestAgent",
+                    }).encode("utf-8"),
+                    headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_vid, timeout=3) as resp_v:
+                    self.assertEqual(resp_v.status, 202)
+                self.assertEqual(len(received_payloads), 1)
+                self.assertEqual(received_payloads[0].get("referer"), "https://www.riyardigital.com/deep-sea-pass/healing")
+                self.assertEqual(received_payloads[0].get("user_agent"), "Mozilla/5.0 TestAgent")
         finally:
             srv.stop()
 
@@ -13179,12 +13195,12 @@ class TestSecurityHardeningRound2(unittest.TestCase):
                 self.assertTrue(local_bridge._is_valid_bridge_url(f"https://{host}/v.mp4"), host)
                 self.assertFalse(local_bridge._is_valid_bridge_url_resolved(f"https://{host}/v.mp4"), host)
             self.assertTrue(local_bridge._is_valid_bridge_url_resolved("https://ok.example.com/v.mp4"))
-            # 解析失敗不誤擋（實際連線同樣會失敗），字面內網 IP 仍由原本檢查擋下
-            self.assertTrue(local_bridge._is_valid_bridge_url_resolved("https://nx.example.com/v.mp4"))
+            # #40 fail-closed：DNS 解析失敗即拒絕，字面內網 IP 同樣擋下
+            self.assertFalse(local_bridge._is_valid_bridge_url_resolved("https://nx.example.com/v.mp4"))
             self.assertFalse(local_bridge._is_valid_bridge_url_resolved("http://10.0.0.5/v.mp4"))
 
             handler = local_bridge._SafePublicRedirectHandler()
-            with self.assertRaises(ValueError):
+            with self.assertRaises(local_bridge._BlockedPublicURLError):
                 handler.redirect_request(
                     mock.Mock(), mock.Mock(), 302, "Found", {}, "https://evil.example.com/inner"
                 )
@@ -24217,11 +24233,12 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                     def __exit__(self, *a: Any) -> None:
                         return None
 
-                def _fake_urlopen(req: Any, timeout: float = 1.5) -> _FakeResp:
-                    seen_calls.append((req.full_url, req.data or b""))
-                    return _FakeResp()
+                class _FakeOpener:
+                    def open(self, req: Any, timeout: float = 1.5) -> _FakeResp:
+                        seen_calls.append((req.full_url, req.data or b""))
+                        return _FakeResp()
 
-                with mock.patch("urllib.request.urlopen", side_effect=_fake_urlopen):
+                with mock.patch("urllib.request.build_opener", return_value=_FakeOpener()):
                     ok = local_bridge.wake_existing_instance(pair_p, "VTPulse", ui_language="ko")
                 self.assertTrue(ok)
                 self.assertEqual(len(seen_calls), 2)
@@ -24306,6 +24323,1475 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             self.assertEqual(dummy.srt_log_box.buf.strip(), raw_lines[3])
         finally:
             i18n.set_language(orig_lang)
+
+    def test_local_bridge_s05_single_instance_wake_and_win32_hardening(self) -> None:
+        """驗證 Batch A S05 (#26-#30)：喚醒停用 Proxy/重導向與配對驗證、Mutex 防洩漏、Win32 備援與 Z-order／類別過濾。"""
+        import ctypes
+        import json
+        import tempfile
+        import urllib.error
+        import urllib.request
+        import local_bridge
+
+        # #26 & #28: wake_existing_instance 停用 Proxy/重導向、配對驗證與焦點轉交
+        with tempfile.TemporaryDirectory() as td:
+            bad_pairings = [
+                "[]",
+                json.dumps({"port": 80, "token": "ok"}),
+                json.dumps({"port": 70000, "token": "ok"}),
+                json.dumps({"port": True, "token": "ok"}),
+                json.dumps({"port": 17865, "token": "   "}),
+                json.dumps({"port": 17865, "token": 12345}),
+            ]
+            for idx, raw_json in enumerate(bad_pairings):
+                p = Path(td) / f"bad_{idx}.json"
+                p.write_text(raw_json, encoding="utf-8")
+                with mock.patch.object(local_bridge.os, "name", "posix"), \
+                     mock.patch("urllib.request.build_opener", side_effect=AssertionError("非法 pairing 不得發 HTTP")):
+                    self.assertFalse(local_bridge.wake_existing_instance(p, "VTPulse"))
+
+            good_p = Path(td) / "good.json"
+            good_p.write_text(json.dumps({"port": 17865, "token": "tok-valid"}), encoding="utf-8")
+            events: list[str] = []
+            seen_handlers: list[Any] = []
+
+            class _Resp202:
+                status = 202
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_a):
+                    return False
+
+            class _Opener:
+                def open(self, req, timeout=1.5):
+                    events.append(f"open:{req.full_url}")
+                    return _Resp202()
+
+            def _fake_build_opener(*handlers):
+                seen_handlers.extend(handlers)
+                return _Opener()
+
+            with mock.patch("urllib.request.build_opener", side_effect=_fake_build_opener), \
+                 mock.patch.object(local_bridge, "allow_any_process_foreground_window", side_effect=lambda: (events.append("allow_fg"), True)[1]):
+                self.assertTrue(local_bridge.wake_existing_instance(good_p, "VTPulse", ui_language="en"))
+
+            self.assertTrue(any(isinstance(h, urllib.request.ProxyHandler) and h.proxies == {} for h in seen_handlers))
+            self.assertTrue(any(isinstance(h, local_bridge._NoRedirectHandler) for h in seen_handlers))
+            self.assertEqual(events, [
+                "open:http://127.0.0.1:17865/api/set_language",
+                "allow_fg",
+                "open:http://127.0.0.1:17865/api/focus",
+            ])
+
+            # _NoRedirectHandler 應關閉 fp 並拋出 HTTPError
+            fp_mock = mock.Mock()
+            with self.assertRaises(urllib.error.HTTPError):
+                local_bridge._NoRedirectHandler().redirect_request(
+                    urllib.request.Request("http://127.0.0.1:17865/api/focus"),
+                    fp_mock,
+                    302,
+                    "Found",
+                    {},
+                    "http://evil.example/",
+                )
+            fp_mock.close.assert_called_once()
+
+        # #27 & #30: acquire_single_instance_mutex 清除 last_error、ERROR_ACCESS_DENIED=5 與重複 Handle 立即關閉
+        closed_handles: list[int] = []
+
+        class _FakeKernel32:
+            def __init__(self, ret_handle: int) -> None:
+                self._ret = ret_handle
+                self.CreateMutexW = mock.Mock(side_effect=lambda *_a: self._ret)
+                self.CloseHandle = mock.Mock(side_effect=lambda h: (closed_handles.append(h.value if hasattr(h, "value") else int(h)), 1)[1])
+
+        set_err_calls: list[int] = []
+        with mock.patch.object(local_bridge.os, "name", "nt"), \
+             mock.patch.object(local_bridge.ctypes, "set_last_error", side_effect=set_err_calls.append), \
+             mock.patch.object(local_bridge.ctypes, "get_last_error", return_value=5), \
+             mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=_FakeKernel32(0)):
+            h, exists = local_bridge.acquire_single_instance_mutex("Local\\Test")
+            self.assertIsNone(h)
+            self.assertTrue(exists)
+            self.assertIn(0, set_err_calls)
+
+        closed_handles.clear()
+        fk_dup = _FakeKernel32(999)
+        with mock.patch.object(local_bridge.os, "name", "nt"), \
+             mock.patch.object(local_bridge.ctypes, "set_last_error"), \
+             mock.patch.object(local_bridge.ctypes, "get_last_error", return_value=183), \
+             mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=fk_dup):
+            h, exists = local_bridge.acquire_single_instance_mutex("Local\\Test")
+            self.assertIsNone(h)
+            self.assertTrue(exists)
+            self.assertEqual(closed_handles, [999])
+            self.assertEqual(fk_dup.CreateMutexW.argtypes, [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p])
+            self.assertEqual(fk_dup.CloseHandle.restype, ctypes.c_int)
+
+        # #28: Win32 備援依 IsWindowVisible / IsIconic、前綴 "VTPulse" 與 SetForegroundWindow 實值
+        class _Fn:
+            def __init__(self, fn): self.fn = fn
+            def __call__(self, *a): return self.fn(*a)
+
+        win_calls: list[tuple[Any, ...]] = []
+        win_titles = {501: "VTPulse - 日本語タイトル"}
+
+        class _FakeUser32Wake:
+            def __init__(self, fg_ret: int, iconic: int) -> None:
+                self.FindWindowW = _Fn(lambda _c, _t: 0)
+                self.EnumWindows = _Fn(lambda cb, _lp: (cb(501, 0), 1)[1])
+                self.GetWindowTextLengthW = _Fn(lambda hw: len(win_titles.get(self._i(hw), "")))
+                self.GetWindowTextW = _Fn(self._get_title)
+                self.IsWindowVisible = _Fn(lambda _hw: 1)
+                self.IsIconic = _Fn(lambda _hw: iconic)
+                self.ShowWindow = _Fn(lambda hw, cmd: (win_calls.append(("show", self._i(hw), cmd)), 1)[1])
+                self.SetForegroundWindow = _Fn(lambda hw: (win_calls.append(("fg", self._i(hw))), fg_ret)[1])
+
+            @staticmethod
+            def _i(v): return v.value if hasattr(v, "value") else int(v)
+
+            def _get_title(self, hw, buf, _sz):
+                buf.value = win_titles[self._i(hw)]
+                return len(buf.value)
+
+        with tempfile.TemporaryDirectory() as td:
+            missing_cfg = Path(td) / "missing.json"
+            # 非最小化時不得呼叫 ShowWindow；SetForegroundWindow 回傳 0 時應回傳 False
+            win_calls.clear()
+            with mock.patch.object(local_bridge.os, "name", "nt"), \
+                 mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=_FakeUser32Wake(fg_ret=0, iconic=0)):
+                self.assertFalse(local_bridge.wake_existing_instance(missing_cfg, "VTPulse - 中文標題"))
+            self.assertNotIn(("show", 501, 9), win_calls)
+            self.assertIn(("fg", 501), win_calls)
+
+            # 最小化時呼叫 SW_RESTORE=9；SetForegroundWindow 回傳 1 時回傳 True
+            win_calls.clear()
+            with mock.patch.object(local_bridge.os, "name", "nt"), \
+                 mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=_FakeUser32Wake(fg_ret=1, iconic=1)):
+                self.assertTrue(local_bridge.wake_existing_instance(missing_cfg, "VTPulse - 中文標題"))
+            self.assertIn(("show", 501, 9), win_calls)
+
+        # #29 & #30: focus_browser_window 過濾 Chrome_WidgetWin_1、保留 Z-order、visit 例外防護
+        z_titles = {
+            999: "Fake Notepad - Google Chrome",
+            800: "Topmost - Google Chrome",
+            100: "Lower - Google Chrome",
+            555: "Boom - Google Chrome",
+        }
+        z_classes = {
+            999: "Notepad",
+            800: "Chrome_WidgetWin_1",
+            100: "Chrome_WidgetWin_1",
+            555: "Chrome_WidgetWin_1",
+        }
+        fg_picked: list[int] = []
+        enum_cb_rets: list[int] = []
+
+        class _FakeUser32Focus:
+            def __init__(self) -> None:
+                self.EnumWindows = _Fn(self._enum)
+                self.GetWindowTextLengthW = _Fn(self._len)
+                self.GetWindowTextW = _Fn(self._title)
+                self.GetClassNameW = _Fn(self._cls)
+                self.IsWindowVisible = _Fn(lambda _hw: 1)
+                self.IsIconic = _Fn(lambda _hw: 0)
+                self.ShowWindow = _Fn(lambda *_a: 1)
+                self.SetForegroundWindow = _Fn(lambda hw: (fg_picked.append(self._i(hw)), 1)[1])
+
+            @staticmethod
+            def _i(v): return v.value if hasattr(v, "value") else int(v)
+
+            def _enum(self, cb, _lp):
+                # 555 故意拋例外測試 visit() 防護；999 為 Notepad 應過濾；800 在 Z-order 中高於 100
+                for h in (555, 999, 800, 100):
+                    enum_cb_rets.append(int(cb(h, 0)))
+                return 1
+
+            def _len(self, hw):
+                if self._i(hw) == 555:
+                    raise RuntimeError("boom")
+                return len(z_titles[self._i(hw)])
+
+            def _title(self, hw, buf, _sz):
+                buf.value = z_titles[self._i(hw)]
+                return len(buf.value)
+
+            def _cls(self, hw, buf, _sz):
+                buf.value = z_classes[self._i(hw)]
+                return len(buf.value)
+
+        fu_focus = _FakeUser32Focus()
+        with mock.patch.object(local_bridge.os, "name", "nt"), \
+             mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=fu_focus):
+            self.assertTrue(local_bridge.focus_browser_window("NoSuchTab"))
+        # visit() 內部例外後應回傳 1 繼續枚舉；保留原生 Z-order：800 在枚舉中先出現，應選 800
+        self.assertEqual(enum_cb_rets, [1, 1, 1, 1])
+        self.assertEqual(fg_picked, [800])
+        self.assertEqual(fu_focus.IsWindowVisible.restype, ctypes.c_int)
+        self.assertEqual(fu_focus.SetForegroundWindow.restype, ctypes.c_int)
+        self.assertEqual(fu_focus.GetClassNameW.restype, ctypes.c_int)
+
+    def test_local_bridge_s06_launcher_protocol_shortcut_and_pairing_hardening(self) -> None:
+        """驗證 Batch A S06 (#31-#37)：協議禁 .bat、C# 禁轉傳 .bat 與控制字元檢查、系統路徑鎖定、環境變數捷徑、配對檔安全與 PE c_int。"""
+        import json
+        import os
+        import subprocess
+        import tempfile
+        import local_bridge
+
+        # #31 & #37: C# 啟動器原始碼檢查（不對 .bat 設 psi.Arguments、拒 \r/\n/\0、磁碟根目錄 D: 補 \）
+        cs = local_bridge._VTPULSE_LAUNCHER_CS
+        self.assertNotIn("psi.Arguments = forwardedArgs", cs)
+        self.assertIn("HasUnsafeArgChars", cs)
+        self.assertIn(r"a.IndexOf('\r')", cs)
+        self.assertIn(r"a.IndexOf('\n')", cs)
+        self.assertIn(r"a.IndexOf('\0')", cs)
+        self.assertIn("baseDir.Length == 2 && baseDir[1] == ':'", cs)
+
+        # #31: register_vtpulse_url_protocol 僅存 .bat 時不得註冊，應回傳 False
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "00_Windows Launch Tool.bat").write_text("@echo off\r\n", encoding="utf-8")
+            with mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge, "build_vtpulse_launcher_exe", return_value=None):
+                self.assertFalse(local_bridge.register_vtpulse_url_protocol(root))
+
+        # #32: _get_system_windows_dir 忽略被竄改的 WINDIR，透過 GetSystemWindowsDirectoryW 鎖定目錄
+        with tempfile.TemporaryDirectory() as td:
+            fake_win = Path(td) / "RealWin"
+            csc_path = fake_win / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe"
+            ps_path = fake_win / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+            csc_path.parent.mkdir(parents=True, exist_ok=True)
+            ps_path.parent.mkdir(parents=True, exist_ok=True)
+            csc_path.write_bytes(b"MZ")
+            ps_path.write_bytes(b"MZ")
+
+            class _FakeK32SysDir:
+                def __init__(self) -> None:
+                    self.GetSystemWindowsDirectoryW = mock.Mock(side_effect=self._get_dir)
+
+                def _get_dir(self, buf, _sz):
+                    val = str(fake_win)
+                    buf.value = val
+                    return len(val)
+
+            with mock.patch.dict(os.environ, {"WINDIR": str(Path(td) / "EvilWin")}), \
+                 mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge.ctypes, "WinDLL", return_value=_FakeK32SysDir()):
+                self.assertEqual(local_bridge._find_windows_csc_exe(), csc_path)
+                self.assertEqual(local_bridge._find_windows_powershell_exe(), ps_path)
+
+        # #33 & #35: ensure_desktop_shortcut_once 使用 env 傳值、靜態 UTF-8 腳本、補 .ico ,0，並抗智慧單引號路徑
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "VT\u2019s;Calc\u2018Folder"
+            desk = Path(td) / "Desk"
+            marker = Path(td) / "cache" / ".sc"
+            root.mkdir(parents=True, exist_ok=True)
+            desk.mkdir(parents=True, exist_ok=True)
+            (root / "assets").mkdir(parents=True, exist_ok=True)
+            (root / "assets" / "vtpulse.ico").write_bytes(b"\x00\x00\x01\x00")
+            (root / "VTPulse.exe").write_bytes(b"MZ" + b"\x00" * 64)
+
+            seen_cmd: list[list[str]] = []
+            seen_env: list[dict[str, str]] = []
+
+            def _cap_ps(cmd, **kw):
+                seen_cmd.append(list(cmd))
+                seen_env.append(dict(kw.get("env") or {}))
+                (desk / "VTPulse.lnk").write_bytes(b"LNK")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            fake_ps_abs = Path(td) / "System32" / "powershell.exe"
+            with mock.patch.object(local_bridge, "_find_windows_powershell_exe", return_value=fake_ps_abs), \
+                 mock.patch.object(local_bridge.subprocess, "run", side_effect=_cap_ps):
+                ok_sc = local_bridge.ensure_desktop_shortcut_once(
+                    root, desktop_dir=desk, marker_path=marker, platform_override="win32"
+                )
+            self.assertTrue(ok_sc)
+            self.assertEqual(seen_cmd[0][0], str(fake_ps_abs))
+            ps_body = seen_cmd[0][-1]
+            self.assertTrue(ps_body.startswith("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8;"))
+            self.assertNotIn("\u2019", ps_body)
+            self.assertNotIn("Calc", ps_body)
+            self.assertIn("$env:VTPULSE_SC_PATH", ps_body)
+            self.assertEqual(seen_env[0]["VTPULSE_SC_ICON"], f"{root.resolve() / 'assets' / 'vtpulse.ico'},0")
+
+        # #34: build_vtpulse_launcher_exe 帶 /noconfig、獨立 tmp、路徑脫敏與 os.replace 退避重試
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            seen_csc_args: list[list[str]] = []
+
+            def _fake_csc(cmd, **_kw):
+                seen_csc_args.append(list(cmd))
+                out_arg = [a for a in cmd if a.startswith("/out:")][0]
+                Path(out_arg[5:]).write_bytes(b"MZ" + b"\x00" * 3000)
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            real_replace = os.replace
+            attempts = {"n": 0}
+
+            def _flaky_replace(src, dst):
+                attempts["n"] += 1
+                if attempts["n"] < 2:
+                    raise PermissionError("busy")
+                return real_replace(src, dst)
+
+            with mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge, "_find_windows_csc_exe", return_value=Path(r"C:\Windows\csc.exe")), \
+                 mock.patch.object(local_bridge.subprocess, "run", side_effect=_fake_csc), \
+                 mock.patch.object(local_bridge.os, "replace", side_effect=_flaky_replace), \
+                 mock.patch.object(local_bridge.time, "sleep"):
+                built = local_bridge.build_vtpulse_launcher_exe(root, force=True)
+            self.assertEqual(built, root.resolve() / "VTPulse.exe")
+            self.assertEqual(attempts["n"], 2)
+            self.assertIn("/noconfig", seen_csc_args[0])
+            self.assertIn("/reference:System.dll", seen_csc_args[0])
+            out_arg = [a for a in seen_csc_args[0] if a.startswith("/out:")][0]
+            self.assertIn(f".{os.getpid()}.", out_arg)
+
+            # 編譯錯誤輸出中的本機使用者路徑必須被遮罩
+            logs_masked: list[str] = []
+            fail_res = subprocess.CompletedProcess(["csc"], 1, stdout="", stderr=r"error CS0001 at C:\Users\SecretUser\foo.cs")
+            with mock.patch.object(local_bridge.sys, "platform", "win32"), \
+                 mock.patch.object(local_bridge, "_find_windows_csc_exe", return_value=Path(r"C:\Windows\csc.exe")), \
+                 mock.patch.object(local_bridge.subprocess, "run", return_value=fail_res):
+                local_bridge.build_vtpulse_launcher_exe(root, force=True, log=logs_masked.append)
+            self.assertTrue(any("<user>" in m and "SecretUser" not in m for m in logs_masked))
+
+        # #36: write_bridge_pairing_config 驗證 port/token、拒 symlink、fsync 與 finally 清理
+        with tempfile.TemporaryDirectory() as td:
+            cfg = Path(td) / "bridge_config.json"
+            for bad_port in (0, 80, 1023, 65536, True, "bad"):
+                with self.assertRaises(ValueError):
+                    local_bridge.write_bridge_pairing_config(cfg, bad_port, "tok-ok")  # type: ignore[arg-type]
+            for bad_tok in ("", "   ", None, 123):
+                with self.assertRaises(ValueError):
+                    local_bridge.write_bridge_pairing_config(cfg, 17865, bad_tok)  # type: ignore[arg-type]
+
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                with self.assertRaises(OSError):
+                    local_bridge.write_bridge_pairing_config(cfg, 17865, "tok-ok")
+
+            fsync_called = {"n": 0}
+            real_fsync = os.fsync
+
+            def _track_fsync(fd):
+                fsync_called["n"] += 1
+                return real_fsync(fd)
+
+            with mock.patch.object(local_bridge.os, "fsync", side_effect=_track_fsync):
+                local_bridge.write_bridge_pairing_config(cfg, 17865, "tok-ok", ui_language="en")
+            self.assertEqual(fsync_called["n"], 1)
+            self.assertEqual(json.loads(cfg.read_text(encoding="utf-8"))["token"], "tok-ok")
+            # finally 清理：replace 拋非 OSError 時暫存檔仍必須被清除
+            with mock.patch.object(local_bridge.os, "replace", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    local_bridge.write_bridge_pairing_config(cfg, 17865, "tok-ok2")
+            self.assertEqual(list(Path(td).glob("*.tmp")), [])
+
+    def test_local_bridge_s07_ssrf_pinning_server_seek_time_and_logging_hardening(self) -> None:
+        """驗證 Batch A S07 (#38-#46)：SSRF 嚴格檢查、fail-closed DNS、IP 釘選、重導向加固、Server 鎖、Condition seek、時間溢位、日誌脫敏與 _seek_video_key。"""
+        import io
+        import ipaddress
+        import socket as _socket
+        import tempfile
+        import threading
+        import urllib.error
+        import urllib.request
+        import local_bridge
+
+        # #39: _is_valid_bridge_url 與 _is_disallowed_ip
+        bad_urls = [
+            "https://example.com/a b",
+            "https://example.com\\evil",
+            "https://example.com/\u0085x",
+            "https://example.com/\u009bx",
+            "https://user:pass@example.com/v",
+            "https://@example.com/v",
+            "http://[fe80::1%25eth0]/",
+            "http://example.com:0/v",
+            "http://example.com:70000/v",
+            "http://example.com:abc/v",
+            "http://0x01010101/",
+            "http://16843009/",
+            "http://01.1.1.1/",
+            "http://08.8.8.8/",
+            "http://1.1/",
+            "http://1.2.3/",
+            "http://[64:ff9b::1.1.1.1]/",
+            "http://[64:ff9b:1::1]/",
+            "http://[fec0::1]/",
+            "http://[2002:7f00:0001::]/",
+            "http://[2001:0000:4136:e378:8000:63bf:3fff:fdd2]/",
+        ]
+        for u in bad_urls:
+            self.assertFalse(local_bridge._is_valid_bridge_url(u), f"應拒絕: {u!r}")
+
+        # 合法公網 IDN 與標準公網 IPv4/IPv6 放行
+        self.assertTrue(local_bridge._is_valid_bridge_url("https://例え.jp/watch"))
+        self.assertTrue(local_bridge._is_valid_bridge_url("https://1.1.1.1:443/v"))
+        self.assertTrue(local_bridge._is_valid_bridge_url("https://[2606:2800:220:1:248:1893:25c8:1946]/v"))
+        self.assertTrue(local_bridge._is_disallowed_ip(ipaddress.ip_address("100.64.0.1")))
+        self.assertTrue(local_bridge._is_disallowed_ip(ipaddress.ip_address("64:ff9b::127.0.0.1")))
+        self.assertTrue(local_bridge._is_disallowed_ip(ipaddress.ip_address("64:ff9b:1::1")))
+        self.assertTrue(local_bridge._is_disallowed_ip(ipaddress.ip_address("fec0::1")))
+        self.assertTrue(local_bridge._is_disallowed_ip(ipaddress.ip_address("2002:7f00:0001::")))
+        self.assertFalse(local_bridge._is_disallowed_ip(ipaddress.ip_address("1.1.1.1")))
+
+        # #40: _host_resolves_to_disallowed_ip fail-closed（例外或空結果皆拒）
+        with mock.patch.object(local_bridge.socket, "getaddrinfo", side_effect=OSError("dns fail")):
+            self.assertTrue(local_bridge._host_resolves_to_disallowed_ip("example.com"))
+        with mock.patch.object(local_bridge.socket, "getaddrinfo", return_value=[]):
+            self.assertTrue(local_bridge._host_resolves_to_disallowed_ip("example.com"))
+
+        # #40: IP 釘選連線（保留原始 Host 與 TLS SNI）與停用系統 Proxy（即使環境有 HTTP_PROXY 亦不得掛載 ProxyHandler）
+        with mock.patch.dict(os.environ, {"HTTP_PROXY": "http://127.0.0.1:8888", "HTTPS_PROXY": "http://127.0.0.1:8888"}):
+            opener = local_bridge._build_public_url_opener()
+        self.assertFalse(any(isinstance(h, urllib.request.ProxyHandler) for h in opener.handlers))
+        self.assertTrue(any(isinstance(h, local_bridge._PinnedPublicHTTPHandler) for h in opener.handlers))
+        self.assertTrue(any(isinstance(h, local_bridge._PinnedPublicHTTPSHandler) for h in opener.handlers))
+
+        connected_targets: list[tuple[str, int]] = []
+        sni_seen: list[str] = []
+        fake_sock = mock.Mock()
+
+        def _fake_create_conn(addr, *_a, **_k):
+            connected_targets.append((addr[0], addr[1]))
+            return fake_sock
+
+        fake_ctx = mock.Mock()
+        fake_ctx.wrap_socket.side_effect = lambda s, server_hostname=None: (sni_seen.append(str(server_hostname)), s)[1]
+        with mock.patch.object(local_bridge.socket, "create_connection", side_effect=_fake_create_conn):
+            hc = local_bridge._PinnedHTTPConnection("video.example.com", 80, pinned_ips=("93.184.216.34",))
+            hc.connect()
+            hsc = local_bridge._PinnedHTTPSConnection("video.example.com", 443, pinned_ips=("93.184.216.34",), context=fake_ctx)
+            hsc.connect()
+        self.assertEqual(connected_targets, [("93.184.216.34", 80), ("93.184.216.34", 443)])
+        self.assertEqual(sni_seen, ["video.example.com"])
+
+        # #38 & #41: _SafePublicRedirectHandler 阻擋 HTTPS 降級、跨 origin 清敏感標頭、保留 HEAD、max_redirections=5、關閉 fp
+        redir = local_bridge._SafePublicRedirectHandler()
+        self.assertEqual(redir.max_redirections, 5)
+        with mock.patch.object(
+            local_bridge.socket,
+            "getaddrinfo",
+            return_value=[(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))],
+        ):
+            # https -> http 降級必拋 _BlockedPublicURLError 且關閉 fp
+            fp_down = mock.Mock()
+            with self.assertRaises(local_bridge._BlockedPublicURLError):
+                redir.redirect_request(
+                    urllib.request.Request("https://a.example.com/v", method="HEAD"),
+                    fp_down,
+                    302,
+                    "Found",
+                    {},
+                    "http://a.example.com/v",
+                )
+            fp_down.close.assert_called_once()
+
+            # 跨 origin 清除 Authorization / Proxy-Authorization / Cookie 並保留 HEAD
+            orig_req = urllib.request.Request(
+                "https://a.example.com/v",
+                headers={
+                    "Authorization": "Bearer secret",
+                    "Proxy-Authorization": "Basic secret",
+                    "Cookie": "sid=1",
+                    "User-Agent": "VTPulse",
+                },
+                method="HEAD",
+            )
+            next_req = redir.redirect_request(orig_req, None, 302, "Found", {}, "https://b.example.com/v2")
+            self.assertEqual(next_req.get_method(), "HEAD")
+            low_hdrs = {k.lower() for k in next_req.headers}
+            self.assertNotIn("authorization", low_hdrs)
+            self.assertNotIn("proxy-authorization", low_hdrs)
+            self.assertNotIn("cookie", low_hdrs)
+            self.assertIn("user-agent", low_hdrs)
+
+            # #38: preflight_video_download_url 不得吞掉 _BlockedPublicURLError，且 HTTPError 必關閉
+            class _BlockedOpener:
+                def open(self, _req, timeout=3.0):
+                    raise local_bridge._BlockedPublicURLError("blocked redirect")
+
+            with mock.patch.object(local_bridge, "_build_public_url_opener", return_value=_BlockedOpener()):
+                ok_blk, err_blk = local_bridge.preflight_video_download_url("https://a.example.com/stream")
+            self.assertFalse(ok_blk)
+            self.assertEqual(err_blk, local_bridge._bt("invalid_public_url"))
+
+            # 405 備援時外層 HTTPError 關閉、內層 _BlockedPublicURLError 也必須立即拒絕
+            err_fp = io.BytesIO(b"method not allowed")
+            http_405 = urllib.error.HTTPError("https://a.example.com/stream", 405, "Method Not Allowed", {}, err_fp)
+
+            class _Opener405ThenBlock:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def open(self, _req, timeout=3.0):
+                    self.calls += 1
+                    if self.calls == 1:
+                        raise http_405
+                    raise local_bridge._BlockedPublicURLError("blocked on GET")
+
+            with mock.patch.object(local_bridge, "_build_public_url_opener", return_value=_Opener405ThenBlock()):
+                ok_405, err_405 = local_bridge.preflight_video_download_url("https://a.example.com/stream")
+            self.assertFalse(ok_405)
+            self.assertEqual(err_405, local_bridge._bt("invalid_public_url"))
+            self.assertTrue(err_fp.closed)
+
+        # #42 & #43: LocalBridgeServer 拒空 token、非 OSError 必關 socket、空 dict ACK 不誤判逾時、Condition 喚醒
+        srv_empty = local_bridge.LocalBridgeServer(
+            port=17999,
+            token="   ",
+            get_status=lambda: {},
+            on_send_url=lambda _p: None,
+            on_add_marker=lambda _p: None,
+        )
+        self.assertFalse(srv_empty.start())
+        self.assertFalse(srv_empty.running)
+
+        fake_srv = mock.Mock()
+        with mock.patch.object(local_bridge, "_LoopbackThreadingHTTPServer", return_value=fake_srv), \
+             mock.patch.object(local_bridge.threading, "Thread", side_effect=RuntimeError("thread boom")):
+            srv_err = local_bridge.LocalBridgeServer(
+                port=17998,
+                token="tok-err",
+                get_status=lambda: {},
+                on_send_url=lambda _p: None,
+                on_add_marker=lambda _p: None,
+            )
+            self.assertFalse(srv_err.start())
+            fake_srv.server_close.assert_called_once()
+            self.assertIn("thread boom", srv_err.last_error)
+
+        # stop() 於自身執行緒呼叫不死鎖
+        srv_self = local_bridge.LocalBridgeServer(
+            port=17997,
+            token="tok-self",
+            get_status=lambda: {},
+            on_send_url=lambda _p: None,
+            on_add_marker=lambda _p: None,
+        )
+        mock_srv_obj = mock.Mock()
+        srv_self._server = mock_srv_obj
+        srv_self._thread = threading.current_thread()
+        srv_self.stop()
+        mock_srv_obj.shutdown.assert_not_called()
+        mock_srv_obj.server_close.assert_called_once()
+
+        # #43: request_seek 收到空 dict ACK 應回傳 {} 而非 timeout
+        srv_seek = local_bridge.LocalBridgeServer(
+            port=17996,
+            token="tok-seek",
+            get_status=lambda: {},
+            on_send_url=lambda _p: None,
+            on_add_marker=lambda _p: None,
+        )
+        polled_cmds: list[Any] = []
+
+        def _poller():
+            cmd = srv_seek.poll_seek(timeout=0.5, video_id="youtube:dQw4w9WgXcQ")
+            polled_cmds.append(cmd)
+            if cmd:
+                srv_seek.acknowledge_seek(cmd["seq"], {})
+
+        t_poll = threading.Thread(target=_poller, daemon=True)
+        t_poll.start()
+        ack_res = srv_seek.request_seek({"url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "time_sec": 12}, timeout=0.6)
+        t_poll.join(timeout=2.0)
+        self.assertEqual(len(polled_cmds), 1)
+        self.assertEqual(ack_res, {})
+
+        # #44: parse_bridge_time_to_sec 溢位轉 ValueError
+        with self.assertRaises(ValueError):
+            local_bridge.parse_bridge_time_to_sec(10 ** 400)
+        with self.assertRaises(ValueError):
+            local_bridge.parse_bridge_time_to_sec("1e308:00")
+        with self.assertRaises(ValueError):
+            local_bridge.parse_bridge_time_to_sec("1e308:00:00")
+
+        # #45: _SENSITIVE_LOG_PATTERNS 與 _log_bridge_exception（stderr flush + 無主控台寫受上限保護日誌檔）
+        raw_leak = (
+            "Failed C:/Users/Alice/file.txt and D:\\Users\\Bob\\x.txt "
+            "via https://user:mysecret@proxy.example/p?token=abc123&api_key=xyz999&sig=sss"
+        )
+        sanitized = local_bridge._sanitize_bridge_log_text(raw_leak, token="tok-secret")
+        for secret in ("Alice", "Bob", "mysecret", "abc123", "xyz999", "sss"):
+            self.assertNotIn(secret, sanitized)
+        self.assertIn("<user>", sanitized)
+        self.assertIn("<redacted>@", sanitized)
+        self.assertIn("[REDACTED]", sanitized)
+
+        fake_stderr = mock.Mock()
+        with mock.patch.object(local_bridge.sys, "stderr", fake_stderr):
+            local_bridge._log_bridge_exception("/api/test", RuntimeError("err C:/Users/Alice/a"), token="tok")
+        fake_stderr.write.assert_called_once()
+        fake_stderr.flush.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as td:
+            iso_log = Path(td) / "local_bridge.log"
+            with mock.patch.object(local_bridge.sys, "stderr", None), \
+                 mock.patch.object(local_bridge, "_BRIDGE_LOG_PATH", iso_log), \
+                 mock.patch.object(local_bridge, "_BRIDGE_LOG_MAX_BYTES", 4096):
+                for idx in range(60):
+                    local_bridge._log_bridge_exception(
+                        "/api/test",
+                        RuntimeError(f"msg-{idx}-" + ("x" * 120) + " C:/Users/Alice/secret"),
+                        token="tok-xyz",
+                    )
+            self.assertTrue(iso_log.is_file())
+            self.assertLessEqual(iso_log.stat().st_size, 4500)
+            content = iso_log.read_text(encoding="utf-8")
+            self.assertNotIn("Alice", content)
+            self.assertIn("<user>", content)
+
+        # #46: _seek_video_key 主網域邊界比對與空 ID 修正
+        self.assertEqual(local_bridge._seek_video_key("https://evil-youtube.com/watch?v=abc"), "")
+        self.assertEqual(local_bridge._seek_video_key("https://fake-youtu.be.evil.com/abc"), "")
+        self.assertEqual(local_bridge._seek_video_key("https://live.bilibili.com.evil.com/12345"), "")
+        self.assertEqual(local_bridge._seek_video_key("https://notx.com/user/status/12345"), "")
+        self.assertEqual(local_bridge._seek_video_key("https://youtu.be/"), "")
+        self.assertEqual(local_bridge._seek_video_key("https://live.bilibili.com/"), "")
+        self.assertEqual(local_bridge._seek_video_key("https://youtu.be/dQw4w9WgXcQ?si=1"), "youtube:dQw4w9WgXcQ")
+        self.assertEqual(local_bridge._seek_video_key("https://live.bilibili.com/22637261"), "bilibili-live:22637261")
+        self.assertEqual(local_bridge._seek_video_key("https://www.youtube.com/shorts/abc123"), "youtube:abc123")
+        self.assertEqual(local_bridge._seek_video_key("https://mobile.x.com/user/status/999"), "x:999")
+
+        # 附驗：_BRIDGE_I18N 四語鍵數與 {placeholder} 100% 對齊
+        base_keys = set(local_bridge._BRIDGE_I18N["zh-TW"].keys())
+        ph_re = re.compile(r"\{[A-Za-z0-9_]+\}")
+        for lang in ("en", "ja", "ko"):
+            self.assertEqual(set(local_bridge._BRIDGE_I18N[lang].keys()), base_keys, f"{lang} 鍵集合不齊")
+            for k in base_keys:
+                self.assertEqual(
+                    set(ph_re.findall(local_bridge._BRIDGE_I18N["zh-TW"][k])),
+                    set(ph_re.findall(local_bridge._BRIDGE_I18N[lang][k])),
+                    f"{lang}.{k} placeholder 不齊",
+                )
+
+    def test_local_bridge_s08_cors_host_json_stream_key_concurrency_and_transcript(self) -> None:
+        """驗證 Batch B S08 (#47-#52)：嚴格 CORS/Origin、精確 Host 驗證、_read_json 防走私/RecursionError/deadline、並發連線上限、stream_key 邊界與 /api/transcript 遮罩。"""
+        import io
+        import socket as _socket
+        import threading
+        import time
+        import urllib.error
+        import urllib.request
+        import local_bridge
+
+        # 輔助：發送原始 HTTP 請求並讀取狀態碼與回應標頭／內文
+        def _raw_http(port_num: int, raw_bytes: bytes, *, timeout: float = 3.0) -> tuple[int, str, str]:
+            with _socket.create_connection(("127.0.0.1", port_num), timeout=timeout) as sock:
+                sock.settimeout(timeout)
+                sock.sendall(raw_bytes)
+                sock.shutdown(_socket.SHUT_WR)
+                chunks: list[bytes] = []
+                while True:
+                    data = sock.recv(4096)
+                    if not data:
+                        break
+                    chunks.append(data)
+            text = b"".join(chunks).decode("utf-8", errors="replace")
+            head, _, body = text.partition("\r\n\r\n")
+            first_line = head.splitlines()[0] if head else ""
+            parts = first_line.split(" ", 2)
+            code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+            return code, head, body
+
+        tok = "tok_s08_secret_98765"
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+
+        def _on_get_transcript(params: dict[str, Any]) -> dict[str, Any]:
+            sk = params["stream_key"]
+            if sk == "yt:leak_err":
+                return {"ok": False, "error": f"bad {tok} at C:\\Users\\Alice\\db.sqlite"}
+            if sk == "yt:val_err":
+                raise ValueError(f"val fail {tok} D:\\secret\\x.srt")
+            if sk == "yt:bad_int":
+                return {"ok": True, "stream_key": sk, "total_segments": "not_int", "returned_count": True, "segments": []}
+            return {"ok": True, "stream_key": sk, "total_segments": 1, "returned_count": 1, "segments": []}
+
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True, "busy": False},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+            on_focus=lambda: None,
+            on_search_transcripts=lambda p: {"items": [], "total": "bad_int", "query": p["query"]},
+            on_get_transcript=_on_get_transcript,
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+        try:
+            # #47: 嚴格 Origin 驗證（單一合法 32 碼 Chrome / UUID Firefox 放行；重複／無效／折疊 CRLF 拒絕）
+            good_chrome = "chrome-extension://" + ("a" * 32)
+            good_moz = "moz-extension://12345678-1234-4123-8123-123456789abc"
+            c_ok1, h_ok1, _ = _raw_http(
+                port,
+                f"OPTIONS /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {good_chrome}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+            )
+            self.assertEqual(c_ok1, 204)
+            self.assertIn(f"Access-Control-Allow-Origin: {good_chrome}", h_ok1)
+
+            c_ok2, h_ok2, _ = _raw_http(
+                port,
+                f"OPTIONS /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {good_moz}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+            )
+            self.assertEqual(c_ok2, 204)
+            self.assertIn(f"Access-Control-Allow-Origin: {good_moz}", h_ok2)
+
+            bad_origins = [
+                f"Origin: chrome-extension://short\r\n",
+                f"Origin: chrome-extension://{'q' * 32}\r\n",
+                f"Origin: chrome-extension://{'a' * 32}/extra\r\n",
+                f"Origin: https://evil.example\r\n",
+                f"Origin: {good_chrome}\r\nOrigin: {good_chrome}\r\n",
+                f"Origin: {good_chrome}\r\n X-Injected: 1\r\n",
+            ]
+            for hdr in bad_origins:
+                c_bad, h_bad, _ = _raw_http(
+                    port,
+                    f"OPTIONS /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{hdr}Connection: close\r\n\r\n".encode("utf-8"),
+                )
+                self.assertEqual(c_bad, 403, f"應拒絕非法 Origin: {hdr!r}")
+                self.assertNotIn("Access-Control-Allow-Origin:", h_bad)
+
+            # VTPULSE_ALLOWED_EXTENSION_IDS 固定白名單
+            with mock.patch.dict(os.environ, {"VTPULSE_ALLOWED_EXTENSION_IDS": "b" * 32}):
+                c_pin_rej, _, _ = _raw_http(
+                    port,
+                    f"OPTIONS /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {good_chrome}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+                )
+                self.assertEqual(c_pin_rej, 403)
+
+            # #48: Host 精確集合驗證與多重 Host 拒絕
+            bad_hosts = [
+                f"Host: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n",
+                "Host: 127.0.0.1@evil.example\r\n",
+                "Host: 127.0.0.1/path\r\n",
+                "Host: 127.0.0.1:\r\n",
+                f"Host: 127.0.0.1:{port + 1}\r\n",
+                "Host: evil.example\r\n",
+            ]
+            for h_hdr in bad_hosts:
+                c_h, _, _ = _raw_http(
+                    port,
+                    f"GET /api/ping HTTP/1.1\r\n{h_hdr}Connection: close\r\n\r\n".encode("utf-8"),
+                )
+                self.assertEqual(c_h, 403, f"應拒絕非法 Host: {h_hdr!r}")
+
+            c_lh, _, _ = _raw_http(
+                port,
+                f"GET /api/ping HTTP/1.1\r\nHost: localhost:{port}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+            )
+            self.assertEqual(c_lh, 200)
+
+            # #49: _read_json 拒 Transfer-Encoding、重複 Content-Length、截斷 body 與深層巢狀 RecursionError
+            c_te, _, _ = _raw_http(
+                port,
+                (
+                    f"POST /api/focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"X-Clipper-Token: {tok}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                ).encode("utf-8"),
+            )
+            self.assertEqual(c_te, 400)
+
+            c_dup_cl, _, _ = _raw_http(
+                port,
+                (
+                    f"POST /api/focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"X-Clipper-Token: {tok}\r\nContent-Length: 2\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                ).encode("utf-8"),
+            )
+            self.assertEqual(c_dup_cl, 400)
+
+            c_trunc, _, _ = _raw_http(
+                port,
+                (
+                    f"POST /api/focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"X-Clipper-Token: {tok}\r\nContent-Length: 50\r\nConnection: close\r\n\r\n{{\"a\":1}}"
+                ).encode("utf-8"),
+            )
+            self.assertEqual(c_trunc, 400)
+
+            deep_json = ("[" * 2500 + "]" * 2500).encode("utf-8")
+            c_rec, _, _ = _raw_http(
+                port,
+                (
+                    f"POST /api/focus HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
+                    f"X-Clipper-Token: {tok}\r\nContent-Length: {len(deep_json)}\r\nConnection: close\r\n\r\n"
+                ).encode("utf-8") + deep_json,
+            )
+            self.assertEqual(c_rec, 400)
+
+            # #50: stream_key 驗證（保留 x:<digits>，拒 C:foo、ADS、保留裝置名與超長 query）
+            self.assertEqual(local_bridge._validate_bridge_stream_key("x:1234567890"), "x:1234567890")
+            self.assertEqual(local_bridge._validate_bridge_stream_key("yt:dQw4w9WgXcQ"), "yt:dQw4w9WgXcQ")
+            self.assertEqual(local_bridge._validate_bridge_stream_key("tw_live:pekora:20261230"), "tw_live:pekora:20261230")
+            self.assertEqual(local_bridge._validate_bridge_stream_key("queue:1"), "queue:1")
+            for bad_sk in ("C:foo", "D:bar.txt", "C:", "c:123", "x:evil.exe", "file.txt:ads", "yt:abc:$DATA", "CON", "NUL.txt", "COM1", "../x", "a/b", "a" * 201):
+                self.assertIsNone(local_bridge._validate_bridge_stream_key(bad_sk), f"應拒絕 stream_key={bad_sk!r}")
+
+            # /api/search_transcripts 拒超長 query 與 C:foo，且非法 total 不崩潰
+            c_q_long, _, _ = _raw_http(
+                port,
+                f"GET /api/search_transcripts?query={'a' * 201} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Clipper-Token: {tok}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+            )
+            self.assertEqual(c_q_long, 400)
+            c_sk_bad, _, _ = _raw_http(
+                port,
+                f"GET /api/search_transcripts?query=hi&stream_key=C:foo HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Clipper-Token: {tok}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+            )
+            self.assertEqual(c_sk_bad, 400)
+            c_st_ok, _, b_st_ok = _raw_http(
+                port,
+                f"GET /api/search_transcripts?query=hi HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Clipper-Token: {tok}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+            )
+            self.assertEqual(c_st_ok, 200)
+            self.assertEqual(json.loads(b_st_ok)["total"], 0)
+
+            # #52: /api/transcript 遮罩 callback error 與 ValueError、安全 int 轉型
+            with mock.patch("sys.stderr", new_callable=io.StringIO):
+                c_tr1, _, b_tr1 = _raw_http(
+                    port,
+                    f"GET /api/transcript?stream_key=yt:leak_err HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Clipper-Token: {tok}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+                )
+                self.assertEqual(c_tr1, 400)
+                self.assertNotIn(tok, b_tr1)
+                self.assertNotIn("Alice", b_tr1)
+                c_tr2, _, b_tr2 = _raw_http(
+                    port,
+                    f"GET /api/transcript?stream_key=yt:val_err HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Clipper-Token: {tok}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+                )
+                self.assertEqual(c_tr2, 400)
+                self.assertNotIn(tok, b_tr2)
+                self.assertNotIn("secret", b_tr2)
+                c_tr3, _, b_tr3 = _raw_http(
+                    port,
+                    f"GET /api/transcript?stream_key=yt:bad_int HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Clipper-Token: {tok}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+                )
+                self.assertEqual(c_tr3, 200)
+                d_tr3 = json.loads(b_tr3)
+                self.assertEqual(d_tr3["total_segments"], 0)
+                self.assertEqual(d_tr3["returned_count"], 0)
+        finally:
+            srv.stop()
+
+        # #51 & #49: 總讀取 deadline 抗慢速滴流，且逾時日誌僅記錄 path（不洩漏 query 機密）
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port_d = int(s.getsockname()[1])
+        srv_d = local_bridge.LocalBridgeServer(
+            port=port_d,
+            token="tok_deadline_123",
+            get_status=lambda: {"connected": True},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+            on_focus=lambda: None,
+        )
+        orig_mh = srv_d._make_handler
+
+        def _short_deadline_handler():
+            cls = orig_mh()
+            cls.timeout = 0.25
+            return cls
+
+        srv_d._make_handler = _short_deadline_handler  # type: ignore[method-assign]
+        self.assertTrue(srv_d.start(), srv_d.last_error)
+        err_buf = io.StringIO()
+        try:
+            with mock.patch("sys.stderr", err_buf):
+                with _socket.create_connection(("127.0.0.1", port_d), timeout=2.0) as sock:
+                    sock.settimeout(2.0)
+                    sock.sendall(
+                        (
+                            f"POST /api/focus?api_key=TOP_SECRET_Q HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{port_d}\r\n"
+                            f"X-Clipper-Token: tok_deadline_123\r\n"
+                            f"Content-Length: 200\r\n\r\n"
+                        ).encode("utf-8")
+                    )
+                    t0 = time.monotonic()
+                    for _ in range(10):
+                        try:
+                            sock.sendall(b"{")
+                        except OSError:
+                            break
+                        time.sleep(0.06)
+                    # 伺服器應在總 deadline (~0.25s) 內主動中斷，不會被無限續命
+                    try:
+                        tail = sock.recv(64)
+                    except OSError:
+                        tail = b""
+                    elapsed = time.monotonic() - t0
+                    self.assertLess(elapsed, 1.5)
+                    self.assertEqual(tail, b"")
+            logged = err_buf.getvalue()
+            self.assertIn("/api/focus", logged)
+            self.assertNotIn("TOP_SECRET_Q", logged)
+        finally:
+            srv_d.stop()
+
+        # #51: _LoopbackThreadingHTTPServer 並發連線上限（滿額回 503）
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port_c = int(s.getsockname()[1])
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def _blocking_focus() -> None:
+            entered.set()
+            gate.wait(timeout=3.0)
+
+        srv_c = local_bridge.LocalBridgeServer(
+            port=port_c,
+            token="tok_conc_123",
+            get_status=lambda: {"connected": True},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+            on_focus=_blocking_focus,
+        )
+        self.assertTrue(srv_c.start(), srv_c.last_error)
+        try:
+            # 壓縮至 1 個並發名額驗證滿額立即回 503
+            srv_c._server._conn_sem = threading.BoundedSemaphore(1)  # type: ignore[union-attr]
+
+            def _hold_one() -> None:
+                try:
+                    _raw_http(
+                        port_c,
+                        f"POST /api/focus HTTP/1.1\r\nHost: 127.0.0.1:{port_c}\r\nX-Clipper-Token: tok_conc_123\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}".encode("utf-8"),
+                        timeout=3.0,
+                    )
+                except Exception:
+                    pass
+
+            th = threading.Thread(target=_hold_one, daemon=True)
+            th.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            c_503, _, b_503 = _raw_http(
+                port_c,
+                f"GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1:{port_c}\r\nConnection: close\r\n\r\n".encode("utf-8"),
+                timeout=2.0,
+            )
+            self.assertEqual(c_503, 503)
+            self.assertFalse(json.loads(b_503)["ok"])
+            gate.set()
+            th.join(timeout=3.0)
+        finally:
+            gate.set()
+            srv_c.stop()
+
+    def test_local_bridge_s09_stop_channels_identifiers_trim_lang_local_only_and_masking(self) -> None:
+        """驗證 Batch B S09 (#53-#60)：/api/stop 禁靜默 all、白名單與協定防繞過、7 端點共用識別字防穿越、/api/cloud_trim_point、501/語系白名單、僅本機模式零 DNS 與 403 映射、統一遮罩與嚴格布林。"""
+        import io
+        import socket as _socket
+        import urllib.error
+        import urllib.request
+        import local_bridge
+
+        tok = "tok_s09_secret_54321"
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+
+        captured: dict[str, Any] = {}
+        local_flag = {"on": False}
+
+        def _post(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Clipper-Token": tok,
+                    "Host": f"127.0.0.1:{port}",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        def _on_stop(p: dict[str, Any]) -> Any:
+            captured["stop"] = dict(p)
+            if p["target"] == "yt:notfound111":
+                return {"ok": False, "not_found": True, "error": "missing"}
+            if p["target"] == "yt:conflict111":
+                return {"ok": True, "http_status": 409, "error": f"busy {tok}"}
+            return {"ok": True, "message": "stopped"}
+
+        def _on_cloud_trim(p: dict[str, Any]) -> Any:
+            captured["trim"] = dict(p)
+            if p["time_sec"] == 77.0:
+                return 12345  # 非字典回傳型別防護
+            if p["time_sec"] == 88.0:
+                return False
+            return {"ok": True, "synced": True}
+
+        def _on_set_lang(p: dict[str, Any]) -> Any:
+            captured["lang"] = dict(p)
+            if p["ui_language"] == "ja":
+                return False
+            return {"ok": True, "ui_language": p["ui_language"]}
+
+        def _on_save_ch(p: dict[str, Any]) -> dict[str, Any]:
+            captured["save_ch"] = dict(p)
+            return {"ok": True, "channel": p}
+
+        def _on_probe_ch(p: dict[str, Any]) -> dict[str, Any]:
+            captured["probe_ch"] = dict(p)
+            return {"ok": True, "items": []}
+
+        def _on_sched(p: dict[str, Any]) -> dict[str, Any]:
+            captured["sched"] = dict(p)
+            if p.get("title") == "block_local":
+                return {"ok": False, "local_only_blocked": True, "error": "blocked"}
+            return {"ok": True, "schedule": p}
+
+        def _on_run_ana(_p: dict[str, Any]) -> dict[str, Any]:
+            return {"ok": False, "local_only_blocked": True, "error": f"blocked {tok} C:\\Users\\Alice\\x"}
+
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True, "local_only": local_flag["on"]},
+            on_send_url=lambda _p: "ok",
+            on_add_marker=lambda _p: None,
+            on_focus=None,
+            on_open_settings=None,
+            on_stop_task=_on_stop,
+            on_set_language=_on_set_lang,
+            on_cloud_trim_point=_on_cloud_trim,
+            on_save_channel=_on_save_ch,
+            on_probe_channel=_on_probe_ch,
+            on_schedule_live=_on_sched,
+            on_load_vod=lambda p: {"ok": True, "stream_key": p["stream_key"]},
+            on_edit_highlights=lambda p: {"ok": True, "payload": p},
+            on_run_analysis=_on_run_ana,
+            on_separate_vocals=lambda p: {"ok": True, "stream_key": p["stream_key"]},
+            on_transcribe=lambda p: {"ok": True, "stream_key": p["stream_key"]},
+            on_edit_glossary=lambda p: {"ok": True, "payload": p},
+            on_update_streamer_memory=lambda p: {"ok": True, "payload": p},
+            on_create_relay_or_collab=lambda p: {"ok": True, "payload": p},
+            on_start_relay=lambda p: {"ok": True, "payload": p},
+            on_cancel_relay=lambda p: {"ok": True, "payload": p},
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+
+        dns_calls: list[str] = []
+        orig_getaddrinfo = _socket.getaddrinfo
+
+        def _fake_dns(host, port_arg, *args, **kwargs):
+            if str(host) in ("127.0.0.1", "localhost", "::1"):
+                return orig_getaddrinfo(host, port_arg, *args, **kwargs)
+            dns_calls.append(str(host))
+            if "priv" in str(host):
+                return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        try:
+            with mock.patch.object(local_bridge.socket, "getaddrinfo", side_effect=_fake_dns), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                # #53: /api/stop 拒絕缺省／空值／非法 target；尊重 not_found/409/ok=False 不覆寫
+                for bad_stop in ({}, {"target": ""}, {"target": "   "}, {"target": "C:foo"}, {"target": "../x"}, {"target": "*"}):
+                    st, res = _post("/api/stop", bad_stop)
+                    self.assertEqual(st, 400, f"/api/stop 應拒 {bad_stop!r}")
+                    self.assertFalse(res["ok"])
+                st_404, res_404 = _post("/api/stop", {"target": "yt:notfound111"})
+                self.assertEqual(st_404, 404)
+                self.assertFalse(res_404["ok"])
+                # #53 & #60: http_status=409 強制 ok=False 且遮罩 Token
+                st_409, res_409 = _post("/api/stop", {"target": "yt:conflict111"})
+                self.assertEqual(st_409, 409)
+                self.assertFalse(res_409["ok"])
+                self.assertNotIn(tok, json.dumps(res_409))
+                # 合法 all / vod / stream_key 正常放行
+                st_all, res_all = _post("/api/stop", {"target": "all"})
+                self.assertEqual(st_all, 200)
+                self.assertTrue(res_all["ok"])
+
+                # #54: /api/channels、/api/probe_channel、/api/schedule_live 白名單組裝與協定過濾
+                st_ch, _ = _post("/api/channels", {
+                    "name": "Suisei",
+                    "channel_url": "https://public.example/@suisei",
+                    "evil_extra": "drop_me",
+                })
+                self.assertEqual(st_ch, 200)
+                self.assertNotIn("evil_extra", captured["save_ch"])
+                st_ch_path, _ = _post("/api/channels", {
+                    "name": "Suisei",
+                    "channel_url": "https://public.example/@suisei",
+                    "output_dir": r"C:\evil",
+                })
+                self.assertEqual(st_ch_path, 400)
+                for bad_proto in ("javascript:alert(1)", "data:text/html,hi", "gopher://127.0.0.1:70/", "//evil.example/x"):
+                    st_pr, _ = _post("/api/probe_channel", {"target": bad_proto})
+                    self.assertEqual(st_pr, 400, f"/api/probe_channel 應拒 {bad_proto!r}")
+                    st_sc, _ = _post("/api/schedule_live", {"target": bad_proto})
+                    self.assertEqual(st_sc, 400, f"/api/schedule_live 應拒 {bad_proto!r}")
+                st_sc_ok, _ = _post("/api/schedule_live", {
+                    "url": "https://public.example/live/1",
+                    "evil_extra": "drop_me",
+                })
+                self.assertEqual(st_sc_ok, 201)
+                self.assertNotIn("evil_extra", captured["sched"])
+
+                # #55: 7 個寫入／佇列端點共用識別字／stream_key 防穿越
+                for ep, body_bad in (
+                    ("/api/load_vod", {"stream_key": "C:foo"}),
+                    ("/api/separate_vocals", {"stream_key": "file.txt:ads"}),
+                    ("/api/transcribe", {"stream_key": "yt:ok123456789", "glossary_category": "C:evil"}),
+                    ("/api/glossary/edit", {"action": "add_group", "category": "a/b", "entries": ["x"]}),
+                    ("/api/glossary/edit", {"action": "add_group", "category": "foo:ads", "entries": ["x"]}),
+                    ("/api/streamer_memory/update", {"action": "append_notes", "streamer": "C:evil", "notes": "hi"}),
+                    ("/api/schedules/relay_or_collab", {"mode": "relay", "title": "bad/title", "members": [{"name": "A", "url": "https://public.example/1"}]}),
+                    ("/api/relay/start", {"stream_keys": ["C:foo"]}),
+                    ("/api/relay/cancel", {"job_id": "job:ads"}),
+                ):
+                    st_b, _ = _post(ep, body_bad)
+                    self.assertEqual(st_b, 400, f"{ep} 應拒絕非法識別字 {body_bad!r}")
+
+                # #56: /api/cloud_trim_point 拒 bool、溢位不崩潰、DNS SSRF 檢核與非字典 result 防護
+                for bad_trim in (
+                    {"url": "https://public.example/v", "action": "in", "time_sec": True},
+                    {"url": "https://public.example/v", "action": "in", "time_sec": 10 ** 400},
+                    {"url": "https://priv-ssrf.example/v", "action": "in", "time_sec": 10},
+                ):
+                    st_t, _ = _post("/api/cloud_trim_point", bad_trim)
+                    self.assertEqual(st_t, 400)
+                st_t_nondict, _ = _post("/api/cloud_trim_point", {"url": "https://public.example/v", "action": "in", "time_sec": 77})
+                self.assertEqual(st_t_nondict, 500)
+                st_t_false, _ = _post("/api/cloud_trim_point", {"url": "https://public.example/v", "action": "in", "time_sec": 88})
+                self.assertEqual(st_t_false, 400)
+
+                # #57: /api/focus、/api/open_settings 501 檢核；/api/set_language 語系白名單與非 2xx 映射
+                self.assertEqual(_post("/api/focus", {})[0], 501)
+                self.assertEqual(_post("/api/open_settings", {})[0], 501)
+                self.assertEqual(_post("/api/set_language", {"ui_language": "fr"})[0], 400)
+                self.assertEqual(_post("/api/set_language", {})[0], 400)
+                self.assertEqual(_post("/api/set_language", {"ui_language": "ja"})[0], 400)
+                st_en, res_en = _post("/api/set_language", {"ui_language": "en"})
+                self.assertEqual(st_en, 200)
+                self.assertTrue(res_en["ok"])
+
+                # #58 & #59: local_only_blocked -> 403 與錯誤遮罩；僅本機模式零外連 DNS；正常模式 DNS 去重
+                st_ana, res_ana = _post("/api/run_analysis", {"mode": "default"})
+                self.assertEqual(st_ana, 403)
+                self.assertFalse(res_ana["ok"])
+                self.assertNotIn(tok, json.dumps(res_ana))
+                self.assertNotIn("Alice", json.dumps(res_ana))
+
+                st_sc_blk, _ = _post("/api/schedule_live", {"url": "https://public.example/live/2", "title": "block_local"})
+                self.assertEqual(st_sc_blk, 403)
+
+                # 正常模式 relay_or_collab 5 位同網域成員僅觸發 1 次 DNS 查詢
+                dns_calls.clear()
+                st_rc, _ = _post("/api/schedules/relay_or_collab", {
+                    "mode": "relay",
+                    "title": "RelayDedup",
+                    "members": [
+                        {"name": f"M{i}", "url": f"https://dedup.example/v/{i}", "order": i}
+                        for i in range(1, 6)
+                    ],
+                })
+                self.assertEqual(st_rc, 201)
+                self.assertEqual(dns_calls.count("dedup.example"), 1)
+
+                # 僅本機模式：/api/probe_channel 直接 403、/api/schedules/relay_or_collab 零外連 DNS
+                local_flag["on"] = True
+                dns_calls.clear()
+                st_pr_loc, res_pr_loc = _post("/api/probe_channel", {"target": "https://no-dns.example/@ch"})
+                self.assertEqual(st_pr_loc, 403)
+                self.assertTrue(res_pr_loc.get("local_only_blocked"))
+                st_rc_loc, _ = _post("/api/schedules/relay_or_collab", {
+                    "mode": "relay",
+                    "title": "LocalOnlyRelay",
+                    "members": [{"name": "A", "url": "https://no-dns.example/v/1"}],
+                })
+                self.assertEqual(st_rc_loc, 201)
+                self.assertEqual(dns_calls, [], "僅本機模式絕不可發起外部 DNS 查詢")
+                local_flag["on"] = False
+
+                # #60: 嚴格布林驗證（拒字串 "false"）與 order 上限
+                self.assertEqual(_post("/api/relay/start", {"stream_keys": ["yt:ok123456789"], "diarize_enabled": "false"})[0], 400)
+                self.assertEqual(_post("/api/highlights/edit", {"action": "add", "start_sec": 1, "end_sec": 5, "title": "t", "selected": "false"})[0], 400)
+                self.assertEqual(_post("/api/schedules/relay_or_collab", {
+                    "mode": "relay",
+                    "title": "BadOrder",
+                    "members": [{"name": "A", "url": "https://public.example/v", "order": 999}],
+                })[0], 400)
+        finally:
+            srv.stop()
+
+    def test_local_bridge_s10_send_endpoints_batch_accounting_marker_and_fingerprint(self) -> None:
+        """驗證 Batch B S10 (#61-#67)：僅本機模式禁 DNS/HTTP 預檢、referer DNS 與清 page_url、時間溢位、check_live_url Fail-Closed、白名單回寫、批次精確計數、marker 遮罩與插件指紋加固。"""
+        import io
+        import socket as _socket
+        import tempfile
+        import urllib.error
+        import urllib.request
+        import local_bridge
+
+        tok = "tok_s10_secret_67890"
+        with _socket.socket(_socket.AF_INET, _socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            port = int(s.getsockname()[1])
+
+        local_flag = {"on": False}
+        live_mode = {"mode": "false"}
+        received_send: list[dict[str, Any]] = []
+        received_marker: list[dict[str, Any]] = []
+
+        def _on_send_url(p: dict[str, Any]) -> Any:
+            received_send.append(dict(p))
+            u = p.get("url", "")
+            if "ret_false" in u:
+                return False
+            if "ret_leak" in u:
+                return f"queued {tok} C:\\Users\\Alice\\v.mp4"
+            if "raise_val" in u:
+                raise ValueError(f"bad {tok} D:\\secret\\x.mp4")
+            return "ok"
+
+        def _on_add_marker(p: dict[str, Any]) -> None:
+            received_marker.append(dict(p))
+            if "mk_val_err" in p.get("url", ""):
+                raise ValueError(f"bad marker {tok} C:\\Users\\Alice\\m.json")
+            if "mk_boom" in p.get("url", ""):
+                raise RuntimeError(f"crash {tok} C:\\Users\\Alice\\m.json")
+
+        def _check_live(_u: str) -> bool:
+            if live_mode["mode"] == "boom":
+                raise RuntimeError("yt-dlp probe crashed")
+            return live_mode["mode"] == "true"
+
+        srv = local_bridge.LocalBridgeServer(
+            port=port,
+            token=tok,
+            get_status=lambda: {"connected": True, "local_only": local_flag["on"]},
+            on_send_url=_on_send_url,
+            on_add_marker=_on_add_marker,
+            check_live_url=_check_live,
+        )
+        self.assertTrue(srv.start(), srv.last_error)
+
+        def _post(path: str, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Clipper-Token": tok,
+                    "Host": f"127.0.0.1:{port}",
+                },
+                method="POST",
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=4.0) as resp:
+                    return resp.status, json.loads(resp.read().decode("utf-8"))
+            except urllib.error.HTTPError as exc:
+                return exc.code, json.loads(exc.read().decode("utf-8"))
+
+        dns_calls: list[str] = []
+        orig_getaddrinfo = _socket.getaddrinfo
+
+        def _fake_dns(host, port_arg, *args, **kwargs):
+            if str(host) in ("127.0.0.1", "localhost", "::1"):
+                return orig_getaddrinfo(host, port_arg, *args, **kwargs)
+            dns_calls.append(str(host))
+            if "priv" in str(host):
+                return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("127.0.0.1", 0))]
+            return [(_socket.AF_INET, _socket.SOCK_STREAM, 6, "", ("93.184.216.34", 0))]
+
+        try:
+            with mock.patch.object(local_bridge.socket, "getaddrinfo", side_effect=_fake_dns), \
+                 mock.patch.object(local_bridge, "_build_public_url_opener", side_effect=AssertionError("離線測試不應外連 HTTP")) as _m_open:
+                # #61: 僅本機模式零外連 DNS 與零 HTTP 預檢
+                local_flag["on"] = True
+                dns_calls.clear()
+                st_loc, _ = _post("/api/send_url", {
+                    "url": "https://nonmajor-site.example/stream",
+                    "action": "download_video",
+                    "mode": "direct",
+                })
+                self.assertEqual(st_loc, 202)
+                self.assertEqual(dns_calls, [])
+                local_flag["on"] = False
+
+                # #61 & #64: 正規化 url 回寫、清 page_url、referer DNS 檢核與去額外鍵、URL 長度上限
+                received_send.clear()
+                st_norm, _ = _post("/api/send_url", {
+                    "url": "  https://www.youtube.com/watch?v=AAAAAAAAAAA\r\n",
+                    "action": "download_video",
+                    "mode": "direct",
+                    "referer": "https://priv-ref.example/page",
+                    "page_url": "https://priv-ref.example/page",
+                    "evil_injected": "drop_me",
+                })
+                self.assertEqual(st_norm, 202)
+                self.assertEqual(received_send[-1]["url"], "https://www.youtube.com/watch?v=AAAAAAAAAAA")
+                self.assertNotIn("referer", received_send[-1])
+                self.assertNotIn("page_url", received_send[-1])
+                self.assertNotIn("evil_injected", received_send[-1])
+                self.assertEqual(
+                    _post("/api/send_url", {"url": "https://www.youtube.com/watch?v=" + ("a" * 2050), "action": "download_video"})[0],
+                    400,
+                )
+
+                # #62: 時間溢位與非有限數安全回 400 不崩潰
+                for bad_rng in (
+                    {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA", "start_sec": 10 ** 400, "end_sec": 10},
+                    {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA", "start_sec": 0, "end_sec": "1e309"},
+                    {"url": "https://www.youtube.com/watch?v=AAAAAAAAAAA", "ranges": [{"start_sec": 0, "end_sec": 10 ** 400}]},
+                ):
+                    self.assertEqual(_post("/api/send_range", bad_rng)[0], 400)
+
+                # #63: check_live_url 例外 Fail-Closed (503) 且不呼叫 on_send_url；on_send_url 回 False 回 400
+                received_send.clear()
+                live_mode["mode"] = "boom"
+                err_live = io.StringIO()
+                with mock.patch("sys.stderr", err_live):
+                    st_fc, res_fc = _post("/api/send_range", {
+                        "url": "https://www.youtube.com/watch?v=AAAAAAAAAAA",
+                        "start_sec": 10,
+                        "end_sec": 30,
+                    })
+                self.assertEqual(st_fc, 503)
+                self.assertFalse(res_fc["ok"])
+                self.assertEqual(received_send, [])
+                self.assertIn("probe crashed", err_live.getvalue())
+                live_mode["mode"] = "false"
+
+                st_rf, res_rf = _post("/api/send_url", {"url": "https://www.youtube.com/watch?v=ret_false01", "action": "download_video"})
+                self.assertEqual(st_rf, 400)
+                self.assertFalse(res_rf["ok"])
+
+                # #63: 全數預檢失敗（圖片副檔名）應回 400 而非 500
+                st_pf, res_pf = _post("/api/send_urls_batch", {
+                    "action": "download_video",
+                    "urls": ["https://www.youtube.com/a.png", "https://www.youtube.com/b.jpg"],
+                })
+                self.assertEqual(st_pf, 400)
+                self.assertFalse(res_pf["ok"])
+                self.assertEqual(res_pf["failed_count"], 2)
+
+                # #65 & #61: 批次精確計數 queued/skipped/failed 且同主機 DNS 去重
+                dns_calls.clear()
+                st_mix, res_mix = _post("/api/send_urls_batch", {
+                    "action": "download_video",
+                    "urls": [
+                        123,
+                        "http://127.0.0.1/bad",
+                        "https://www.youtube.com/watch?v=BATCH000001",
+                        "https://www.youtube.com/watch?v=BATCH000001",
+                        "https://www.youtube.com/watch?v=BATCH000002",
+                    ],
+                })
+                self.assertEqual(st_mix, 202)
+                self.assertEqual(res_mix["queued_count"], 2)
+                self.assertEqual(res_mix["skipped_count"], 1)
+                self.assertEqual(res_mix["failed_count"], 2)
+                self.assertEqual(dns_calls.count("www.youtube.com"), 1)
+
+                # #64 & #66: /api/send_url 回傳訊息與 ValueError 遮罩；/api/add_marker 轉型 pre/post、白名單與例外日誌遮罩
+                st_lk, res_lk = _post("/api/send_url", {"url": "https://www.youtube.com/watch?v=ret_leak001", "action": "download_video"})
+                self.assertEqual(st_lk, 202)
+                self.assertNotIn(tok, res_lk.get("message", ""))
+                self.assertNotIn("Alice", res_lk.get("message", ""))
+
+                with mock.patch("sys.stderr", new_callable=io.StringIO):
+                    st_rv, res_rv = _post("/api/send_url", {"url": "https://www.youtube.com/watch?v=raise_val01", "action": "download_video"})
+                    self.assertEqual(st_rv, 400)
+                    self.assertNotIn(tok, res_rv.get("error", ""))
+                    self.assertNotIn("secret", res_rv.get("error", ""))
+
+                received_marker.clear()
+                st_mk, _ = _post("/api/add_marker", {
+                    "url": "  https://www.youtube.com/watch?v=MARKER00001\r\n",
+                    "timestamp_sec": 42,
+                    "pre_sec": "15",
+                    "post_sec": "25",
+                    "evil_key": "drop_me",
+                })
+                self.assertEqual(st_mk, 202)
+                self.assertEqual(received_marker[-1]["url"], "https://www.youtube.com/watch?v=MARKER00001")
+                self.assertIs(type(received_marker[-1]["pre_sec"]), float)
+                self.assertEqual(received_marker[-1]["pre_sec"], 15.0)
+                self.assertIs(type(received_marker[-1]["post_sec"]), float)
+                self.assertEqual(received_marker[-1]["post_sec"], 25.0)
+                self.assertNotIn("evil_key", received_marker[-1])
+
+                mk_err_log = io.StringIO()
+                with mock.patch("sys.stderr", mk_err_log):
+                    st_mkv, res_mkv = _post("/api/add_marker", {"url": "https://www.youtube.com/watch?v=mk_val_err1", "timestamp_sec": 1})
+                    self.assertEqual(st_mkv, 400)
+                    self.assertNotIn(tok, res_mkv.get("error", ""))
+                    self.assertNotIn("Alice", res_mkv.get("error", ""))
+                    st_mkb, res_mkb = _post("/api/add_marker", {"url": "https://www.youtube.com/watch?v=mk_boom0001", "timestamp_sec": 1})
+                    self.assertEqual(st_mkb, 500)
+                    self.assertNotIn(tok, res_mkb.get("error", ""))
+                self.assertIn("/api/add_marker", mk_err_log.getvalue())
+                self.assertNotIn(tok, mk_err_log.getvalue())
+        finally:
+            srv.stop()
+
+        # #67: 插件指紋拒 symlink、單檔大小上限、manifest UTF-8 BOM、讀檔失敗不產殘缺雜湊、唯一暫存檔 + fsync
+        with tempfile.TemporaryDirectory() as td:
+            ext_dir = Path(td) / "ext"
+            ext_dir.mkdir()
+            (ext_dir / "manifest.json").write_bytes(
+                b"\xef\xbb\xbf" + json.dumps({"manifest_version": 3, "version": "2.4.6"}).encode("utf-8")
+            )
+            (ext_dir / "popup.js").write_text("console.log(1);\n", encoding="utf-8")
+            fp_bom = local_bridge.compute_browser_extension_fingerprint(ext_dir)
+            self.assertTrue(fp_bom.startswith("2.4.6:"), f"應支援 utf-8-sig BOM 讀取版本: {fp_bom!r}")
+
+            # 單檔超過大小上限 -> 必須回空字串（不 OOM、不產殘缺雜湊）
+            with mock.patch.object(local_bridge, "MAX_EXTENSION_CORE_FILE_BYTES", 8):
+                self.assertEqual(local_bridge.compute_browser_extension_fingerprint(ext_dir), "")
+
+            # 核心檔為 symlink -> 必須回空字串
+            orig_is_symlink = Path.is_symlink
+
+            def _fake_symlink(self_p: Path) -> bool:
+                return self_p.name == "popup.js" or orig_is_symlink(self_p)
+
+            with mock.patch.object(Path, "is_symlink", _fake_symlink):
+                self.assertEqual(local_bridge.compute_browser_extension_fingerprint(ext_dir), "")
+
+            # 單檔存在但讀取拋 OSError -> 必須回空字串，不可靜默跳過產出殘缺雜湊
+            with mock.patch.object(
+                local_bridge,
+                "_read_bounded_regular_file",
+                side_effect=lambda p, *_a, **_kw: None if Path(p).name == "popup.js" else Path(p).read_bytes(),
+            ):
+                self.assertEqual(local_bridge.compute_browser_extension_fingerprint(ext_dir), "")
+
+            # save_browser_extension_fingerprint：唯一暫存檔 + fsync + 拒 symlink + 無殘留 .tmp
+            cache_p = Path(td) / "cache" / "ext_fp.json"
+            fsync_cnt = {"n": 0}
+            real_fsync = os.fsync
+
+            def _cnt_fsync(fd: int) -> None:
+                fsync_cnt["n"] += 1
+                real_fsync(fd)
+
+            with mock.patch.object(local_bridge.os, "fsync", side_effect=_cnt_fsync):
+                self.assertTrue(local_bridge.save_browser_extension_fingerprint(cache_p, fp_bom))
+            self.assertEqual(fsync_cnt["n"], 1)
+            self.assertEqual(local_bridge.load_browser_extension_fingerprint(cache_p), fp_bom)
+            self.assertEqual(list(cache_p.parent.glob("*.tmp")), [])
+
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                self.assertFalse(local_bridge.save_browser_extension_fingerprint(cache_p, fp_bom))
+                self.assertEqual(local_bridge.load_browser_extension_fingerprint(cache_p), "")
 
 
 if __name__ == "__main__":

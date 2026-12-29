@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import ipaddress
 from collections import deque
 from i18n import get_language, to_canonical_zh, tr_log
@@ -12,6 +13,7 @@ import math
 import os
 import re
 import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -22,7 +24,7 @@ import urllib.error
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib.parse import parse_qs, urlsplit
 
 DEFAULT_BRIDGE_PORT = 17865
@@ -35,6 +37,8 @@ LIVE_RANGE_BLOCKED_MSG = (
 )
 
 _CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+_NAT64_WELL_KNOWN_NETWORK = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL_USE_NETWORK = ipaddress.ip_network("64:ff9b:1::/48")
 
 _BRIDGE_I18N: dict[str, dict[str, str]] = {
     "zh-TW": {
@@ -590,13 +594,25 @@ def acquire_single_instance_mutex(name: str = SINGLE_INSTANCE_MUTEX_NAME) -> tup
     if os.name != "nt":
         return None, False
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_bool, ctypes.c_wchar_p]
+    kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p]
     kernel32.CreateMutexW.restype = ctypes.c_void_p
-    handle = kernel32.CreateMutexW(None, False, name)
+    kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+    kernel32.CloseHandle.restype = ctypes.c_int
+    ctypes.set_last_error(0)
+    handle = kernel32.CreateMutexW(None, 0, name)
+    err = ctypes.get_last_error()
     if not handle:
+        if err == 5:  # ERROR_ACCESS_DENIED：既有實例已持有同名 Mutex
+            return None, True
         return None, False
-    already_exists = ctypes.get_last_error() == 183
-    return int(handle), already_exists
+    already_exists = err == 183  # ERROR_ALREADY_EXISTS
+    if already_exists:
+        try:
+            kernel32.CloseHandle(ctypes.c_void_p(int(handle)))
+        except Exception:
+            pass
+        return None, True
+    return int(handle), False
 
 
 def release_single_instance_mutex(handle: Optional[int]) -> None:
@@ -605,9 +621,24 @@ def release_single_instance_mutex(handle: Optional[int]) -> None:
     try:
         kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
         kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
         kernel32.CloseHandle(ctypes.c_void_p(handle))
     except Exception:
         pass
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """停用所有 HTTP 重導向，確保本機喚醒請求僅直送 127.0.0.1。"""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        if fp is not None:
+            try:
+                fp.close()
+            except Exception:
+                pass
+        raise urllib.error.HTTPError(
+            str(getattr(req, "full_url", "") or ""), code, msg, headers, None
+        )
 
 
 def wake_existing_instance(
@@ -618,43 +649,106 @@ def wake_existing_instance(
     """優先透過已驗證的 localhost API 喚醒，失敗時使用 Win32 視窗備援；若帶入啟動語系則同步切換。"""
     try:
         pairing = json.loads(Path(config_path).read_text(encoding="utf-8"))
-        port = int(pairing.get("port", DEFAULT_BRIDGE_PORT))
-        token = str(pairing.get("token") or "")
-        if ui_language:
-            try:
-                lang_req = urllib.request.Request(
-                    "http://127.0.0.1:{}/api/set_language".format(port),
-                    data=json.dumps({"ui_language": str(ui_language)}).encode("utf-8"),
-                    headers={"Content-Type": "application/json", "X-Clipper-Token": token},
-                    method="POST",
-                )
-                with urllib.request.urlopen(lang_req, timeout=2.0):
-                    pass
-            except Exception:
-                pass
-        request = urllib.request.Request(
-            "http://127.0.0.1:{}/api/focus".format(port),
-            data=b"{}",
-            headers={"Content-Type": "application/json", "X-Clipper-Token": token},
-            method="POST",
-        )
-        with urllib.request.urlopen(request, timeout=1.5) as response:
-            if 200 <= response.status < 300:
-                return True
+        if isinstance(pairing, dict):
+            raw_port = pairing.get("port", DEFAULT_BRIDGE_PORT)
+            raw_token = pairing.get("token")
+            if (
+                not isinstance(raw_port, bool)
+                and isinstance(raw_token, str)
+                and raw_token.strip()
+            ):
+                port = int(raw_port)
+                token = raw_token.strip()
+                if 1024 <= port <= 65535:
+                    opener = urllib.request.build_opener(
+                        urllib.request.ProxyHandler({}),
+                        _NoRedirectHandler(),
+                    )
+                    if ui_language:
+                        try:
+                            lang_req = urllib.request.Request(
+                                "http://127.0.0.1:{}/api/set_language".format(port),
+                                data=json.dumps({"ui_language": str(ui_language)}).encode("utf-8"),
+                                headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                                method="POST",
+                            )
+                            with opener.open(lang_req, timeout=2.0):
+                                pass
+                        except Exception:
+                            pass
+                    allow_any_process_foreground_window()
+                    request = urllib.request.Request(
+                        "http://127.0.0.1:{}/api/focus".format(port),
+                        data=b"{}",
+                        headers={"Content-Type": "application/json", "X-Clipper-Token": token},
+                        method="POST",
+                    )
+                    with opener.open(request, timeout=1.5) as response:
+                        if 200 <= getattr(response, "status", 0) < 300:
+                            return True
     except Exception:
         pass
     if os.name == "nt":
         try:
             user32 = ctypes.WinDLL("user32", use_last_error=True)
+            enum_proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
             user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
             user32.FindWindowW.restype = ctypes.c_void_p
+            user32.EnumWindows.argtypes = [enum_proc, ctypes.c_ssize_t]
+            user32.EnumWindows.restype = ctypes.c_int
+            user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+            user32.GetWindowTextLengthW.restype = ctypes.c_int
+            user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+            user32.GetWindowTextW.restype = ctypes.c_int
+            user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+            user32.IsWindowVisible.restype = ctypes.c_int
+            user32.IsIconic.argtypes = [ctypes.c_void_p]
+            user32.IsIconic.restype = ctypes.c_int
             user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+            user32.ShowWindow.restype = ctypes.c_int
             user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
-            hwnd = user32.FindWindowW(None, window_title)
-            if hwnd:
-                user32.ShowWindow(ctypes.c_void_p(hwnd), 9)
-                user32.SetForegroundWindow(ctypes.c_void_p(hwnd))
-                return True
+            user32.SetForegroundWindow.restype = ctypes.c_int
+
+            target_hwnd: Optional[int] = None
+            exact_hwnd = user32.FindWindowW(None, window_title)
+            if exact_hwnd and user32.IsWindowVisible(ctypes.c_void_p(int(exact_hwnd))):
+                target_hwnd = int(exact_hwnd)
+            if target_hwnd is None:
+                found_exact: list[int] = []
+                found_prefix: list[int] = []
+
+                def _visit_vtpulse(hwnd: int, _lparam: int) -> int:
+                    try:
+                        if not user32.IsWindowVisible(hwnd):
+                            return 1
+                        length = user32.GetWindowTextLengthW(hwnd)
+                        if length <= 0:
+                            return 1
+                        title_buf = ctypes.create_unicode_buffer(length + 1)
+                        user32.GetWindowTextW(hwnd, title_buf, length + 1)
+                        title = title_buf.value
+                        if title == window_title:
+                            found_exact.append(int(hwnd))
+                            return 0
+                        if title.startswith("VTPulse"):
+                            found_prefix.append(int(hwnd))
+                    except Exception:
+                        return 1
+                    return 1
+
+                cb = enum_proc(_visit_vtpulse)
+                user32.EnumWindows(cb, 0)
+                if found_exact:
+                    target_hwnd = found_exact[0]
+                elif found_prefix:
+                    target_hwnd = found_prefix[0]
+            if target_hwnd:
+                hwnd_ptr = ctypes.c_void_p(target_hwnd)
+                if not user32.IsWindowVisible(hwnd_ptr):
+                    return False
+                if user32.IsIconic(hwnd_ptr):
+                    user32.ShowWindow(hwnd_ptr, 9)  # SW_RESTORE 僅用於最小化視窗
+                return bool(user32.SetForegroundWindow(hwnd_ptr))
         except Exception:
             pass
     return False
@@ -667,7 +761,7 @@ def allow_any_process_foreground_window() -> bool:
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.AllowSetForegroundWindow.argtypes = [ctypes.c_uint]
-        user32.AllowSetForegroundWindow.restype = ctypes.c_bool
+        user32.AllowSetForegroundWindow.restype = ctypes.c_int
         return bool(user32.AllowSetForegroundWindow(0xFFFFFFFF))  # ASFW_ANY
     except Exception:
         return False
@@ -679,39 +773,56 @@ def focus_browser_window(tab_title: str = "") -> bool:
         return False
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
-        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_ssize_t)
+        enum_proc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_ssize_t)
         user32.EnumWindows.argtypes = [enum_proc, ctypes.c_ssize_t]
+        user32.EnumWindows.restype = ctypes.c_int
         user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+        user32.GetWindowTextLengthW.restype = ctypes.c_int
         user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetWindowTextW.restype = ctypes.c_int
+        user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
         user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = ctypes.c_int
         user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = ctypes.c_int
         user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.ShowWindow.restype = ctypes.c_int
         user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
         wanted = str(tab_title or "").strip().casefold()
         candidates: list[tuple[int, int]] = []
 
-        def visit(hwnd: int, _lparam: int) -> bool:
-            if not user32.IsWindowVisible(hwnd):
-                return True
-            length = user32.GetWindowTextLengthW(hwnd)
-            if length <= 0:
-                return True
-            title_buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, title_buf, length + 1)
-            title = title_buf.value
-            low = title.casefold()
-            is_browser = any(name in low for name in ("google chrome", "microsoft edge", "chromium", "brave"))
-            if not is_browser:
-                return True
-            title_match = bool(wanted and wanted in low)
-            candidates.append((0 if title_match else 1, int(hwnd)))
-            return True
+        def visit(hwnd: int, _lparam: int) -> int:
+            try:
+                if not user32.IsWindowVisible(hwnd):
+                    return 1
+                cls_buf = ctypes.create_unicode_buffer(256)
+                cls_len = user32.GetClassNameW(hwnd, cls_buf, 256)
+                if cls_len <= 0 or cls_buf.value != "Chrome_WidgetWin_1":
+                    return 1
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return 1
+                title_buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, title_buf, length + 1)
+                title = title_buf.value
+                low = title.casefold()
+                is_browser = any(name in low for name in ("google chrome", "microsoft edge", "chromium", "brave"))
+                if not is_browser:
+                    return 1
+                title_match = bool(wanted and wanted in low)
+                candidates.append((0 if title_match else 1, int(hwnd)))
+            except Exception:
+                return 1
+            return 1
 
         callback = enum_proc(visit)
         user32.EnumWindows(callback, 0)
         if not candidates:
             return False
-        candidates.sort()
+        # 穩定排序：僅依優先級排序，保留 EnumWindows 原生 Z-order
+        candidates.sort(key=lambda item: item[0])
         hwnd = ctypes.c_void_p(candidates[0][1])
         if user32.IsIconic(hwnd):
             user32.ShowWindow(hwnd, 9)  # SW_RESTORE only for minimized windows
@@ -720,7 +831,7 @@ def focus_browser_window(tab_title: str = "") -> bool:
         return False
 
 
-_VTPULSE_LAUNCHER_VERSION = "1.2.0.0"
+_VTPULSE_LAUNCHER_VERSION = "1.3.0.0"
 
 _VTPULSE_LAUNCHER_CS = r'''using System;
 using System.Diagnostics;
@@ -828,10 +939,35 @@ internal static class Program
         return sb.ToString();
     }
 
+    private static bool HasUnsafeArgChars(string[] args)
+    {
+        if (args == null)
+        {
+            return false;
+        }
+        for (int i = 0; i < args.Length; i++)
+        {
+            string a = args[i];
+            if (string.IsNullOrEmpty(a))
+            {
+                continue;
+            }
+            if (a.IndexOf('\r') >= 0 || a.IndexOf('\n') >= 0 || a.IndexOf('\0') >= 0)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
     [STAThread]
     private static int Main(string[] args)
     {
         string baseDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/');
+        if (baseDir.Length == 2 && baseDir[1] == ':')
+        {
+            baseDir += "\\";
+        }
         try
         {
             string converterPy = Path.Combine(baseDir, "converter.py");
@@ -841,19 +977,21 @@ internal static class Program
 
             if (!string.IsNullOrEmpty(targetExe) && File.Exists(converterPy))
             {
-                StringBuilder argBuilder = new StringBuilder();
-                argBuilder.Append(QuoteArg(converterPy));
-                if (args != null)
+                if (HasUnsafeArgChars(args))
                 {
-                    for (int i = 0; i < args.Length; i++)
-                    {
-                        argBuilder.Append(' ');
-                        argBuilder.Append(QuoteArg(args[i]));
-                    }
+                    ShowMessage(
+                        "啟動參數包含不安全的控制字元（換行或空字元），基於安全考量已拒絕啟動。",
+                        MB_ICONERROR
+                    );
+                    return 1;
                 }
+                string forwarded = JoinArgs(args);
+                string fullArgs = string.IsNullOrEmpty(forwarded)
+                    ? QuoteArg(converterPy)
+                    : (QuoteArg(converterPy) + " " + forwarded);
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = targetExe;
-                psi.Arguments = argBuilder.ToString();
+                psi.Arguments = fullArgs;
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = false;
                 psi.CreateNoWindow = true;
@@ -862,25 +1000,20 @@ internal static class Program
                 return 0;
             }
 
-            // 僅當主程式 converter.py 仍在同目錄（例如尚未建立 .venv 的首次安裝情境）時，才退回啟動批次安裝腳本，避免與 .bat 互叫形成無窮迴圈。
+            // 僅當主程式 converter.py 仍在同目錄（例如尚未建立 .venv 的首次安裝情境）時，才退回無參數啟動批次安裝腳本；嚴禁將外部參數轉傳給 .bat 防止 cmd.exe 命令注入。
             string batPath = Path.Combine(baseDir, "00_Windows Launch Tool.bat");
             if (File.Exists(converterPy) && File.Exists(batPath))
             {
-                string forwardedArgs = JoinArgs(args);
-                if (!string.IsNullOrEmpty(forwardedArgs))
+                if (args != null && args.Length > 0)
                 {
                     ShowMessage(
-                        "尚未偵測到 .venv 執行環境，將先開啟「00_Windows Launch Tool.bat」進行初始化並嘗試轉傳啟動參數。\n\n"
-                        + "若首次安裝過程中需要重新啟動視窗，原本的命令列／vtpulse:// 協定參數可能會在重開後遺失，請於安裝完成後再操作一次。",
+                        "尚未偵測到 .venv 執行環境，將先無參數開啟「00_Windows Launch Tool.bat」進行初始化。\n\n"
+                        + "基於安全考量，初始化期間不會將外部命令列／vtpulse:// 協定參數轉傳給批次檔，請於安裝完成後再重新操作一次。",
                         MB_ICONWARNING
                     );
                 }
                 ProcessStartInfo psi = new ProcessStartInfo();
                 psi.FileName = batPath;
-                if (!string.IsNullOrEmpty(forwardedArgs))
-                {
-                    psi.Arguments = forwardedArgs;
-                }
                 psi.WorkingDirectory = baseDir;
                 psi.UseShellExecute = true;
                 Process.Start(psi);
@@ -911,14 +1044,46 @@ internal static class Program
 '''
 
 
+def _get_system_windows_dir() -> Path:
+    """透過 kernel32.GetSystemWindowsDirectoryW 取得真實 Windows 系統目錄（不受 WINDIR 篡改）。"""
+    if sys.platform == "win32":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.GetSystemWindowsDirectoryW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint]
+            kernel32.GetSystemWindowsDirectoryW.restype = ctypes.c_uint
+            buf = ctypes.create_unicode_buffer(512)
+            length = kernel32.GetSystemWindowsDirectoryW(buf, len(buf))
+            if length >= len(buf):
+                buf = ctypes.create_unicode_buffer(length + 1)
+                length = kernel32.GetSystemWindowsDirectoryW(buf, len(buf))
+            if 0 < length < len(buf) and buf.value.strip():
+                return Path(buf.value.strip())
+        except Exception:
+            pass
+    return Path(r"C:\Windows")
+
+
 def _find_windows_csc_exe() -> Optional[Path]:
-    """尋找 Windows 內建的 .NET Framework csc.exe。"""
+    """尋找 Windows 內建的 .NET Framework csc.exe（鎖定系統目錄防 PATH/WINDIR 劫持）。"""
     if sys.platform != "win32":
         return None
-    win_dir = Path(os.environ.get("WINDIR") or r"C:\Windows")
+    win_dir = _get_system_windows_dir()
     candidates = [
         win_dir / "Microsoft.NET" / "Framework64" / "v4.0.30319" / "csc.exe",
         win_dir / "Microsoft.NET" / "Framework" / "v4.0.30319" / "csc.exe",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def _find_windows_powershell_exe() -> Optional[Path]:
+    """尋找 Windows 內建 powershell.exe 絕對路徑（鎖定系統目錄防 PATH 劫持）。"""
+    win_dir = _get_system_windows_dir()
+    candidates = [
+        win_dir / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
+        win_dir / "Sysnative" / "WindowsPowerShell" / "v1.0" / "powershell.exe",
     ]
     for p in candidates:
         if p.is_file():
@@ -953,14 +1118,14 @@ def _read_pe_file_version(exe_path: Path) -> Optional[str]:
         version_dll.GetFileVersionInfoSizeW.argtypes = [ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_uint32)]
         version_dll.GetFileVersionInfoSizeW.restype = ctypes.c_uint32
         version_dll.GetFileVersionInfoW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
-        version_dll.GetFileVersionInfoW.restype = ctypes.c_bool
+        version_dll.GetFileVersionInfoW.restype = ctypes.c_int
         version_dll.VerQueryValueW.argtypes = [
             ctypes.c_void_p,
             ctypes.c_wchar_p,
             ctypes.POINTER(ctypes.c_void_p),
             ctypes.POINTER(ctypes.c_uint32),
         ]
-        version_dll.VerQueryValueW.restype = ctypes.c_bool
+        version_dll.VerQueryValueW.restype = ctypes.c_int
 
         dummy = ctypes.c_uint32(0)
         size = version_dll.GetFileVersionInfoSizeW(str(exe_path), ctypes.byref(dummy))
@@ -1000,97 +1165,118 @@ def _emit_launcher_log(log: Optional[Callable[[str], None]], message: str) -> No
         pass
 
 
+_LAUNCHER_BUILD_LOCK = threading.Lock()
+
+
 def build_vtpulse_launcher_exe(
     project_root: Path,
     force: bool = False,
     log: Optional[Callable[[str], None]] = None,
 ) -> Optional[Path]:
-    """利用 Windows 內建 csc.exe 編譯無主控台原生啟動器 VTPulse.exe（支援版本標記自動安全重編與清楚日誌）。"""
+    """利用 Windows 內建 csc.exe 編譯無主控台原生啟動器 VTPulse.exe（執行緒安全、防 csc.rsp 干擾與路徑脫敏）。"""
     if sys.platform != "win32":
         return None
     root = Path(project_root).resolve()
     exe_path = root / "VTPulse.exe"
-    if not force and exe_path.is_file() and exe_path.stat().st_size > 2048:
-        cur_ver = _read_pe_file_version(exe_path)
-        if cur_ver == _VTPULSE_LAUNCHER_VERSION:
-            return exe_path
-        _emit_launcher_log(
-            log,
-            _bt(
-                "launcher_rebuild_outdated",
-                current=cur_ver or "unknown",
-                target=_VTPULSE_LAUNCHER_VERSION,
-            ),
-        )
-    csc_exe = _find_windows_csc_exe()
-    if csc_exe is None:
-        _emit_launcher_log(log, _bt("launcher_csc_missing"))
-        return exe_path if exe_path.is_file() else None
-    tmp_cs: Optional[Path] = None
-    tmp_exe: Optional[Path] = None
-    try:
-        cs_source = _VTPULSE_LAUNCHER_CS.replace(
-            "__VTPULSE_LAUNCHER_VERSION__", _VTPULSE_LAUNCHER_VERSION
-        )
-        with tempfile.NamedTemporaryFile(
-            mode="w", suffix=".cs", prefix="vtpulse_launcher_", encoding="utf-8-sig", delete=False
-        ) as f:
-            f.write(cs_source)
-            tmp_cs = Path(f.name)
-        tmp_exe = root / "VTPulse.exe.tmp"
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        csc_args = [
-            str(csc_exe),
-            "/nologo",
-            "/utf8output",
-            "/codepage:65001",
-            "/target:winexe",
-            "/optimize+",
-        ]
-        ico_path = root / "assets" / "vtpulse.ico"
-        if ico_path.is_file():
-            csc_args.append(f"/win32icon:{ico_path}")
-        csc_args.extend([f"/out:{tmp_exe}", str(tmp_cs)])
-        res = subprocess.run(
-            csc_args,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            creationflags=creationflags,
-        )
-        if res.returncode == 0 and tmp_exe.is_file() and tmp_exe.stat().st_size > 2048:
-            try:
-                os.replace(str(tmp_exe), str(exe_path))
+    with _LAUNCHER_BUILD_LOCK:
+        if not force and exe_path.is_file() and exe_path.stat().st_size > 2048:
+            cur_ver = _read_pe_file_version(exe_path)
+            if cur_ver == _VTPULSE_LAUNCHER_VERSION:
                 return exe_path
-            except PermissionError as exc:
-                _emit_launcher_log(log, _bt("launcher_replace_locked", error=str(exc)))
-                return exe_path if exe_path.is_file() else None
-        detail = (res.stderr or res.stdout or "").strip()
-        if len(detail) > 400:
-            detail = detail[:400] + "..."
-        _emit_launcher_log(
-            log,
-            _bt("launcher_compile_failed", code=res.returncode, detail=detail or "no compiler output"),
-        )
-    except Exception as exc:
-        _emit_launcher_log(log, _bt("launcher_build_exception", error=str(exc)))
-    finally:
-        for p in (tmp_cs, tmp_exe):
-            if p is not None and p.exists():
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-    return exe_path if exe_path.is_file() else None
+            _emit_launcher_log(
+                log,
+                _bt(
+                    "launcher_rebuild_outdated",
+                    current=cur_ver or "unknown",
+                    target=_VTPULSE_LAUNCHER_VERSION,
+                ),
+            )
+        csc_exe = _find_windows_csc_exe()
+        if csc_exe is None:
+            _emit_launcher_log(log, _bt("launcher_csc_missing"))
+            return exe_path if exe_path.is_file() else None
+        tmp_cs: Optional[Path] = None
+        tmp_exe: Optional[Path] = None
+        try:
+            cs_source = _VTPULSE_LAUNCHER_CS.replace(
+                "__VTPULSE_LAUNCHER_VERSION__", _VTPULSE_LAUNCHER_VERSION
+            )
+            with tempfile.NamedTemporaryFile(
+                mode="w", suffix=".cs", prefix="vtpulse_launcher_", encoding="utf-8-sig", delete=False
+            ) as f:
+                f.write(cs_source)
+                tmp_cs = Path(f.name)
+            tmp_exe = root / f"VTPulse.{os.getpid()}.{threading.get_ident()}.exe.tmp"
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+            csc_args = [
+                str(csc_exe),
+                "/nologo",
+                "/noconfig",
+                "/reference:System.dll",
+                "/utf8output",
+                "/codepage:65001",
+                "/target:winexe",
+                "/optimize+",
+            ]
+            ico_path = root / "assets" / "vtpulse.ico"
+            if ico_path.is_file():
+                csc_args.append(f"/win32icon:{ico_path}")
+            csc_args.extend([f"/out:{tmp_exe}", str(tmp_cs)])
+            res = subprocess.run(
+                csc_args,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+                creationflags=creationflags,
+            )
+            if res.returncode == 0 and tmp_exe.is_file() and tmp_exe.stat().st_size > 2048:
+                last_perm_exc: Optional[PermissionError] = None
+                for attempt in range(5):
+                    try:
+                        os.replace(str(tmp_exe), str(exe_path))
+                        return exe_path
+                    except PermissionError as exc:
+                        last_perm_exc = exc
+                        if attempt < 4:
+                            time.sleep(0.05 * (attempt + 1))
+                if last_perm_exc is not None:
+                    _emit_launcher_log(
+                        log,
+                        _bt(
+                            "launcher_replace_locked",
+                            error=_sanitize_bridge_log_text(str(last_perm_exc)),
+                        ),
+                    )
+                    return exe_path if exe_path.is_file() else None
+            detail = _sanitize_bridge_log_text((res.stderr or res.stdout or "").strip())
+            if len(detail) > 400:
+                detail = detail[:400] + "..."
+            _emit_launcher_log(
+                log,
+                _bt("launcher_compile_failed", code=res.returncode, detail=detail or "no compiler output"),
+            )
+        except Exception as exc:
+            _emit_launcher_log(
+                log,
+                _bt("launcher_build_exception", error=_sanitize_bridge_log_text(str(exc))),
+            )
+        finally:
+            for p in (tmp_cs, tmp_exe):
+                if p is not None and p.exists():
+                    try:
+                        p.unlink()
+                    except OSError:
+                        pass
+        return exe_path if exe_path.is_file() else None
 
 
 def register_vtpulse_url_protocol(
     project_root: Path,
     log: Optional[Callable[[str], None]] = None,
 ) -> bool:
-    """於目前 Windows 使用者登錄檔註冊 vtpulse:// 通訊協定（免系統管理員權限）。"""
+    """於目前 Windows 使用者登錄檔註冊 vtpulse:// 通訊協定（免系統管理員權限，絕不將 .bat 註冊為處理器）。"""
     if sys.platform != "win32":
         return False
     try:
@@ -1104,7 +1290,6 @@ def register_vtpulse_url_protocol(
         converter_py = root / "converter.py"
         venv_pythonw = root / ".venv" / "Scripts" / "pythonw.exe"
         venv_python = root / ".venv" / "Scripts" / "python.exe"
-        bat_launcher = root / "00_Windows Launch Tool.bat"
 
         launcher_exe = build_vtpulse_launcher_exe(root, log=log)
         if launcher_exe is not None and launcher_exe.is_file():
@@ -1118,8 +1303,6 @@ def register_vtpulse_url_protocol(
             pyw = py_exe.with_name("pythonw.exe")
             use_py = pyw if pyw.is_file() else py_exe
             cmd_str = f'"{use_py}" "{converter_py}" "%1"'
-        elif bat_launcher.is_file():
-            cmd_str = f'"{bat_launcher}" "%1"'
         else:
             return False
 
@@ -1165,14 +1348,22 @@ def _resolve_windows_desktop_dir() -> Optional[Path]:
     except Exception:
         pass
     try:
+        ps_exe = _find_windows_powershell_exe()
+        if ps_exe is None:
+            return None
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        ps_cmd = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "[Environment]::GetFolderPath('Desktop')"
+        )
         res = subprocess.run(
             [
-                "powershell.exe",
+                str(ps_exe),
                 "-NoProfile",
                 "-NonInteractive",
                 "-Command",
-                "[Environment]::GetFolderPath('Desktop')",
+                ps_cmd,
             ],
             capture_output=True,
             text=True,
@@ -1280,25 +1471,38 @@ def ensure_desktop_shortcut_once(
             target_path = exe_target if exe_target.is_file() else bat_target
             if not target_path.is_file():
                 return False
+            ps_exe = _find_windows_powershell_exe()
+            if ps_exe is None:
+                _emit_launcher_log(log, _bt("shortcut_failed", error="powershell.exe not found"))
+                return False
             ico_path = root / "assets" / "vtpulse.ico"
-            icon_loc = str(ico_path) if ico_path.is_file() else (f"{exe_target},0" if exe_target.is_file() else "")
-            ps_lines = [
-                "$ws = New-Object -ComObject WScript.Shell",
-                f"$sc = $ws.CreateShortcut({_ps_quote(str(shortcut_path))})",
-                f"$sc.TargetPath = {_ps_quote(str(target_path))}",
-                f"$sc.WorkingDirectory = {_ps_quote(str(root))}",
-            ]
-            if icon_loc:
-                ps_lines.append(f"$sc.IconLocation = {_ps_quote(icon_loc)}")
-            ps_lines.append("$sc.Save()")
-            ps_script = "; ".join(ps_lines)
+            icon_loc = (
+                f"{ico_path},0"
+                if ico_path.is_file()
+                else (f"{exe_target},0" if exe_target.is_file() else "")
+            )
+            # 以環境變數傳入路徑並搭配靜態 PowerShell 腳本，杜絕 Unicode 智慧引號與特殊字元注入
+            ps_script = (
+                "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$OutputEncoding = [System.Text.Encoding]::UTF8; "
+                "$ws = New-Object -ComObject WScript.Shell; "
+                "$sc = $ws.CreateShortcut($env:VTPULSE_SC_PATH); "
+                "$sc.TargetPath = $env:VTPULSE_SC_TARGET; "
+                "$sc.WorkingDirectory = $env:VTPULSE_SC_WORKDIR; "
+                "if ($env:VTPULSE_SC_ICON) { $sc.IconLocation = $env:VTPULSE_SC_ICON }; "
+                "$sc.Save()"
+            )
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
             env = os.environ.copy()
             env["PYTHONUTF8"] = "1"
             env["PYTHONIOENCODING"] = "utf-8"
+            env["VTPULSE_SC_PATH"] = str(shortcut_path)
+            env["VTPULSE_SC_TARGET"] = str(target_path)
+            env["VTPULSE_SC_WORKDIR"] = str(root)
+            env["VTPULSE_SC_ICON"] = icon_loc
             res = subprocess.run(
                 [
-                    "powershell.exe",
+                    str(ps_exe),
                     "-NoProfile",
                     "-NonInteractive",
                     "-ExecutionPolicy",
@@ -1315,7 +1519,9 @@ def ensure_desktop_shortcut_once(
                 creationflags=creationflags,
             )
             if res.returncode != 0 or not shortcut_path.is_file():
-                err = (res.stderr or res.stdout or f"exit={res.returncode}").strip()
+                err = _sanitize_bridge_log_text(
+                    (res.stderr or res.stdout or f"exit={res.returncode}").strip()
+                )
                 _emit_launcher_log(log, _bt("shortcut_failed", error=err[:240]))
                 return False
             _write_shortcut_marker(marker)
@@ -1393,14 +1599,148 @@ def generate_bridge_token() -> str:
 _PAIRING_CONFIG_LOCK = threading.Lock()
 
 
+def _tighten_file_acl_best_effort(path: Path) -> None:
+    """盡力將本機配對檔權限收緊為僅當前使用者（及 Windows SYSTEM/Administrators）可存取。"""
+    try:
+        if os.name != "nt":
+            os.chmod(str(path), 0o600)
+            return
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+        kernel32.LocalFree.restype = ctypes.c_void_p
+
+        advapi32.OpenProcessToken.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.OpenProcessToken.restype = ctypes.c_int
+        advapi32.GetTokenInformation.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        advapi32.GetTokenInformation.restype = ctypes.c_int
+        advapi32.ConvertSidToStringSidW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        advapi32.ConvertSidToStringSidW.restype = ctypes.c_int
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = ctypes.c_int
+        advapi32.GetSecurityDescriptorDacl.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_int),
+            ctypes.POINTER(ctypes.c_void_p),
+            ctypes.POINTER(ctypes.c_int),
+        ]
+        advapi32.GetSecurityDescriptorDacl.restype = ctypes.c_int
+        advapi32.SetNamedSecurityInfoW.argtypes = [
+            ctypes.c_wchar_p,
+            ctypes.c_uint32,
+            ctypes.c_uint32,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+        ]
+        advapi32.SetNamedSecurityInfoW.restype = ctypes.c_uint32
+
+        token_handle = ctypes.c_void_p()
+        sid_str_ptr = ctypes.c_void_p()
+        sd_ptr = ctypes.c_void_p()
+        try:
+            # TOKEN_QUERY = 0x0008, TokenUser = 1
+            if not advapi32.OpenProcessToken(kernel32.GetCurrentProcess(), 0x0008, ctypes.byref(token_handle)):
+                return
+            needed = ctypes.c_uint32(0)
+            advapi32.GetTokenInformation(token_handle, 1, None, 0, ctypes.byref(needed))
+            if not needed.value:
+                return
+            info_buf = ctypes.create_string_buffer(needed.value)
+            if not advapi32.GetTokenInformation(token_handle, 1, info_buf, needed.value, ctypes.byref(needed)):
+                return
+            # TOKEN_USER 首欄位即 PSID（指標大小）
+            user_sid = ctypes.c_void_p.from_buffer(info_buf)
+            if not user_sid.value:
+                return
+            if not advapi32.ConvertSidToStringSidW(user_sid, ctypes.byref(sid_str_ptr)) or not sid_str_ptr.value:
+                return
+            sid_text = ctypes.wstring_at(sid_str_ptr.value)
+            if not sid_text:
+                return
+            sddl = f"D:P(A;;FA;;;{sid_text})(A;;FA;;;SY)(A;;FA;;;BA)"
+            # SDDL_REVISION_1 = 1
+            if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl, 1, ctypes.byref(sd_ptr), None
+            ) or not sd_ptr.value:
+                return
+            dacl_present = ctypes.c_int(0)
+            dacl_ptr = ctypes.c_void_p()
+            dacl_defaulted = ctypes.c_int(0)
+            if not advapi32.GetSecurityDescriptorDacl(
+                sd_ptr,
+                ctypes.byref(dacl_present),
+                ctypes.byref(dacl_ptr),
+                ctypes.byref(dacl_defaulted),
+            ) or not dacl_present.value:
+                return
+            # SE_FILE_OBJECT = 1, DACL_SECURITY_INFORMATION = 0x4, PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
+            advapi32.SetNamedSecurityInfoW(
+                str(path),
+                1,
+                0x80000004,
+                None,
+                None,
+                dacl_ptr,
+                None,
+            )
+        finally:
+            if sid_str_ptr.value:
+                kernel32.LocalFree(sid_str_ptr)
+            if sd_ptr.value:
+                kernel32.LocalFree(sd_ptr)
+            if token_handle.value:
+                kernel32.CloseHandle(token_handle)
+    except Exception:
+        pass
+
+
 def write_bridge_pairing_config(
     config_path: Path,
     port: int,
     token: str,
     ui_language: Optional[str] = None,
 ) -> None:
-    """以 UTF-8 執行緒安全原子更新擴充功能使用的本機配對檔（含主程式目前語系）。"""
+    """以 UTF-8 執行緒安全原子更新擴充功能使用的本機配對檔（驗證埠號與 Token、拒 symlink、fsync 並收緊權限）。"""
     import time as _time
+
+    if isinstance(port, bool):
+        raise ValueError(_bt("port_range"))
+    try:
+        port_int = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(_bt("port_range")) from exc
+    if not (1024 <= port_int <= 65535):
+        raise ValueError(_bt("port_range"))
+
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError(_bt("invalid_token"))
+    token_str = token.strip()
+
     try:
         from i18n import get_language as _get_lang
         cur_lang = ui_language or _get_lang()
@@ -1408,16 +1748,26 @@ def write_bridge_pairing_config(
         cur_lang = ui_language or "zh-TW"
 
     path = Path(config_path)
+    if path.is_symlink() or path.parent.is_symlink():
+        raise OSError("Refusing to write bridge pairing config via symlink")
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
-        {"port": int(port), "token": str(token), "ui_language": str(cur_lang)},
+        {"port": port_int, "token": token_str, "ui_language": str(cur_lang)},
         ensure_ascii=False,
         indent=2,
     )
     with _PAIRING_CONFIG_LOCK:
+        if path.is_symlink():
+            raise OSError("Refusing to write bridge pairing config via symlink")
         temp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
-            temp_path.write_text(payload, encoding="utf-8")
+            with open(temp_path, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+            _tighten_file_acl_best_effort(temp_path)
+            if path.is_symlink():
+                raise OSError("Refusing to write bridge pairing config via symlink")
             last_exc: Optional[OSError] = None
             for _ in range(5):
                 try:
@@ -1429,19 +1779,34 @@ def write_bridge_pairing_config(
                     _time.sleep(0.02)
             if last_exc is not None:
                 raise last_exc
-        except OSError:
+            _tighten_file_acl_best_effort(path)
+        finally:
             try:
                 if temp_path.exists():
                     temp_path.unlink()
             except OSError:
                 pass
-            raise
 
 
 def _is_disallowed_ip(ip_obj: Any) -> bool:
-    """檢查 IP 是否屬於迴圈、RFC 1918 內網、Link-Local、CGNAT、保留或未指定位址。"""
-    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
-        ip_obj = ip_obj.ipv4_mapped
+    """檢查 IP 是否為非公網位址（not is_global 疊加封鎖 site-local、內嵌 IPv4、NAT64 與 CGNAT）。"""
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.ipv4_mapped is not None and _is_disallowed_ip(ip_obj.ipv4_mapped):
+            return True
+        if ip_obj.sixtofour is not None and _is_disallowed_ip(ip_obj.sixtofour):
+            return True
+        if ip_obj.teredo is not None:
+            teredo_server, teredo_client = ip_obj.teredo
+            if _is_disallowed_ip(teredo_server) or _is_disallowed_ip(teredo_client):
+                return True
+        if ip_obj in _NAT64_WELL_KNOWN_NETWORK or ip_obj in _NAT64_LOCAL_USE_NETWORK:
+            return True
+        if getattr(ip_obj, "is_site_local", False):
+            return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
+        return True
+    if not getattr(ip_obj, "is_global", False):
+        return True
     if (
         ip_obj.is_private
         or ip_obj.is_loopback
@@ -1450,8 +1815,6 @@ def _is_disallowed_ip(ip_obj: Any) -> bool:
         or ip_obj.is_reserved
         or ip_obj.is_unspecified
     ):
-        return True
-    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in _CGNAT_NETWORK:
         return True
     return False
 
@@ -1501,10 +1864,31 @@ def _try_parse_nonstandard_ipv4(host: str) -> Optional[ipaddress.IPv4Address]:
     return None
 
 
+_NUMERIC_HOST_SEGMENT_RE = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
+
+
+def _is_ambiguous_nonstandard_ipv4(host: str) -> bool:
+    """判定主機名稱是否為有歧義的非標準 IPv4（八進位／十六進位／整數／簡寫／前導零／純數字 TLD）。"""
+    if _try_parse_nonstandard_ipv4(host) is not None:
+        return True
+    parts = host.split(".")
+    if not parts or any(not seg for seg in parts):
+        return True
+    # 任何 1..4 段全為數字／十六進位（含前導零如 08.8.8.8、簡寫 1.1、整數 16843009）
+    if len(parts) <= 4 and all(_NUMERIC_HOST_SEGMENT_RE.match(seg) for seg in parts):
+        return True
+    # 合法網域 TLD 不可全為數字或 0x 十六進位
+    if _NUMERIC_HOST_SEGMENT_RE.match(parts[-1]):
+        return True
+    return False
+
+
 def _is_valid_bridge_url(raw_url: str) -> bool:
-    """檢查橋接傳入之目標網址是否為合法公開 http/https 網址（阻擋控制字元注入、內網 IP 與 IPv6 映射迴圈 SSRF）。"""
+    """檢查橋接傳入之目標網址是否為合法公開 http/https 網址（嚴格拒控制字元、空白、反斜線、userinfo、Zone ID、非法埠與歧義 IP）。"""
     u = str(raw_url or "").strip()
-    if not u or any(ord(ch) < 32 or ord(ch) == 127 for ch in u):
+    if not u or "\\" in u:
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or 0x7F <= ord(ch) <= 0x9F for ch in u):
         return False
     try:
         parsed = urlsplit(u)
@@ -1512,55 +1896,104 @@ def _is_valid_bridge_url(raw_url: str) -> bool:
         return False
     if parsed.scheme not in ("http", "https"):
         return False
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if parsed.username is not None or parsed.password is not None or "@" in (parsed.netloc or ""):
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port is not None and not (1 <= port <= 65535):
+        return False
+    raw_host = (parsed.hostname or "").strip().lower()
+    if not raw_host or "%" in raw_host or "%" in (parsed.netloc or ""):
+        return False
+    if raw_host.startswith(".") or ".." in raw_host:
+        return False
+    host = raw_host[:-1] if raw_host.endswith(".") else raw_host
     if not host:
+        return False
+    if ":" in host:
+        try:
+            ip_obj = ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return not _is_disallowed_ip(ip_obj)
+    try:
+        host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return False
+    if not host or any(ch.isspace() or ord(ch) < 32 or ord(ch) >= 127 for ch in host):
         return False
     if host in ("localhost", "localhost.localdomain") or host.endswith(".localhost") or host.endswith(".local"):
         return False
-    ip_candidate = host.split("%", 1)[0]
     try:
-        ip_obj = ipaddress.ip_address(ip_candidate)
+        ip_v4 = ipaddress.IPv4Address(host)
+        return not _is_disallowed_ip(ip_v4)
     except ValueError:
-        ip_obj = _try_parse_nonstandard_ipv4(ip_candidate)
-    if ip_obj is not None:
-        return not _is_disallowed_ip(ip_obj)
+        pass
+    if _is_ambiguous_nonstandard_ipv4(host):
+        return False
     return True
 
 
-def _host_resolves_to_disallowed_ip(host: str) -> bool:
-    """以 DNS 解析結果再次檢查：任一解析位址落於內網／迴圈／link-local／保留／CGNAT 即視為不允許。
-
-    字面 IP 已由 _is_valid_bridge_url() 檢查，不重複解析；解析失敗時回傳 False（後續實際連線同樣會解析失敗而無法連出）。
-    """
-    h = str(host or "").strip().lower().rstrip(".")
+def _resolve_public_host_ips(host: str) -> list[str]:
+    """解析主機並回傳已驗證的公網 IP 清單；失敗、為空或任一結果落入禁止網段即回傳空清單（fail-closed）。"""
+    raw_h = str(host or "").strip().lower()
+    if not raw_h or "%" in raw_h or raw_h.startswith(".") or ".." in raw_h:
+        return []
+    h = raw_h[:-1] if raw_h.endswith(".") else raw_h
     if not h:
-        return True
-    ip_candidate = h.split("%", 1)[0]
+        return []
+    if ":" in h:
+        try:
+            ip6 = ipaddress.IPv6Address(h)
+        except ValueError:
+            return []
+        return [] if _is_disallowed_ip(ip6) else [str(ip6)]
     try:
-        ipaddress.ip_address(ip_candidate)
-        return False
+        h_ascii = h.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return []
+    if not h_ascii or h_ascii in ("localhost", "localhost.localdomain") or h_ascii.endswith(".localhost") or h_ascii.endswith(".local"):
+        return []
+    try:
+        ip4 = ipaddress.IPv4Address(h_ascii)
+        return [] if _is_disallowed_ip(ip4) else [str(ip4)]
     except ValueError:
         pass
-    if _try_parse_nonstandard_ipv4(ip_candidate) is not None:
-        return False
+    if _is_ambiguous_nonstandard_ipv4(h_ascii):
+        return []
     try:
-        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+        infos = socket.getaddrinfo(h_ascii, None, proto=socket.IPPROTO_TCP)
     except (OSError, UnicodeError):
-        return False
+        return []
+    if not infos:
+        return []
+    verified_ips: list[str] = []
+    seen: set[str] = set()
     for info in infos:
         try:
             sockaddr = info[4]
             addr = str(sockaddr[0]).split("%", 1)[0]
             ip_obj = ipaddress.ip_address(addr)
         except (ValueError, IndexError, TypeError):
-            continue
+            return []
         if _is_disallowed_ip(ip_obj):
-            return True
-    return False
+            return []
+        ip_str = str(ip_obj)
+        if ip_str not in seen:
+            seen.add(ip_str)
+            verified_ips.append(ip_str)
+    return verified_ips
+
+
+def _host_resolves_to_disallowed_ip(host: str) -> bool:
+    """以 DNS 解析結果檢查主機（fail-closed：解析失敗、結果為空或任一 IP 落於非公網即拒絕）。"""
+    return len(_resolve_public_host_ips(host)) == 0
 
 
 def _is_valid_bridge_url_resolved(raw_url: str) -> bool:
-    """_is_valid_bridge_url() 加上 DNS 解析後內網 IP 檢查（連線前與每次重導向前使用）。"""
+    """_is_valid_bridge_url() 加上 fail-closed DNS 解析後公網 IP 檢查（連線前與每次重導向前使用）。"""
     if not _is_valid_bridge_url(raw_url):
         return False
     try:
@@ -1614,10 +2047,67 @@ def _sanitize_bridge_header_str(value: Any, max_len: int = 512) -> str:
     return cleaned[:max_len].strip()
 
 
-def _extract_optional_http_headers(body: Mapping[str, Any]) -> tuple[str, str]:
-    """萃取並驗證選填的防盜鏈 referer／page_url 與 user_agent（非法值安全忽略以維持向後相容）。"""
-    raw_ref = str(body.get("referer") or body.get("page_url") or "").strip()
-    referer = raw_ref if (raw_ref and _is_valid_bridge_url(raw_ref)) else ""
+MAX_BRIDGE_URL_LEN = 2048
+
+
+def _validate_bridge_url_with_cache(
+    raw_url: Any,
+    *,
+    local_only: bool = False,
+    dns_cache: Optional[dict[str, bool]] = None,
+    deadline: Optional[float] = None,
+    max_len: int = MAX_BRIDGE_URL_LEN,
+) -> bool:
+    """驗證公開網址（含長度上限、僅本機模式免外連 DNS、主機 DNS 去重快取與總時間預算）。"""
+    if not isinstance(raw_url, str):
+        return False
+    u = raw_url.strip()
+    if not u or len(u) > max_len:
+        return False
+    if not _is_valid_bridge_url(u):
+        return False
+    if local_only:
+        return True
+    try:
+        host = (urlsplit(u).hostname or "").strip().lower().rstrip(".")
+    except ValueError:
+        return False
+    if not host:
+        return False
+    if dns_cache is not None and host in dns_cache:
+        return dns_cache[host]
+    if deadline is not None and time.monotonic() >= deadline:
+        return False
+    ok = not _host_resolves_to_disallowed_ip(host)
+    if dns_cache is not None:
+        dns_cache[host] = ok
+    return ok
+
+
+def _extract_optional_http_headers(
+    body: Mapping[str, Any],
+    *,
+    local_only: bool = False,
+    dns_cache: Optional[dict[str, bool]] = None,
+    deadline: Optional[float] = None,
+) -> tuple[str, str]:
+    """萃取並驗證選填的防盜鏈 referer／page_url（含 DNS SSRF 檢核與僅本機模式免外連）與 user_agent。"""
+    raw_ref_val = body.get("referer") if body.get("referer") is not None else body.get("page_url")
+    raw_ref = raw_ref_val.strip() if isinstance(raw_ref_val, str) else ""
+    referer = (
+        raw_ref
+        if (
+            raw_ref
+            and _validate_bridge_url_with_cache(
+                raw_ref,
+                local_only=local_only,
+                dns_cache=dns_cache,
+                deadline=deadline,
+                max_len=MAX_BRIDGE_URL_LEN,
+            )
+        )
+        else ""
+    )
     user_agent = _sanitize_bridge_header_str(body.get("user_agent"), max_len=512)
     return referer, user_agent
 
@@ -1641,21 +2131,186 @@ def _is_blocked_non_video_content_type(content_type: str) -> bool:
     return any(mime.startswith(pfx) for pfx in _BLOCKED_MEDIA_MIME_PREFIXES)
 
 
+class _BlockedPublicURLError(urllib.error.URLError):
+    """目標網址或重導向目的地違反公開網址／SSRF 防護規則。"""
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    """將 TCP 連線釘選至已驗證公網 IP，保留原始 Host 標頭以防 DNS Rebinding TOCTOU。"""
+
+    def __init__(self, host: str, *args: Any, pinned_ips: Sequence[str] = (), **kwargs: Any) -> None:
+        self._pinned_ips: tuple[str, ...] = tuple(pinned_ips)
+        super().__init__(host, *args, **kwargs)
+
+    def connect(self) -> None:
+        if not self._pinned_ips:
+            raise _BlockedPublicURLError("No verified public IP available")
+        last_err: Optional[OSError] = None
+        for ip in self._pinned_ips:
+            try:
+                self.sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+                return
+            except OSError as exc:
+                last_err = exc
+        if last_err is not None:
+            raise last_err
+        raise _BlockedPublicURLError("No verified public IP available")
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """將 TLS/TCP 連線釘選至已驗證公網 IP，保留原始網域作為 TLS SNI 與 Host 標頭。"""
+
+    def __init__(self, host: str, *args: Any, pinned_ips: Sequence[str] = (), **kwargs: Any) -> None:
+        self._pinned_ips: tuple[str, ...] = tuple(pinned_ips)
+        super().__init__(host, *args, **kwargs)
+
+    def connect(self) -> None:
+        if not self._pinned_ips:
+            raise _BlockedPublicURLError("No verified public IP available")
+        last_err: Optional[OSError] = None
+        raw_sock: Optional[socket.socket] = None
+        for ip in self._pinned_ips:
+            try:
+                raw_sock = socket.create_connection((ip, self.port), self.timeout, self.source_address)
+                break
+            except OSError as exc:
+                last_err = exc
+        if raw_sock is None:
+            if last_err is not None:
+                raise last_err
+            raise _BlockedPublicURLError("No verified public IP available")
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self.host)
+        except Exception:
+            try:
+                raw_sock.close()
+            except OSError:
+                pass
+            raise
+
+
+class _PinnedPublicHTTPHandler(urllib.request.HTTPHandler):
+    """將 HTTP 連線釘選至當次驗證通過之公網 IP，消除 DNS Rebinding TOCTOU。"""
+
+    def http_open(self, req: Any) -> Any:
+        target = str(getattr(req, "full_url", "") or "")
+        if not _is_valid_bridge_url(target):
+            raise _BlockedPublicURLError("Blocked non-public URL")
+        parsed = urlsplit(target)
+        ips = _resolve_public_host_ips(parsed.hostname or "")
+        if not ips:
+            raise _BlockedPublicURLError("Blocked non-public URL")
+
+        def _conn_factory(host: str, **kwargs: Any) -> _PinnedHTTPConnection:
+            return _PinnedHTTPConnection(host, pinned_ips=ips, **kwargs)
+
+        return self.do_open(_conn_factory, req)
+
+
+class _PinnedPublicHTTPSHandler(urllib.request.HTTPSHandler):
+    """將 HTTPS 連線釘選至當次驗證通過之公網 IP 並維持原始 SNI 驗證。"""
+
+    def https_open(self, req: Any) -> Any:
+        target = str(getattr(req, "full_url", "") or "")
+        if not _is_valid_bridge_url(target):
+            raise _BlockedPublicURLError("Blocked non-public URL")
+        parsed = urlsplit(target)
+        ips = _resolve_public_host_ips(parsed.hostname or "")
+        if not ips:
+            raise _BlockedPublicURLError("Blocked non-public URL")
+
+        def _conn_factory(host: str, **kwargs: Any) -> _PinnedHTTPSConnection:
+            return _PinnedHTTPSConnection(host, pinned_ips=ips, **kwargs)
+
+        return self.do_open(
+            _conn_factory,
+            req,
+            context=self._context,
+            check_hostname=self._check_hostname,
+        )
+
+
+def _url_origin_tuple(raw_url: str) -> tuple[str, str, int]:
+    parsed = urlsplit(str(raw_url or ""))
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower().rstrip(".")
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    return scheme, host, int(port)
+
+
+_CROSS_ORIGIN_STRIP_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+
+
 class _SafePublicRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """在 HTTP 重導向前再次驗證目的地為合法公開 URL，防止 SSRF 繞過。"""
+    """在 HTTP 重導向前驗證公開 URL、阻擋 HTTPS 降級、跨 origin 清機密標頭、保留 HEAD 並限制次數。"""
+
+    max_redirections = 5
+    max_repeats = 2
 
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
         if not _is_valid_bridge_url_resolved(newurl):
-            raise ValueError("Blocked non-public redirect target")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise _BlockedPublicURLError("Blocked non-public redirect target")
+
+        old_url = str(getattr(req, "full_url", "") or "")
+        old_origin = _url_origin_tuple(old_url)
+        new_origin = _url_origin_tuple(newurl)
+        if old_origin[0] == "https" and new_origin[0] != "https":
+            if fp is not None:
+                try:
+                    fp.close()
+                except Exception:
+                    pass
+            raise _BlockedPublicURLError("Blocked HTTPS downgrade redirect")
+
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+
+        try:
+            orig_method = str(req.get_method() or "").upper()
+        except Exception:
+            orig_method = ""
+        if orig_method == "HEAD":
+            new_req.method = "HEAD"
+
+        if old_origin != new_origin:
+            for hdr_map in (
+                getattr(new_req, "headers", None),
+                getattr(new_req, "unredirected_hdrs", None),
+            ):
+                if isinstance(hdr_map, dict):
+                    for k in list(hdr_map.keys()):
+                        if str(k).lower() in _CROSS_ORIGIN_STRIP_HEADERS:
+                            hdr_map.pop(k, None)
+        return new_req
+
+
+def _build_public_url_opener() -> urllib.request.OpenerDirector:
+    """建立停用系統 Proxy、具備公網 IP 釘選與安全重導向防護的公開連線 opener。"""
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _PinnedPublicHTTPHandler(),
+        _PinnedPublicHTTPSHandler(),
+        _SafePublicRedirectHandler(),
+    )
 
 
 def open_public_url(req: Any, timeout: float = 10.0) -> Any:
-    """對外連線前驗證目標為公開網址（含 DNS 解析後 IP），並以會逐次檢查重導向的安全 opener 開啟。"""
+    """對外連線前驗證目標為公開網址（含 fail-closed DNS），並以無 Proxy、IP 釘選與安全重導向 opener 開啟。"""
     target = str(getattr(req, "full_url", req) or "")
     if not _is_valid_bridge_url_resolved(target):
-        raise urllib.error.URLError("Blocked non-public URL")
-    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
+        raise _BlockedPublicURLError("Blocked non-public URL")
+    opener = _build_public_url_opener()
     return opener.open(req, timeout=timeout)
 
 
@@ -1666,15 +2321,31 @@ def preflight_video_download_url(
     user_agent: str = "",
     timeout_sec: float = 3.0,
     probe_network: bool = True,
+    local_only: Optional[bool] = None,
+    dns_cache: Optional[dict[str, bool]] = None,
+    deadline: Optional[float] = None,
 ) -> tuple[bool, str]:
     """
     影片下載入列前媒體類型預檢（第二層防呆）：
     1. 攔截圖片／靜態資源副檔名黑名單與已知社群頭像特徵。
-    2. 對無副檔名且非已知影音平台的直連網址，執行短逾時 HEAD（405 時改安全 GET bytes=0-0）探測 Content-Type。
+    2. 僅本機模式時停用外連 DNS 與主動 HTTP 探測，僅執行離線語法／靜態規則檢查。
+    3. 對無副檔名且非已知影音平台的直連網址，執行短逾時 HEAD（405 時改安全 GET bytes=0-0）探測 Content-Type。
        明確回傳 image/*、text/css、application/javascript、font/* 等非影音且非 HTML 類型時直接拒絕。
+       重導向至非公開位址或 HTTPS 降級時，顯式捕捉 _BlockedPublicURLError 並立即拒絕。
     """
+    eff_local_only = (
+        bool(local_only)
+        if local_only is not None
+        else (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1")
+    )
     u = str(url or "").strip()
-    if not _is_valid_bridge_url_resolved(u):
+    if not _validate_bridge_url_with_cache(
+        u,
+        local_only=eff_local_only,
+        dns_cache=dns_cache,
+        deadline=deadline,
+        max_len=MAX_BRIDGE_URL_LEN,
+    ):
         return False, _bt("invalid_public_url")
     parsed = urlsplit(u)
     path_low = (parsed.path or "").lower()
@@ -1690,35 +2361,67 @@ def preflight_video_download_url(
     if _KNOWN_AVATAR_IMAGE_HOST_RE.search(host_path):
         return False, _bt("target_is_image", detail="image/avatar")
 
-    if not probe_network:
+    if eff_local_only or not probe_network:
         return True, ""
     if is_major_video_platform_url(u) or ext in _VIDEO_MEDIA_EXTS:
         return True, ""
 
+    eff_timeout = max(0.5, min(float(timeout_sec), 5.0))
+    if deadline is not None:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            return True, ""
+        eff_timeout = max(0.2, min(eff_timeout, rem))
+
     headers = {
         "User-Agent": user_agent or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     }
-    if referer and _is_valid_bridge_url(referer):
+    if referer and _validate_bridge_url_with_cache(
+        referer,
+        local_only=eff_local_only,
+        dns_cache=dns_cache,
+        deadline=deadline,
+        max_len=MAX_BRIDGE_URL_LEN,
+    ):
         headers["Referer"] = referer
-    opener = urllib.request.build_opener(_SafePublicRedirectHandler())
-    eff_timeout = max(0.5, min(float(timeout_sec), 5.0))
+    opener = _build_public_url_opener()
     ct = ""
     try:
         req = urllib.request.Request(u, headers=headers, method="HEAD")
         with opener.open(req, timeout=eff_timeout) as resp:
             ct = str(resp.headers.get("Content-Type") or "")
+    except _BlockedPublicURLError:
+        return False, _bt("invalid_public_url")
     except urllib.error.HTTPError as exc:
-        if exc.code == 405:
+        try:
+            err_code = exc.code
+            err_ct = str(exc.headers.get("Content-Type") or "") if exc.headers else ""
+        finally:
+            try:
+                exc.close()
+            except Exception:
+                pass
+        if err_code == 405:
             try:
                 get_headers = dict(headers)
                 get_headers["Range"] = "bytes=0-0"
                 req_get = urllib.request.Request(u, headers=get_headers, method="GET")
                 with opener.open(req_get, timeout=eff_timeout) as resp:
                     ct = str(resp.headers.get("Content-Type") or "")
+            except _BlockedPublicURLError:
+                return False, _bt("invalid_public_url")
+            except urllib.error.HTTPError as exc2:
+                try:
+                    ct = str(exc2.headers.get("Content-Type") or "") if exc2.headers else ""
+                finally:
+                    try:
+                        exc2.close()
+                    except Exception:
+                        pass
             except Exception:
                 ct = ""
         else:
-            ct = str(exc.headers.get("Content-Type") or "") if exc.headers else ""
+            ct = err_ct
     except Exception:
         ct = ""
 
@@ -1728,34 +2431,43 @@ def preflight_video_download_url(
     return True, ""
 
 
+def _host_matches_domain(host: str, domain: str) -> bool:
+    """主網域邊界比對（僅符合 domain 本身或 .domain 子網域，防子字串偽造）。"""
+    return host == domain or host.endswith("." + domain)
+
+
 def _seek_video_key(raw_url: str) -> str:
-    """以平台影片識別碼建立穩定鍵，略過追蹤參數。"""
+    """以平台影片識別碼建立穩定鍵，略過追蹤參數並以主網域邊界比對防止偽造。"""
     try:
         parsed = urlsplit(str(raw_url or ""))
-        host = (parsed.hostname or "").lower()
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
         path = parsed.path.strip("/")
         query = parse_qs(parsed.query)
-        if "youtube.com" in host:
-            video_id = (query.get("v") or [""])[0]
+        if not host:
+            return ""
+        if _host_matches_domain(host, "youtube.com"):
+            video_id = (query.get("v") or [""])[0].strip()
             if not video_id and path:
                 parts = path.split("/")
                 if len(parts) > 1 and parts[0] in ("shorts", "live", "embed"):
-                    video_id = parts[1]
+                    video_id = parts[1].strip()
             return "youtube:" + video_id if video_id else ""
-        if "youtu.be" in host:
-            return "youtube:" + (path.split("/")[0] if path else "")
-        if "twitch.tv" in host:
+        if _host_matches_domain(host, "youtu.be"):
+            video_id = path.split("/", 1)[0].strip() if path else ""
+            return "youtube:" + video_id if video_id else ""
+        if _host_matches_domain(host, "twitch.tv"):
             match = re.search(r"(?:^|/)videos/(\d+)", path)
             if match:
                 return "twitch:" + match.group(1)
             match = re.search(r"(?:^|/)clip/([^/]+)", path)
             return "twitch-clip:" + match.group(1) if match else ""
-        if host.startswith("live.bilibili.com"):
-            return "bilibili-live:" + (path.split("/")[0] if path else "")
-        if "bilibili.com" in host:
+        if host == "live.bilibili.com":
+            room_id = path.split("/", 1)[0].strip() if path else ""
+            return "bilibili-live:" + room_id if room_id else ""
+        if _host_matches_domain(host, "bilibili.com"):
             match = re.search(r"(BV[0-9A-Za-z]+|av\d+)", path, re.I)
             return "bilibili:" + match.group(1) if match else ""
-        if host in ("x.com", "www.x.com", "twitter.com", "www.twitter.com"):
+        if _host_matches_domain(host, "x.com") or _host_matches_domain(host, "twitter.com"):
             match = re.search(r"/status/(\d+)", "/" + path)
             return "x:" + match.group(1) if match else ""
     except Exception:
@@ -1773,15 +2485,19 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def parse_bridge_time_to_sec(value: Any) -> Optional[float]:
-    """解析橋接請求中的時間值（支援純秒數數字／字串、MM:SS、HH:MM:SS，相容全形冒號）。"""
+    """解析橋接請求中的時間值（支援純秒數數字／字串、MM:SS、HH:MM:SS，相容全形冒號，防溢位與非有限數）。"""
     if value is None:
         return None
     if isinstance(value, bool):
         raise ValueError(_bt("time_invalid"))
     if isinstance(value, (int, float)):
-        if not math.isfinite(float(value)):
+        try:
+            sec_num = float(value)
+        except OverflowError as exc:
+            raise ValueError(_bt("time_not_finite")) from exc
+        if not math.isfinite(sec_num):
             raise ValueError(_bt("time_not_finite"))
-        return float(value)
+        return sec_num
     raw = str(value).strip().replace("：", ":")
     if not raw:
         return None
@@ -1791,19 +2507,27 @@ def parse_bridge_time_to_sec(value: Any) -> Optional[float]:
             raise ValueError(_bt("time_fmt_hint"))
         try:
             nums = [float(p.strip()) for p in parts]
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise ValueError(_bt("time_bad_chars")) from exc
         if any((not math.isfinite(n)) or n < 0 for n in nums):
             raise ValueError(_bt("time_neg_or_invalid"))
         if len(nums) == 2:
             if nums[1] >= 60:
                 raise ValueError(_bt("sec_lt_60"))
-            return nums[0] * 60.0 + nums[1]
+            total = nums[0] * 60.0 + nums[1]
+            if not math.isfinite(total):
+                raise ValueError(_bt("time_not_finite"))
+            return total
         if nums[1] >= 60 or nums[2] >= 60:
             raise ValueError(_bt("min_sec_lt_60"))
-        return nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        total = nums[0] * 3600.0 + nums[1] * 60.0 + nums[2]
+        if not math.isfinite(total):
+            raise ValueError(_bt("time_not_finite"))
+        return total
     try:
         sec = float(raw)
+    except OverflowError as exc:
+        raise ValueError(_bt("time_not_finite")) from exc
     except ValueError as exc:
         raise ValueError(_bt("time_fmt_hint")) from exc
     if not math.isfinite(sec):
@@ -1817,13 +2541,24 @@ _SENSITIVE_LOG_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhf_[0-9A-Za-z]{16,}"), "[REDACTED_KEY]"),
     (re.compile(r"(?i)(Bearer\s+)\S+"), r"\1[REDACTED]"),
     (re.compile(r"(?i)(X-Clipper-Token['\":\s=]+)\S+"), r"\1[REDACTED]"),
-    (re.compile(r'([A-Za-z]:\\Users\\)[^\\/\s"\']+'), r"\1<user>"),
+    (re.compile(r"([A-Za-z][A-Za-z0-9+.\-]*://)([^:@/\s]+):([^@/\s]+)@"), r"\1<redacted>@"),
+    (
+        re.compile(
+            r"(?i)([?&](?:access_token|refresh_token|id_token|token|api_key|apikey|key|secret|password|passwd|auth|sig|signature|session|cookie)=)[^&\s\"']+"
+        ),
+        r"\1[REDACTED]",
+    ),
+    (re.compile(r'([A-Za-z]:[\\/]Users[\\/])[^\\/\s"\']+'), r"\1<user>"),
     (re.compile(r'(/home/|/Users/)[^/\s"\']+'), r"\1<user>"),
 )
 
+_BRIDGE_LOG_PATH: Path = Path(__file__).resolve().parent / "cache" / "local_bridge.log"
+_BRIDGE_LOG_MAX_BYTES: int = 512 * 1024
+_BRIDGE_LOG_LOCK = threading.Lock()
+
 
 def _sanitize_bridge_log_text(text: str, token: str = "") -> str:
-    """遮罩本機橋接錯誤日誌中的 Token、金鑰與本機使用者路徑。"""
+    """遮罩本機橋接錯誤日誌中的 Token、金鑰、URL 帳密、敏感查詢參數與本機使用者路徑。"""
     masked = str(text or "")
     if token:
         masked = masked.replace(token, "[REDACTED_TOKEN]")
@@ -1832,22 +2567,378 @@ def _sanitize_bridge_log_text(text: str, token: str = "") -> str:
     return masked
 
 
-def _log_bridge_exception(endpoint: str, exc: BaseException, token: str = "") -> None:
-    """於伺服器端記錄去敏感化後的例外摘要（無主控台環境安全忽略）。"""
+def _append_bridge_log_file(msg: str) -> None:
+    """將去敏感化後的橋接錯誤寫入受大小上限保護的獨立本機日誌檔（不觸碰 cache/ui_crash.log）。"""
+    log_path = Path(_BRIDGE_LOG_PATH)
+    max_bytes = max(4096, int(_BRIDGE_LOG_MAX_BYTES))
+    with _BRIDGE_LOG_LOCK:
+        try:
+            if log_path.is_symlink() or log_path.parent.is_symlink():
+                return
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            encoded = msg.encode("utf-8", errors="replace")
+            if log_path.is_file() and log_path.stat().st_size + len(encoded) > max_bytes:
+                keep_bytes = max(1024, max_bytes // 2)
+                raw = log_path.read_bytes()
+                trimmed = raw[-keep_bytes:] if len(raw) > keep_bytes else raw
+                nl = trimmed.find(b"\n")
+                if nl >= 0 and nl + 1 < len(trimmed):
+                    trimmed = trimmed[nl + 1:]
+                with open(log_path, "wb") as fh:
+                    fh.write(trimmed)
+                    fh.write(encoded)
+                    fh.flush()
+            else:
+                with open(log_path, "ab") as fh:
+                    fh.write(encoded)
+                    fh.flush()
+        except Exception:
+            pass
+
+
+def _log_bridge_exception(
+    endpoint: str,
+    exc: BaseException,
+    token: str = "",
+    *,
+    force_file: bool = False,
+) -> None:
+    """於伺服器端記錄去敏感化後的例外摘要；確保 stderr flush，無主控台或必要時寫入獨立上限日誌檔。"""
     try:
         ts = time.strftime("%Y-%m-%d %H:%M:%S")
         detail = _sanitize_bridge_log_text(str(exc), token=token)
         msg = f"[{ts}] [local_bridge] {endpoint} raised {type(exc).__name__}: {detail}\n"
+        wrote_stderr = False
         if sys.stderr is not None:
-            sys.stderr.write(msg)
+            try:
+                sys.stderr.write(msg)
+                sys.stderr.flush()
+                wrote_stderr = True
+            except Exception:
+                wrote_stderr = False
+        if (not wrote_stderr) or force_file:
+            _append_bridge_log_file(msg)
     except Exception:
         pass
+
+
+_CHROME_EXT_ORIGIN_RE = re.compile(r"^chrome-extension://[a-p]{32}\Z")
+_MOZ_EXT_ORIGIN_RE = re.compile(
+    r"^moz-extension://[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z"
+)
+_WIN_RESERVED_DEVICE_NAMES = frozenset({
+    "CON", "PRN", "AUX", "NUL",
+    "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+    "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+})
+_STREAM_KEY_PREFIX_RE = re.compile(r"^[a-z][a-z0-9_-]{1,23}\Z")
+_STREAM_KEY_UNSAFE_CHARS_RE = re.compile(r'[\x00-\x1f\x7f<>|"*?]')
+_URL_SCHEME_PREFIX_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*:")
+_BRIDGE_EXTRA_PATH_MASK_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/][^\s\"'<>|;,)\]]+"), "<local_path>"),
+    (re.compile(r"\\\\[^\s\"'<>|;,)\]]+"), "<local_path>"),
+)
+_CANONICAL_BRIDGE_LANGUAGES: dict[str, str] = {
+    "zh-tw": "zh-TW",
+    "en": "en",
+    "ja": "ja",
+    "ko": "ko",
+}
+_MAX_BRIDGE_QUERY_LEN = 200
+_MAX_BRIDGE_STREAM_KEY_LEN = 200
+_MAX_BRIDGE_BATCH_BUDGET_SEC = 8.0
+
+
+def _extract_valid_extension_origin(headers: Any) -> Optional[str]:
+    """嚴格驗證單一瀏覽器擴充套件 Origin（防多重 Origin、CRLF 折疊注入與任意第三方擴充套件反射）。"""
+    if headers is None:
+        return None
+    if hasattr(headers, "get_all"):
+        raw_list = headers.get_all("Origin") or []
+    else:
+        val = headers.get("Origin")
+        raw_list = [val] if val is not None else []
+    if len(raw_list) != 1:
+        return None
+    raw_origin = str(raw_list[0])
+    if "\r" in raw_origin or "\n" in raw_origin:
+        return None
+    origin = raw_origin.strip()
+    if not (_CHROME_EXT_ORIGIN_RE.match(origin) or _MOZ_EXT_ORIGIN_RE.match(origin)):
+        return None
+    env_allow = str(os.environ.get("VTPULSE_ALLOWED_EXTENSION_IDS") or "").strip()
+    if env_allow:
+        ext_id = origin.split("://", 1)[1].lower()
+        allowed_ids = {part.strip().lower() for part in env_allow.split(",") if part.strip()}
+        if ext_id not in allowed_ids:
+            return None
+    return origin
+
+
+def _is_windows_reserved_device_name(name: str) -> bool:
+    base = str(name or "").strip().rstrip(". ").split(".", 1)[0].upper()
+    return base in _WIN_RESERVED_DEVICE_NAMES
+
+
+def _validate_bridge_stream_key(value: Any, *, max_len: int = _MAX_BRIDGE_STREAM_KEY_LEN) -> Optional[str]:
+    """驗證邏輯 stream_key（保留 yt:/tw_live:/bili_live:/queue:/x:<digits> 等命名空間，拒磁碟機相對路徑、ADS、保留裝置名與控制字元）。"""
+    if not isinstance(value, str):
+        return None
+    sk = value.strip()
+    if not sk or len(sk) > max_len:
+        return None
+    if sk in (".", "..") or ".." in sk or "/" in sk or "\\" in sk:
+        return None
+    if _STREAM_KEY_UNSAFE_CHARS_RE.search(sk) or any(ord(c) < 32 or ord(c) == 127 for c in sk):
+        return None
+    if _is_windows_reserved_device_name(sk):
+        return None
+    if ":" in sk:
+        if "$" in sk or "::" in sk or sk.startswith(":") or sk.endswith(":"):
+            return None
+        parts = sk.split(":")
+        if len(parts) > 3:
+            return None
+        prefix = parts[0]
+        if len(prefix) == 1:
+            # 僅允許合法單字母平台前綴 x:<digits>，全面封堵 C:foo、D:bar 等磁碟機相對路徑
+            if prefix != "x" or len(parts) != 2 or not parts[1].isascii() or not parts[1].isdigit():
+                return None
+        else:
+            if not _STREAM_KEY_PREFIX_RE.match(prefix) or _is_windows_reserved_device_name(prefix):
+                return None
+            for seg in parts[1:]:
+                if not seg or any(ch.isspace() for ch in seg) or _is_windows_reserved_device_name(seg):
+                    return None
+    return sk
+
+
+def _validate_bridge_identifier(value: Any, *, max_len: int = 120) -> Optional[str]:
+    """驗證寫入／佇列端點共用的邏輯識別字（封堵 /、\\、..、^[A-Za-z]:、:／ADS、保留裝置名與控制字元）。"""
+    if not isinstance(value, str):
+        return None
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        return None
+    s = value.strip()
+    if not s or len(s) > max_len:
+        return None
+    if s in (".", "..") or ".." in s or "/" in s or "\\" in s:
+        return None
+    if ":" in s or "$" in s:
+        return None
+    if _is_windows_reserved_device_name(s):
+        return None
+    return s
+
+
+def _is_scheme_like_target(raw_target: str) -> bool:
+    s = str(raw_target or "").strip()
+    if not s:
+        return False
+    return bool("://" in s or s.startswith("//") or _URL_SCHEME_PREFIX_RE.match(s))
+
+
+def _safe_int_field(
+    value: Any,
+    default: int = 0,
+    *,
+    min_val: Optional[int] = None,
+    max_val: Optional[int] = None,
+) -> int:
+    if value is None or isinstance(value, bool):
+        num = default
+    else:
+        try:
+            num = int(value)
+        except (TypeError, ValueError, OverflowError):
+            num = default
+    if min_val is not None and num < min_val:
+        num = min_val
+    if max_val is not None and num > max_val:
+        num = max_val
+    return num
+
+
+def _sanitize_bridge_error_message(raw_msg: Any, fallback: str, token: str = "", *, max_len: int = 300) -> str:
+    """遮罩對外錯誤訊息中的 Token、金鑰、URL 帳密與任何本機磁碟／UNC 路徑。"""
+    masked = _sanitize_bridge_log_text(str(raw_msg or ""), token=token)
+    for pat, repl in _BRIDGE_EXTRA_PATH_MASK_PATTERNS:
+        masked = pat.sub(repl, masked)
+    masked = "".join(ch for ch in masked if ord(ch) >= 32 and ord(ch) != 127).strip()
+    if not masked:
+        return fallback
+    return masked[:max_len]
+
+
+def _sanitize_bridge_response_obj(obj: Any, token: str = "", *, _depth: int = 0) -> Any:
+    """遞迴去敏感化橋接回應內容中的機密字樣與本機使用者路徑，避免回呼誤將敏感資訊直接暴露。"""
+    if _depth > 8:
+        return obj
+    if isinstance(obj, str):
+        return _sanitize_bridge_log_text(obj, token=token)
+    if isinstance(obj, list):
+        return [_sanitize_bridge_response_obj(it, token=token, _depth=_depth + 1) for it in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            key_str = str(k)
+            if key_str in ("error", "message", "detail", "notice", "warning", "local_only_warning") and isinstance(v, str):
+                out[key_str] = _sanitize_bridge_error_message(v, "", token=token, max_len=500)
+            else:
+                out[key_str] = _sanitize_bridge_response_obj(v, token=token, _depth=_depth + 1)
+        return out
+    return obj
+
+
+def _finalize_bridge_response(
+    raw_res: Any,
+    *,
+    default_ok_code: int = 200,
+    token: str = "",
+    default_error: str = "",
+    map_busy: bool = True,
+    map_conflict: bool = True,
+    map_not_found: bool = True,
+    map_locked: bool = False,
+) -> tuple[int, dict[str, Any]]:
+    """統一解析回呼結果、映射 HTTP 狀態碼（含 local_only_blocked -> 403）、對齊 ok 與狀態碼並去敏感化。"""
+    if not isinstance(raw_res, Mapping):
+        err_msg = _sanitize_bridge_error_message(default_error, default_error or "Internal error", token=token)
+        return 500, {"ok": False, "error": err_msg}
+    res: dict[str, Any] = dict(raw_res)
+    explicit_http = res.pop("http_status", None)
+    status_tag = str(res.get("status") or "").strip().lower()
+    raw_ok = res.get("ok")
+
+    if isinstance(explicit_http, int) and not isinstance(explicit_http, bool) and 200 <= explicit_http <= 599:
+        http_code = explicit_http
+    elif (
+        res.get("local_only_blocked")
+        or status_tag == "local_only_blocked"
+        or (raw_ok is False and bool(res.get("local_only")))
+    ):
+        http_code = 403
+    elif map_locked and res.get("locked"):
+        http_code = 409
+    elif map_not_found and res.get("not_found"):
+        http_code = 404
+    elif map_busy and (res.get("busy") or status_tag == "busy"):
+        http_code = 409
+    elif map_conflict and res.get("conflict"):
+        http_code = 409
+    elif status_tag == "invalid_component":
+        http_code = 400
+    elif status_tag == "running" and raw_ok is not False:
+        http_code = 202
+    elif raw_ok is False:
+        http_code = 400
+    else:
+        http_code = default_ok_code
+
+    # 強制維持 ok 與 HTTP 狀態碼語意一致（非 2xx 絕不可回 ok=True）
+    if http_code >= 400:
+        res["ok"] = False
+    elif raw_ok is False:
+        http_code = 400
+        res["ok"] = False
+    else:
+        res["ok"] = True
+
+    if not res["ok"] and not str(res.get("error") or "").strip():
+        res["error"] = str(res.get("message") or default_error or "Request failed")
+
+    sanitized = _sanitize_bridge_response_obj(res, token=token)
+    return http_code, sanitized
+
+
+def _is_bridge_local_only(bridge: "LocalBridgeServer") -> bool:
+    """檢查目前是否啟用「僅本機模式」（同時讀取環境變數與主程式狀態快照）。"""
+    if os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1":
+        return True
+    try:
+        snap = bridge.get_status()
+        if isinstance(snap, Mapping) and bool(snap.get("local_only")):
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _is_skipped_send_message(text: str) -> bool:
+    if not text:
+        return False
+    canon_msg = to_canonical_zh(text)
+    low_msg = text.lower()
+    return (
+        "已存在" in canon_msg
+        or "已在" in canon_msg
+        or "略過" in canon_msg
+        or "already" in low_msg
+        or "skipped" in low_msg
+        or "スキップ" in text
+        or "건너" in text
+    )
+
+
+def _interpret_send_url_result(
+    result: Any,
+    *,
+    token: str = "",
+    default_error: str = "",
+) -> tuple[bool, int, dict[str, Any], bool]:
+    """解析 on_send_url 回傳值：(是否成功, HTTP 狀態碼, 去敏感化回應 dict, 是否為略過重複)。"""
+    if result is None or result is True:
+        return True, 202, {"ok": True, "queued": True}, False
+    if result is False:
+        return False, 400, {"ok": False, "queued": False, "error": default_error}, False
+    if isinstance(result, tuple) and len(result) >= 1 and isinstance(result[0], bool):
+        ok_flag = result[0]
+        raw_msg = str(result[1]).strip() if len(result) >= 2 and result[1] is not None else ""
+        if not ok_flag:
+            err = _sanitize_bridge_error_message(raw_msg, default_error, token=token)
+            return False, 400, {"ok": False, "queued": False, "error": err}, False
+        safe_msg = _sanitize_bridge_error_message(raw_msg, "", token=token, max_len=500)
+        body: dict[str, Any] = {"ok": True, "queued": True}
+        if safe_msg:
+            body["message"] = safe_msg
+        return True, 202, body, _is_skipped_send_message(raw_msg)
+    if isinstance(result, Mapping):
+        code, body = _finalize_bridge_response(
+            result,
+            default_ok_code=202,
+            token=token,
+            default_error=default_error,
+        )
+        if not body.get("ok"):
+            body["queued"] = False
+            return False, code, body, False
+        is_skip = bool(body.get("skipped")) or _is_skipped_send_message(str(body.get("message") or ""))
+        body.setdefault("queued", not is_skip)
+        return True, code, body, is_skip
+    if isinstance(result, str):
+        raw_s = result.strip()
+        safe_s = _sanitize_bridge_error_message(raw_s, "", token=token, max_len=500)
+        body = {"ok": True, "queued": True}
+        if safe_s:
+            body["message"] = safe_s
+        return True, 202, body, _is_skipped_send_message(raw_s)
+    return True, 202, {"ok": True, "queued": True}, False
 
 
 class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
     block_on_close = False
+    max_concurrent_connections = 32
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        RequestHandlerClass: type[BaseHTTPRequestHandler],
+        bind_and_activate: bool = True,
+    ) -> None:
+        self._conn_sem = threading.BoundedSemaphore(max(1, int(self.max_concurrent_connections)))
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
 
     def server_bind(self) -> None:
         if sys.platform == "win32" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -1856,6 +2947,45 @@ class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
             except OSError:
                 pass
         super().server_bind()
+
+    def _process_request_guarded(self, request: Any, client_address: Any) -> None:
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            try:
+                self._conn_sem.release()
+            except ValueError:
+                pass
+
+    def process_request(self, request: Any, client_address: Any) -> None:
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.settimeout(0.2)
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Connection: close\r\n"
+                    b"Content-Type: application/json; charset=utf-8\r\n"
+                    b"Content-Length: 43\r\n\r\n"
+                    b'{"ok":false,"error":"Too many connections"}'
+                )
+            except Exception:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+        try:
+            t = threading.Thread(
+                target=self._process_request_guarded,
+                args=(request, client_address),
+                daemon=self.daemon_threads,
+            )
+            t.start()
+        except Exception:
+            try:
+                self._conn_sem.release()
+            except ValueError:
+                pass
+            self.shutdown_request(request)
 
 
 class LocalBridgeServer:
@@ -1867,9 +2997,9 @@ class LocalBridgeServer:
         token: str,
         get_status: Callable[[], Mapping[str, Any]],
         on_send_url: Callable[[dict[str, Any]], Any],
-        on_add_marker: Callable[[dict[str, Any]], None],
-        on_focus: Optional[Callable[[], None]] = None,
-        on_open_settings: Optional[Callable[[], None]] = None,
+        on_add_marker: Callable[[dict[str, Any]], Any],
+        on_focus: Optional[Callable[[], Any]] = None,
+        on_open_settings: Optional[Callable[[], Any]] = None,
         get_detailed_status: Optional[Callable[[], Mapping[str, Any]]] = None,
         on_stop_task: Optional[Callable[[dict[str, Any]], Any]] = None,
         on_set_language: Optional[Callable[[dict[str, Any]], Any]] = None,
@@ -1900,14 +3030,14 @@ class LocalBridgeServer:
         on_get_relay_status: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_cancel_relay: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
-        self.port = int(port)
-        self.token = str(token)
+        self.port = int(port) if not isinstance(port, bool) else -1
+        self.token = str(token or "").strip()
         self.get_status = get_status
         self.get_detailed_status = get_detailed_status or get_status
         self.on_send_url = on_send_url
         self.on_add_marker = on_add_marker
-        self.on_focus = on_focus or (lambda: None)
-        self.on_open_settings = on_open_settings or self.on_focus
+        self.on_focus = on_focus
+        self.on_open_settings = on_open_settings
         self.on_stop_task = on_stop_task
         self.on_set_language = on_set_language
         self.check_live_url = check_live_url
@@ -1942,21 +3072,33 @@ class LocalBridgeServer:
         self.last_error = ""
         self._shutdown_event = threading.Event()
         self._seek_lock = threading.Lock()
-        self._seek_event = threading.Event()
+        self._seek_cond = threading.Condition(self._seek_lock)
         self._seek_commands: Any = deque()
-        self._seek_acks: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
+        self._seek_acks: dict[str, dict[str, Any]] = {}
         self._seek_seq = 0
 
     @property
     def running(self) -> bool:
-        return self._server is not None and self._thread is not None and self._thread.is_alive()
+        with self._lock:
+            return self._server is not None and self._thread is not None and self._thread.is_alive()
+
+    def _serve_forever_guarded(self, server: _LoopbackThreadingHTTPServer) -> None:
+        try:
+            server.serve_forever(poll_interval=0.25)
+        except Exception as exc:
+            with self._lock:
+                self.last_error = _sanitize_bridge_log_text(str(exc), token=self.token)
+            _log_bridge_exception("serve_forever", exc, self.token, force_file=True)
 
     def start(self) -> bool:
         with self._lock:
-            if self.running:
+            if self._server is not None and self._thread is not None and self._thread.is_alive():
                 return True
-            if not 1024 <= self.port <= 65535:
+            if not (1024 <= self.port <= 65535):
                 self.last_error = _bt("port_range")
+                return False
+            if not self.token:
+                self.last_error = _bt("invalid_token")
                 return False
             server: Optional[_LoopbackThreadingHTTPServer] = None
             try:
@@ -1964,19 +3106,20 @@ class LocalBridgeServer:
                 server = _LoopbackThreadingHTTPServer(("127.0.0.1", self.port), self._make_handler())
                 server.timeout = 0.5
                 thread = threading.Thread(
-                    target=server.serve_forever,
-                    kwargs={"poll_interval": 0.25},
+                    target=self._serve_forever_guarded,
+                    args=(server,),
                     name="VTuberClipperLocalBridge",
                     daemon=True,
                 )
                 thread.start()
-            except OSError as exc:
-                self.last_error = str(exc)
-                try:
-                    if server is not None:
+            except Exception as exc:
+                self.last_error = _sanitize_bridge_log_text(str(exc), token=self.token)
+                _log_bridge_exception("start", exc, self.token)
+                if server is not None:
+                    try:
                         server.server_close()
-                except Exception:
-                    pass
+                    except Exception:
+                        pass
                 return False
             self._server = server
             self._thread = thread
@@ -1984,89 +3127,90 @@ class LocalBridgeServer:
             return True
 
     def stop(self) -> None:
-        self._shutdown_event.set()
-        self._seek_event.set()
-        with self._seek_lock:
-            for ack_event, _result in self._seek_acks.values():
-                ack_event.set()
         with self._lock:
+            self._shutdown_event.set()
+            with self._seek_cond:
+                for entry in self._seek_acks.values():
+                    entry["event"].set()
+                self._seek_cond.notify_all()
             server = self._server
             thread = self._thread
             self._server = None
             self._thread = None
-        if server is not None:
-            try:
-                server.shutdown()
-            except Exception:
-                pass
-            try:
-                server.server_close()
-            except Exception:
-                pass
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
+            same_thread = thread is not None and threading.current_thread() is thread
+            if server is not None:
+                if not same_thread:
+                    try:
+                        server.shutdown()
+                    except Exception:
+                        pass
+                try:
+                    server.server_close()
+                except Exception:
+                    pass
+            if thread is not None and not same_thread and thread.is_alive():
+                thread.join(timeout=2.0)
 
     def request_seek(self, payload: Mapping[str, Any], timeout: float = 0.65) -> dict[str, Any]:
-        """排入單頁跳轉並短暫等待插件 ACK；停止時 Event 立即解除等待。"""
-        if self._shutdown_event.is_set():
-            return {"tab_found": False, "shutdown": True}
-        with self._seek_lock:
+        """排入單頁跳轉並短暫等待插件 ACK；使用 Condition 與顯式 ACK 旗標避免空回應誤判逾時。"""
+        with self._seek_cond:
+            if self._shutdown_event.is_set():
+                return {"tab_found": False, "shutdown": True}
             self._seek_seq += 1
             seq = str(self._seek_seq)
             ack_event = threading.Event()
-            ack_result: dict[str, Any] = {}
-            self._seek_acks[seq] = (ack_event, ack_result)
+            ack_entry: dict[str, Any] = {"event": ack_event, "acked": False, "result": {}}
+            self._seek_acks[seq] = ack_entry
             command = dict(payload)
             command["seq"] = seq
             self._seek_commands.append(command)
-            self._seek_event.set()
+            self._seek_cond.notify_all()
         result_copy: Optional[dict[str, Any]] = None
+        acked = False
         try:
             ack_event.wait(max(0.0, min(float(timeout), 0.8)))
         finally:
-            with self._seek_lock:
-                if ack_result:
-                    result_copy = dict(ack_result)
+            with self._seek_cond:
+                acked = bool(ack_entry["acked"])
+                if acked:
+                    result_copy = dict(ack_entry["result"])
                 self._seek_acks.pop(seq, None)
                 try:
                     self._seek_commands.remove(command)
                 except ValueError:
                     pass
-                if not self._seek_commands:
-                    self._seek_event.clear()
-        if self._shutdown_event.is_set():
+        if self._shutdown_event.is_set() and not acked:
             return {"tab_found": False, "shutdown": True}
-        return result_copy if result_copy else {"tab_found": False, "timeout": True}
+        if acked and result_copy is not None:
+            return result_copy
+        return {"tab_found": False, "timeout": True}
 
     def poll_seek(self, timeout: float = 0.5, video_id: str = "") -> Optional[dict[str, Any]]:
         deadline = time.monotonic() + max(0.0, min(float(timeout), 0.6))
-        while not self._shutdown_event.is_set():
-            with self._seek_lock:
-                if self._seek_commands:
-                    requested = str(video_id or "")
+        requested = str(video_id or "")
+        with self._seek_cond:
+            while not self._shutdown_event.is_set():
+                if requested and self._seek_commands:
                     for idx, queued in enumerate(self._seek_commands):
                         target_key = _seek_video_key(str(queued.get("url") or ""))
-                        if requested and target_key == requested:
+                        if target_key == requested:
                             command = queued
                             del self._seek_commands[idx]
-                            if not self._seek_commands:
-                                self._seek_event.clear()
                             return command
-                    self._seek_event.clear()
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            self._seek_event.wait(min(remaining, 0.05))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                self._seek_cond.wait(timeout=remaining)
         return None
 
     def acknowledge_seek(self, seq: str, result: Mapping[str, Any]) -> bool:
-        with self._seek_lock:
+        with self._seek_cond:
             entry = self._seek_acks.get(str(seq))
             if not entry:
                 return False
-            event, stored = entry
-            stored.update(dict(result))
-            event.set()
+            entry["result"].update(dict(result))
+            entry["acked"] = True
+            entry["event"].set()
             return True
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
@@ -2082,32 +3226,42 @@ class LocalBridgeServer:
 
             def parse_request(self) -> bool:
                 # Host 驗證必須早於 GET／POST／OPTIONS 分流，阻止 DNS rebinding
-                # 透過攻擊者網域把瀏覽器請求導向本機橋接服務。
+                # 與多重 Host／userinfo／路徑繞過。
                 if not super().parse_request():
                     return False
-                raw_host = str(self.headers.get("Host") or "").strip()
-                try:
-                    parsed_host = urlsplit("//" + raw_host)
-                    host_name = (parsed_host.hostname or "").lower()
-                    host_port = parsed_host.port
-                except ValueError:
-                    host_name = ""
-                    host_port = -1
-                allowed_host = host_name in ("127.0.0.1", "localhost")
-                allowed_port = host_port in (None, int(bridge.port))
-                if not raw_host or not allowed_host or not allowed_port:
+                if hasattr(self.headers, "get_all"):
+                    raw_hosts = self.headers.get_all("Host") or []
+                else:
+                    h_val = self.headers.get("Host")
+                    raw_hosts = [h_val] if h_val is not None else []
+                if len(raw_hosts) != 1:
+                    self.send_error(403, "Forbidden: invalid Host header")
+                    return False
+                raw_host_str = str(raw_hosts[0])
+                if "\r" in raw_host_str or "\n" in raw_host_str:
+                    self.send_error(403, "Forbidden: invalid Host header")
+                    return False
+                host_val = raw_host_str.strip().lower()
+                port_int = int(bridge.port)
+                allowed_hosts = {
+                    "127.0.0.1",
+                    "localhost",
+                    f"127.0.0.1:{port_int}",
+                    f"localhost:{port_int}",
+                }
+                if host_val not in allowed_hosts:
                     self.send_error(403, "Forbidden: invalid Host header")
                     return False
                 return True
 
             def _cors_headers(self) -> None:
-                origin = self.headers.get("Origin", "")
-                if origin.startswith("chrome-extension://") or origin.startswith("moz-extension://"):
+                origin = _extract_valid_extension_origin(self.headers)
+                if origin is not None:
                     self.send_header("Access-Control-Allow-Origin", origin)
                     self.send_header("Vary", "Origin")
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header("Access-Control-Allow-Headers", "Content-Type, X-Clipper-Token")
-                    if self.headers.get("Access-Control-Request-Private-Network", "").lower() == "true":
+                    if self.headers.get("Access-Control-Request-Private-Network", "").strip().lower() == "true":
                         self.send_header("Access-Control-Allow-Private-Network", "true")
 
             def _send_json(self, status: int, body: Mapping[str, Any]) -> None:
@@ -2121,22 +3275,71 @@ class LocalBridgeServer:
                 self.wfile.write(payload)
 
             def _read_json(self) -> Optional[dict[str, Any]]:
-                try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                except (TypeError, ValueError):
+                if hasattr(self.headers, "get_all"):
+                    te_vals = self.headers.get_all("Transfer-Encoding") or []
+                    cl_vals = self.headers.get_all("Content-Length") or []
+                else:
+                    te_v = self.headers.get("Transfer-Encoding")
+                    te_vals = [te_v] if te_v is not None else []
+                    cl_v = self.headers.get("Content-Length")
+                    cl_vals = [cl_v] if cl_v is not None else []
+                if te_vals or len(cl_vals) != 1:
+                    self.close_connection = True
                     self._send_json(400, {"ok": False, "error": _bt("invalid_length")})
                     return None
+                raw_cl = str(cl_vals[0]).strip()
+                if not raw_cl or not raw_cl.isascii() or not raw_cl.isdigit():
+                    self.close_connection = True
+                    self._send_json(400, {"ok": False, "error": _bt("invalid_length")})
+                    return None
+                length = int(raw_cl)
                 if length <= 0 or length > MAX_REQUEST_BYTES:
+                    self.close_connection = True
                     self._send_json(413, {"ok": False, "error": _bt("empty_or_too_large")})
                     return None
+                req_timeout = float(getattr(self, "timeout", 5.0) or 5.0)
+                deadline = time.monotonic() + max(0.05, req_timeout)
+                chunks: list[bytes] = []
+                received = 0
+                log_path = urlsplit(self.path).path or "/"
+                conn = getattr(self, "connection", None)
                 try:
-                    raw = self.rfile.read(length)
-                    value = json.loads(raw.decode("utf-8"))
+                    while received < length:
+                        remaining_time = deadline - time.monotonic()
+                        if remaining_time <= 0:
+                            raise socket.timeout("Request body read deadline exceeded")
+                        if conn is not None and hasattr(conn, "settimeout"):
+                            conn.settimeout(remaining_time)
+                        to_read = min(8192, length - received)
+                        if hasattr(self.rfile, "read1"):
+                            chunk = self.rfile.read1(to_read)
+                        else:
+                            chunk = self.rfile.read(to_read)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                        received += len(chunk)
                 except (socket.timeout, TimeoutError, OSError) as exc:
                     self.close_connection = True
-                    _log_bridge_exception(self.path, exc, bridge.token)
+                    _log_bridge_exception(log_path, exc, bridge.token)
                     return None
-                except (UnicodeDecodeError, json.JSONDecodeError):
+                finally:
+                    if conn is not None and hasattr(conn, "settimeout"):
+                        try:
+                            conn.settimeout(req_timeout)
+                        except OSError:
+                            pass
+                raw = b"".join(chunks)
+                if len(raw) != length:
+                    self.close_connection = True
+                    try:
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_length")})
+                    except OSError:
+                        pass
+                    return None
+                try:
+                    value = json.loads(raw.decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
                     self._send_json(400, {"ok": False, "error": _bt("invalid_json")})
                     return None
                 if not isinstance(value, dict):
@@ -2152,8 +3355,7 @@ class LocalBridgeServer:
                 return False
 
             def do_OPTIONS(self) -> None:
-                origin = self.headers.get("Origin", "")
-                if not (origin.startswith("chrome-extension://") or origin.startswith("moz-extension://")):
+                if _extract_valid_extension_origin(self.headers) is None:
                     self.send_error(403)
                     return
                 self.send_response(204)
@@ -2200,10 +3402,7 @@ class LocalBridgeServer:
                     active_vod = detail.get("active_vod")
                     if active_vod is not None and not isinstance(active_vod, dict):
                         active_vod = None
-                    try:
-                        queued_count = max(0, int(detail.get("queued_count") or 0))
-                    except (TypeError, ValueError):
-                        queued_count = 0
+                    queued_count = _safe_int_field(detail.get("queued_count"), 0, min_val=0)
                     try:
                         cur_ui_lang = str(detail.get("ui_language") or get_language())
                     except Exception:
@@ -2216,18 +3415,21 @@ class LocalBridgeServer:
                         active_analysis = None
                     self._send_json(
                         200,
-                        {
-                            "ok": True,
-                            "connected": bool(detail.get("connected", True)),
-                            "busy": bool(detail.get("busy", False) or active_lives or active_vod),
-                            "language_locked": bool(detail.get("language_locked", False)),
-                            "active_lives": active_lives,
-                            "active_vod": active_vod,
-                            "queued_count": queued_count,
-                            "queued_urls": queued_urls[:10],
-                            "active_analysis": active_analysis,
-                            "ui_language": cur_ui_lang,
-                        },
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "connected": bool(detail.get("connected", True)),
+                                "busy": bool(detail.get("busy", False) or active_lives or active_vod),
+                                "language_locked": bool(detail.get("language_locked", False)),
+                                "active_lives": active_lives,
+                                "active_vod": active_vod,
+                                "queued_count": queued_count,
+                                "queued_urls": queued_urls[:10],
+                                "active_analysis": active_analysis,
+                                "ui_language": cur_ui_lang,
+                            },
+                            token=bridge.token,
+                        ),
                     )
                     return
 
@@ -2248,13 +3450,16 @@ class LocalBridgeServer:
                         items = []
                     self._send_json(
                         200,
-                        {
-                            "ok": True,
-                            "url": str(snap.get("url") or ""),
-                            "title": str(snap.get("title") or ""),
-                            "count": len(items),
-                            "highlights": items,
-                        },
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "url": str(snap.get("url") or ""),
+                                "title": str(snap.get("title") or ""),
+                                "count": len(items),
+                                "highlights": items,
+                            },
+                            token=bridge.token,
+                        ),
                     )
                     return
 
@@ -2266,11 +3471,17 @@ class LocalBridgeServer:
                         return
                     qs = parse_qs(urlsplit(self.path).query)
                     query_str = str((qs.get("query") or [""])[0] or "").strip()
+                    if len(query_str) > _MAX_BRIDGE_QUERY_LEN:
+                        self._send_json(400, {"ok": False, "error": _bt("query_required")})
+                        return
                     try:
                         res = dict(bridge.on_list_channels({"query": query_str}))
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("channels_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("channels_read_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
@@ -2281,11 +3492,14 @@ class LocalBridgeServer:
                         raw_channels = []
                     self._send_json(
                         200,
-                        {
-                            "ok": True,
-                            "count": len(raw_channels),
-                            "channels": raw_channels[:200],
-                        },
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "count": len(raw_channels),
+                                "channels": raw_channels[:200],
+                            },
+                            token=bridge.token,
+                        ),
                     )
                     return
 
@@ -2297,17 +3511,19 @@ class LocalBridgeServer:
                         return
                     qs = parse_qs(urlsplit(self.path).query)
                     query_str = str((qs.get("query") or [""])[0] or "").strip()
+                    if len(query_str) > _MAX_BRIDGE_QUERY_LEN:
+                        self._send_json(400, {"ok": False, "error": _bt("query_required")})
+                        return
                     raw_limit = (qs.get("limit") or ["50"])[0]
-                    try:
-                        limit_val = int(raw_limit)
-                    except (TypeError, ValueError):
-                        limit_val = 50
-                    limit_val = max(1, min(limit_val, 200))
+                    limit_val = _safe_int_field(raw_limit, 50, min_val=1, max_val=200)
                     try:
                         res = dict(bridge.on_list_library({"query": query_str, "limit": limit_val}))
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("library_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("library_read_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
@@ -2317,14 +3533,18 @@ class LocalBridgeServer:
                     if not isinstance(raw_items, list):
                         raw_items = []
                     sliced_items = raw_items[:limit_val]
+                    total_val = _safe_int_field(res.get("total"), len(raw_items), min_val=len(sliced_items))
                     self._send_json(
                         200,
-                        {
-                            "ok": True,
-                            "count": len(sliced_items),
-                            "total": int(res.get("total", len(raw_items)) or len(sliced_items)),
-                            "items": sliced_items,
-                        },
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "count": len(sliced_items),
+                                "total": total_val,
+                                "items": sliced_items,
+                            },
+                            token=bridge.token,
+                        ),
                     )
                     return
 
@@ -2335,13 +3555,21 @@ class LocalBridgeServer:
                         self._send_json(501, {"ok": False, "error": _bt("env_not_enabled")})
                         return
                     try:
-                        res = dict(bridge.on_check_env())
+                        raw_res = bridge.on_check_env()
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("env_check_failed")})
                         return
-                    res["ok"] = bool(res.get("ok", True))
-                    self._send_json(200 if res["ok"] else 500, res)
+                    if isinstance(raw_res, Mapping) and raw_res.get("ok") is False and "http_status" not in raw_res:
+                        raw_res = dict(raw_res)
+                        raw_res["http_status"] = 500
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("env_check_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
 
                 if path == "/api/search_transcripts":
@@ -2352,29 +3580,23 @@ class LocalBridgeServer:
                         return
                     qs = parse_qs(urlsplit(self.path).query)
                     query_str = str((qs.get("query") or [""])[0] or "").strip()
-                    if not query_str:
+                    if not query_str or len(query_str) > _MAX_BRIDGE_QUERY_LEN:
                         self._send_json(400, {"ok": False, "error": _bt("query_required")})
                         return
-                    stream_key_str = str((qs.get("stream_key") or [""])[0] or "").strip()
-                    if stream_key_str and (
-                        "\\" in stream_key_str
-                        or "/" in stream_key_str
-                        or ".." in stream_key_str
-                        or any(ord(c) < 32 or ord(c) == 127 for c in stream_key_str)
-                        or re.match(r"^[A-Za-z]:$", stream_key_str)
-                    ):
-                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
-                        return
+                    raw_sk = str((qs.get("stream_key") or [""])[0] or "").strip()
+                    stream_key_str = ""
+                    if raw_sk:
+                        valid_sk = _validate_bridge_stream_key(raw_sk)
+                        if valid_sk is None:
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                            return
+                        stream_key_str = valid_sk
                     source_str = str((qs.get("source") or ["all"])[0] or "all").strip().lower()
                     if source_str not in ("all", "subtitle", "chat"):
                         self._send_json(400, {"ok": False, "error": _bt("invalid_transcript_source")})
                         return
                     raw_limit = (qs.get("limit") or ["20"])[0]
-                    try:
-                        limit_val = int(raw_limit)
-                    except (TypeError, ValueError):
-                        limit_val = 20
-                    limit_val = max(1, min(limit_val, 100))
+                    limit_val = _safe_int_field(raw_limit, 20, min_val=1, max_val=100)
                     try:
                         res = dict(
                             bridge.on_search_transcripts(
@@ -2387,8 +3609,11 @@ class LocalBridgeServer:
                             )
                         )
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("transcript_search_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("transcript_search_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
@@ -2398,15 +3623,19 @@ class LocalBridgeServer:
                     if not isinstance(raw_items, list):
                         raw_items = []
                     sliced = raw_items[:limit_val]
+                    total_val = _safe_int_field(res.get("total"), len(raw_items), min_val=len(sliced))
                     self._send_json(
                         200,
-                        {
-                            "ok": True,
-                            "query": str(res.get("query") or query_str),
-                            "count": len(sliced),
-                            "total": int(res.get("total", len(raw_items)) or len(sliced)),
-                            "items": sliced,
-                        },
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "query": str(res.get("query") or query_str),
+                                "count": len(sliced),
+                                "total": total_val,
+                                "items": sliced,
+                            },
+                            token=bridge.token,
+                        ),
                     )
                     return
 
@@ -2417,16 +3646,8 @@ class LocalBridgeServer:
                         self._send_json(501, {"ok": False, "error": _bt("transcript_not_enabled")})
                         return
                     qs = parse_qs(urlsplit(self.path).query)
-                    stream_key_str = str((qs.get("stream_key") or [""])[0] or "").strip()
-                    if (
-                        not stream_key_str
-                        or len(stream_key_str) > 200
-                        or "\\" in stream_key_str
-                        or "/" in stream_key_str
-                        or ".." in stream_key_str
-                        or any(ord(c) < 32 or ord(c) == 127 for c in stream_key_str)
-                        or re.match(r"^[A-Za-z]:$", stream_key_str)
-                    ):
+                    stream_key_str = _validate_bridge_stream_key((qs.get("stream_key") or [""])[0])
+                    if stream_key_str is None:
                         self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
                         return
                     raw_start = (qs.get("start_sec") or [None])[0]
@@ -2444,20 +3665,14 @@ class LocalBridgeServer:
                                 raise ValueError(_bt("end_le_zero"))
                         if start_val is not None and end_val is not None and end_val <= start_val:
                             raise ValueError(_bt("end_le_start"))
-                    except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": str(exc)})
+                    except (ValueError, OverflowError) as exc:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("time_invalid"), bridge.token)},
+                        )
                         return
-                    raw_offset = (qs.get("offset") or ["0"])[0]
-                    try:
-                        offset_val = max(0, int(raw_offset))
-                    except (TypeError, ValueError):
-                        offset_val = 0
-                    raw_limit = (qs.get("limit") or ["80"])[0]
-                    try:
-                        limit_val = int(raw_limit)
-                    except (TypeError, ValueError):
-                        limit_val = 80
-                    limit_val = max(1, min(limit_val, 200))
+                    offset_val = _safe_int_field((qs.get("offset") or ["0"])[0], 0, min_val=0)
+                    limit_val = _safe_int_field((qs.get("limit") or ["80"])[0], 80, min_val=1, max_val=200)
                     try:
                         res = dict(
                             bridge.on_get_transcript(
@@ -2471,32 +3686,45 @@ class LocalBridgeServer:
                             )
                         )
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("transcript_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("transcript_read_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("transcript_read_failed")})
                         return
                     if res.get("not_found") or res.get("http_status") == 404:
-                        self._send_json(404, {"ok": False, "error": str(res.get("error") or _bt("stream_not_found"))})
+                        err_txt = _sanitize_bridge_error_message(res.get("error"), _bt("stream_not_found"), bridge.token)
+                        self._send_json(404, {"ok": False, "error": err_txt})
+                        return
+                    if res.get("local_only_blocked") or res.get("http_status") == 403:
+                        err_txt = _sanitize_bridge_error_message(res.get("error"), _bt("env_local_only_blocked"), bridge.token)
+                        self._send_json(403, {"ok": False, "error": err_txt})
                         return
                     if res.get("ok") is False:
-                        self._send_json(400, {"ok": False, "error": str(res.get("error") or _bt("transcript_read_failed"))})
+                        err_txt = _sanitize_bridge_error_message(res.get("error"), _bt("transcript_read_failed"), bridge.token)
+                        self._send_json(400, {"ok": False, "error": err_txt})
                         return
                     raw_segs = res.get("segments")
                     if not isinstance(raw_segs, list):
                         raw_segs = []
+                    sliced_segs = raw_segs[:limit_val]
                     self._send_json(
                         200,
-                        {
-                            "ok": True,
-                            "stream_key": str(res.get("stream_key") or stream_key_str),
-                            "total_segments": int(res.get("total_segments", len(raw_segs)) or 0),
-                            "returned_count": int(res.get("returned_count", len(raw_segs)) or 0),
-                            "has_more": bool(res.get("has_more", False)),
-                            "segments": raw_segs[:limit_val],
-                        },
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "stream_key": str(res.get("stream_key") or stream_key_str),
+                                "total_segments": _safe_int_field(res.get("total_segments"), len(raw_segs), min_val=0),
+                                "returned_count": _safe_int_field(res.get("returned_count"), len(sliced_segs), min_val=0),
+                                "has_more": bool(res.get("has_more", False)),
+                                "segments": sliced_segs,
+                            },
+                            token=bridge.token,
+                        ),
                     )
                     return
 
@@ -2509,17 +3737,25 @@ class LocalBridgeServer:
                     qs = parse_qs(urlsplit(self.path).query)
                     cat_str = _sanitize_bridge_header_str((qs.get("category") or [""])[0], max_len=120)
                     try:
-                        res = dict(bridge.on_list_glossary({"category": cat_str}))
+                        raw_res = bridge.on_list_glossary({"category": cat_str})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("glossary_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("glossary_read_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("glossary_read_failed")})
                         return
-                    res["ok"] = bool(res.get("ok", True))
-                    self._send_json(200 if res["ok"] else 400, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("glossary_read_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
 
                 if path == "/api/streamer_memory":
@@ -2531,24 +3767,25 @@ class LocalBridgeServer:
                     qs = parse_qs(urlsplit(self.path).query)
                     streamer_str = _sanitize_bridge_header_str((qs.get("streamer") or [""])[0], max_len=100)
                     try:
-                        res = dict(bridge.on_get_streamer_memory({"streamer": streamer_str}))
+                        raw_res = bridge.on_get_streamer_memory({"streamer": streamer_str})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("memory_read_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("memory_read_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("memory_read_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("memory_read_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
 
                 if path == "/api/relay/status":
@@ -2558,31 +3795,34 @@ class LocalBridgeServer:
                         self._send_json(501, {"ok": False, "error": _bt("relay_not_enabled")})
                         return
                     qs = parse_qs(urlsplit(self.path).query)
-                    jid_str = _sanitize_bridge_header_str((qs.get("job_id") or [""])[0], max_len=64)
-                    if jid_str and ("\\" in jid_str or "/" in jid_str or ".." in jid_str):
-                        self._send_json(400, {"ok": False, "error": _bt("relay_job_id_required")})
-                        return
+                    raw_jid = str((qs.get("job_id") or [""])[0] or "").strip()
+                    jid_str = ""
+                    if raw_jid:
+                        valid_jid = _validate_bridge_identifier(raw_jid, max_len=64)
+                        if valid_jid is None:
+                            self._send_json(400, {"ok": False, "error": _bt("relay_job_id_required")})
+                            return
+                        jid_str = valid_jid
                     try:
-                        res = dict(bridge.on_get_relay_status({"job_id": jid_str}))
+                        raw_res = bridge.on_get_relay_status({"job_id": jid_str})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_status_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("relay_status_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("relay_status_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    if http_code == 404 and not res.get("error"):
-                        res["error"] = _bt("relay_job_not_found")
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("relay_job_not_found") if isinstance(raw_res, Mapping) and (raw_res.get("not_found") or raw_res.get("http_status") == 404) else _bt("relay_status_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
 
                 self._send_json(404, {"ok": False, "error": _bt("not_found")})
@@ -2623,12 +3863,13 @@ class LocalBridgeServer:
                 body = self._read_json()
                 if body is None:
                     return
+                local_only_now = _is_bridge_local_only(bridge)
                 if path == "/api/env_install":
                     if bridge.on_install_env_component is None:
                         self._send_json(501, {"ok": False, "error": _bt("env_not_enabled")})
                         return
-                    raw_comp = body.get("component")
-                    if not isinstance(raw_comp, str) or not raw_comp.strip():
+                    comp_clean = _validate_bridge_identifier(body.get("component"), max_len=64)
+                    if comp_clean is None:
                         self._send_json(
                             400,
                             {
@@ -2641,17 +3882,18 @@ class LocalBridgeServer:
                         )
                         return
                     try:
-                        res = dict(bridge.on_install_env_component({"component": raw_comp.strip()}))
+                        raw_res = bridge.on_install_env_component({"component": comp_clean})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
+                        _log_bridge_exception(path, exc, bridge.token)
+                        safe_msg = _sanitize_bridge_error_message(exc, _bt("env_component_invalid"), bridge.token)
                         self._send_json(
                             400,
                             {
                                 "ok": False,
                                 "component": "",
                                 "status": "invalid_component",
-                                "message": safe_msg or _bt("env_component_invalid"),
-                                "error": safe_msg or _bt("env_component_invalid"),
+                                "message": safe_msg,
+                                "error": safe_msg,
                             },
                         )
                         return
@@ -2668,63 +3910,47 @@ class LocalBridgeServer:
                             },
                         )
                         return
-                    explicit_http = res.pop("http_status", None)
-                    status_tag = str(res.get("status") or "")
-                    ok_flag = bool(res.get("ok", False))
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif status_tag == "invalid_component":
-                        http_code = 400
-                    elif status_tag == "local_only_blocked":
-                        http_code = 403
-                    elif status_tag == "busy":
-                        http_code = 409
-                    elif status_tag == "running":
-                        http_code = 202
-                    else:
-                        http_code = 200 if ok_flag else 500
-                    if not ok_flag and not res.get("error"):
-                        res["error"] = str(res.get("message") or _bt("env_install_failed"))
-                    self._send_json(http_code, res)
+                    if isinstance(raw_res, Mapping) and raw_res.get("ok") is False and "http_status" not in raw_res:
+                        tag_low = str(raw_res.get("status") or "").strip().lower()
+                        if tag_low not in ("invalid_component", "local_only_blocked", "busy") and not raw_res.get("local_only_blocked") and not raw_res.get("busy"):
+                            raw_res = dict(raw_res)
+                            raw_res["http_status"] = 500
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("env_install_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/load_vod":
                     if bridge.on_load_vod is None:
                         self._send_json(501, {"ok": False, "error": _bt("pipeline_not_enabled")})
                         return
-                    raw_sk = body.get("stream_key")
-                    sk_str = str(raw_sk).strip() if isinstance(raw_sk, str) else ""
-                    if (
-                        not sk_str
-                        or len(sk_str) > 200
-                        or "\\" in sk_str
-                        or "/" in sk_str
-                        or ".." in sk_str
-                        or any(ord(c) < 32 or ord(c) == 127 for c in sk_str)
-                        or re.match(r"^[A-Za-z]:$", sk_str)
-                    ):
+                    sk_str = _validate_bridge_stream_key(body.get("stream_key"))
+                    if sk_str is None:
                         self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
                         return
                     try:
-                        res = dict(bridge.on_load_vod({"stream_key": sk_str}))
+                        raw_res = bridge.on_load_vod({"stream_key": sk_str})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("load_vod_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("load_vod_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("load_vod_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    elif res.get("busy"):
-                        http_code = 409
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("load_vod_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/highlights/edit":
                     if bridge.on_edit_highlights is None:
@@ -2759,6 +3985,11 @@ class LocalBridgeServer:
                         ):
                             self._send_json(400, {"ok": False, "error": _bt("end_le_start")})
                             return
+                        if "selected" in body and body["selected"] is not None:
+                            if not isinstance(body["selected"], bool):
+                                self._send_json(400, {"ok": False, "error": _bt("highlights_edit_failed")})
+                                return
+                            clean_payload["selected"] = body["selected"]
                         if act == "add":
                             if "start_sec" not in clean_payload or "end_sec" not in clean_payload:
                                 self._send_json(400, {"ok": False, "error": _bt("range_required")})
@@ -2769,7 +4000,7 @@ class LocalBridgeServer:
                                 return
                             clean_payload["title"] = raw_t
                             clean_payload["reason"] = _sanitize_bridge_header_str(body.get("reason"), max_len=500)
-                            clean_payload["selected"] = True if body.get("selected") is None else bool(body.get("selected"))
+                            clean_payload.setdefault("selected", True)
                         else:
                             if "title" in body and body["title"] is not None:
                                 raw_t = _sanitize_bridge_header_str(body.get("title"), max_len=200)
@@ -2779,27 +4010,26 @@ class LocalBridgeServer:
                                 clean_payload["title"] = raw_t
                             if "reason" in body and body["reason"] is not None:
                                 clean_payload["reason"] = _sanitize_bridge_header_str(body.get("reason"), max_len=500)
-                            if "selected" in body and body["selected"] is not None:
-                                clean_payload["selected"] = bool(body["selected"])
                     try:
-                        res = dict(bridge.on_edit_highlights(clean_payload))
+                        raw_res = bridge.on_edit_highlights(clean_payload)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("highlights_edit_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("highlights_edit_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("highlights_edit_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("highlights_edit_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/run_analysis":
                     if bridge.on_run_analysis is None:
@@ -2810,24 +4040,25 @@ class LocalBridgeServer:
                         self._send_json(400, {"ok": False, "error": _bt("invalid_analysis_mode")})
                         return
                     try:
-                        res = dict(bridge.on_run_analysis({"mode": mode_str}))
+                        raw_res = bridge.on_run_analysis({"mode": mode_str})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("run_analysis_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("run_analysis_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("run_analysis_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("busy"):
-                        http_code = 409
-                    else:
-                        http_code = 202 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=202,
+                        token=bridge.token,
+                        default_error=_bt("run_analysis_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/export_clips":
                     if bridge.on_export_clips is None:
@@ -2842,26 +4073,26 @@ class LocalBridgeServer:
                         self._send_json(400, {"ok": False, "error": _bt("invalid_export_format")})
                         return
                     try:
-                        res = dict(bridge.on_export_clips({"format": fmt_str}))
+                        raw_res = bridge.on_export_clips({"format": fmt_str})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("export_clips_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("export_clips_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("export_clips_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("busy"):
-                        http_code = 409
-                    elif res.get("ok", True):
-                        http_code = 202 if res.get("queued") else 200
-                    else:
-                        http_code = 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    default_code = 202 if (isinstance(raw_res, Mapping) and raw_res.get("queued")) else 200
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=default_code,
+                        token=bridge.token,
+                        default_error=_bt("export_clips_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/separate_vocals":
                     if bridge.on_separate_vocals is None:
@@ -2871,17 +4102,8 @@ class LocalBridgeServer:
                         if forbidden_k in body and body[forbidden_k] is not None:
                             self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
                             return
-                    raw_sk = body.get("stream_key")
-                    sk_str = str(raw_sk).strip() if isinstance(raw_sk, str) else ""
-                    if (
-                        not sk_str
-                        or len(sk_str) > 200
-                        or "\\" in sk_str
-                        or "/" in sk_str
-                        or ".." in sk_str
-                        or any(ord(c) < 32 or ord(c) == 127 for c in sk_str)
-                        or re.match(r"^[A-Za-z]:$", sk_str)
-                    ):
+                    sk_str = _validate_bridge_stream_key(body.get("stream_key"))
+                    if sk_str is None:
                         self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
                         return
                     clean_vsep: dict[str, Any] = {"stream_key": sk_str}
@@ -2903,28 +4125,25 @@ class LocalBridgeServer:
                             return
                         clean_vsep["dereverb"] = bool(body.get("dereverb"))
                     try:
-                        res = dict(bridge.on_separate_vocals(clean_vsep))
+                        raw_res = bridge.on_separate_vocals(clean_vsep)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("vsep_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("vsep_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("vsep_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    elif res.get("busy"):
-                        http_code = 409
-                    elif res.get("local_only_blocked"):
-                        http_code = 403
-                    else:
-                        http_code = 202 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=202,
+                        token=bridge.token,
+                        default_error=_bt("vsep_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/transcribe":
                     if bridge.on_transcribe is None:
@@ -2934,24 +4153,17 @@ class LocalBridgeServer:
                         if forbidden_k in body and body[forbidden_k] is not None:
                             self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
                             return
-                    raw_sk = body.get("stream_key")
-                    sk_str = str(raw_sk).strip() if isinstance(raw_sk, str) else ""
-                    if (
-                        not sk_str
-                        or len(sk_str) > 200
-                        or "\\" in sk_str
-                        or "/" in sk_str
-                        or ".." in sk_str
-                        or any(ord(c) < 32 or ord(c) == 127 for c in sk_str)
-                        or re.match(r"^[A-Za-z]:$", sk_str)
-                    ):
+                    sk_str = _validate_bridge_stream_key(body.get("stream_key"))
+                    if sk_str is None:
                         self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
                         return
                     clean_tr: dict[str, Any] = {"stream_key": sk_str}
                     if body.get("glossary_category") is not None and str(body.get("glossary_category")).strip() != "":
-                        gc = _sanitize_bridge_header_str(body.get("glossary_category"), max_len=120)
-                        if gc:
-                            clean_tr["glossary_category"] = gc
+                        gc = _validate_bridge_identifier(body.get("glossary_category"), max_len=120)
+                        if gc is None:
+                            self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
+                            return
+                        clean_tr["glossary_category"] = gc
                     if body.get("diarize_enabled") is not None:
                         if not isinstance(body.get("diarize_enabled"), bool):
                             self._send_json(400, {"ok": False, "error": _bt("transcribe_failed")})
@@ -2978,28 +4190,25 @@ class LocalBridgeServer:
                         if tt != "none":
                             clean_tr["translate_target"] = tt
                     try:
-                        res = dict(bridge.on_transcribe(clean_tr))
+                        raw_res = bridge.on_transcribe(clean_tr)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("transcribe_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("transcribe_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("transcribe_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    elif res.get("busy"):
-                        http_code = 409
-                    elif res.get("local_only_blocked"):
-                        http_code = 403
-                    else:
-                        http_code = 202 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=202,
+                        token=bridge.token,
+                        default_error=_bt("transcribe_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/glossary/edit":
                     if bridge.on_edit_glossary is None:
@@ -3013,8 +4222,8 @@ class LocalBridgeServer:
                     if g_act not in ("add_group", "add_entries"):
                         self._send_json(400, {"ok": False, "error": _bt("invalid_glossary_action")})
                         return
-                    cat = _sanitize_bridge_header_str(body.get("category"), max_len=120)
-                    if not cat or "\\" in cat or ".." in cat or re.match(r"^[A-Za-z]:", cat):
+                    cat = _validate_bridge_identifier(body.get("category"), max_len=120)
+                    if cat is None:
                         self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
                         return
                     raw_entries = body.get("entries")
@@ -3037,30 +4246,27 @@ class LocalBridgeServer:
                         self._send_json(400, {"ok": False, "error": _bt("glossary_entries_invalid")})
                         return
                     try:
-                        res = dict(
-                            bridge.on_edit_glossary(
-                                {"action": g_act, "category": cat, "entries": clean_entries}
-                            )
+                        raw_res = bridge.on_edit_glossary(
+                            {"action": g_act, "category": cat, "entries": clean_entries}
                         )
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("glossary_edit_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("glossary_edit_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("glossary_edit_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    elif res.get("conflict"):
-                        http_code = 409
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("glossary_edit_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/streamer_memory/update":
                     if bridge.on_update_streamer_memory is None:
@@ -3070,8 +4276,8 @@ class LocalBridgeServer:
                     if m_act not in ("append_notes", "add_terms"):
                         self._send_json(400, {"ok": False, "error": _bt("invalid_memory_action")})
                         return
-                    streamer_name = _sanitize_bridge_header_str(body.get("streamer"), max_len=100)
-                    if not streamer_name or "\\" in streamer_name or "/" in streamer_name or ".." in streamer_name:
+                    streamer_name = _validate_bridge_identifier(body.get("streamer"), max_len=100)
+                    if streamer_name is None:
                         self._send_json(400, {"ok": False, "error": _bt("streamer_required")})
                         return
                     clean_mem: dict[str, Any] = {"action": m_act, "streamer": streamer_name}
@@ -3103,22 +4309,25 @@ class LocalBridgeServer:
                             return
                         clean_mem["terms"] = clean_terms
                     try:
-                        res = dict(bridge.on_update_streamer_memory(clean_mem))
+                        raw_res = bridge.on_update_streamer_memory(clean_mem)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("memory_update_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("memory_update_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("memory_update_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("memory_update_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/schedules/relay_or_collab":
                     if bridge.on_create_relay_or_collab is None:
@@ -3132,22 +4341,35 @@ class LocalBridgeServer:
                     if p_mode not in ("relay", "collab"):
                         self._send_json(400, {"ok": False, "error": _bt("invalid_project_mode")})
                         return
-                    p_title = _sanitize_bridge_header_str(body.get("title"), max_len=120)
-                    if not p_title or ".." in p_title:
+                    p_title = _validate_bridge_identifier(body.get("title"), max_len=120)
+                    if p_title is None:
                         self._send_json(400, {"ok": False, "error": _bt("project_title_required")})
                         return
                     raw_members = body.get("members")
                     if not isinstance(raw_members, list) or not raw_members or len(raw_members) > 50:
                         self._send_json(400, {"ok": False, "error": _bt("project_members_required")})
                         return
+                    dns_cache: dict[str, bool] = {}
+                    dns_deadline = time.monotonic() + _MAX_BRIDGE_BATCH_BUDGET_SEC
                     clean_members: list[dict[str, Any]] = []
                     for mem in raw_members:
                         if not isinstance(mem, dict):
                             self._send_json(400, {"ok": False, "error": _bt("project_member_invalid")})
                             return
-                        m_name = _sanitize_bridge_header_str(mem.get("name"), max_len=100)
-                        m_url = str(mem.get("url") or "").strip()
-                        if not m_name or not m_url or len(m_url) > 2048 or not _is_valid_bridge_url_resolved(m_url):
+                        m_name = _validate_bridge_identifier(mem.get("name"), max_len=100)
+                        raw_m_url = mem.get("url")
+                        m_url = raw_m_url.strip() if isinstance(raw_m_url, str) else ""
+                        if (
+                            m_name is None
+                            or not m_url
+                            or not _validate_bridge_url_with_cache(
+                                m_url,
+                                local_only=local_only_now,
+                                dns_cache=dns_cache,
+                                deadline=dns_deadline,
+                                max_len=MAX_BRIDGE_URL_LEN,
+                            )
+                        ):
                             self._send_json(400, {"ok": False, "error": _bt("project_member_invalid")})
                             return
                         m_row: dict[str, Any] = {"name": m_name, "url": m_url}
@@ -3157,32 +4379,33 @@ class LocalBridgeServer:
                             m_row["role"] = _sanitize_bridge_header_str(mem.get("role"), max_len=40)
                         if mem.get("order") is not None:
                             raw_ord = mem.get("order")
-                            if isinstance(raw_ord, bool) or not isinstance(raw_ord, int) or raw_ord < 1:
+                            if isinstance(raw_ord, bool) or not isinstance(raw_ord, int) or not (1 <= raw_ord <= 50):
                                 self._send_json(400, {"ok": False, "error": _bt("project_member_invalid")})
                                 return
                             m_row["order"] = raw_ord
                         clean_members.append(m_row)
                     try:
-                        res = dict(
-                            bridge.on_create_relay_or_collab(
-                                {"mode": p_mode, "title": p_title, "members": clean_members}
-                            )
+                        raw_res = bridge.on_create_relay_or_collab(
+                            {"mode": p_mode, "title": p_title, "members": clean_members}
                         )
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_collab_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("relay_collab_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("relay_collab_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    else:
-                        http_code = 201 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=201,
+                        token=bridge.token,
+                        default_error=_bt("relay_collab_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/relay/start":
                     if bridge.on_start_relay is None:
@@ -3204,16 +4427,8 @@ class LocalBridgeServer:
                         if not isinstance(item, str):
                             self._send_json(400, {"ok": False, "error": _bt("relay_stream_keys_invalid")})
                             return
-                        sk = item.strip()
-                        if (
-                            not sk
-                            or len(sk) > 200
-                            or "\\" in sk
-                            or "/" in sk
-                            or ".." in sk
-                            or any(ord(c) < 32 or ord(c) == 127 for c in sk)
-                            or re.match(r"^[A-Za-z]:$", sk)
-                        ):
+                        sk = _validate_bridge_stream_key(item)
+                        if sk is None:
                             self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
                             return
                         clean_keys.append(sk)
@@ -3224,191 +4439,416 @@ class LocalBridgeServer:
                         if on_err_val not in ("continue", "stop"):
                             self._send_json(400, {"ok": False, "error": _bt("relay_invalid_on_error")})
                             return
+                    raw_diarize = body.get("diarize_enabled")
+                    if raw_diarize is not None and not isinstance(raw_diarize, bool):
+                        self._send_json(400, {"ok": False, "error": _bt("relay_start_failed")})
+                        return
+                    clean_gcat = ""
+                    if body.get("glossary_category") is not None and str(body.get("glossary_category")).strip() != "":
+                        valid_gcat = _validate_bridge_identifier(body.get("glossary_category"), max_len=120)
+                        if valid_gcat is None:
+                            self._send_json(400, {"ok": False, "error": _bt("glossary_category_required")})
+                            return
+                        clean_gcat = valid_gcat
                     clean_relay_req: dict[str, Any] = {
                         "stream_keys": clean_keys,
-                        "glossary_category": _sanitize_bridge_header_str(body.get("glossary_category"), max_len=120),
-                        "diarize_enabled": bool(body.get("diarize_enabled", False)),
+                        "glossary_category": clean_gcat,
+                        "diarize_enabled": bool(raw_diarize) if raw_diarize is not None else False,
                         "search_query": _sanitize_bridge_header_str(body.get("search_query"), max_len=200),
                         "on_error": on_err_val,
                     }
                     try:
-                        res = dict(bridge.on_start_relay(clean_relay_req))
+                        raw_res = bridge.on_start_relay(clean_relay_req)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_start_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("relay_start_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("relay_start_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("conflict"):
-                        http_code = 409
-                    else:
-                        http_code = 202 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=202,
+                        token=bridge.token,
+                        default_error=_bt("relay_start_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/relay/cancel":
                     if bridge.on_cancel_relay is None:
                         self._send_json(501, {"ok": False, "error": _bt("relay_not_enabled")})
                         return
-                    jid = _sanitize_bridge_header_str(body.get("job_id"), max_len=64)
-                    if not jid or "\\" in jid or "/" in jid or ".." in jid:
+                    jid = _validate_bridge_identifier(body.get("job_id"), max_len=64)
+                    if jid is None:
                         self._send_json(400, {"ok": False, "error": _bt("relay_job_id_required")})
                         return
                     try:
-                        res = dict(bridge.on_cancel_relay({"job_id": jid}))
+                        raw_res = bridge.on_cancel_relay({"job_id": jid})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("relay_cancel_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("relay_cancel_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("relay_cancel_failed")})
                         return
-                    explicit_http = res.pop("http_status", None)
-                    if isinstance(explicit_http, int) and 200 <= explicit_http <= 599:
-                        http_code = explicit_http
-                    elif res.get("not_found"):
-                        http_code = 404
-                    else:
-                        http_code = 200 if res.get("ok", True) else 400
-                    res["ok"] = bool(res.get("ok", http_code < 400))
-                    if http_code == 404 and not res.get("error"):
-                        res["error"] = _bt("relay_job_not_found")
-                    self._send_json(http_code, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("relay_job_not_found") if isinstance(raw_res, Mapping) and (raw_res.get("not_found") or raw_res.get("http_status") == 404) else _bt("relay_cancel_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/channels":
                     if bridge.on_save_channel is None:
                         self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
                         return
-                    raw_url = str(body.get("channel_url") or "").strip()
-                    if not raw_url or len(raw_url) > 300 or not _is_valid_bridge_url_resolved(raw_url):
+                    for forbidden_k in ("output_path", "output_dir", "folder_path", "file_path", "path", "dir", "dest"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    ch_name = _validate_bridge_identifier(body.get("name"), max_len=100)
+                    if ch_name is None:
+                        self._send_json(400, {"ok": False, "error": _bt("streamer_required")})
+                        return
+                    raw_url_val = body.get("channel_url")
+                    raw_url = raw_url_val.strip() if isinstance(raw_url_val, str) else ""
+                    if not raw_url or not _validate_bridge_url_with_cache(
+                        raw_url,
+                        local_only=local_only_now,
+                        max_len=300,
+                    ):
                         self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
                         return
+                    clean_ch: dict[str, Any] = {
+                        "name": ch_name,
+                        "channel_url": raw_url,
+                    }
+                    if "aliases" in body and body["aliases"] is not None:
+                        raw_aliases = body["aliases"]
+                        if not isinstance(raw_aliases, list) or len(raw_aliases) > 10:
+                            self._send_json(400, {"ok": False, "error": _bt("channel_save_failed")})
+                            return
+                        clean_aliases: list[str] = []
+                        for al in raw_aliases:
+                            if not isinstance(al, str):
+                                self._send_json(400, {"ok": False, "error": _bt("channel_save_failed")})
+                                return
+                            c_al = _sanitize_bridge_header_str(al, max_len=100)
+                            if c_al:
+                                clean_aliases.append(c_al)
+                        clean_ch["aliases"] = clean_aliases
                     try:
-                        res = dict(bridge.on_save_channel(body))
+                        raw_res = bridge.on_save_channel(clean_ch)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("channel_save_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("channel_save_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("channel_save_failed")})
                         return
-                    res["ok"] = bool(res.get("ok", True))
-                    self._send_json(200 if res["ok"] else 400, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("channel_save_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/probe_channel":
                     if bridge.on_probe_channel is None:
                         self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
                         return
-                    raw_target = str(body.get("target") or "").strip()
-                    if not raw_target:
+                    for forbidden_k in ("output_path", "output_dir", "folder_path", "file_path", "path", "dir", "dest"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    raw_target_val = body.get("target")
+                    if not isinstance(raw_target_val, str) or not raw_target_val.strip():
                         self._send_json(400, {"ok": False, "error": _bt("target_required")})
                         return
-                    if (
-                        "://" in raw_target
-                        or raw_target.lower().startswith(("http:", "https:", "file:", "ftp:"))
-                    ) and not _is_valid_bridge_url_resolved(raw_target):
-                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                    raw_target = raw_target_val.strip()
+                    if local_only_now:
+                        self._send_json(
+                            403,
+                            {
+                                "ok": False,
+                                "local_only": True,
+                                "local_only_blocked": True,
+                                "error": _bt("env_local_only_blocked"),
+                            },
+                        )
                         return
+                    if _is_scheme_like_target(raw_target):
+                        if not _validate_bridge_url_with_cache(
+                            raw_target,
+                            local_only=False,
+                            max_len=MAX_BRIDGE_URL_LEN,
+                        ):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                            return
+                        clean_target = raw_target
+                    else:
+                        valid_target = _validate_bridge_identifier(raw_target, max_len=100)
+                        if valid_target is None:
+                            self._send_json(400, {"ok": False, "error": _bt("target_required")})
+                            return
+                        clean_target = valid_target
                     try:
-                        res = dict(bridge.on_probe_channel(body))
+                        raw_res = bridge.on_probe_channel({"target": clean_target})
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("probe_channel_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("probe_channel_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("probe_channel_failed")})
                         return
-                    ok_flag = bool(res.get("ok", True))
-                    self._send_json(200 if ok_flag else 400, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=200,
+                        token=bridge.token,
+                        default_error=_bt("probe_channel_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/schedule_live":
                     if bridge.on_schedule_live is None:
                         self._send_json(501, {"ok": False, "error": _bt("channels_not_enabled")})
                         return
-                    raw_url = str(body.get("url") or "").strip()
-                    raw_target = str(body.get("target") or "").strip()
+                    for forbidden_k in ("output_path", "output_dir", "folder_path", "file_path", "path", "dir", "dest"):
+                        if forbidden_k in body and body[forbidden_k] is not None:
+                            self._send_json(400, {"ok": False, "error": _bt("custom_output_path_forbidden")})
+                            return
+                    raw_url_val = body.get("url")
+                    raw_target_val = body.get("target")
+                    if raw_url_val is not None and not isinstance(raw_url_val, str):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                        return
+                    if raw_target_val is not None and not isinstance(raw_target_val, str):
+                        self._send_json(400, {"ok": False, "error": _bt("target_required")})
+                        return
+                    raw_url = raw_url_val.strip() if isinstance(raw_url_val, str) else ""
+                    raw_target = raw_target_val.strip() if isinstance(raw_target_val, str) else ""
                     if not raw_url and not raw_target:
                         self._send_json(400, {"ok": False, "error": _bt("target_required")})
                         return
-                    if raw_url and not _is_valid_bridge_url_resolved(raw_url):
-                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
-                        return
-                    if raw_target and (
-                        "://" in raw_target
-                        or raw_target.lower().startswith(("http:", "https:", "file:", "ftp:"))
-                    ) and not _is_valid_bridge_url_resolved(raw_target):
-                        self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
-                        return
+                    sched_dns_cache: dict[str, bool] = {}
+                    clean_sched: dict[str, Any] = {}
+                    if raw_url:
+                        if not _validate_bridge_url_with_cache(
+                            raw_url,
+                            local_only=local_only_now,
+                            dns_cache=sched_dns_cache,
+                            max_len=MAX_BRIDGE_URL_LEN,
+                        ):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                            return
+                        clean_sched["url"] = raw_url
+                    if raw_target:
+                        if _is_scheme_like_target(raw_target):
+                            if not _validate_bridge_url_with_cache(
+                                raw_target,
+                                local_only=local_only_now,
+                                dns_cache=sched_dns_cache,
+                                max_len=MAX_BRIDGE_URL_LEN,
+                            ):
+                                self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
+                                return
+                            clean_sched["target"] = raw_target
+                        else:
+                            valid_t = _validate_bridge_identifier(raw_target, max_len=100)
+                            if valid_t is None:
+                                self._send_json(400, {"ok": False, "error": _bt("target_required")})
+                                return
+                            clean_sched["target"] = valid_t
                     raw_quality = body.get("quality")
                     if raw_quality is not None and str(raw_quality).strip():
-                        q_val = str(raw_quality).strip().lower()
+                        if not isinstance(raw_quality, str):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_quality_preset")})
+                            return
+                        q_val = raw_quality.strip().lower()
                         if q_val not in ("best", "1080p", "720p", "480p", "audio_only"):
                             self._send_json(400, {"ok": False, "error": _bt("invalid_quality_preset")})
                             return
+                        clean_sched["quality"] = q_val
+                    if body.get("title") is not None:
+                        if not isinstance(body.get("title"), str):
+                            self._send_json(400, {"ok": False, "error": _bt("schedule_live_failed")})
+                            return
+                        c_title = _sanitize_bridge_header_str(body.get("title"), max_len=200)
+                        if c_title:
+                            clean_sched["title"] = c_title
+                    for tk_name in ("start_time", "end_time"):
+                        tv = body.get(tk_name)
+                        if tv is not None and str(tv).strip() != "":
+                            if isinstance(tv, bool) or not isinstance(tv, (str, int, float)):
+                                self._send_json(400, {"ok": False, "error": _bt("time_invalid")})
+                                return
+                            if isinstance(tv, (int, float)) and not _is_finite_number(tv):
+                                self._send_json(400, {"ok": False, "error": _bt("time_not_finite")})
+                                return
+                            clean_sched[tk_name] = _sanitize_bridge_header_str(tv, max_len=64)
+                    if body.get("category") is not None and str(body.get("category")).strip() != "":
+                        valid_cat = _validate_bridge_identifier(body.get("category"), max_len=100)
+                        if valid_cat is None:
+                            self._send_json(400, {"ok": False, "error": _bt("schedule_live_failed")})
+                            return
+                        clean_sched["category"] = valid_cat
                     try:
-                        res = dict(bridge.on_schedule_live(body))
+                        raw_res = bridge.on_schedule_live(clean_sched)
                     except ValueError as exc:
-                        safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                        self._send_json(400, {"ok": False, "error": safe_msg or _bt("schedule_live_failed")})
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("schedule_live_failed"), bridge.token)},
+                        )
                         return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("schedule_live_failed")})
                         return
-                    ok_flag = bool(res.get("ok", True))
-                    res["ok"] = ok_flag
-                    self._send_json(201 if ok_flag else 400, res)
+                    http_code, safe_res = _finalize_bridge_response(
+                        raw_res,
+                        default_ok_code=201,
+                        token=bridge.token,
+                        default_error=_bt("schedule_live_failed"),
+                    )
+                    self._send_json(http_code, safe_res)
                     return
                 if path == "/api/set_language":
                     if bridge.on_set_language is None:
                         self._send_json(501, {"ok": False, "error": _bt("lang_not_enabled")})
                         return
+                    raw_lang = (
+                        body.get("ui_language")
+                        if body.get("ui_language") is not None
+                        else (body.get("lang") if body.get("lang") is not None else body.get("language"))
+                    )
+                    if not isinstance(raw_lang, str):
+                        self._send_json(400, {"ok": False, "error": _bt("lang_switch_failed")})
+                        return
+                    canonical_lang = _CANONICAL_BRIDGE_LANGUAGES.get(raw_lang.strip().lower())
+                    if not canonical_lang:
+                        self._send_json(400, {"ok": False, "error": _bt("lang_switch_failed")})
+                        return
                     try:
-                        res = bridge.on_set_language(body)
+                        res = bridge.on_set_language({"ui_language": canonical_lang})
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("lang_switch_failed"), bridge.token)},
+                        )
+                        return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("lang_switch_failed")})
                         return
-                    if isinstance(res, dict):
-                        status_code = 409 if res.get("locked") else (200 if res.get("ok", True) else 400)
-                        self._send_json(status_code, res)
+                    if isinstance(res, Mapping):
+                        http_code, safe_res = _finalize_bridge_response(
+                            res,
+                            default_ok_code=200,
+                            token=bridge.token,
+                            default_error=_bt("lang_switch_failed"),
+                            map_locked=True,
+                        )
+                        self._send_json(http_code, safe_res)
+                    elif res is False:
+                        self._send_json(400, {"ok": False, "error": _bt("lang_switch_failed")})
                     else:
                         self._send_json(200, {"ok": True, "language_locked": False})
                     return
                 if path == "/api/cloud_trim_point":
-                    url = str(body.get("url") or "").strip()
+                    raw_url_val = body.get("url")
+                    url = raw_url_val.strip() if isinstance(raw_url_val, str) else ""
                     action = str(body.get("action") or "").strip().lower()
-                    try:
-                        time_sec = float(body.get("time_sec"))
-                    except (TypeError, ValueError):
-                        time_sec = -1
-                    if (not _is_valid_bridge_url(url) or action not in ("in", "out")
-                            or not 0 <= time_sec < 1e9):
+                    raw_time = body.get("time_sec")
+                    if (
+                        not _validate_bridge_url_with_cache(
+                            url,
+                            local_only=local_only_now,
+                            max_len=MAX_BRIDGE_URL_LEN,
+                        )
+                        or action not in ("in", "out")
+                        or not _is_finite_number(raw_time)
+                    ):
                         self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
                         return
+                    time_sec = float(raw_time)
+                    if not (0.0 <= time_sec < 1e9):
+                        self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
+                        return
+                    if bridge.on_cloud_trim_point is None:
+                        self._send_json(200, {"ok": True, "synced": False})
+                        return
                     try:
-                        result = bridge.on_cloud_trim_point({"url": url, "action": action, "time_sec": time_sec}) if bridge.on_cloud_trim_point else {"ok": True, "synced": False}
+                        raw_res = bridge.on_cloud_trim_point({"url": url, "action": action, "time_sec": time_sec})
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("cloud_trim_failed"), bridge.token)},
+                        )
+                        return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("cloud_trim_failed")})
                         return
-                    self._send_json(200 if result.get("ok", True) else 400, result)
+                    if isinstance(raw_res, Mapping):
+                        http_code, safe_res = _finalize_bridge_response(
+                            raw_res,
+                            default_ok_code=200,
+                            token=bridge.token,
+                            default_error=_bt("cloud_trim_failed"),
+                        )
+                        self._send_json(http_code, safe_res)
+                    elif raw_res is False:
+                        self._send_json(400, {"ok": False, "error": _bt("cloud_trim_failed")})
+                    elif raw_res is None:
+                        self._send_json(200, {"ok": True, "synced": False})
+                    else:
+                        _log_bridge_exception(
+                            path,
+                            TypeError(f"Unexpected on_cloud_trim_point return type: {type(raw_res).__name__}"),
+                            bridge.token,
+                        )
+                        self._send_json(500, {"ok": False, "error": _bt("cloud_trim_failed")})
                     return
                 if path == "/api/seek_ack":
-                    seq = str(body.get("seq") or "")
+                    raw_tf = body.get("tab_found")
+                    raw_wf = body.get("window_focused")
+                    if raw_tf is not None and not isinstance(raw_tf, bool):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_json")})
+                        return
+                    if raw_wf is not None and not isinstance(raw_wf, bool):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_json")})
+                        return
+                    seq = _sanitize_bridge_header_str(body.get("seq"), max_len=64)
+                    raw_tab_id = body.get("tab_id")
+                    if raw_tab_id is not None and (isinstance(raw_tab_id, bool) or not isinstance(raw_tab_id, int)):
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_json")})
+                        return
                     result = {
-                        "tab_found": bool(body.get("tab_found")),
-                        "tab_id": body.get("tab_id"),
-                        "tab_title": str(body.get("tab_title") or ""),
-                        "window_focused": bool(body.get("window_focused")),
+                        "tab_found": bool(raw_tf) if raw_tf is not None else False,
+                        "tab_id": raw_tab_id,
+                        "tab_title": _sanitize_bridge_header_str(body.get("tab_title"), max_len=300),
+                        "window_focused": bool(raw_wf) if raw_wf is not None else False,
                     }
                     accepted = bridge.acknowledge_seek(seq, result)
                     self._send_json(200, {"ok": True, "accepted": accepted})
@@ -3417,31 +4857,90 @@ class LocalBridgeServer:
                     if bridge.on_stop_task is None:
                         self._send_json(501, {"ok": False, "error": _bt("stop_not_enabled")})
                         return
-                    target = str(body.get("target") or "all").strip() or "all"
+                    raw_target_val = body.get("target")
+                    if not isinstance(raw_target_val, str) or not raw_target_val.strip():
+                        self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                        return
+                    target_raw = raw_target_val.strip()
+                    if target_raw.lower() in ("all", "vod"):
+                        target = target_raw.lower()
+                    elif target_raw.startswith(("http://", "https://")):
+                        if len(target_raw) > MAX_BRIDGE_URL_LEN or not _is_valid_bridge_url(target_raw):
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                            return
+                        target = target_raw
+                    else:
+                        valid_sk = _validate_bridge_stream_key(target_raw)
+                        if valid_sk is None:
+                            self._send_json(400, {"ok": False, "error": _bt("invalid_stream_key")})
+                            return
+                        target = valid_sk
                     try:
                         stop_res = bridge.on_stop_task({"target": target})
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("stop_failed"), bridge.token)},
+                        )
+                        return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("stop_failed")})
                         return
-                    resp_body: dict[str, Any] = {"ok": True}
                     if isinstance(stop_res, Mapping):
-                        resp_body.update(dict(stop_res))
-                        resp_body["ok"] = True
+                        http_code, safe_res = _finalize_bridge_response(
+                            stop_res,
+                            default_ok_code=200,
+                            token=bridge.token,
+                            default_error=_bt("stop_failed"),
+                        )
+                        self._send_json(http_code, safe_res)
+                    elif stop_res is False:
+                        self._send_json(400, {"ok": False, "error": _bt("stop_failed")})
                     elif isinstance(stop_res, str) and stop_res.strip():
-                        resp_body["message"] = stop_res.strip()
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "message": _sanitize_bridge_error_message(stop_res, _bt("stop_sent"), bridge.token, max_len=500),
+                            },
+                        )
                     else:
-                        resp_body["message"] = _bt("stop_sent")
-                    self._send_json(200, resp_body)
+                        self._send_json(200, {"ok": True, "message": _bt("stop_sent")})
                     return
                 if path in ("/api/focus", "/api/open_settings"):
+                    cb = bridge.on_open_settings if path == "/api/open_settings" else bridge.on_focus
+                    if cb is None:
+                        self._send_json(501, {"ok": False, "error": _bt("focus_failed")})
+                        return
                     try:
-                        (bridge.on_open_settings if path == "/api/open_settings" else bridge.on_focus)()
+                        cb_res = cb()
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("focus_failed"), bridge.token)},
+                        )
+                        return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(500, {"ok": False, "error": _bt("focus_failed")})
                         return
-                    self._send_json(202, {"ok": True, "queued": True})
+                    if isinstance(cb_res, Mapping):
+                        http_code, safe_res = _finalize_bridge_response(
+                            cb_res,
+                            default_ok_code=202,
+                            token=bridge.token,
+                            default_error=_bt("focus_failed"),
+                        )
+                        if safe_res.get("ok"):
+                            safe_res.setdefault("queued", True)
+                        self._send_json(http_code, safe_res)
+                    elif cb_res is False:
+                        self._send_json(500, {"ok": False, "error": _bt("focus_failed")})
+                    else:
+                        self._send_json(202, {"ok": True, "queued": True})
                     return
 
                 # 支援多網址批次下載（/api/send_urls_batch 或 /api/send_url 帶入 urls 陣列）
@@ -3457,27 +4956,71 @@ class LocalBridgeServer:
                     if len(raw_urls) > MAX_BATCH_URLS:
                         self._send_json(400, {"ok": False, "error": _bt("batch_too_many", max_urls=MAX_BATCH_URLS)})
                         return
+                    batch_dns_cache: dict[str, bool] = {}
+                    batch_deadline = time.monotonic() + _MAX_BRIDGE_BATCH_BUDGET_SEC
                     valid_urls: list[str] = []
                     seen_urls: set[str] = set()
-                    for item in raw_urls:
-                        u = str(item or "").strip()
-                        if _is_valid_bridge_url_resolved(u) and u not in seen_urls:
-                            seen_urls.add(u)
-                            valid_urls.append(u)
-                    if not valid_urls:
-                        self._send_json(400, {"ok": False, "error": _bt("batch_no_valid_urls")})
-                        return
-                    referer, user_agent = _extract_optional_http_headers(body)
                     queued_cnt = 0
                     skipped_cnt = 0
                     failed_cnt = 0
+                    client_reject_cnt = 0
+                    server_error_cnt = 0
+                    local_only_reject_cnt = 0
+                    for item in raw_urls:
+                        if not isinstance(item, str):
+                            failed_cnt += 1
+                            client_reject_cnt += 1
+                            continue
+                        u = item.strip()
+                        if not u or len(u) > MAX_BRIDGE_URL_LEN or not _validate_bridge_url_with_cache(
+                            u,
+                            local_only=local_only_now,
+                            dns_cache=batch_dns_cache,
+                            deadline=batch_deadline,
+                            max_len=MAX_BRIDGE_URL_LEN,
+                        ):
+                            failed_cnt += 1
+                            client_reject_cnt += 1
+                            continue
+                        if u in seen_urls:
+                            skipped_cnt += 1
+                            continue
+                        seen_urls.add(u)
+                        valid_urls.append(u)
+                    if not valid_urls:
+                        self._send_json(
+                            400,
+                            {
+                                "ok": False,
+                                "queued": False,
+                                "queued_count": 0,
+                                "skipped_count": skipped_cnt,
+                                "failed_count": failed_cnt,
+                                "error": _bt("batch_no_valid_urls"),
+                            },
+                        )
+                        return
+                    referer, user_agent = _extract_optional_http_headers(
+                        body,
+                        local_only=local_only_now,
+                        dns_cache=batch_dns_cache,
+                        deadline=batch_deadline,
+                    )
                     for u in valid_urls:
                         if action in ("download_video", "load_stream"):
                             ok_pre, _err_pre = preflight_video_download_url(
-                                u, referer=referer, user_agent=user_agent
+                                u,
+                                referer=referer,
+                                user_agent=user_agent,
+                                timeout_sec=2.0,
+                                probe_network=not local_only_now,
+                                local_only=local_only_now,
+                                dns_cache=batch_dns_cache,
+                                deadline=batch_deadline,
                             )
                             if not ok_pre:
                                 failed_cnt += 1
+                                client_reject_cnt += 1
                                 continue
                         sub_payload: dict[str, Any] = {"url": u, "action": action, "mode": "direct", "title": ""}
                         if referer:
@@ -3485,24 +5028,33 @@ class LocalBridgeServer:
                         if user_agent:
                             sub_payload["user_agent"] = user_agent
                         try:
-                            res_msg = bridge.on_send_url(sub_payload)
-                            canon_msg = to_canonical_zh(res_msg) if isinstance(res_msg, str) else ""
-                            low_msg = res_msg.lower() if isinstance(res_msg, str) else ""
-                            if isinstance(res_msg, str) and (
-                                "已存在" in canon_msg
-                                or "已在" in canon_msg
-                                or "略過" in canon_msg
-                                or "already" in low_msg
-                                or "skipped" in low_msg
-                                or "スキップ" in res_msg
-                                or "건너" in res_msg
-                            ):
+                            res_item = bridge.on_send_url(sub_payload)
+                            ok_item, item_code, _item_body, item_skipped = _interpret_send_url_result(
+                                res_item,
+                                token=bridge.token,
+                                default_error=_bt("cannot_process_url"),
+                            )
+                            if not ok_item:
+                                failed_cnt += 1
+                                if item_code == 403:
+                                    local_only_reject_cnt += 1
+                                    client_reject_cnt += 1
+                                elif item_code >= 500:
+                                    server_error_cnt += 1
+                                else:
+                                    client_reject_cnt += 1
+                            elif item_skipped:
                                 skipped_cnt += 1
                             else:
                                 queued_cnt += 1
+                        except ValueError as exc:
+                            _log_bridge_exception(path, exc, bridge.token)
+                            failed_cnt += 1
+                            client_reject_cnt += 1
                         except Exception as exc:
                             _log_bridge_exception(path, exc, bridge.token)
                             failed_cnt += 1
+                            server_error_cnt += 1
                     parts = [_bt("batch_queued_part", count=queued_cnt)]
                     if skipped_cnt:
                         parts.append(_bt("batch_skipped_part", count=skipped_cnt))
@@ -3523,11 +5075,26 @@ class LocalBridgeServer:
                     }
                     if all_failed:
                         resp_payload["error"] = msg
-                    self._send_json(500 if all_failed else 202, resp_payload)
+                        if server_error_cnt > 0:
+                            fail_status = 500
+                        elif local_only_reject_cnt == failed_cnt:
+                            fail_status = 403
+                        else:
+                            fail_status = 400
+                        self._send_json(fail_status, resp_payload)
+                    else:
+                        self._send_json(202, resp_payload)
                     return
 
-                url = str(body.get("url") or "").strip()
-                if not _is_valid_bridge_url_resolved(url):
+                raw_url_val = body.get("url")
+                url = raw_url_val.strip() if isinstance(raw_url_val, str) else ""
+                single_dns_cache: dict[str, bool] = {}
+                if not url or not _validate_bridge_url_with_cache(
+                    url,
+                    local_only=local_only_now,
+                    dns_cache=single_dns_cache,
+                    max_len=MAX_BRIDGE_URL_LEN,
+                ):
                     self._send_json(400, {"ok": False, "error": _bt("invalid_public_url")})
                     return
 
@@ -3536,30 +5103,60 @@ class LocalBridgeServer:
                     if action not in ("load_stream", "analyze_no_download", "download_video", "download_media", "download_thumbnail"):
                         self._send_json(400, {"ok": False, "error": _bt("unsupported_action")})
                         return
-                    body["action"] = action
                     default_mode = "direct" if (path == "/api/send_range" or action in ("analyze_no_download", "download_thumbnail")) else "configure"
                     mode = str(body.get("mode") or default_mode).strip().lower()
                     if mode not in ("direct", "configure"):
                         self._send_json(400, {"ok": False, "error": _bt("unsupported_mode")})
                         return
-                    body["mode"] = mode
-                    referer, user_agent = _extract_optional_http_headers(body)
+                    referer, user_agent = _extract_optional_http_headers(
+                        body,
+                        local_only=local_only_now,
+                        dns_cache=single_dns_cache,
+                    )
+                    clean_send_payload: dict[str, Any] = {
+                        "url": url,
+                        "action": action,
+                        "mode": mode,
+                    }
+                    if body.get("title") is not None:
+                        clean_title = _sanitize_bridge_header_str(body.get("title"), max_len=300)
+                        if clean_title:
+                            clean_send_payload["title"] = clean_title
+                    if body.get("note") is not None:
+                        clean_note = _sanitize_bridge_header_str(body.get("note"), max_len=500)
+                        if clean_note:
+                            clean_send_payload["note"] = clean_note
                     if referer:
-                        body["referer"] = referer
-                    else:
-                        body.pop("referer", None)
+                        clean_send_payload["referer"] = referer
                     if user_agent:
-                        body["user_agent"] = user_agent
-                    else:
-                        body.pop("user_agent", None)
-                    raw_thumb = str(body.get("thumbnail_url") or "").strip()
-                    if raw_thumb and _is_valid_bridge_url_resolved(raw_thumb):
-                        body["thumbnail_url"] = raw_thumb
-                    else:
-                        body.pop("thumbnail_url", None)
+                        clean_send_payload["user_agent"] = user_agent
+                    if body.get("custom_filename") is not None:
+                        valid_cfn = _validate_bridge_identifier(body.get("custom_filename"), max_len=120)
+                        if valid_cfn is not None:
+                            clean_send_payload["custom_filename"] = valid_cfn
+                    for bool_key in ("auto_pipeline", "auto_load"):
+                        if bool_key in body and body[bool_key] is not None:
+                            if not isinstance(body[bool_key], bool):
+                                self._send_json(400, {"ok": False, "error": _bt("unsupported_action")})
+                                return
+                            clean_send_payload[bool_key] = body[bool_key]
+                    raw_thumb_val = body.get("thumbnail_url")
+                    raw_thumb = raw_thumb_val.strip() if isinstance(raw_thumb_val, str) else ""
+                    if raw_thumb and _validate_bridge_url_with_cache(
+                        raw_thumb,
+                        local_only=local_only_now,
+                        dns_cache=single_dns_cache,
+                        max_len=MAX_BRIDGE_URL_LEN,
+                    ):
+                        clean_send_payload["thumbnail_url"] = raw_thumb
                     if action in ("download_video", "load_stream"):
                         ok_pre, err_pre = preflight_video_download_url(
-                            url, referer=referer, user_agent=user_agent
+                            url,
+                            referer=referer,
+                            user_agent=user_agent,
+                            probe_network=not local_only_now,
+                            local_only=local_only_now,
+                            dns_cache=single_dns_cache,
                         )
                         if not ok_pre:
                             self._send_json(400, {"ok": False, "error": err_pre})
@@ -3571,13 +5168,14 @@ class LocalBridgeServer:
                     try:
                         parsed_start = parse_bridge_time_to_sec(raw_start)
                         parsed_end = parse_bridge_time_to_sec(raw_end)
-                    except ValueError as exc:
-                        self._send_json(400, {"ok": False, "error": _bt("range_format_err", detail=exc)})
+                    except (ValueError, OverflowError) as exc:
+                        safe_detail = _sanitize_bridge_error_message(exc, _bt("time_invalid"), bridge.token)
+                        self._send_json(400, {"ok": False, "error": _bt("range_format_err", detail=safe_detail)})
                         return
-                    if parsed_start is not None and parsed_start < 0:
+                    if parsed_start is not None and (not math.isfinite(parsed_start) or parsed_start < 0):
                         self._send_json(400, {"ok": False, "error": _bt("start_lt_zero")})
                         return
-                    if parsed_end is not None and parsed_end <= 0:
+                    if parsed_end is not None and (not math.isfinite(parsed_end) or parsed_end <= 0):
                         self._send_json(400, {"ok": False, "error": _bt("end_le_zero")})
                         return
                     if parsed_start is not None and parsed_end is not None and parsed_end <= parsed_start:
@@ -3588,9 +5186,9 @@ class LocalBridgeServer:
                         self._send_json(400, {"ok": False, "error": _bt("range_required")})
                         return
                     if parsed_start is not None:
-                        body["start_sec"] = parsed_start
+                        clean_send_payload["start_sec"] = parsed_start
                     if parsed_end is not None:
-                        body["end_sec"] = parsed_end
+                        clean_send_payload["end_sec"] = parsed_end
                     if raw_ranges is not None:
                         if not isinstance(raw_ranges, list):
                             self._send_json(400, {"ok": False, "error": _bt("ranges_must_be_list")})
@@ -3598,7 +5196,7 @@ class LocalBridgeServer:
                         if len(raw_ranges) > 50:
                             self._send_json(400, {"ok": False, "error": _bt("ranges_too_many")})
                             return
-                        norm_ranges: list[dict[str, float]] = []
+                        norm_ranges: list[dict[str, Any]] = []
                         for item in raw_ranges:
                             if isinstance(item, dict):
                                 rs_raw = item.get("start_sec") if item.get("start_sec") is not None else item.get("start_time")
@@ -3611,45 +5209,66 @@ class LocalBridgeServer:
                             try:
                                 rs_v = parse_bridge_time_to_sec(rs_raw)
                                 re_v = parse_bridge_time_to_sec(re_raw)
-                            except ValueError as exc:
-                                self._send_json(400, {"ok": False, "error": _bt("range_item_time_err", detail=exc)})
+                            except (ValueError, OverflowError) as exc:
+                                safe_detail = _sanitize_bridge_error_message(exc, _bt("time_invalid"), bridge.token)
+                                self._send_json(400, {"ok": False, "error": _bt("range_item_time_err", detail=safe_detail)})
                                 return
-                            if rs_v is None or re_v is None or rs_v < 0 or re_v <= rs_v:
+                            if (
+                                rs_v is None
+                                or re_v is None
+                                or not math.isfinite(rs_v)
+                                or not math.isfinite(re_v)
+                                or rs_v < 0
+                                or re_v <= rs_v
+                            ):
                                 self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
                                 return
-                            normalized = {"start_sec": rs_v, "end_sec": re_v}
-                            if isinstance(item, dict) and str(item.get("note") or "").strip():
-                                normalized["note"] = str(item.get("note")).strip()[:500]
+                            normalized: dict[str, Any] = {"start_sec": rs_v, "end_sec": re_v}
+                            if isinstance(item, dict) and item.get("note") is not None:
+                                r_note = _sanitize_bridge_header_str(item.get("note"), max_len=500)
+                                if r_note:
+                                    normalized["note"] = r_note
                             norm_ranges.append(normalized)
-                        body["ranges"] = norm_ranges
+                        clean_send_payload["ranges"] = norm_ranges
                     has_range_req = bool(
                         parsed_start is not None
                         or parsed_end is not None
-                        or (isinstance(body.get("ranges"), list) and len(body["ranges"]) > 0)
+                        or (isinstance(clean_send_payload.get("ranges"), list) and len(clean_send_payload["ranges"]) > 0)
                     )
                     if has_range_req and bridge.check_live_url is not None:
                         try:
-                            if bridge.check_live_url(url):
-                                self._send_json(400, {"ok": False, "error": _bt("live_range_blocked")})
-                                return
-                        except Exception:
-                            pass
+                            is_live_blocked = bool(bridge.check_live_url(url))
+                        except Exception as exc:
+                            _log_bridge_exception(path, exc, bridge.token)
+                            self._send_json(503, {"ok": False, "error": _bt("cannot_process_url")})
+                            return
+                        if is_live_blocked:
+                            self._send_json(400, {"ok": False, "error": _bt("live_range_blocked")})
+                            return
                     try:
-                        result = bridge.on_send_url(body)
+                        result = bridge.on_send_url(clean_send_payload)
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        safe_msg = _sanitize_bridge_error_message(exc, _bt("cannot_process_url"), bridge.token)
+                        self._send_json(400, {"ok": False, "error": safe_msg})
+                        return
                     except Exception as exc:
                         _log_bridge_exception(path, exc, bridge.token)
-                        if isinstance(exc, ValueError):
-                            safe_msg = _sanitize_bridge_log_text(str(exc), token=bridge.token).strip()
-                            self._send_json(400, {"ok": False, "error": safe_msg or _bt("cannot_process_url")})
-                        else:
-                            self._send_json(500, {"ok": False, "error": _bt("cannot_process_url")})
+                        self._send_json(500, {"ok": False, "error": _bt("cannot_process_url")})
                         return
-                    result_body = {"ok": True, "queued": True}
-                    if isinstance(result, str) and result.strip():
-                        result_body["message"] = result.strip()
-                    self._send_json(202, result_body)
+                    _ok_s, status_code, result_body, _is_skip = _interpret_send_url_result(
+                        result,
+                        token=bridge.token,
+                        default_error=_bt("cannot_process_url"),
+                    )
+                    self._send_json(status_code, result_body)
                     return
 
+                clean_marker: dict[str, Any] = {"url": url}
+                if body.get("title") is not None:
+                    clean_marker["title"] = _sanitize_bridge_header_str(body.get("title"), max_len=300)
+                if body.get("note") is not None:
+                    clean_marker["note"] = _sanitize_bridge_header_str(body.get("note"), max_len=500)
                 marker_has_range = body.get("start_sec") is not None or body.get("end_sec") is not None
                 if marker_has_range:
                     if body.get("start_sec") is None or body.get("end_sec") is None:
@@ -3658,40 +5277,65 @@ class LocalBridgeServer:
                     if not _is_finite_number(body["start_sec"]) or not _is_finite_number(body["end_sec"]):
                         self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
                         return
-                    body["start_sec"] = float(body["start_sec"])
-                    body["end_sec"] = float(body["end_sec"])
-                    if body["start_sec"] < 0 or body["end_sec"] <= body["start_sec"]:
+                    m_start = float(body["start_sec"])
+                    m_end = float(body["end_sec"])
+                    if m_start < 0 or m_end <= m_start:
                         self._send_json(400, {"ok": False, "error": _bt("range_item_bounds_err")})
                         return
-                for created_key in ("in_created_at", "out_created_at"):
-                    if created_key in body:
+                    clean_marker["start_sec"] = m_start
+                    clean_marker["end_sec"] = m_end
+                for created_key in ("in_created_at", "out_created_at", "created_at"):
+                    if created_key in body and body[created_key] is not None:
                         if not _is_finite_number(body[created_key]) or float(body[created_key]) < 0:
                             self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
                             return
-                        body[created_key] = float(body[created_key])
+                        clean_marker[created_key] = float(body[created_key])
                 timestamp = body.get("timestamp_sec")
                 if timestamp is None:
                     timestamp = body.get("time_sec")
                 if timestamp is None and marker_has_range:
-                    timestamp = body.get("start_sec")
+                    timestamp = clean_marker.get("start_sec")
                 if not _is_finite_number(timestamp) or float(timestamp) < 0:
                     self._send_json(400, {"ok": False, "error": _bt("timestamp_invalid")})
                     return
-                body["timestamp_sec"] = float(timestamp)
+                clean_marker["timestamp_sec"] = float(timestamp)
                 for key in ("pre_sec", "post_sec"):
-                    if key in body:
+                    if key in body and body[key] is not None:
                         if not _is_finite_number(body[key]):
                             self._send_json(400, {"ok": False, "error": _bt("marker_offset_invalid")})
                             return
-                        if float(body[key]) < 0:
+                        offset_val = float(body[key])
+                        if offset_val < 0:
                             self._send_json(400, {"ok": False, "error": _bt("marker_offset_neg")})
                             return
+                        clean_marker[key] = offset_val
                 try:
-                    bridge.on_add_marker(body)
-                except Exception:
+                    mk_res = bridge.on_add_marker(clean_marker)
+                except ValueError as exc:
+                    _log_bridge_exception(path, exc, bridge.token)
+                    self._send_json(
+                        400,
+                        {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("marker_failed"), bridge.token)},
+                    )
+                    return
+                except Exception as exc:
+                    _log_bridge_exception(path, exc, bridge.token)
                     self._send_json(500, {"ok": False, "error": _bt("marker_failed")})
                     return
-                self._send_json(202, {"ok": True, "queued": True})
+                if isinstance(mk_res, Mapping):
+                    http_code, safe_res = _finalize_bridge_response(
+                        mk_res,
+                        default_ok_code=202,
+                        token=bridge.token,
+                        default_error=_bt("marker_failed"),
+                    )
+                    if safe_res.get("ok"):
+                        safe_res.setdefault("queued", True)
+                    self._send_json(http_code, safe_res)
+                elif mk_res is False:
+                    self._send_json(400, {"ok": False, "error": _bt("marker_failed")})
+                else:
+                    self._send_json(202, {"ok": True, "queued": True})
 
         return Handler
 
@@ -3704,18 +5348,50 @@ BROWSER_EXTENSION_CORE_FILES: tuple[str, ...] = (
     "popup.html",
     "i18n.js",
 )
+MAX_EXTENSION_CORE_FILE_BYTES: int = 2 * 1024 * 1024
+MAX_EXTENSION_FINGERPRINT_CACHE_BYTES: int = 64 * 1024
+_EXT_FINGERPRINT_LOCK = threading.Lock()
+
+
+def _read_bounded_regular_file(path: Path, max_bytes: int, *, root_dir: Optional[Path] = None) -> Optional[bytes]:
+    """安全讀取一般檔案（拒絕 symlink、檢核目錄邊界與單檔大小上限；讀取失敗回傳 None）。"""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        if root_dir is not None:
+            resolved_root = root_dir.resolve()
+            resolved_file = path.resolve()
+            if resolved_root not in resolved_file.parents and resolved_file != resolved_root:
+                return None
+        st = path.stat()
+        if st.st_size > max_bytes:
+            return None
+        with open(path, "rb") as fh:
+            raw = fh.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            return None
+        return raw
+    except OSError:
+        return None
 
 
 def compute_browser_extension_fingerprint(ext_dir: Path) -> str:
-    """計算 browser_extension/ 核心檔案的純本機合併指紋（version:sha256前16碼），零網路請求。"""
+    """計算 browser_extension/ 核心檔案的純本機合併指紋（version:sha256前16碼），零網路請求、拒 symlink 與超限檔且不產殘缺雜湊。"""
     ext_path = Path(ext_dir)
-    if not ext_path.is_dir():
+    if ext_path.is_symlink() or not ext_path.is_dir():
         return ""
     version = ""
     manifest_path = ext_path / "manifest.json"
-    if manifest_path.is_file():
+    if manifest_path.is_symlink():
+        return ""
+    if manifest_path.exists():
+        manifest_bytes = _read_bounded_regular_file(
+            manifest_path, MAX_EXTENSION_CORE_FILE_BYTES, root_dir=ext_path
+        )
+        if manifest_bytes is None:
+            return ""
         try:
-            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest_data = json.loads(manifest_bytes.decode("utf-8-sig"))
             if isinstance(manifest_data, dict):
                 version = str(manifest_data.get("version") or "").strip()
         except Exception:
@@ -3724,12 +5400,16 @@ def compute_browser_extension_fingerprint(ext_dir: Path) -> str:
     found_any = False
     for rel_name in BROWSER_EXTENSION_CORE_FILES:
         file_path = ext_path / rel_name
-        if not file_path.is_file():
+        if file_path.is_symlink():
+            return ""
+        if not file_path.exists():
             continue
-        try:
-            raw = file_path.read_bytes()
-        except OSError:
-            continue
+        raw = _read_bounded_regular_file(
+            file_path, MAX_EXTENSION_CORE_FILE_BYTES, root_dir=ext_path
+        )
+        if raw is None:
+            # 單檔存在但讀取失敗／超限時絕不跳過，避免產出殘缺雜湊導致誤判
+            return ""
         found_any = True
         hasher.update(rel_name.encode("utf-8"))
         hasher.update(b"\x00")
@@ -3742,12 +5422,15 @@ def compute_browser_extension_fingerprint(ext_dir: Path) -> str:
 
 
 def load_browser_extension_fingerprint(cache_path: Path) -> str:
-    """讀取上次紀錄的瀏覽器插件指紋；若檔案不存在或格式無效則回傳空字串。"""
+    """讀取上次紀錄的瀏覽器插件指紋（拒 symlink、限大小、容忍 UTF-8 BOM）；若無效則回傳空字串。"""
     p = Path(cache_path)
-    if not p.is_file():
+    if p.is_symlink() or p.parent.is_symlink() or not p.is_file():
+        return ""
+    raw = _read_bounded_regular_file(p, MAX_EXTENSION_FINGERPRINT_CACHE_BYTES)
+    if raw is None:
         return ""
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
+        data = json.loads(raw.decode("utf-8-sig"))
         if isinstance(data, dict):
             return str(data.get("fingerprint") or "").strip()
     except Exception:
@@ -3756,25 +5439,39 @@ def load_browser_extension_fingerprint(cache_path: Path) -> str:
 
 
 def save_browser_extension_fingerprint(cache_path: Path, fingerprint: str) -> bool:
-    """以原子寫入方式儲存瀏覽器插件基準指紋。"""
+    """以執行緒安全、唯一暫存檔與 fsync 原子寫入方式儲存瀏覽器插件基準指紋（拒 symlink）。"""
     fp = str(fingerprint or "").strip()
     if not fp:
         return False
     p = Path(cache_path)
-    tmp_path = p.with_suffix(p.suffix + ".tmp")
-    try:
-        p.parent.mkdir(parents=True, exist_ok=True)
-        payload = {"fingerprint": fp, "updated_at": round(time.time(), 3)}
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, p)
-        return True
-    except OSError:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+    if p.is_symlink() or p.parent.is_symlink():
         return False
+    with _EXT_FINGERPRINT_LOCK:
+        if p.is_symlink() or p.parent.is_symlink():
+            return False
+        tmp_path = p.with_name(f"{p.name}.{os.getpid()}.{threading.get_ident()}.{time.time_ns()}.tmp")
+        try:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if p.is_symlink() or p.parent.is_symlink():
+                return False
+            payload = {"fingerprint": fp, "updated_at": round(time.time(), 3)}
+            encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                fh.write(encoded)
+                fh.flush()
+                os.fsync(fh.fileno())
+            if p.is_symlink():
+                return False
+            os.replace(str(tmp_path), str(p))
+            return True
+        except OSError:
+            return False
+        finally:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def check_browser_extension_fingerprint_change(
