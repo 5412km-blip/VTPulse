@@ -1669,5 +1669,13 @@
   "trim.snapshot_no_ffmpeg": "找不到 ffmpeg，無法擷取截圖。",
   "trim.snapshot_busy": "正在擷取截圖...",
   "trim.open_screenshots_btn": "📂 截圖資料夾",
-  "trim.snapshot_saved_dir": "✓ 已儲存截圖至 {dirname}/：{filename}"
+  "trim.snapshot_saved_dir": "✓ 已儲存截圖至 {dirname}/：{filename}",
+  "local_only.download_blocked": "🔒 目前已啟用「僅本機模式」，已攔截外網下載請求。若需下載請先關閉僅本機模式。",
+  "local_only.cdp_login_blocked": "🔒 目前已啟用「僅本機模式」，已攔截瀏覽器帳號登入與連線測試。若需登入請先關閉僅本機模式。",
+  "update_dlg.last_error_banner_rolled_back": "⚠️ 上次自動更新失敗，已安全回滾至原版本（{time}）：{error}",
+  "update_dlg.last_error_banner_no_rollback": "⚠️ 上次自動更新失敗（{time}）：{error}",
+  "update_dlg.last_error_status": "⚠️ 上次自動更新失敗，已保留目前版本（詳見日誌）",
+  "update_dlg.last_error_dismiss_btn": "我知道了",
+  "bridge.ext_fp_check_skipped": "[瀏覽器插件] 更新檢查略過：{error}",
+  "bridge.ext_fp_save_failed": "[瀏覽器插件] 無法更新插件基準快取（{filename}），下次啟動可能再次提醒。"
 }

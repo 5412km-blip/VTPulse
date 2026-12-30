@@ -1669,5 +1669,13 @@
   "trim.snapshot_no_ffmpeg": "ffmpeg が見つからないため、スクリーンショットを保存できません。",
   "trim.snapshot_busy": "スクリーンショットを保存中...",
   "trim.open_screenshots_btn": "📂 スクショフォルダ",
-  "trim.snapshot_saved_dir": "✓ {dirname}/ に保存しました：{filename}"
+  "trim.snapshot_saved_dir": "✓ {dirname}/ に保存しました：{filename}",
+  "local_only.download_blocked": "🔒 ローカル専用モードが有効なため、外部ダウンロード要求をブロックしました。ダウンロードする場合はローカル専用モードを解除してください。",
+  "local_only.cdp_login_blocked": "🔒 ローカル専用モードが有効なため、ブラウザアカウントのログインと接続テストをブロックしました。ログインする場合はローカル専用モードを解除してください。",
+  "update_dlg.last_error_banner_rolled_back": "⚠️ 前回の自動アップデートに失敗したため、元のバージョンへ安全にロールバックしました（{time}）：{error}",
+  "update_dlg.last_error_banner_no_rollback": "⚠️ 前回の自動アップデートに失敗しました（{time}）：{error}",
+  "update_dlg.last_error_status": "⚠️ 前回の自動アップデートに失敗したため現在のバージョンを維持しました（詳細はログを参照）",
+  "update_dlg.last_error_dismiss_btn": "了解",
+  "bridge.ext_fp_check_skipped": "[ブラウザ拡張] 更新チェックをスキップしました：{error}",
+  "bridge.ext_fp_save_failed": "[ブラウザ拡張] 基準キャッシュ（{filename}）を更新できませんでした。次回起動時に再通知される場合があります。"
 }

@@ -1669,5 +1669,13 @@
   "trim.snapshot_no_ffmpeg": "ffmpeg not found; cannot capture snapshot.",
   "trim.snapshot_busy": "Capturing snapshot...",
   "trim.open_screenshots_btn": "📂 Screenshots",
-  "trim.snapshot_saved_dir": "✓ Snapshot saved to {dirname}/: {filename}"
+  "trim.snapshot_saved_dir": "✓ Snapshot saved to {dirname}/: {filename}",
+  "local_only.download_blocked": "🔒 Local-Only Privacy Mode is enabled; external download requests are blocked. Turn off Local-Only Mode to download.",
+  "local_only.cdp_login_blocked": "🔒 Local-Only Privacy Mode is enabled; browser account sign-in and login checks are blocked. Turn off Local-Only Mode to sign in.",
+  "update_dlg.last_error_banner_rolled_back": "⚠️ The last automatic update failed and was safely rolled back ({time}): {error}",
+  "update_dlg.last_error_banner_no_rollback": "⚠️ The last automatic update failed ({time}): {error}",
+  "update_dlg.last_error_status": "⚠️ Last automatic update failed; kept current version (see log for details)",
+  "update_dlg.last_error_dismiss_btn": "Got It",
+  "bridge.ext_fp_check_skipped": "[Extension] Update check skipped: {error}",
+  "bridge.ext_fp_save_failed": "[Extension] Failed to update extension baseline cache ({filename}); reminder may appear again next launch."
 }
