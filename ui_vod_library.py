@@ -3243,7 +3243,8 @@ class VodLibraryWindow(tk.Toplevel):
             if entry.clip_dir:
                 pre_targets.append(entry.clip_dir)
         if hasattr(self.app, "_unload_media_for_deleted_targets"):
-            self.app._unload_media_for_deleted_targets(pre_targets, [e.folder_name for e in entries])
+            if self.app._unload_media_for_deleted_targets(pre_targets, [e.folder_name for e in entries]) is False:
+                return
 
         removed_keys: List[str] = []
         deleted_paths: List[Path] = []
@@ -3616,7 +3617,8 @@ class VodLibraryWindow(tk.Toplevel):
         # 刪除前若分頁 1 正載入這些直播，先安全卸載釋放控制碼並避免關閉時回寫舊草稿
         folder_names = [e.folder_name for e in entries]
         if hasattr(self.app, "_unload_media_for_deleted_targets"):
-            self.app._unload_media_for_deleted_targets(targets, folder_names)
+            if self.app._unload_media_for_deleted_targets(targets, folder_names) is False:
+                return
 
         ok_cnt = 0
         deleted_paths: List[Path] = []
@@ -3663,8 +3665,8 @@ class VodLibraryWindow(tk.Toplevel):
                     self.app.vod_library_overrides.pop(fname, None)
                 self.app._save_config()
         elif deleted_paths and hasattr(self.app, "_cleanup_deleted_vod_metadata"):
-            # 即使只刪影片／彈幕，也順手清除搜尋索引中已不存在檔案的失效列
-            self.app._cleanup_deleted_vod_metadata([], deleted_paths, remove_external=False)
+            # 僅刪影片／彈幕時保留候選草稿，只清除失效路徑欄位並同步清理搜尋索引
+            self.app._cleanup_deleted_vod_metadata([], deleted_paths, remove_external=False, remove_drafts=False)
 
         self.refresh_library()
 
@@ -3810,7 +3812,8 @@ class VodLibraryWindow(tk.Toplevel):
 
         # 刪除前若分頁 1 正載入這些切片，先安全卸載釋放檔案控制碼
         if hasattr(self.app, "_unload_media_for_deleted_targets"):
-            self.app._unload_media_for_deleted_targets(targets, [])
+            if self.app._unload_media_for_deleted_targets(targets, []) is False:
+                return
 
         ok_cnt = 0
         failed: List[str] = list(rejected_unsafe)

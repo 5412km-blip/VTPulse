@@ -20196,7 +20196,7 @@ class TestInAppAutoUpdater(unittest.TestCase):
             fp_v1 = local_bridge.load_browser_extension_fingerprint(cache_path)
             self.assertTrue(fp_v1.startswith("1.2.3:"))
 
-            # 2. 模擬 popup.js 內容更新 -> 重開後正確觸發一次溫和提醒並更新基準指紋
+            # 2. 模擬 popup.js 內容更新 -> 重開後正確觸發提醒，且未點擊確認前不提前覆寫基準指紋（#129）
             (ext_dir / "popup.js").write_text("console.log('v2-updated');\n", encoding="utf-8")
             app2, logs2, banners2, statuses2 = _make_fake_app()
             reminded2 = converter.ClipperApp._run_browser_extension_update_check(
@@ -20209,10 +20209,18 @@ class TestInAppAutoUpdater(unittest.TestCase):
             self.assertEqual(banners2[0]["message"], i18n.t("bridge.ext_updated_banner"))
             self.assertEqual(len(statuses2), 1)
             self.assertEqual(statuses2[0], i18n.t("bridge.ext_updated_status"))
+            # 僅顯示橫幅尚未按確認：基準指紋應維持 fp_v1
+            self.assertEqual(local_bridge.load_browser_extension_fingerprint(cache_path), fp_v1)
+
+            # 2b. 使用者點擊確認（save_fp=True）後才更新基準指紋
+            app2._ext_update_pending_fp = banners2[0]["fingerprint"]
+            app2._ext_update_cache_path = banners2[0]["cache_path"]
+            app2._ext_update_banner = None
+            converter.ClipperApp._dismiss_browser_extension_update_banner(app2, save_fp=True)
             fp_v2 = local_bridge.load_browser_extension_fingerprint(cache_path)
             self.assertNotEqual(fp_v1, fp_v2)
 
-            # 3. 再次無變更重開 -> 不再重複提醒
+            # 3. 確認後再次無變更重開 -> 不再重複提醒
             app3, logs3, banners3, statuses3 = _make_fake_app()
             reminded3 = converter.ClipperApp._run_browser_extension_update_check(
                 app3, ext_dir=ext_dir, cache_path=cache_path
@@ -29275,6 +29283,609 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             self.assertTrue(res_multi["ok"])
             self.assertEqual(res_multi["count"], 3)
             self.assertEqual(open_db_calls, 1)
+
+    def test_s16_118_122_123_125_ui_dialogs_mcp_toml_cancel_and_hidden_owner(self) -> None:
+        """S16 #118/#122/#123/#125(視窗端)：MCP 設定重解析點與上限防護、TOML 語法／內聯衝突／多行字串、cancel_event 與異常脫敏、隱藏父視窗置頂。"""
+        import time
+        import tkinter as tk
+        import ui_dialogs
+        import version
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_dir = Path(tmp)
+            fake_py = root_dir / "python.exe"
+            fake_srv = root_dir / "vtpulse_mcp_server.py"
+            fake_py.write_bytes(b"")
+            fake_srv.write_text("# stub\n", encoding="utf-8")
+
+            # --- #118: 拒絕目標檔／父目錄／.vtpulse.bak 重解析點、超過 2 MB 上限、且備份與目標皆走 fsync 原子寫入 ---
+            cfg_json = root_dir / "claude_desktop_config.json"
+            cfg_json.write_text('{"mcpServers": {}}\n', encoding="utf-8")
+            with mock.patch.object(ui_dialogs, "is_symlink_or_reparse_point", side_effect=lambda p: Path(p) == cfg_json):
+                ok_sym, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                    ui_dialogs.MCP_TARGET_CLAUDE, config_path=cfg_json, python_exe=fake_py, server_script=fake_srv, project_root=root_dir
+                )
+                self.assertFalse(ok_sym)
+                insp_sym = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CLAUDE, config_path=cfg_json)
+                self.assertTrue(insp_sym["invalid_json"])
+
+            bak_json = cfg_json.with_name(cfg_json.name + ".vtpulse.bak")
+            with mock.patch.object(ui_dialogs, "is_symlink_or_reparse_point", side_effect=lambda p: Path(p) == bak_json):
+                ok_bak_sym, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                    ui_dialogs.MCP_TARGET_CLAUDE, config_path=cfg_json, python_exe=fake_py, server_script=fake_srv, project_root=root_dir
+                )
+                self.assertFalse(ok_bak_sym)
+
+            big_json = root_dir / "oversized.json"
+            big_json.write_bytes(b" " * (ui_dialogs._MCP_CONFIG_MAX_BYTES + 64))
+            ok_big, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CLAUDE, config_path=big_json, python_exe=fake_py, server_script=fake_srv, project_root=root_dir
+            )
+            self.assertFalse(ok_big)
+            insp_big = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CLAUDE, config_path=big_json)
+            self.assertTrue(insp_big["invalid_json"])
+
+            fsync_count = [0]
+            real_fsync = os.fsync
+
+            def _counting_fsync(fd: int) -> None:
+                fsync_count[0] += 1
+                real_fsync(fd)
+
+            with mock.patch.object(os, "fsync", side_effect=_counting_fsync):
+                ok_ok, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                    ui_dialogs.MCP_TARGET_CLAUDE, config_path=cfg_json, python_exe=fake_py, server_script=fake_srv, project_root=root_dir
+                )
+            self.assertTrue(ok_ok)
+            self.assertGreaterEqual(fsync_count[0], 2)  # .vtpulse.bak + 目標檔皆經 fsync 原子寫入
+
+            # --- #122: TOML 結構預檢（拒損壞語法與內聯表衝突）與多行字串內假區段頭保護 ---
+            bad_tomls = [
+                "[mcp_servers.vtpulse\ncommand = \"python\"\n",
+                'model = "unclosed\n',
+                "this is not valid toml syntax\n",
+                'mcp_servers = { vtpulse = { command = "python" } }\n',
+                '[mcp_servers]\nvtpulse = { command = "python" }\n',
+            ]
+            for idx, bad_txt in enumerate(bad_tomls):
+                p_bad = root_dir / f"bad_{idx}.toml"
+                p_bad.write_text(bad_txt, encoding="utf-8")
+                ok_t, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                    ui_dialogs.MCP_TARGET_CODEX, config_path=p_bad, python_exe=fake_py, server_script=fake_srv, project_root=root_dir
+                )
+                self.assertFalse(ok_t, f"Should fail-closed for bad TOML #{idx}")
+                self.assertEqual(p_bad.read_text(encoding="utf-8"), bad_txt)
+                insp_t = ui_dialogs.inspect_mcp_client_registration(ui_dialogs.MCP_TARGET_CODEX, config_path=p_bad)
+                self.assertTrue(insp_t["invalid_json"])
+
+            ml_toml = root_dir / "multiline.toml"
+            ml_orig = (
+                'prompt = """\n'
+                "[mcp_servers.vtpulse]\n"
+                'command = "fake-inside-string"\n'
+                '"""\n\n'
+                "[mcp_servers.other]\n"
+                'command = "npx"\n'
+            )
+            ml_toml.write_text(ml_orig, encoding="utf-8")
+            self.assertEqual(ui_dialogs._find_toml_section_spans(ml_orig.splitlines(), "mcp_servers.vtpulse"), [])
+            ok_ml, _ = ui_dialogs.install_vtpulse_mcp_to_client(
+                ui_dialogs.MCP_TARGET_CODEX, config_path=ml_toml, python_exe=fake_py, server_script=fake_srv, project_root=root_dir
+            )
+            self.assertTrue(ok_ml)
+            ml_after = ml_toml.read_text(encoding="utf-8")
+            self.assertIn('command = "fake-inside-string"', ml_after)
+            self.assertEqual(len(ui_dialogs._find_toml_section_spans(ml_after.splitlines(), "mcp_servers.vtpulse")), 1)
+            ok_ml_rm, _ = ui_dialogs.uninstall_vtpulse_mcp_from_client(ui_dialogs.MCP_TARGET_CODEX, config_path=ml_toml)
+            self.assertTrue(ok_ml_rm)
+            self.assertIn('command = "fake-inside-string"', ml_toml.read_text(encoding="utf-8"))
+
+            # --- #123 & #125(視窗端): AdvancedMcpDialog cancel_event + 異常脫敏恢復按鈕；AppUpdateDialog 隱藏父視窗改 topmost ---
+            tk_root = tk.Tk()
+            tk_root.withdraw()
+            try:
+                tk_root.mcp_allow_pipeline_var = tk.BooleanVar(value=False)
+                tk_root.mcp_enabled_var = tk.BooleanVar(value=False)
+                tk_root.mcp_transport_var = tk.StringVar(value="http")
+                tk_root.mcp_endpoint_var = tk.StringVar(value="http://127.0.0.1:8000/mcp")
+                tk_root._bridge_server = None
+                tk_root._advanced_mcp_window = None
+                tk_root._fit_dialog_to_content = lambda *a, **k: None
+                logs_mcp: list[str] = []
+                tk_root.log = logs_mcp.append
+
+                # 1) 異常保護與去敏感化（動態組裝假金鑰避免誤報；攔截 after 佇列確保無 mainloop 時仍決定性在主執行緒執行 _done）
+                fake_secret = "AI" + "zaSyS16TestKey9876543210"
+                dlg_mcp = ui_dialogs.AdvancedMcpDialog(tk_root)
+                try:
+                    pending_cbs: list[Any] = []
+                    cb_ready = threading.Event()
+
+                    def _capture_after(_ms: int, cb: Any) -> str:
+                        pending_cbs.append(cb)
+                        cb_ready.set()
+                        return "fake_after_id"
+
+                    with mock.patch.object(dlg_mcp, "after", side_effect=_capture_after), \
+                         mock.patch.object(
+                             ui_dialogs,
+                             "test_mcp_connection",
+                             side_effect=RuntimeError(f"boom C:\\Users\\Alice\\secret.json {fake_secret}"),
+                         ):
+                        dlg_mcp._run_mcp_test()
+                        self.assertTrue(cb_ready.wait(timeout=3.0))
+                        while pending_cbs:
+                            pending_cbs.pop(0)()
+                        tk_root.update()
+                    self.assertFalse(dlg_mcp._testing)
+                    self.assertEqual(str(dlg_mcp.test_btn.cget("state")), "normal")
+                    joined_mcp = "\n".join(logs_mcp)
+                    self.assertNotIn(fake_secret, joined_mcp)
+                    self.assertNotIn("Alice", joined_mcp)
+
+                    # 2) 關閉視窗時立即觸發 cancel_event.set()
+                    got_cancel: list[Optional[threading.Event]] = []
+                    started_evt = threading.Event()
+
+                    def _blocking_test(_tr, _ep, timeout_sec=6.0, cancel_event=None):
+                        got_cancel.append(cancel_event)
+                        started_evt.set()
+                        if cancel_event is not None:
+                            cancel_event.wait(timeout=2.0)
+                        return ui_dialogs.McpTestResult(ok=False, message="cancelled")
+
+                    with mock.patch.object(ui_dialogs, "test_mcp_connection", side_effect=_blocking_test):
+                        dlg_mcp._run_mcp_test()
+                        self.assertTrue(started_evt.wait(timeout=2.0))
+                        dlg_mcp._on_close()
+                        self.assertEqual(len(got_cancel), 1)
+                        self.assertIsNotNone(got_cancel[0])
+                        self.assertTrue(got_cancel[0].is_set())
+                finally:
+                    if dlg_mcp.winfo_exists():
+                        dlg_mcp._on_close()
+
+                # #125(視窗端): 主視窗 withdrawn 隱藏時不設 transient(owner) 並改設 topmost
+                sample_res = version.UpdateCheckResult(
+                    status=version.STATUS_UPDATE_AVAILABLE,
+                    current_version="1.0.0",
+                    latest_version="1.2.0",
+                    release_url="https://github.com/5412km-blip/VTPulse/releases/tag/v1.2.0",
+                    download_url="https://github.com/5412km-blip/VTPulse/releases/download/v1.2.0/VTPulse-1.2.0.zip",
+                    asset_name="VTPulse-1.2.0.zip",
+                )
+                upd_dlg = ui_dialogs.AppUpdateDialog(tk_root, sample_res, parent=tk_root, app_dir=root_dir)
+                try:
+                    tk_root.update()
+                    self.assertEqual(str(upd_dlg.transient()), "")
+                    self.assertTrue(bool(upd_dlg.attributes("-topmost")))
+                finally:
+                    if upd_dlg.winfo_exists():
+                        upd_dlg._on_close()
+            finally:
+                try:
+                    tk_root.destroy()
+                except Exception:
+                    pass
+
+    def test_s16_119_120_121_124_125_126_127_128_129_converter_and_library(self) -> None:
+        """S16 #119～#121/#124～#129：跨執行緒 Tk 隔離、僅本機與 400/403 契約、CDP 登入非阻塞、更新失敗回報、平行退出、刪除連動、原子寫入 ACL／快取鎖、活躍判定與插件指紋延後寫入。"""
+        import time
+        import types
+        import ui_vod_library
+        from models import HighlightClip, LocalVodEntry
+
+        # --- #119: 背景執行緒嚴禁觸碰 tk.Variable.get() ---
+        class _PoisonTkVar:
+            def __init__(self, val: Any) -> None:
+                self._val = val
+
+            def get(self) -> Any:
+                if threading.current_thread() is not threading.main_thread():
+                    raise AssertionError("Cross-thread tk.Variable.get() forbidden!")
+                return self._val
+
+        bg_app = types.SimpleNamespace(
+            _bridge_snapshot={
+                "local_only": True,
+                "default_live_quality": "720p",
+                "skip_download_confirm": True,
+                "prefer_streamlink_twitch": False,
+                "youtube_sponsorblock": True,
+                "cloud_cut_mode": True,
+                "live_from_start": True,
+                "browser": "",
+            },
+            _snap_local_only=True,
+            _snap_default_live_quality="720p",
+            _snap_skip_download_confirm=True,
+            _snap_prefer_streamlink_twitch=False,
+            _snap_youtube_sponsorblock=True,
+            _snap_cloud_cut_mode=True,
+            _snap_live_from_start=True,
+            local_only_privacy_var=_PoisonTkVar(True),
+            generic_quality_var=_PoisonTkVar("1080p"),
+            skip_download_confirm_var=_PoisonTkVar(True),
+            prefer_streamlink_twitch_var=_PoisonTkVar(False),
+            youtube_sponsorblock_var=_PoisonTkVar(True),
+            cloud_cut_mode_var=_PoisonTkVar(True),
+            live_from_start_var=_PoisonTkVar(True),
+            log_generic=mock.Mock(),
+        )
+        bg_app._read_pref_snapshot = types.MethodType(converter.ClipperApp._read_pref_snapshot, bg_app)
+        bg_app._bridge_is_local_only = types.MethodType(converter.ClipperApp._bridge_is_local_only, bg_app)
+        bg_errors: list[Exception] = []
+
+        def _check_bg_reads() -> None:
+            try:
+                assert bg_app._bridge_is_local_only() is True
+                assert converter.ClipperApp._confirm_ongoing_live_download(bg_app, "Live") is True
+                assert converter.ClipperApp._ask_confirm_new_download(bg_app, {"title": "T"}, Path(".")) == ("full", "")
+                assert bg_app._read_pref_snapshot("_snap_prefer_streamlink_twitch", "prefer_streamlink_twitch_var", True) is False
+                assert bg_app._read_pref_snapshot("_snap_youtube_sponsorblock", "youtube_sponsorblock_var", False) is True
+                assert bg_app._read_pref_snapshot("_snap_cloud_cut_mode", "cloud_cut_mode_var", False, bridge_key="cloud_cut_mode") is True
+                assert bg_app._read_pref_snapshot("_snap_live_from_start", "live_from_start_var", False, bridge_key="live_from_start") is True
+            except Exception as exc:
+                bg_errors.append(exc)
+
+        th_bg = threading.Thread(target=_check_bg_reads)
+        th_bg.start()
+        th_bg.join(timeout=3.0)
+        self.assertEqual(bg_errors, [])
+
+        # --- #120: _queue_bridge_url 保留 ValueError 與 403 local_only_blocked、背景解析縮圖／頭像、UI 不清空輸入框、_bridge_check_live_url 不外連 ---
+        q_app = types.SimpleNamespace(
+            _bridge_snapshot={"local_only": True, "browser": ""},
+            _snap_local_only=True,
+            _active_live_records_snapshot=lambda: [],
+            log=mock.Mock(),
+        )
+        q_app._bridge_is_local_only = types.MethodType(converter.ClipperApp._bridge_is_local_only, q_app)
+        res_403 = converter.ClipperApp._queue_bridge_url(q_app, {"url": "https://www.youtube.com/watch?v=abc12345678", "action": "download_video", "mode": "direct"})
+        self.assertIsInstance(res_403, dict)
+        self.assertEqual(res_403.get("http_status"), 403)
+        self.assertTrue(res_403.get("local_only_blocked"))
+
+        with mock.patch.object(converter, "probe_is_live_stream") as mock_probe_live:
+            self.assertFalse(converter.ClipperApp._bridge_check_live_url(q_app, "https://www.youtube.com/watch?v=abc12345678"))
+            mock_probe_live.assert_not_called()
+
+        # 非本機模式下：_queue_bridge_url 保留 ValueError（400）並於呼叫執行緒（非主執行緒）解析縮圖
+        q_app2 = types.SimpleNamespace(
+            _bridge_snapshot={"local_only": False, "browser": ""},
+            _snap_local_only=False,
+            after=lambda _ms, cb: cb(),
+            _handle_bridge_url=lambda _d: (_ for _ in ()).throw(ValueError("bad param")),
+        )
+        q_app2._bridge_is_local_only = types.MethodType(converter.ClipperApp._bridge_is_local_only, q_app2)
+        with self.assertRaises(ValueError):
+            converter.ClipperApp._queue_bridge_url(q_app2, {"url": "https://example.com/v", "action": "download_video", "mode": "direct"})
+
+        resolve_threads: list[threading.Thread] = []
+        dispatched_payloads: list[dict[str, Any]] = []
+        q_app3 = types.SimpleNamespace(
+            _bridge_snapshot={"local_only": False, "browser": ""},
+            _snap_local_only=False,
+            after=lambda _ms, cb: cb(),
+            _handle_bridge_url=lambda d: (dispatched_payloads.append(dict(d)), "ok_bg")[1],
+        )
+        q_app3._bridge_is_local_only = types.MethodType(converter.ClipperApp._bridge_is_local_only, q_app3)
+
+        def _fake_thumb_resolve(*a, **k):
+            resolve_threads.append(threading.current_thread())
+            return ("https://cdn.example.com/thumb.jpg", "ThumbTitle")
+
+        with mock.patch.object(converter, "resolve_video_thumbnail_url", side_effect=_fake_thumb_resolve):
+            th_res_box: list[Any] = []
+            t_bridge = threading.Thread(
+                target=lambda: th_res_box.append(
+                    converter.ClipperApp._queue_bridge_url(
+                        q_app3,
+                        {"url": "https://www.youtube.com/watch?v=abc12345678", "action": "download_thumbnail", "mode": "direct"},
+                    )
+                )
+            )
+            t_bridge.start()
+            t_bridge.join(timeout=3.0)
+        self.assertEqual(th_res_box, ["ok_bg"])
+        self.assertEqual(len(resolve_threads), 1)
+        self.assertIsNot(resolve_threads[0], threading.main_thread())
+        self.assertTrue(dispatched_payloads[0].get("_resolved_in_bg"))
+
+        # _bridge_export_clips 無本機原片於僅本機模式回 403
+        exp_app = types.SimpleNamespace(
+            _shutdown_started=False,
+            _bridge_is_tab1_busy=lambda: False,
+            clips=[HighlightClip(start_time=0.0, end_time=10.0, title="c1", is_highlight=True, reason="r", peak_sec=5.0, selected=True)],
+            _snapshot_pipeline_params=lambda: {"video_path": "", "vod_url": "https://www.youtube.com/watch?v=abc12345678", "local_only": True},
+            _bridge_snapshot={"local_only": True},
+            _snap_local_only=True,
+            after=lambda _ms, cb: cb(),
+        )
+        exp_res = converter.ClipperApp._bridge_export_clips(exp_app, {"format": "clips"})
+        self.assertEqual(exp_res.get("http_status"), 403)
+        self.assertTrue(exp_res.get("local_only_blocked"))
+
+        # UI 分頁 1/4/5 僅本機模式攔截且不清空輸入框
+        fake_text_box = types.SimpleNamespace(
+            val="https://www.youtube.com/watch?v=keep_me_1234\n",
+            get=lambda *_a: "https://www.youtube.com/watch?v=keep_me_1234\n",
+            delete=mock.Mock(),
+        )
+        ui_dl_app = types.SimpleNamespace(
+            _bridge_snapshot={"local_only": True},
+            _snap_local_only=True,
+            _vod_cancel_token=None,
+            _media_dl_running=False,
+            _batch_running=False,
+            _step1_running=False,
+            url_var=mock.Mock(get=lambda: "https://www.youtube.com/watch?v=keep_me_1234"),
+            generic_url_text=fake_text_box,
+            media_url_text=fake_text_box,
+            video_var=mock.Mock(get=lambda: ""),
+        )
+        with mock.patch.object(converter.messagebox, "showwarning") as mock_warn:
+            converter.ClipperApp.run_download_and_load(ui_dl_app)
+            converter.ClipperApp.run_generic_download(ui_dl_app)
+            converter.ClipperApp.run_media_download(ui_dl_app)
+            converter.ClipperApp.run_full_pipeline(ui_dl_app)
+            self.assertEqual(mock_warn.call_count, 4)
+            fake_text_box.delete.assert_not_called()
+            ui_dl_app.url_var.set.assert_not_called()
+
+        # --- #121: run_open_cdp_login 與 run_test_yt_login 僅本機攔截、背景啟動不洩 profile_dir、異常脫敏 ---
+        cdp_logs: list[str] = []
+        cdp_app = types.SimpleNamespace(
+            _bridge_snapshot={"local_only": True},
+            _snap_local_only=True,
+            _get_selected_browser=lambda: "cdp_chrome",
+            _cdp_login_launching=False,
+            _yt_login_testing=False,
+            _shutdown_started=False,
+            winfo_exists=lambda: True,
+            log=cdp_logs.append,
+            after=lambda _ms, cb: cb(),
+            _run_in_thread=lambda fn: fn(),
+        )
+        with mock.patch.object(converter.messagebox, "showwarning") as mock_cdp_w, \
+             mock.patch.object(converter, "launch_cdp_login_browser") as mock_launch, \
+             mock.patch.object(converter, "test_browser_yt_login") as mock_test_login:
+            converter.ClipperApp.run_open_cdp_login(cdp_app)
+            converter.ClipperApp.run_test_yt_login(cdp_app)
+            self.assertEqual(mock_cdp_w.call_count, 2)
+            mock_launch.assert_not_called()
+            mock_test_login.assert_not_called()
+
+        cdp_app._bridge_snapshot = {"local_only": False}
+        cdp_app._snap_local_only = False
+        fake_prof = Path("C:/Users/SecretUser/AppData/Local/vtp_cdp_profile")
+        with mock.patch.object(converter, "launch_cdp_login_browser", side_effect=RuntimeError(f"fail {fake_prof}")), \
+             mock.patch.object(converter.messagebox, "showerror") as mock_cdp_err:
+            converter.ClipperApp.run_open_cdp_login(cdp_app)
+            self.assertFalse(cdp_app._cdp_login_launching)
+            mock_cdp_err.assert_called_once()
+            self.assertNotIn("SecretUser", mock_cdp_err.call_args[0][1])
+
+        with mock.patch.object(converter, "test_browser_yt_login", side_effect=RuntimeError(f"err {fake_prof}")), \
+             mock.patch.object(converter.messagebox, "showwarning") as mock_yt_w:
+            converter.ClipperApp.run_test_yt_login(cdp_app)
+            self.assertFalse(cdp_app._yt_login_testing)
+            mock_yt_w.assert_called_once()
+            self.assertNotIn("SecretUser", mock_yt_w.call_args[0][1])
+
+        # --- #124: 啟動讀取 cache/update_last_error.json、脫敏回報並移除 ---
+        with tempfile.TemporaryDirectory() as td_str:
+            td = Path(td_str)
+            marker = td / "update_last_error.json"
+            marker.write_text(
+                json.dumps(
+                    {
+                        "timestamp": "2026-12-30T08:00:00Z",
+                        "message": "proxy https://alice:secretpass@proxy.local failed at C:\\Users\\Bob\\vtp",
+                        "rolled_back": True,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            upd_logs: list[str] = []
+            upd_banners: list[str] = []
+            upd_app = types.SimpleNamespace(
+                _shutdown_started=False,
+                log=upd_logs.append,
+                status_var=mock.Mock(),
+                _show_update_error_banner=upd_banners.append,
+            )
+            self.assertTrue(converter.ClipperApp._check_last_update_error_marker(upd_app, marker_path=marker))
+            self.assertFalse(marker.exists())
+            self.assertEqual(len(upd_logs), 1)
+            self.assertEqual(len(upd_banners), 1)
+            self.assertNotIn("secretpass", upd_logs[0])
+            self.assertNotIn("Bob", upd_logs[0])
+
+            # 重解析點拒絕讀取亦不誤刪
+            sym_marker = td / "sym_err.json"
+            sym_marker.write_text('{"message":"x"}', encoding="utf-8")
+            with mock.patch.object(converter, "is_symlink_or_reparse_point", side_effect=lambda p: Path(p) == sym_marker):
+                self.assertFalse(converter.ClipperApp._check_last_update_error_marker(upd_app, marker_path=sym_marker))
+            self.assertTrue(sym_marker.is_file())
+
+            # --- #125(退出端): _shutdown_and_exit 平行取消多路活躍側錄 ---
+            slow_cancelled: list[int] = []
+
+            def _make_slow_tok(idx: int):
+                def _cancel() -> None:
+                    time.sleep(0.35)
+                    slow_cancelled.append(idx)
+                return types.SimpleNamespace(cancel=_cancel)
+
+            exit_app = types.SimpleNamespace(
+                shutting_down=False,
+                _shutdown_started=False,
+                _save_clips_draft=lambda: None,
+                _batch_stop_event=threading.Event(),
+                _srt_stop_evt=threading.Event(),
+                _step1_cancel_event=threading.Event(),
+                _bridge_stream_lock=threading.Lock(),
+                _bridge_stream_queue=[],
+                _bridge_media_lock=threading.Lock(),
+                _bridge_media_tokens={},
+                _active_live_records_snapshot=lambda: [{"token": _make_slow_tok(i)} for i in range(3)],
+                _stop_local_bridge=lambda silent=True: None,
+                _save_config=lambda: None,
+                _save_transcript_cache=lambda: None,
+                quit=lambda: None,
+                destroy=lambda: None,
+            )
+            t0 = time.monotonic()
+            with mock.patch.object(converter.ClipperApp, "_cancel_pending_after_and_bindings"), \
+                 mock.patch.object(converter.ClipperApp, "_cleanup_owned_subprocesses"):
+                converter.ClipperApp._shutdown_and_exit(exit_app)
+            elapsed = time.monotonic() - t0
+            self.assertEqual(sorted(slow_cancelled), [0, 1, 2])
+            self.assertLess(elapsed, 0.95)  # 3 x 0.35s 平行執行應顯著小於循序 1.05s
+
+            # --- #126: 卸載關閉剪裁視窗／Qt 子行程、共用資料夾部分刪除精確比對、忙碌中止刪除、video_only 保留草稿 ---
+            shared_dir = td / "shared_vod"
+            shared_dir.mkdir()
+            vid_a = shared_dir / "stream_a.mp4"
+            vid_b = shared_dir / "stream_b.mp4"
+            chat_a = shared_dir / "stream_a.live_chat.json"
+            clip_x = td / "clip_x.mp4"
+            for fp in (vid_a, vid_b, chat_a, clip_x):
+                fp.write_bytes(b"data")
+
+            closed_trim = [0]
+            unload_app = types.SimpleNamespace(
+                _current_vod_folder="shared_vod",
+                video_var=types.SimpleNamespace(get=lambda: str(vid_b)),
+                chat_var=types.SimpleNamespace(get=lambda: ""),
+                sub_var=types.SimpleNamespace(get=lambda: ""),
+                clips=[HighlightClip(start_time=0.0, end_time=5.0, title="c", is_highlight=True, reason="r", peak_sec=2.0, source_clip_path=clip_x)],
+                _active_qt_trim_proc=types.SimpleNamespace(poll=lambda: None),
+                _active_qt_trim_key=(os.path.normcase(str(vid_a.resolve())), 0, 0.0, 5.0, False),
+                _active_tk_trim_dialog=None,
+                _active_tk_trim_key=None,
+                _clear_loaded_media=mock.Mock(return_value=True),
+                _close_active_local_trim_instance=lambda: closed_trim.__setitem__(0, closed_trim[0] + 1),
+            )
+            # 僅刪 vid_a（共用資料夾內他檔）：不誤卸載載入中的 vid_b，但會關閉匹配 vid_a 的 Qt 剪裁子行程
+            self.assertTrue(converter.ClipperApp._unload_media_for_deleted_targets(unload_app, [vid_a], ["shared_vod"]))
+            unload_app._clear_loaded_media.assert_not_called()
+            self.assertEqual(closed_trim[0], 1)
+
+            # 命中 clips[*].source_clip_path 且忙碌（_clear_loaded_media 回 False）-> 回傳 False 讓直播庫中止刪除
+            unload_app._clear_loaded_media = mock.Mock(return_value=False)
+            self.assertFalse(converter.ClipperApp._unload_media_for_deleted_targets(unload_app, [clip_x], []))
+
+            busy_lib_app = types.SimpleNamespace(
+                out_dir_var=types.SimpleNamespace(get=lambda: str(td)),
+                log=mock.Mock(),
+                _unload_media_for_deleted_targets=mock.Mock(return_value=False),
+            )
+            busy_lib_self = types.SimpleNamespace(
+                app=busy_lib_app,
+                clip_tree=types.SimpleNamespace(selection=lambda: ("0",)),
+                _current_clips=[(clip_x, None)],
+                _clip_meta_cache={},
+                _ask_fitted_confirmation=lambda *a, **k: True,
+                refresh_library=mock.Mock(),
+                _show_delete_failed_dialog=mock.Mock(),
+            )
+            ui_vod_library.VodLibraryWindow._delete_selected_clips(busy_lib_self)
+            self.assertTrue(clip_x.is_file())  # 忙碌時已中止刪除
+
+            # _cleanup_deleted_vod_metadata(remove_drafts=False) 保留草稿僅清失效路徑欄位
+            draft_p = td / "clips_drafts.json"
+            draft_p.write_text(
+                json.dumps(
+                    {
+                        "last_vod_key": "shared_vod",
+                        "drafts": {
+                            "shared_vod": {
+                                "vod_folder": "shared_vod",
+                                "video_path": str(vid_a),
+                                "chat_path": str(chat_a),
+                                "clips": [{"title": "keep_me"}],
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            meta_app = types.SimpleNamespace(
+                _get_clips_draft_file=lambda: draft_p,
+                log=mock.Mock(),
+            )
+            meta_app._load_clips_drafts_store = types.MethodType(converter.ClipperApp._load_clips_drafts_store, meta_app)
+            meta_app._save_clips_drafts_store = types.MethodType(converter.ClipperApp._save_clips_drafts_store, meta_app)
+            st_meta = converter.ClipperApp._cleanup_deleted_vod_metadata(
+                meta_app, [], [vid_a], remove_external=False, remove_drafts=False, search_db_path=td / "s.db"
+            )
+            self.assertEqual(st_meta["drafts_removed"], 0)
+            self.assertEqual(st_meta["drafts_updated"], 1)
+            draft_after = json.loads(draft_p.read_text(encoding="utf-8"))
+            self.assertIn("shared_vod", draft_after["drafts"])
+            self.assertEqual(draft_after["drafts"]["shared_vod"]["video_path"], "")
+            self.assertEqual(draft_after["drafts"]["shared_vod"]["chat_path"], str(chat_a))
+
+            # --- #127: _atomic_write_text 拒重解析點＋tighten_acl、損毀草稿備份時間戳、transcript_cache 鎖保護 ---
+            acl_target = td / "cfg_acl.json"
+            with mock.patch("local_bridge._tighten_file_acl_best_effort") as mock_acl:
+                converter._atomic_write_text(acl_target, '{"ok": true}\n', tighten_acl=True)
+                self.assertGreaterEqual(mock_acl.call_count, 1)
+            with mock.patch.object(converter, "is_symlink_or_reparse_point", side_effect=lambda p: Path(p) == acl_target):
+                with self.assertRaises(OSError):
+                    converter._atomic_write_text(acl_target, '{"x": 1}')
+
+            bad_draft = td / "bad_drafts.json"
+            bad_draft.write_text("{corrupt", encoding="utf-8")
+            bad_draft_app = types.SimpleNamespace(_get_clips_draft_file=lambda: bad_draft, log=mock.Mock())
+            res_bad_d = converter.ClipperApp._load_clips_drafts_store(bad_draft_app)
+            self.assertEqual(res_bad_d, {"last_vod_key": "", "drafts": {}})
+            self.assertTrue(any(".corrupt." in f.name for f in td.iterdir()))
+
+            tc_path = td / "tc.json"
+            tc_app = types.SimpleNamespace(
+                transcript_cache={"k1": ["whisper", "hello"]},
+                _transcript_cache_lock=threading.Lock(),
+                log=mock.Mock(),
+            )
+            tc_app._get_transcript_cache_lock = types.MethodType(converter.ClipperApp._get_transcript_cache_lock, tc_app)
+            with mock.patch.object(converter, "TRANSCRIPT_CACHE_PATH", tc_path):
+                converter.ClipperApp._save_transcript_cache(tc_app)
+            self.assertEqual(json.loads(tc_path.read_text(encoding="utf-8")), {"k1": ["whisper", "hello"]})
+
+            # --- #128: _has_active_background_tasks 涵蓋 _step2_running 與 relay_pipeline ---
+            idle_app = types.SimpleNamespace(_step2_running=True)
+            self.assertTrue(converter.ClipperApp._has_active_background_tasks(idle_app))
+            relay_app = types.SimpleNamespace(
+                _step2_running=False,
+                relay_pipeline=types.SimpleNamespace(
+                    get_status=lambda refresh_evidence=False: {"ok": True, "jobs": [{"status": "running"}]}
+                ),
+            )
+            self.assertTrue(converter.ClipperApp._has_active_background_tasks(relay_app))
+            relay_done_app = types.SimpleNamespace(
+                _step2_running=False,
+                relay_pipeline=types.SimpleNamespace(
+                    get_status=lambda refresh_evidence=False: {"ok": True, "jobs": [{"status": "done"}]}
+                ),
+            )
+            self.assertFalse(converter.ClipperApp._has_active_background_tasks(relay_done_app))
+
+            # --- #129: _dismiss_browser_extension_update_banner 寫入失敗記溫和日誌 ---
+            fp_logs: list[str] = []
+            fp_app = types.SimpleNamespace(
+                _ext_update_pending_fp="1.0.0:abc",
+                _ext_update_cache_path=td / "ext_fp.json",
+                _ext_update_banner=None,
+                log=fp_logs.append,
+            )
+            with mock.patch.object(converter, "save_browser_extension_fingerprint", return_value=False):
+                converter.ClipperApp._dismiss_browser_extension_update_banner(fp_app, save_fp=True)
+            self.assertEqual(len(fp_logs), 1)
 
 
 if __name__ == "__main__":

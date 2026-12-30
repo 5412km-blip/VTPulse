@@ -16,6 +16,7 @@ import math
 import os
 import queue
 import re
+import stat
 import unicodedata
 import shutil
 import subprocess
@@ -200,7 +201,58 @@ from trim_shortcuts import (
     align_live_marker_interval,
     partition_bridge_markers_for_segment,
 )
-from auth_cdp import find_chromium_executable
+from auth_cdp import (
+    find_chromium_executable,
+    is_symlink_or_reparse_point,
+    sanitize_cdp_log_text,
+)
+
+_MAX_JSON_STATE_FILE_BYTES = 16 * 1024 * 1024  # 設定檔／草稿／快取讀取上限（16 MB）
+_MAX_UPDATE_ERROR_MARKER_BYTES = 256 * 1024    # 更新錯誤標記檔讀取上限（256 KB）
+_FALLBACK_TRANSCRIPT_CACHE_LOCK = threading.Lock()
+
+
+def _safe_inst_attr(obj: Any, name: str, default: Any = None) -> Any:
+    """安全讀取實例屬性，避免未完成 __init__ 的 tk.Tk.__new__ 物件觸發 __getattr__ 無限遞迴。"""
+    d = getattr(obj, "__dict__", None)
+    if isinstance(d, dict) and name in d:
+        return d[name]
+    if isinstance(obj, tk.Misc) and not (isinstance(d, dict) and "tk" in d):
+        return default
+    try:
+        return getattr(obj, name, default)
+    except RecursionError:
+        return default
+
+
+def _validate_state_file_no_reparse(path: Path) -> None:
+    """檢查目標設定／狀態檔與其父目錄是否為符號連結或 Windows 重解析點。"""
+    p = Path(path)
+    if is_symlink_or_reparse_point(p):
+        raise OSError("Refusing to access symlink or reparse point file")
+    if is_symlink_or_reparse_point(p.parent):
+        raise OSError("Refusing to access symlink or reparse point parent directory")
+
+
+def _read_bounded_utf8_text(
+    path: Path,
+    *,
+    max_bytes: int = _MAX_JSON_STATE_FILE_BYTES,
+    errors: str = "strict",
+) -> str:
+    """安全讀取受上限保護的 UTF-8 文字檔（拒符號連結／重解析點、非一般檔與超限大檔）。"""
+    p = Path(path)
+    _validate_state_file_no_reparse(p)
+    st = os.lstat(str(p))
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Target path is not a regular file")
+    if st.st_size > max_bytes:
+        raise ValueError(f"File exceeds size limit ({max_bytes} bytes)")
+    with open(p, "rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"File exceeds size limit ({max_bytes} bytes)")
+    return raw.decode("utf-8-sig", errors=errors)
 
 
 def _download_history_path_key(path: Path) -> str:
@@ -219,24 +271,40 @@ def _mark_deleted_download_history(
             history[idx] = ("_deleted", "", Path())
 
 
-def _atomic_write_text(target: Path, content: str) -> None:
-    """以同目錄暫存檔＋flush/fsync＋os.replace 原子寫入文字檔，遇 Windows 暫時鎖檔自動短間隔重試，異常時清理殘留 .tmp。"""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target.with_name(f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+def _atomic_write_text(target: Path, content: str, *, tighten_acl: bool = False) -> None:
+    """以符號連結／重解析點防護＋同目錄唯一暫存檔＋flush/fsync＋os.replace 原子寫入文字檔，必要時收緊檔案 ACL。"""
+    p = Path(target)
+    _validate_state_file_no_reparse(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _validate_state_file_no_reparse(p)
+    tmp_path = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp")
     try:
         with open(tmp_path, "w", encoding="utf-8") as fh:
             fh.write(content)
             fh.flush()
             os.fsync(fh.fileno())
+        if tighten_acl:
+            try:
+                from local_bridge import _tighten_file_acl_best_effort
+                _tighten_file_acl_best_effort(tmp_path)
+            except Exception:
+                pass
+        _validate_state_file_no_reparse(p)
         max_attempts = 4
         for attempt in range(max_attempts):
             try:
-                os.replace(tmp_path, target)
+                os.replace(tmp_path, p)
                 break
             except (PermissionError, OSError):
                 if attempt >= max_attempts - 1:
                     raise
                 time.sleep(0.05)
+        if tighten_acl:
+            try:
+                from local_bridge import _tighten_file_acl_best_effort
+                _tighten_file_acl_best_effort(p)
+            except Exception:
+                pass
     except Exception:
         try:
             if tmp_path.exists():
@@ -317,21 +385,24 @@ def _safe_get_tk_float(
 
 
 def _backup_corrupt_file(path: Path) -> Optional[Path]:
-    """將損毀的設定／狀態檔備份為同目錄 .corrupt.<timestamp>.bak，防止後續自動存檔覆寫原檔。"""
-    if not path.is_file():
+    """將損毀的設定／狀態檔備份為同目錄 .corrupt.<timestamp>.bak，防止後續自動存檔覆寫原檔（拒重解析點）。"""
+    p = Path(path)
+    if is_symlink_or_reparse_point(p) or is_symlink_or_reparse_point(p.parent):
+        return None
+    if not p.is_file():
         return None
     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
-    cand = path.with_name(f"{path.name}.corrupt.{ts}.bak")
+    cand = p.with_name(f"{p.name}.corrupt.{ts}.bak")
     seq = 1
     while cand.exists() and seq < 1000:
-        cand = path.with_name(f"{path.name}.corrupt.{ts}_{seq}.bak")
+        cand = p.with_name(f"{p.name}.corrupt.{ts}_{seq}.bak")
         seq += 1
     try:
-        shutil.copy2(path, cand)
+        shutil.copy2(p, cand)
         return cand
     except Exception:
         try:
-            cand.write_bytes(path.read_bytes())
+            cand.write_bytes(p.read_bytes())
             return cand
         except Exception:
             return None
@@ -1275,6 +1346,16 @@ class ClipperApp(tk.Tk):
         self._generic_undo_stack: List[List[GenericDownloadTask]] = []
         self._srt_undo_stack: List[List[dict[str, Any]]] = []
         self.transcript_cache: dict[str, list[str]] = {}
+        self._transcript_cache_lock = threading.Lock()
+        self._cdp_login_launching: bool = False
+        self._yt_login_testing: bool = False
+        self._snap_local_only: bool = False
+        self._snap_prefer_streamlink_twitch: bool = True
+        self._snap_youtube_sponsorblock: bool = False
+        self._snap_skip_download_confirm: bool = False
+        self._snap_default_live_quality: str = "best"
+        self._snap_cloud_cut_mode: bool = False
+        self._snap_live_from_start: bool = False
         self._selected_clip_idx: Optional[int] = None
         self.batch_jobs: List[BatchJob] = []
         self._batch_window: Optional[BatchQueueWindow] = None
@@ -1309,8 +1390,7 @@ class ClipperApp(tk.Tk):
         self._event_planner_window: Optional[Any] = None
         self.live_scheduler = LiveScheduleManager(
             on_trigger_record=self._on_scheduled_live_triggered,
-            is_local_only=lambda: bool(getattr(self, "local_only_privacy_var", tk.BooleanVar(value=False)).get())
-            or (os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"),
+            is_local_only=self._bridge_is_local_only,
             get_max_concurrent=lambda: int(getattr(self, "MAX_CONCURRENT_LIVE_RECORDS", 3) or 3),
             get_active_live_count=lambda: len(self._active_live_records_snapshot()),
             on_change=self._notify_event_planner_refresh,
@@ -1512,6 +1592,8 @@ class ClipperApp(tk.Tk):
         self._config_load_failed_io: bool = False
         self._build_ui()
         self._load_config()
+        self._bind_pref_snapshot_traces()
+        self._sync_thread_safe_pref_snapshots()
         os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = "1" if bool(self.local_only_privacy_var.get()) else "0"
         apply_window_icon(self, Path(__file__).resolve().parent)
         self._apply_ui_theme(save=False)
@@ -1542,6 +1624,7 @@ class ClipperApp(tk.Tk):
         self.after_idle(self._schedule_cuda_runtime_startup_prompt)
         self.after_idle(self._schedule_env_check_startup_prompt)
         self.after(2500, self._schedule_startup_update_check)
+        self.after(500, self._check_last_update_error_marker)
         self.after(600, self._schedule_browser_extension_update_check)
         self.after(800, self._start_live_scheduler_if_allowed)
         self._last_clip_prune_ts: float = 0.0
@@ -1571,21 +1654,25 @@ class ClipperApp(tk.Tk):
             if not TRANSCRIPT_CACHE_PATH.is_file():
                 return
             try:
-                data = json.loads(TRANSCRIPT_CACHE_PATH.read_text(encoding="utf-8"))
+                raw_txt = _read_bounded_utf8_text(TRANSCRIPT_CACHE_PATH, max_bytes=_MAX_JSON_STATE_FILE_BYTES)
+                data = json.loads(raw_txt)
                 if isinstance(data, dict):
                     def _apply_cache(loaded: dict[str, Any] = data) -> None:
                         if getattr(self, "_shutdown_started", False):
                             return
-                        if self.transcript_cache:
-                            merged = dict(loaded)
-                            merged.update(self.transcript_cache)
-                            self.transcript_cache = merged
-                        else:
-                            self.transcript_cache = loaded
-                        self.log(tr_log(f"[快取] 已載入 {len(self.transcript_cache)} 筆本機 Whisper 逐字稿快取。"))
+                        lock = ClipperApp._get_transcript_cache_lock(self)
+                        with lock:
+                            if self.transcript_cache:
+                                merged = dict(loaded)
+                                merged.update(self.transcript_cache)
+                                self.transcript_cache = merged
+                            else:
+                                self.transcript_cache = loaded
+                            cache_cnt = len(self.transcript_cache)
+                        self.log(tr_log(f"[快取] 已載入 {cache_cnt} 筆本機 Whisper 逐字稿快取。"))
                     _safe_after0(_apply_cache)
             except Exception as exc:
-                _safe_after0(lambda e=exc: self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{e}")))
+                _safe_after0(lambda e=sanitize_cdp_log_text(exc): self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{e}")))
 
         self._run_in_thread(_bg_load_cache)
         try:
@@ -4236,8 +4323,12 @@ class ClipperApp(tk.Tk):
         except (tk.TclError, RuntimeError):
             pass
 
-        snap_prefer_sl = bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True
-        snap_yt_sb = bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False
+        snap_prefer_sl = bool(
+            ClipperApp._read_pref_snapshot(self, "_snap_prefer_streamlink_twitch", "prefer_streamlink_twitch_var", True)
+        )
+        snap_yt_sb = bool(
+            ClipperApp._read_pref_snapshot(self, "_snap_youtube_sponsorblock", "youtube_sponsorblock_var", False)
+        )
 
         def _live_worker() -> None:
             rec_ok = False
@@ -4981,6 +5072,9 @@ class ClipperApp(tk.Tk):
 
     def run_generic_download(self) -> None:
         """進佇列前先檢查時間軸重疊／超長並確認檔名（支援返回上一步），確認後排進佇列並自動開始下載"""
+        if ClipperApp._is_local_only_active(self):
+            messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.download_blocked"))
+            return
         raw_urls_snapshot = self.generic_url_text.get("1.0", "end").strip()
         urls = parse_urls_from_text(raw_urls_snapshot)
         if not urls:
@@ -5061,27 +5155,37 @@ class ClipperApp(tk.Tk):
 
     def _confirm_ongoing_live_download(self, title: str) -> bool:
         """偵測到正在開台中的直播時跳出警示確認（若使用者已關閉下載前確認則直接錄製並寫入日誌）"""
-        if bool(self.skip_download_confirm_var.get()):
+        if bool(ClipperApp._read_pref_snapshot(self, "_snap_skip_download_confirm", "skip_download_confirm_var", False)):
             self.log_generic(tr_log(f"[平行直播側錄] 偵測到「{title}」正在直播中，依設定自動免確認開始錄製。"))
             return True
         res = [False]
         done = threading.Event()
 
         def _ask() -> None:
-            res[0] = bool(
-                messagebox.askyesno(
-                    tr_log("偵測到正在直播中"),
-                    tr_log(f"⚠️ 偵測到「{title}」目前正在直播中（尚未關台）！\n\n"
-                    "直接下載可能會持續錄影直到直播結束並佔用大量硬碟空間。\n"
-                    "確定仍要繼續下載嗎？"),
+            try:
+                if getattr(self, "_shutdown_started", False):
+                    return
+                if hasattr(self, "skip_download_confirm_var") and bool(self.skip_download_confirm_var.get()):
+                    res[0] = True
+                    return
+                res[0] = bool(
+                    messagebox.askyesno(
+                        tr_log("偵測到正在直播中"),
+                        tr_log(f"⚠️ 偵測到「{title}」目前正在直播中（尚未關台）！\n\n"
+                        "直接下載可能會持續錄影直到直播結束並佔用大量硬碟空間。\n"
+                        "確定仍要繼續下載嗎？"),
+                    )
                 )
-            )
-            done.set()
+            finally:
+                done.set()
 
         if threading.current_thread() is threading.main_thread():
             _ask()
         else:
-            self.after(0, _ask)
+            try:
+                self.after(0, _ask)
+            except (tk.TclError, RuntimeError):
+                return False
             done.wait()
         return res[0]
 
@@ -6035,6 +6139,9 @@ class ClipperApp(tk.Tk):
 
     def run_media_download(self) -> None:
         """執行分頁 3 圖片／GIF 下載（開始下載後自動清空網址欄位）"""
+        if ClipperApp._is_local_only_active(self):
+            messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.download_blocked"))
+            return
         if self._media_dl_running:
             messagebox.showinfo(tr_log("提示"), tr_log("圖片 / GIF 下載正在執行中，請稍候！"))
             return
@@ -6707,6 +6814,155 @@ class ClipperApp(tk.Tk):
         )
         self._update_dialog_window = dlg
         return dlg
+
+    def _check_last_update_error_marker(self, marker_path: Optional[Path] = None) -> bool:
+        """啟動時安全檢查 cache/update_last_error.json，若上次自動更新失敗則脫敏記錄日誌並顯示非阻斷提醒後刪除標記檔。"""
+        if getattr(self, "_shutdown_started", False):
+            return False
+        if marker_path is None:
+            if os.environ.get("VTPULSE_TEST_MODE", "").strip() == "1":
+                return False
+            app_name = Path(sys.argv[0] or "").name.lower()
+            if "test_gui_smoke" in app_name or "unittest" in sys.modules or "pytest" in sys.modules:
+                return False
+
+        target = (
+            Path(marker_path)
+            if marker_path is not None
+            else (Path(__file__).resolve().parent / "cache" / "update_last_error.json")
+        )
+        try:
+            _validate_state_file_no_reparse(target)
+        except OSError as exc:
+            if hasattr(self, "log"):
+                self.log(tr_log(f"[自動更新] 已略過異常更新錯誤標記檔：{sanitize_cdp_log_text(exc)}"))
+            return False
+
+        if not target.is_file():
+            return False
+
+        from version import sanitize_update_error_message
+
+        try:
+            raw_text = _read_bounded_utf8_text(target, max_bytes=_MAX_UPDATE_ERROR_MARKER_BYTES)
+        except Exception as exc:
+            if hasattr(self, "log"):
+                self.log(tr_log(f"[自動更新] 無法讀取上次更新錯誤標記檔（已略過）：{sanitize_cdp_log_text(exc)}"))
+            try:
+                if not is_symlink_or_reparse_point(target):
+                    target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+        try:
+            payload = json.loads(raw_text)
+        except Exception as exc:
+            if hasattr(self, "log"):
+                self.log(tr_log(f"[自動更新] 上次更新錯誤標記檔格式異常：{sanitize_cdp_log_text(exc)}"))
+            try:
+                if not is_symlink_or_reparse_point(target):
+                    target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+        if not isinstance(payload, dict):
+            try:
+                if not is_symlink_or_reparse_point(target):
+                    target.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return False
+
+        raw_ts = str(payload.get("timestamp") or "").replace("\r", " ").replace("\n", " ").strip()[:40]
+        ts_disp = raw_ts or "-"
+        safe_msg = sanitize_update_error_message(payload.get("message") or "unknown", max_len=240)
+        rolled_back = bool(payload.get("rolled_back", True))
+        banner_key = (
+            "update_dlg.last_error_banner_rolled_back"
+            if rolled_back
+            else "update_dlg.last_error_banner_no_rollback"
+        )
+        notice_text = t(banner_key, time=ts_disp, error=safe_msg)
+
+        if hasattr(self, "log"):
+            self.log(notice_text)
+        if hasattr(self, "status_var") and self.status_var is not None:
+            try:
+                self.status_var.set(t("update_dlg.last_error_status"))
+            except (tk.TclError, RuntimeError):
+                pass
+        if hasattr(self, "_show_update_error_banner"):
+            try:
+                self._show_update_error_banner(notice_text)
+            except Exception:
+                pass
+
+        try:
+            if not is_symlink_or_reparse_point(target):
+                target.unlink(missing_ok=True)
+        except OSError as exc:
+            if hasattr(self, "log"):
+                self.log(tr_log(f"[自動更新] 移除更新錯誤標記檔失敗：{sanitize_cdp_log_text(exc)}"))
+        return True
+
+    def _show_update_error_banner(self, message: str) -> None:
+        """在主視窗頂部顯示非阻斷的上次更新失敗／回滾提醒條。"""
+        old = getattr(self, "_update_error_banner", None)
+        if old is not None:
+            self._update_error_banner = None
+            try:
+                if old.winfo_exists():
+                    old.destroy()
+            except (tk.TclError, RuntimeError):
+                pass
+        if not hasattr(self, "notebook"):
+            return
+        try:
+            if hasattr(self, "winfo_exists") and not self.winfo_exists():
+                return
+        except (tk.TclError, RuntimeError):
+            return
+        banner = tk.Frame(
+            self,
+            bg="#fee2e2",
+            highlightbackground="#dc2626",
+            highlightthickness=1,
+            padx=10,
+            pady=6,
+        )
+        lbl = tk.Label(
+            banner,
+            text=message,
+            bg="#fee2e2",
+            fg="#991b1b",
+            font=("Microsoft JhengHei UI", 9, "bold"),
+            justify="left",
+            anchor="w",
+            wraplength=760,
+        )
+        lbl.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        def _dismiss() -> None:
+            b = getattr(self, "_update_error_banner", None)
+            self._update_error_banner = None
+            if b is not None:
+                try:
+                    if b.winfo_exists():
+                        b.destroy()
+                except (tk.TclError, RuntimeError):
+                    pass
+
+        ttk.Button(banner, text=t("update_dlg.last_error_dismiss_btn"), command=_dismiss).pack(side="right")
+        self._update_error_banner = banner
+        try:
+            banner.pack(before=self.notebook, fill="x", padx=8, pady=(4, 2))
+        except (tk.TclError, RuntimeError):
+            try:
+                banner.pack(fill="x", padx=8, pady=(4, 2))
+            except (tk.TclError, RuntimeError):
+                pass
 
     def _schedule_startup_update_check(self) -> None:
         """開機延遲後於背景靜默檢查 GitHub 新版本（尊重開關、僅本機模式、測試環境與 24 小時冷卻）。"""
@@ -8812,13 +9068,24 @@ class ClipperApp(tk.Tk):
 
     def _load_config(self) -> None:
         self._config_load_failed_io = False
+        try:
+            _validate_state_file_no_reparse(CONFIG_PATH)
+        except OSError as exc:
+            self._config_load_failed_io = True
+            self.log(tr_log(f"[警告] 設定檔路徑含符號連結或重解析點，已拒絕載入：{sanitize_cdp_log_text(exc)}"))
+            return
         if not CONFIG_PATH.is_file():
             return
         try:
-            raw_text = CONFIG_PATH.read_text(encoding="utf-8")
+            raw_text = _read_bounded_utf8_text(CONFIG_PATH, max_bytes=_MAX_JSON_STATE_FILE_BYTES)
+        except ValueError as exc:
+            bak_path = _backup_corrupt_file(CONFIG_PATH)
+            bak_hint = f"（已備份至 {bak_path.name}）" if bak_path else ""
+            self.log(tr_log(f"[警告] 設定檔 {CONFIG_PATH.name} 超過大小上限{bak_hint}，將改用預設設定：{sanitize_cdp_log_text(exc)}"))
+            return
         except OSError as exc:
             self._config_load_failed_io = True
-            self.log(tr_log(f"[警告] 讀取設定檔失敗：{exc}"))
+            self.log(tr_log(f"[警告] 讀取設定檔失敗：{sanitize_cdp_log_text(exc)}"))
             return
         try:
             data = json.loads(raw_text)
@@ -9448,37 +9715,59 @@ class ClipperApp(tk.Tk):
             }
             if hasattr(self, "vocal_sep_tab") and self.vocal_sep_tab is not None:
                 data.update(self.vocal_sep_tab.export_settings())
-            _atomic_write_text(CONFIG_PATH, json.dumps(data, ensure_ascii=False, indent=2))
+            _atomic_write_text(
+                CONFIG_PATH,
+                json.dumps(data, ensure_ascii=False, indent=2),
+                tighten_acl=True,
+            )
+            if threading.current_thread() is threading.main_thread() and hasattr(self, "_sync_thread_safe_pref_snapshots"):
+                self._sync_thread_safe_pref_snapshots()
         except Exception as exc:
             try:
-                self.log(tr_log(f"[警告] 儲存設定檔失敗（{CONFIG_PATH.name}）：{exc}"))
+                self.log(tr_log(f"[警告] 儲存設定檔失敗（{CONFIG_PATH.name}）：{sanitize_cdp_log_text(exc)}"))
             except Exception:
                 pass
 
+    def _get_transcript_cache_lock(self) -> threading.Lock:
+        lock = _safe_inst_attr(self, "_transcript_cache_lock", None)
+        if lock is None:
+            lock = _FALLBACK_TRANSCRIPT_CACHE_LOCK
+        return lock
+
     def _load_transcript_cache(self) -> None:
+        try:
+            _validate_state_file_no_reparse(TRANSCRIPT_CACHE_PATH)
+        except OSError as exc:
+            self.log(tr_log(f"[警告] 逐字稿快取路徑異常，已略過：{sanitize_cdp_log_text(exc)}"))
+            return
         if not TRANSCRIPT_CACHE_PATH.is_file():
             return
         try:
-            data = json.loads(TRANSCRIPT_CACHE_PATH.read_text(encoding="utf-8"))
+            raw_text = _read_bounded_utf8_text(TRANSCRIPT_CACHE_PATH, max_bytes=_MAX_JSON_STATE_FILE_BYTES)
+            data = json.loads(raw_text)
             if isinstance(data, dict):
-                self.transcript_cache = data
-                self.log(tr_log(f"[快取] 已載入 {len(self.transcript_cache)} 筆本機 Whisper 逐字稿快取。"))
+                with ClipperApp._get_transcript_cache_lock(self):
+                    self.transcript_cache = data
+                    cnt = len(self.transcript_cache)
+                self.log(tr_log(f"[快取] 已載入 {cnt} 筆本機 Whisper 逐字稿快取。"))
         except Exception as exc:
-            self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{exc}"))
+            self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{sanitize_cdp_log_text(exc)}"))
 
     def _save_transcript_cache(self) -> None:
         try:
-            if len(self.transcript_cache) > TRANSCRIPT_CACHE_MAX_ENTRIES:
-                # 只保留最近寫入的 TRANSCRIPT_CACHE_MAX_ENTRIES 筆，避免快取檔無限膨脹
-                recent_keys = list(self.transcript_cache.keys())[-TRANSCRIPT_CACHE_MAX_ENTRIES:]
-                self.transcript_cache = {k: self.transcript_cache[k] for k in recent_keys}
+            with ClipperApp._get_transcript_cache_lock(self):
+                if len(self.transcript_cache) > TRANSCRIPT_CACHE_MAX_ENTRIES:
+                    # 只保留最近寫入的 TRANSCRIPT_CACHE_MAX_ENTRIES 筆，避免快取檔無限膨脹
+                    recent_keys = list(self.transcript_cache.keys())[-TRANSCRIPT_CACHE_MAX_ENTRIES:]
+                    self.transcript_cache = {k: self.transcript_cache[k] for k in recent_keys}
+                snapshot = dict(self.transcript_cache)
             _atomic_write_text(
                 TRANSCRIPT_CACHE_PATH,
-                json.dumps(self.transcript_cache, ensure_ascii=False, indent=2),
+                json.dumps(snapshot, ensure_ascii=False, indent=2),
             )
         except Exception as exc:
             try:
-                self.log(tr_log(f"[警告] 儲存逐字稿快取失敗（{TRANSCRIPT_CACHE_PATH.name}）：{exc}"))
+                self.log(tr_log(f"[警告] 儲存逐字稿快取失敗（{TRANSCRIPT_CACHE_PATH.name}）：{sanitize_cdp_log_text(exc)}"))
             except Exception:
                 pass
 
@@ -10300,20 +10589,25 @@ class ClipperApp(tk.Tk):
 
     def _load_clips_drafts_store(self) -> dict[str, Any]:
         p = self._get_clips_draft_file()
+        try:
+            _validate_state_file_no_reparse(p)
+        except OSError as exc:
+            self.log(tr_log(f"[警告] 候選精華草稿路徑含符號連結或重解析點，已拒絕載入：{sanitize_cdp_log_text(exc)}"))
+            return {"last_vod_key": "", "drafts": {}}
         if not p.is_file():
             return {"last_vod_key": "", "drafts": {}}
         try:
-            data = json.loads(p.read_text(encoding="utf-8", errors="ignore"))
+            raw_text = _read_bounded_utf8_text(p, max_bytes=_MAX_JSON_STATE_FILE_BYTES, errors="ignore")
+            data = json.loads(raw_text)
             if isinstance(data, dict) and isinstance(data.get("drafts"), dict):
                 return data
+            bak_path = _backup_corrupt_file(p)
+            bak_hint = f"（已備份至 {bak_path.name}）" if bak_path else ""
+            self.log(tr_log(f"[警告] 候選精華草稿檔 {p.name} 格式異常{bak_hint}，將改用空白草稿庫。"))
         except Exception as exc:
-            self.log(tr_log(f"[警告] 讀取候選精華草稿失敗（{p.name}）：{exc}"))
-            try:
-                corrupt_bak = p.with_suffix(p.suffix + ".corrupt")
-                shutil.copy2(p, corrupt_bak)
-                self.log(tr_log(f"[警告] 已將損毀的草稿檔備份至：{corrupt_bak}"))
-            except Exception:
-                pass
+            bak_path = _backup_corrupt_file(p)
+            bak_hint = f"（已備份至 {bak_path.name}）" if bak_path else ""
+            self.log(tr_log(f"[警告] 讀取候選精華草稿失敗（{p.name}）{bak_hint}：{sanitize_cdp_log_text(exc)}"))
         return {"last_vod_key": "", "drafts": {}}
 
     def _save_clips_drafts_store(self, store: dict[str, Any]) -> None:
@@ -10887,16 +11181,28 @@ class ClipperApp(tk.Tk):
         targets: Sequence[Path],
         folder_names: Sequence[str] = (),
     ) -> bool:
-        """若分頁 1 目前載入的素材屬於即將刪除的目標，先安全卸載釋放控制碼並避免回寫舊草稿。"""
-        norm_targets: List[str] = []
-        for tp in targets:
-            try:
-                norm_targets.append(os.path.normcase(str(Path(tp).resolve())))
-            except OSError:
-                norm_targets.append(os.path.normcase(str(tp)))
-        folder_set = {str(fn).strip() for fn in folder_names if str(fn).strip()}
+        """若分頁 1 載入素材、剪裁試聽視窗／Qt 子行程或切片路徑屬於即將刪除的目標，先安全釋放控制碼。
 
-        def _matches_target(raw_path: str) -> bool:
+        回傳 True 表示無阻礙或已安全卸載可繼續刪除；回傳 False 表示任務忙碌無法卸載，呼叫端應中止刪除。
+        """
+        norm_targets: List[tuple[str, bool]] = []
+        deleted_dir_names: set[str] = set()
+        for tp in targets:
+            p_obj = Path(tp)
+            try:
+                is_dir = p_obj.is_dir()
+            except OSError:
+                is_dir = False
+            try:
+                norm_p = os.path.normcase(str(p_obj.resolve()))
+            except OSError:
+                norm_p = os.path.normcase(str(p_obj))
+            norm_targets.append((norm_p, is_dir))
+            if is_dir:
+                deleted_dir_names.add(os.path.normcase(p_obj.name))
+        folder_set = {os.path.normcase(str(fn).strip()) for fn in folder_names if str(fn).strip()}
+
+        def _matches_target(raw_path: Any) -> bool:
             s = str(raw_path or "").strip()
             if not s:
                 return False
@@ -10904,18 +11210,60 @@ class ClipperApp(tk.Tk):
                 np = os.path.normcase(str(Path(s).resolve()))
             except OSError:
                 np = os.path.normcase(s)
-            return any(np == nt or np.startswith(nt + os.sep) for nt in norm_targets)
+            for nt, is_dir in norm_targets:
+                if np == nt:
+                    return True
+                if is_dir and np.startswith(nt + os.sep):
+                    return True
+            return False
 
-        cur_folder = str(getattr(self, "_current_vod_folder", "") or "").strip()
-        hit = (
-            (cur_folder in folder_set)
+        # 檢查並安全關閉匹配 targets 的本機剪裁預覽（Qt 子行程與 Tkinter 視窗）
+        qt_proc = getattr(self, "_active_qt_trim_proc", None)
+        qt_key = getattr(self, "_active_qt_trim_key", None)
+        qt_video_hit = bool(isinstance(qt_key, tuple) and len(qt_key) >= 1 and _matches_target(qt_key[0]))
+        tk_dlg = getattr(self, "_active_tk_trim_dialog", None)
+        tk_key = getattr(self, "_active_tk_trim_key", None)
+        tk_dlg_video = getattr(tk_dlg, "video_path", "") if tk_dlg is not None else ""
+        tk_video_hit = bool(
+            (isinstance(tk_key, tuple) and len(tk_key) >= 1 and _matches_target(tk_key[0]))
+            or _matches_target(tk_dlg_video)
+        )
+
+        # 共用資料夾僅刪部分檔案時，不以 folder_name 誤判；僅當整個資料夾本身在刪除目標內（或未提供 targets）時才比對 folder_name
+        cur_folder = os.path.normcase(str(getattr(self, "_current_vod_folder", "") or "").strip())
+        folder_hit = bool(
+            cur_folder
+            and cur_folder in folder_set
+            and ((not norm_targets) or (cur_folder in deleted_dir_names))
+        )
+        clip_src_hit = False
+        for clip_obj in (getattr(self, "clips", None) or ()):
+            src_p = getattr(clip_obj, "source_clip_path", None)
+            if src_p and _matches_target(src_p):
+                clip_src_hit = True
+                break
+
+        loaded_hit = (
+            folder_hit
             or _matches_target(self.video_var.get() if hasattr(self, "video_var") else "")
             or _matches_target(self.chat_var.get() if hasattr(self, "chat_var") else "")
             or _matches_target(self.sub_var.get() if hasattr(self, "sub_var") else "")
+            or clip_src_hit
         )
-        if not hit:
-            return False
-        return self._clear_loaded_media()
+
+        if loaded_hit:
+            if not self._clear_loaded_media():
+                return False
+
+        # 若剪裁試聽視窗／子行程命中待刪檔案，或已卸載主畫面對應媒體，立即安全關閉以釋放檔案鎖定
+        if qt_video_hit or tk_video_hit or (loaded_hit and (qt_proc is not None or tk_dlg is not None)):
+            if hasattr(self, "_close_active_local_trim_instance"):
+                try:
+                    self._close_active_local_trim_instance()
+                except Exception as exc:
+                    if hasattr(self, "log"):
+                        self.log(tr_log(f"[警告] 刪除前關閉剪裁預覽視窗失敗：{sanitize_cdp_log_text(exc)}"))
+        return True
 
     def _cleanup_deleted_vod_metadata(
         self,
@@ -10923,6 +11271,7 @@ class ClipperApp(tk.Tk):
         deleted_paths: Sequence[Path],
         *,
         remove_external: bool = False,
+        remove_drafts: bool = True,
         search_db_path: Optional[Path] = None,
     ) -> dict[str, int]:
         """永久刪除直播後同步清理 config 中繼鍵、cache/clips_drafts.json 對應草稿與 search_index.db 失效索引。"""
@@ -10962,35 +11311,55 @@ class ClipperApp(tk.Tk):
         if cfg_changed and hasattr(self, "_save_config"):
             self._save_config()
 
-        # 2. 清理 cache/clips_drafts.json 中對應已刪除場次的草稿（不影響其他場次）
+        # 2. 清理或更新 cache/clips_drafts.json（整場刪除時移除對應草稿；僅刪影片／彈幕時保留草稿並清空失效路徑欄位）
         drafts_removed = 0
+        drafts_updated = 0
         try:
             store = self._load_clips_drafts_store()
             drafts = store.get("drafts")
             if isinstance(drafts, dict) and drafts:
-                drop_keys: List[str] = []
-                for dk, dv in drafts.items():
-                    base_dk = str(dk).split("::", 1)[0].strip()
-                    vf = str(dv.get("vod_folder") or "").strip() if isinstance(dv, dict) else ""
-                    vp = str(dv.get("video_path") or "").strip() if isinstance(dv, dict) else ""
-                    cp = str(dv.get("chat_path") or "").strip() if isinstance(dv, dict) else ""
-                    if (
-                        (base_dk in folder_set)
-                        or (vf in folder_set)
-                        or _path_is_deleted(vp)
-                        or _path_is_deleted(cp)
-                    ):
-                        drop_keys.append(dk)
-                if drop_keys:
-                    for dk in drop_keys:
-                        drafts.pop(dk, None)
-                        drafts_removed += 1
-                    if store.get("last_vod_key") in drop_keys:
-                        store["last_vod_key"] = ""
-                    store["drafts"] = drafts
-                    self._save_clips_drafts_store(store)
-        except Exception:
-            pass
+                if remove_drafts:
+                    drop_keys: List[str] = []
+                    for dk, dv in drafts.items():
+                        base_dk = str(dk).split("::", 1)[0].strip()
+                        vf = str(dv.get("vod_folder") or "").strip() if isinstance(dv, dict) else ""
+                        vp = str(dv.get("video_path") or "").strip() if isinstance(dv, dict) else ""
+                        cp = str(dv.get("chat_path") or "").strip() if isinstance(dv, dict) else ""
+                        if (
+                            (base_dk in folder_set)
+                            or (vf in folder_set)
+                            or _path_is_deleted(vp)
+                            or _path_is_deleted(cp)
+                        ):
+                            drop_keys.append(dk)
+                    if drop_keys:
+                        for dk in drop_keys:
+                            drafts.pop(dk, None)
+                            drafts_removed += 1
+                        if store.get("last_vod_key") in drop_keys:
+                            store["last_vod_key"] = ""
+                        store["drafts"] = drafts
+                        self._save_clips_drafts_store(store)
+                else:
+                    changed_any = False
+                    for dv in drafts.values():
+                        if not isinstance(dv, dict):
+                            continue
+                        entry_changed = False
+                        for field_k in ("video_path", "chat_path", "sub_path"):
+                            raw_val = str(dv.get(field_k) or "").strip()
+                            if raw_val and _path_is_deleted(raw_val):
+                                dv[field_k] = ""
+                                entry_changed = True
+                        if entry_changed:
+                            drafts_updated += 1
+                            changed_any = True
+                    if changed_any:
+                        store["drafts"] = drafts
+                        self._save_clips_drafts_store(store)
+        except Exception as exc:
+            if hasattr(self, "log"):
+                self.log(tr_log(f"[警告] 清理候選精華草稿失敗：{sanitize_cdp_log_text(exc)}"))
 
         # 3. 清理 search_index.db 中已不存在檔案的失效索引列
         index_removed = 0
@@ -11000,10 +11369,15 @@ class ClipperApp(tk.Tk):
                 db_path=search_db_path,
                 deleted_paths=list(deleted_paths),
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            if hasattr(self, "log"):
+                self.log(tr_log(f"[警告] 清理關鍵字搜尋索引失敗：{sanitize_cdp_log_text(exc)}"))
 
-        return {"drafts_removed": drafts_removed, "index_removed": index_removed}
+        return {
+            "drafts_removed": drafts_removed,
+            "drafts_updated": drafts_updated,
+            "index_removed": index_removed,
+        }
 
     def _delete_selected_clip_files(self) -> None:
         """永久刪除所選候選項目對應的已切出 .mp4 實體檔案，並同步從清單移除"""
@@ -12565,9 +12939,106 @@ class ClipperApp(tk.Tk):
             self.log(tr_log(f"[錯誤] 匯出時間軸失敗：{exc}"))
             messagebox.showerror(tr_log("匯出失敗"), str(exc))
 
+    def _bind_pref_snapshot_traces(self) -> None:
+        """於主執行緒綁定關鍵偏好 tk.Variable 的寫入追蹤，即時同步純 Python 執行緒安全快照。"""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        tracked = (
+            "local_only_privacy_var",
+            "prefer_streamlink_twitch_var",
+            "youtube_sponsorblock_var",
+            "skip_download_confirm_var",
+            "generic_quality_var",
+            "cloud_cut_mode_var",
+            "live_from_start_var",
+        )
+        for attr in tracked:
+            var = getattr(self, attr, None)
+            if var is not None and hasattr(var, "trace_add"):
+                try:
+                    var.trace_add("write", lambda *_a: self._sync_thread_safe_pref_snapshots())
+                except Exception:
+                    pass
+
+    def _sync_thread_safe_pref_snapshots(self) -> None:
+        """僅於 Tk 主執行緒更新純 Python 偏好快照欄位，供背景執行緒與橋接安全讀取。"""
+        if threading.current_thread() is not threading.main_thread():
+            return
+        try:
+            if hasattr(self, "local_only_privacy_var"):
+                self._snap_local_only = bool(self.local_only_privacy_var.get())
+            if hasattr(self, "prefer_streamlink_twitch_var"):
+                self._snap_prefer_streamlink_twitch = bool(self.prefer_streamlink_twitch_var.get())
+            if hasattr(self, "youtube_sponsorblock_var"):
+                self._snap_youtube_sponsorblock = bool(self.youtube_sponsorblock_var.get())
+            if hasattr(self, "skip_download_confirm_var"):
+                self._snap_skip_download_confirm = bool(self.skip_download_confirm_var.get())
+            if hasattr(self, "generic_quality_var"):
+                self._snap_default_live_quality = _map_generic_quality_to_live_preset(self.generic_quality_var.get())
+            if hasattr(self, "cloud_cut_mode_var"):
+                self._snap_cloud_cut_mode = bool(self.cloud_cut_mode_var.get())
+            if hasattr(self, "live_from_start_var"):
+                self._snap_live_from_start = bool(self.live_from_start_var.get())
+        except Exception:
+            pass
+        snap = getattr(self, "_bridge_snapshot", None)
+        if isinstance(snap, dict):
+            updated = dict(snap)
+            updated["local_only"] = bool(getattr(self, "_snap_local_only", False))
+            updated["prefer_streamlink_twitch"] = bool(getattr(self, "_snap_prefer_streamlink_twitch", True))
+            updated["youtube_sponsorblock"] = bool(getattr(self, "_snap_youtube_sponsorblock", False))
+            updated["skip_download_confirm"] = bool(getattr(self, "_snap_skip_download_confirm", False))
+            updated["default_live_quality"] = str(getattr(self, "_snap_default_live_quality", "best") or "best")
+            updated["cloud_cut_mode"] = bool(getattr(self, "_snap_cloud_cut_mode", False))
+            updated["live_from_start"] = bool(getattr(self, "_snap_live_from_start", False))
+            self._bridge_snapshot = updated
+
+    def _read_pref_snapshot(
+        self,
+        snap_attr: str,
+        var_attr: str,
+        default: Any,
+        *,
+        bridge_key: Optional[str] = None,
+    ) -> Any:
+        """執行緒安全讀取偏好設定：主執行緒直接取 tk.Variable 並回寫快照；背景執行緒僅讀純 Python 快照。"""
+        if threading.current_thread() is threading.main_thread():
+            var = _safe_inst_attr(self, var_attr, None)
+            if var is not None and hasattr(var, "get"):
+                try:
+                    val = var.get()
+                    setattr(self, snap_attr, val)
+                    return val
+                except Exception:
+                    pass
+        snap_dict = _safe_inst_attr(self, "_bridge_snapshot", None)
+        if bridge_key and isinstance(snap_dict, dict) and bridge_key in snap_dict:
+            return snap_dict[bridge_key]
+        sentinel = object()
+        snap_val = _safe_inst_attr(self, snap_attr, sentinel)
+        if snap_val is not sentinel:
+            return snap_val
+        return default
+
+    def _is_local_only_active(self) -> bool:
+        """執行緒安全檢查是否啟用「🔒 僅本機模式」（同時涵蓋主執行緒 UI 開關、快照與環境變數）。"""
+        if os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1":
+            return True
+        if threading.current_thread() is threading.main_thread():
+            var = _safe_inst_attr(self, "local_only_privacy_var", None)
+            if var is not None and hasattr(var, "get"):
+                try:
+                    val = bool(var.get())
+                    self._snap_local_only = val
+                    return val
+                except Exception:
+                    pass
+        return ClipperApp._bridge_is_local_only(self)
+
     def _refresh_bridge_snapshot(self, schedule_next: bool = True) -> None:
         """只在 Tk 主執行緒讀取 UI 狀態，供橋接伺服器的背景請求安全查詢。"""
         ClipperApp._sync_sheet_window_running_state(self)
+        self._sync_thread_safe_pref_snapshots()
         current_url = self._current_vod_url.strip()
         has_live = bool(self._active_live_records_snapshot())
         busy = bool(
@@ -12596,10 +13067,13 @@ class ClipperApp(tk.Tk):
             },
             "port": int(self.bridge_port_var.get() or DEFAULT_BRIDGE_PORT),
             "browser": self._get_selected_browser() or "",
-            "local_only": bool(self.local_only_privacy_var.get()),
-            "default_live_quality": _map_generic_quality_to_live_preset(
-                self.generic_quality_var.get() if hasattr(self, "generic_quality_var") else ""
-            ),
+            "local_only": bool(self._snap_local_only),
+            "prefer_streamlink_twitch": bool(self._snap_prefer_streamlink_twitch),
+            "youtube_sponsorblock": bool(self._snap_youtube_sponsorblock),
+            "skip_download_confirm": bool(self._snap_skip_download_confirm),
+            "default_live_quality": str(self._snap_default_live_quality or "best"),
+            "cloud_cut_mode": bool(self._snap_cloud_cut_mode),
+            "live_from_start": bool(self._snap_live_from_start),
             "clips_dir": self.out_dir_var.get().strip() if hasattr(self, "out_dir_var") else "",
             "whisper_device": str(self.whisper_device_var.get() or "auto").strip() if hasattr(self, "whisper_device_var") else "auto",
             "llm_provider": str(self.llm_provider_var.get() or "gemini").strip() if hasattr(self, "llm_provider_var") else "gemini",
@@ -12629,12 +13103,13 @@ class ClipperApp(tk.Tk):
             tasks_snap = list(self._generic_tasks)
 
         queued_count = sum(1 for t in tasks_snap if t.status in ("探測中", "排隊中", "已暫停"))
-        queued_count += len(self._bridge_stream_queue)
 
         with self._bridge_stream_lock:
             stream_q_snap = list(self._bridge_stream_queue)
             stream_cur_url = str(self._bridge_stream_current_url or "")
             stream_cur_title = str(getattr(self, "_bridge_stream_current_title", "") or "")
+
+        queued_count += len(stream_q_snap)
 
         active_live_urls = {str(it.get("url") or "").strip().casefold() for it in active_lives if it.get("url")}
         active_live_vids = {
@@ -12837,7 +13312,8 @@ class ClipperApp(tk.Tk):
         from keyword_search import search_library_transcripts
 
         entries = self._bridge_scan_library_entries()
-        tr_cache = dict(getattr(self, "transcript_cache", {}) or {})
+        with ClipperApp._get_transcript_cache_lock(self):
+            tr_cache = dict(_safe_inst_attr(self, "transcript_cache", {}) or {})
         return search_library_transcripts(
             query=str((params or {}).get("query") or ""),
             entries=entries,
@@ -12861,7 +13337,8 @@ class ClipperApp(tk.Tk):
                 "http_status": 404,
                 "error": t("mcp_pipeline.err_stream_not_found"),
             }
-        tr_cache = dict(getattr(self, "transcript_cache", {}) or {})
+        with ClipperApp._get_transcript_cache_lock(self):
+            tr_cache = dict(_safe_inst_attr(self, "transcript_cache", {}) or {})
         return get_entry_transcript_segments(
             entry,
             stream_key=sk,
@@ -13261,13 +13738,22 @@ class ClipperApp(tk.Tk):
                     return
 
                 # fmt == "clips"
-                if not has_local_video and not has_local_audio and not str(cut_params.get("vod_url") or "").strip():
-                    prep_box["res"] = {
-                        "ok": False,
-                        "http_status": 400,
-                        "error": t("mcp_pipeline.err_no_media_loaded"),
-                    }
-                    return
+                if not has_local_video and not has_local_audio:
+                    if not str(cut_params.get("vod_url") or "").strip():
+                        prep_box["res"] = {
+                            "ok": False,
+                            "http_status": 400,
+                            "error": t("mcp_pipeline.err_no_media_loaded"),
+                        }
+                        return
+                    if bool(cut_params.get("local_only")) or ClipperApp._is_local_only_active(self):
+                        prep_box["res"] = {
+                            "ok": False,
+                            "local_only_blocked": True,
+                            "http_status": 403,
+                            "error": t("local_only.download_blocked"),
+                        }
+                        return
                 self._step2_running = True
 
                 def _cut_worker() -> None:
@@ -14172,10 +14658,12 @@ class ClipperApp(tk.Tk):
 
     def _bridge_is_local_only(self) -> bool:
         """執行緒安全查詢是否啟用僅本機隱私模式（不跨執行緒讀取 Tk 變數）。"""
-        snap = dict(self._bridge_snapshot) if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
-        return bool(snap.get("local_only")) or (
-            os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1"
-        )
+        if os.environ.get("VTCLIP_LOCAL_ONLY_PRIVACY", "").strip() == "1":
+            return True
+        snap = _safe_inst_attr(self, "_bridge_snapshot", None)
+        if isinstance(snap, dict) and "local_only" in snap:
+            return bool(snap.get("local_only"))
+        return bool(_safe_inst_attr(self, "_snap_local_only", False))
 
     def _bridge_get_video_downloads_dir(self) -> Path:
         snap = dict(self._bridge_snapshot) if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
@@ -14618,12 +15106,11 @@ class ClipperApp(tk.Tk):
         snap_dict = self._bridge_snapshot if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
         raw_quality = payload.get("quality")
         if raw_quality is None or not str(raw_quality).strip():
-            snap_q = str(snap_dict.get("default_live_quality") or "").strip().lower()
-            if not snap_q and hasattr(self, "generic_quality_var"):
-                try:
-                    snap_q = _map_generic_quality_to_live_preset(self.generic_quality_var.get())
-                except Exception:
-                    snap_q = "best"
+            snap_q = str(
+                snap_dict.get("default_live_quality")
+                or getattr(self, "_snap_default_live_quality", "")
+                or "best"
+            ).strip().lower()
             quality = normalize_live_quality_preset(snap_q or "best")
         else:
             q_cand = str(raw_quality).strip().lower()
@@ -14785,6 +15272,8 @@ class ClipperApp(tk.Tk):
             if (skey and str(it.get("stream_key") or "") == skey) or str(it.get("url") or "") == u:
                 self.log(blocked_msg)
                 return True
+        if ClipperApp._bridge_is_local_only(self):
+            return False
         now_mono = time.monotonic()
         probe_lock = getattr(self, "_bridge_live_probe_lock", None)
         probe_cache = getattr(self, "_bridge_live_probe_cache", None)
@@ -15307,16 +15796,84 @@ class ClipperApp(tk.Tk):
         win.bind("<Escape>", lambda _event: _no())
         self._fit_dialog_to_content(win, min_w=450, max_w=680, min_h=150, max_h=300)
 
-    def _queue_bridge_url(self, payload: dict[str, Any]) -> str:
-        """由橋接執行緒排入 Tk 主執行緒，等待快速預檢／入列結果後回覆插件。"""
+    def _queue_bridge_url(self, payload: dict[str, Any]) -> Any:
+        """由橋接執行緒預檢僅本機模式與外網解析（縮圖／Twitch 頭像），再排入 Tk 主執行緒入列並保留 400／403 契約。"""
+        data = dict(payload or {})
+        action = str(data.get("action") or "").strip()
+        mode = str(data.get("mode") or "configure").strip().lower()
+        will_trigger_network = bool(
+            mode == "direct"
+            or action == "analyze_no_download"
+            or (action == "load_stream" and (bool(data.get("auto_pipeline")) or bool(data.get("auto_load"))))
+        )
+        if will_trigger_network and ClipperApp._bridge_is_local_only(self):
+            return {
+                "ok": False,
+                "local_only_blocked": True,
+                "http_status": 403,
+                "error": t("local_only.download_blocked"),
+            }
+
+        # 於橋接背景執行緒先完成外網縮圖／Twitch 頭像解析，避免主執行緒同步阻塞 UI
+        if mode == "direct" and action == "download_thumbnail":
+            raw_url = str(data.get("url") or "").strip()
+            if not raw_url:
+                raise ValueError(t("bridge.thumbnail_not_found"))
+            cand_thumb = str(data.get("thumbnail_url") or "").strip()
+            referer = str(data.get("referer") or data.get("page_url") or "").strip()
+            user_agent = str(data.get("user_agent") or "").strip()
+            raw_title = str(data.get("title") or "").strip()
+            snap = self._bridge_snapshot if isinstance(getattr(self, "_bridge_snapshot", None), dict) else {}
+            browser = str(snap.get("browser") or "").strip() or None
+            resolved_thumb, resolved_title = resolve_video_thumbnail_url(
+                raw_url,
+                candidate_thumbnail_url=cand_thumb,
+                referer=referer,
+                user_agent=user_agent,
+                cookies_from_browser=browser,
+            )
+            if not resolved_thumb:
+                raise ValueError(t("bridge.thumbnail_not_found"))
+            final_title = sanitize_download_title(resolved_title or raw_title)[:60] if (resolved_title or raw_title) else ""
+            data = {
+                "url": resolved_thumb,
+                "action": "download_media",
+                "mode": "direct",
+                "custom_filename": final_title,
+                "_resolved_in_bg": True,
+            }
+            if referer:
+                data["referer"] = referer
+            if user_agent:
+                data["user_agent"] = user_agent
+        elif mode == "direct" and action == "download_media":
+            raw_url = str(data.get("url") or "").strip()
+            if not raw_url:
+                raise ValueError(tr_log("請提供有效的圖片／GIF 網址。"))
+            custom_fn = str(data.get("custom_filename") or "").strip()
+            referer = str(data.get("referer") or data.get("page_url") or "").strip()
+            user_agent = str(data.get("user_agent") or "").strip()
+            if extract_twitch_channel_name(raw_url):
+                tw_avatar, tw_ch = resolve_twitch_channel_avatar_url(raw_url, user_agent=user_agent)
+                if not tw_avatar:
+                    raise ValueError(t("bridge.twitch_avatar_not_found"))
+                data["url"] = tw_avatar
+                if not custom_fn and tw_ch:
+                    data["custom_filename"] = f"twitch_{tw_ch}_avatar"
+            else:
+                data["url"] = resolve_twitch_avatar_high_res_url(raw_url, referer=referer, user_agent=user_agent)
+            data["_resolved_in_bg"] = True
+
         result: dict[str, Any] = {}
         done = threading.Event()
 
-        def _dispatch(data: dict[str, Any] = dict(payload)) -> None:
+        def _dispatch(disp_data: dict[str, Any] = data) -> None:
             try:
-                result["message"] = self._handle_bridge_url(data)
+                result["value"] = self._handle_bridge_url(disp_data)
+            except ValueError as exc:
+                result["value_error"] = str(exc) or "請求參數無效。"
             except Exception as exc:
-                result["error"] = str(exc) or "主程式無法接受此背景任務。"
+                result["error"] = sanitize_cdp_log_text(exc) or "主程式無法接受此背景任務。"
             finally:
                 done.set()
 
@@ -15326,9 +15883,14 @@ class ClipperApp(tk.Tk):
             raise RuntimeError(tr_log("主程式已關閉，無法加入背景任務。")) from exc
         if not done.wait(timeout=10.0):
             raise RuntimeError(tr_log("主程式忙碌，背景任務預檢逾時，請稍後重試。"))
+        if "value_error" in result:
+            raise ValueError(str(result["value_error"]))
         if result.get("error"):
             raise RuntimeError(str(result["error"]))
-        return str(result.get("message") or "已加入背景任務。")
+        val = result.get("value")
+        if isinstance(val, Mapping):
+            return dict(val)
+        return str(val or "已加入背景任務。")
 
     def _queue_bridge_stop(self, payload: dict[str, Any]) -> dict[str, Any]:
         """由橋接執行緒排入 Tk 主執行緒，安全執行優雅停止（單場直播／VOD／全部）。"""
@@ -15559,18 +16121,114 @@ class ClipperApp(tk.Tk):
         except tk.TclError:
             pass
 
-    def _handle_bridge_url(self, payload: dict[str, Any]) -> str:
+    def _handle_bridge_url(self, payload: dict[str, Any]) -> Any:
         url = str(payload.get("url") or "").strip()
         action = str(payload.get("action") or "").strip()
         mode = str(payload.get("mode") or "configure").strip().lower()
+        will_trigger_network = bool(
+            mode == "direct"
+            or action == "analyze_no_download"
+            or (action == "load_stream" and (bool(payload.get("auto_pipeline")) or bool(payload.get("auto_load"))))
+        )
+        if will_trigger_network and ClipperApp._is_local_only_active(self):
+            return {
+                "ok": False,
+                "local_only_blocked": True,
+                "http_status": 403,
+                "error": t("local_only.download_blocked"),
+            }
         if action == "analyze_no_download":
             return self._enqueue_bridge_stream(payload, force_stream_mode="assets_analyze")
         if mode == "direct":
             if action == "download_video":
                 return self._enqueue_direct_bridge_download(payload)
             if action == "download_media":
+                if (
+                    not bool(payload.get("_resolved_in_bg"))
+                    and threading.current_thread() is threading.main_thread()
+                    and hasattr(self, "_run_in_thread")
+                    and extract_twitch_channel_name(url)
+                ):
+                    snap_payload = dict(payload)
+
+                    def _bg_resolve_media() -> None:
+                        try:
+                            ua = str(snap_payload.get("user_agent") or "").strip()
+                            tw_avatar, tw_ch = resolve_twitch_channel_avatar_url(url, user_agent=ua)
+                            if not tw_avatar:
+                                self.log_media(tr_log(f"[瀏覽器插件] [失敗] {t('bridge.twitch_avatar_not_found')}"))
+                                return
+                            next_p = dict(snap_payload)
+                            next_p["url"] = tw_avatar
+                            if not str(next_p.get("custom_filename") or "").strip() and tw_ch:
+                                next_p["custom_filename"] = f"twitch_{tw_ch}_avatar"
+                            next_p["_resolved_in_bg"] = True
+                            try:
+                                self.after(0, lambda p=next_p: self._enqueue_bridge_media_download(p))
+                            except (tk.TclError, RuntimeError):
+                                pass
+                        except Exception as exc:
+                            self.log_media(
+                                tr_log(f"[瀏覽器插件] [失敗] 媒體網址解析失敗：{sanitize_cdp_log_text(exc)}")
+                            )
+
+                    self._run_in_thread(_bg_resolve_media)
+                    return "已開始背景解析並下載圖片／GIF。"
                 return self._enqueue_bridge_media_download(payload)
             if action == "download_thumbnail":
+                if (
+                    not bool(payload.get("_resolved_in_bg"))
+                    and threading.current_thread() is threading.main_thread()
+                    and hasattr(self, "_run_in_thread")
+                ):
+                    if not url:
+                        raise ValueError(t("bridge.thumbnail_not_found"))
+                    snap_payload = dict(payload)
+                    browser_sel = self._get_selected_browser() or None
+
+                    def _bg_resolve_thumb() -> None:
+                        try:
+                            cand_thumb = str(snap_payload.get("thumbnail_url") or "").strip()
+                            referer = str(snap_payload.get("referer") or snap_payload.get("page_url") or "").strip()
+                            user_agent = str(snap_payload.get("user_agent") or "").strip()
+                            raw_title = str(snap_payload.get("title") or "").strip()
+                            resolved_thumb, resolved_title = resolve_video_thumbnail_url(
+                                url,
+                                candidate_thumbnail_url=cand_thumb,
+                                referer=referer,
+                                user_agent=user_agent,
+                                cookies_from_browser=browser_sel,
+                            )
+                            if not resolved_thumb:
+                                self.log_media(tr_log(f"[瀏覽器插件] [失敗] {t('bridge.thumbnail_not_found')}"))
+                                return
+                            final_title = (
+                                sanitize_download_title(resolved_title or raw_title)[:60]
+                                if (resolved_title or raw_title)
+                                else ""
+                            )
+                            media_payload: dict[str, Any] = {
+                                "url": resolved_thumb,
+                                "action": "download_media",
+                                "mode": "direct",
+                                "custom_filename": final_title,
+                                "_resolved_in_bg": True,
+                            }
+                            if referer:
+                                media_payload["referer"] = referer
+                            if user_agent:
+                                media_payload["user_agent"] = user_agent
+                            try:
+                                self.after(0, lambda p=media_payload: self._enqueue_bridge_media_download(p))
+                            except (tk.TclError, RuntimeError):
+                                pass
+                        except Exception as exc:
+                            self.log_media(
+                                tr_log(f"[瀏覽器插件] [失敗] 封面解析失敗：{sanitize_cdp_log_text(exc)}")
+                            )
+
+                    self._run_in_thread(_bg_resolve_thumb)
+                    return "已開始背景解析並下載影片封面。"
                 return self._enqueue_bridge_thumbnail_download(payload)
             if action == "load_stream":
                 return self._enqueue_bridge_stream(payload)
@@ -15648,7 +16306,14 @@ class ClipperApp(tk.Tk):
             return "已送至主程式圖片／GIF 分頁。"
         raise ValueError(tr_log("不支援的操作類型。"))
 
-    def _enqueue_direct_bridge_download(self, payload: Mapping[str, Any]) -> str:
+    def _enqueue_direct_bridge_download(self, payload: Mapping[str, Any]) -> Any:
+        if ClipperApp._is_local_only_active(self):
+            return {
+                "ok": False,
+                "local_only_blocked": True,
+                "http_status": 403,
+                "error": t("local_only.download_blocked"),
+            }
         url = str(payload.get("url") or "").strip()
         if not url:
             raise ValueError(tr_log("請提供有效的影片網址。"))
@@ -15738,7 +16403,7 @@ class ClipperApp(tk.Tk):
                 try:
                     is_live_now, live_meta = probe_is_live_stream(url, cookies_from_browser=browser_sel or None)
                 except Exception as probe_exc:
-                    self.log_generic(tr_log(f"[平行直播側錄] 前置直播探測略過（{probe_exc}），轉回背景影片佇列。"))
+                    self.log_generic(tr_log(f"[平行直播側錄] 前置直播探測略過（{sanitize_cdp_log_text(probe_exc)}），轉回背景影片佇列。"))
 
                 if is_live_now:
                     ok_live, msg_live = self._start_parallel_live_recording(
@@ -15807,7 +16472,14 @@ class ClipperApp(tk.Tk):
             return "尚未設定 OpenAI 相容端點 API Key；請先於主程式的 AI 設定中完成設定。"
         return ""
 
-    def _enqueue_bridge_stream(self, payload: Mapping[str, Any], *, force_stream_mode: Optional[str] = None) -> str:
+    def _enqueue_bridge_stream(self, payload: Mapping[str, Any], *, force_stream_mode: Optional[str] = None) -> Any:
+        if ClipperApp._is_local_only_active(self):
+            return {
+                "ok": False,
+                "local_only_blocked": True,
+                "http_status": 403,
+                "error": t("local_only.download_blocked"),
+            }
         url = str(payload.get("url") or "").strip()
         if not url:
             raise ValueError(tr_log("請提供有效的直播網址。"))
@@ -15920,7 +16592,7 @@ class ClipperApp(tk.Tk):
                     else:
                         self.log(tr_log(f"[瀏覽器插件] [失敗] Step 2 未輸出精華：{url}"))
                 except Exception as exc:
-                    self.log(tr_log(f"[瀏覽器插件] [失敗] 背景直播流程發生錯誤：{url}｜{exc}"))
+                    self.log(tr_log(f"[瀏覽器插件] [失敗] 背景直播流程發生錯誤：{sanitize_cdp_log_text(url)}｜{sanitize_cdp_log_text(exc)}"))
                 finally:
                     self._active_analysis_url = ""
                     self._active_analysis_title = ""
@@ -15935,7 +16607,14 @@ class ClipperApp(tk.Tk):
             except (tk.TclError, RuntimeError):
                 pass
 
-    def _enqueue_bridge_thumbnail_download(self, payload: Mapping[str, Any]) -> str:
+    def _enqueue_bridge_thumbnail_download(self, payload: Mapping[str, Any]) -> Any:
+        if ClipperApp._is_local_only_active(self):
+            return {
+                "ok": False,
+                "local_only_blocked": True,
+                "http_status": 403,
+                "error": t("local_only.download_blocked"),
+            }
         url = str(payload.get("url") or "").strip()
         if not url:
             raise ValueError(t("bridge.thumbnail_not_found"))
@@ -15976,22 +16655,30 @@ class ClipperApp(tk.Tk):
         """開啟截圖專用目錄 screenshots/。"""
         self._action_open_in_folder(self._get_screenshots_dir())
 
-    def _enqueue_bridge_media_download(self, payload: Mapping[str, Any]) -> str:
+    def _enqueue_bridge_media_download(self, payload: Mapping[str, Any]) -> Any:
+        if ClipperApp._is_local_only_active(self):
+            return {
+                "ok": False,
+                "local_only_blocked": True,
+                "http_status": 403,
+                "error": t("local_only.download_blocked"),
+            }
         url = str(payload.get("url") or "").strip()
         if not url:
             raise ValueError(tr_log("請提供有效的圖片／GIF 網址。"))
         custom_filename = str(payload.get("custom_filename") or "").strip()
         referer = str(payload.get("referer") or payload.get("page_url") or "").strip()
         user_agent = str(payload.get("user_agent") or "").strip()
-        if extract_twitch_channel_name(url):
-            tw_avatar, tw_ch = resolve_twitch_channel_avatar_url(url, user_agent=user_agent)
-            if not tw_avatar:
-                raise ValueError(t("bridge.twitch_avatar_not_found"))
-            url = tw_avatar
-            if not custom_filename and tw_ch:
-                custom_filename = f"twitch_{tw_ch}_avatar"
-        else:
-            url = resolve_twitch_avatar_high_res_url(url, referer=referer, user_agent=user_agent)
+        if not bool(payload.get("_resolved_in_bg")):
+            if extract_twitch_channel_name(url):
+                tw_avatar, tw_ch = resolve_twitch_channel_avatar_url(url, user_agent=user_agent)
+                if not tw_avatar:
+                    raise ValueError(t("bridge.twitch_avatar_not_found"))
+                url = tw_avatar
+                if not custom_filename and tw_ch:
+                    custom_filename = f"twitch_{tw_ch}_avatar"
+            else:
+                url = resolve_twitch_avatar_high_res_url(url, referer=referer, user_agent=user_agent)
         out_dir = Path(self.media_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "image_downloads"))
         webp_action = normalize_webp_action(self.media_webp_auto_var.get())
         stem = sanitize_download_title(custom_filename) if custom_filename else (sanitize_download_title(Path(urllib.parse.urlsplit(url).path).stem) or "image")
@@ -16039,7 +16726,7 @@ class ClipperApp(tk.Tk):
                 self.log_media(tr_log(f"[瀏覽器插件] 圖片／GIF 背景下載完成，共 {len(files)} 個檔案。"))
             except Exception as exc:
                 self._append_media_history("失敗", url, Path())
-                self.log_media(tr_log(f"[瀏覽器插件] [失敗] 圖片／GIF 下載失敗：{url}｜{exc}"))
+                self.log_media(tr_log(f"[瀏覽器插件] [失敗] 圖片／GIF 下載失敗：{sanitize_cdp_log_text(url)}｜{sanitize_cdp_log_text(exc)}"))
             finally:
                 with self._bridge_media_lock:
                     self._bridge_media_pending.discard(key)
@@ -16588,6 +17275,7 @@ class ClipperApp(tk.Tk):
             or getattr(self, "_media_dl_running", False)
             or getattr(self, "_media_running", False)
             or getattr(self, "_step1_running", False)
+            or getattr(self, "_step2_running", False)
             or getattr(self, "_srt_running", False)
             or getattr(self, "_cuda_install_in_progress", False)
         ):
@@ -16628,6 +17316,16 @@ class ClipperApp(tk.Tk):
                 if bool(getattr(sep_tab, "_running", False)) or bool(getattr(sep_tab, "_installing", False)):
                     return True
             except (AttributeError, tk.TclError):
+                pass
+        rp = getattr(self, "relay_pipeline", None)
+        if rp is not None:
+            try:
+                rp_status = rp.get_status(refresh_evidence=False)
+                if isinstance(rp_status, dict):
+                    for job in rp_status.get("jobs") or []:
+                        if isinstance(job, dict) and str(job.get("status") or "").strip().lower() == "running":
+                            return True
+            except Exception:
                 pass
         return False
 
@@ -16736,13 +17434,34 @@ class ClipperApp(tk.Tk):
             live_items = self._active_live_records_snapshot() if hasattr(self, "_active_live_records_snapshot") else []
         except Exception:
             live_items = []
-        for item in live_items:
-            tok = item.get("token") if isinstance(item, dict) else None
-            if tok is not None:
-                try:
-                    tok.cancel()
-                except Exception:
-                    pass
+        live_tokens = [
+            item.get("token")
+            for item in live_items
+            if isinstance(item, dict) and item.get("token") is not None
+        ]
+        if live_tokens:
+            # 多路活躍側錄平行觸發 tok.cancel() 並設總等待上限（6 秒），確保穩定於自動更新 20 秒交棒上限內完成退出
+            cancel_threads: List[threading.Thread] = []
+            for idx, tok in enumerate(live_tokens):
+                def _cancel_live_one(t_obj: Any = tok) -> None:
+                    try:
+                        t_obj.cancel()
+                    except Exception:
+                        pass
+
+                th = threading.Thread(
+                    target=_cancel_live_one,
+                    name=f"vtp-exit-live-cancel-{idx}",
+                    daemon=True,
+                )
+                th.start()
+                cancel_threads.append(th)
+            cancel_deadline = time.monotonic() + 6.0
+            for th in cancel_threads:
+                rem = cancel_deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                th.join(timeout=rem)
         sep_tab = getattr(self, "vocal_sep_tab", None)
         if sep_tab is not None:
             try:
@@ -17181,7 +17900,20 @@ class ClipperApp(tk.Tk):
         cache_path = EXTENSION_FINGERPRINT_CACHE_PATH
 
         def _worker() -> None:
-            self._run_browser_extension_update_check(ext_dir=ext_dir, cache_path=cache_path)
+            try:
+                self._run_browser_extension_update_check(ext_dir=ext_dir, cache_path=cache_path)
+            except Exception as exc:
+                safe_err = sanitize_cdp_log_text(exc)
+                try:
+                    if not getattr(self, "_shutdown_started", False):
+                        self.after(
+                            0,
+                            lambda e=safe_err: self.log(t("bridge.ext_fp_check_skipped", error=e))
+                            if hasattr(self, "log")
+                            else None,
+                        )
+                except (tk.TclError, RuntimeError):
+                    pass
 
         threading.Thread(target=_worker, name="vtp-ext-fp-check", daemon=True).start()
 
@@ -17191,7 +17923,7 @@ class ClipperApp(tk.Tk):
         ext_dir: Optional[Path] = None,
         cache_path: Optional[Path] = None,
     ) -> bool:
-        """純本機比對 browser_extension/ 指紋；僅於既有基準變動時透過 after(0, ...) 顯示非阻斷提醒。"""
+        """純本機比對 browser_extension/ 指紋；僅於既有基準變動時透過 after(0, ...) 顯示非阻斷提醒（待使用者確認後再寫入基準）。"""
         target_ext_dir = Path(ext_dir) if ext_dir is not None else (Path(__file__).resolve().parent / "browser_extension")
         target_cache_path = Path(cache_path) if cache_path is not None else EXTENSION_FINGERPRINT_CACHE_PATH
         changed, _prev_fp, current_fp = check_browser_extension_fingerprint_change(
@@ -17211,7 +17943,6 @@ class ClipperApp(tk.Tk):
             except (tk.TclError, RuntimeError):
                 return
             msg = t("bridge.ext_updated_banner")
-            save_browser_extension_fingerprint(target_cache_path, current_fp)
             if hasattr(self, "log"):
                 self.log(t("bridge.ext_updated_log"))
             if hasattr(self, "status_var") and self.status_var is not None:
@@ -17292,7 +18023,9 @@ class ClipperApp(tk.Tk):
             fp = str(getattr(self, "_ext_update_pending_fp", "") or "").strip()
             cp = getattr(self, "_ext_update_cache_path", None)
             if fp and cp is not None:
-                save_browser_extension_fingerprint(Path(cp), fp)
+                saved = save_browser_extension_fingerprint(Path(cp), fp)
+                if saved is False and hasattr(self, "log"):
+                    self.log(t("bridge.ext_fp_save_failed", filename=Path(cp).name))
         banner = getattr(self, "_ext_update_banner", None)
         self._ext_update_banner = None
         if banner is not None:
@@ -18808,48 +19541,93 @@ class ClipperApp(tk.Tk):
         self._save_config()
 
     def run_open_cdp_login(self) -> None:
-        """開啟專屬 Chrome / Edge 獨立登入視窗（不影響主瀏覽器、免裝 Firefox）"""
+        """開啟專屬 Chrome / Edge 獨立登入視窗（不影響主瀏覽器、免裝 Firefox；僅本機模式攔截、背景啟動）"""
+        if ClipperApp._is_local_only_active(self):
+            messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.cdp_login_blocked"))
+            return
         browser = self._get_selected_browser()
         if not is_cdp_browser_mode(browser):
             messagebox.showinfo(tr_log("提示"), tr_log("目前選擇的瀏覽器模式不需要獨立登入視窗，請直接在該瀏覽器登入即可。"))
             return
+        if getattr(self, "_cdp_login_launching", False):
+            return
+        self._cdp_login_launching = True
         prefer = "edge" if "edge" in browser else "chrome"
-        try:
-            label, profile_dir = launch_cdp_login_browser(prefer=prefer)
-            self.log(tr_log(f"[{label} 專屬登入] 已開啟獨立登入視窗（設定檔位於 {profile_dir}，不留存於專案資料夾）。"))
 
-            # 使用置頂提示視窗並延遲再次抬升，確保不會被剛跳出來的 Chrome / Edge 視窗蓋住
-            tip = tk.Toplevel(self)
-            tip.title(tr_text(f"已開啟 {label} 專屬登入視窗"))
-            tip.transient(self)
-            tip.attributes("-topmost", True)
-            msg = (
-                f"已在獨立視窗開啟 {label}！\n\n"
-                "請在該視窗中登入需要下載權限的平台：\n"
-                "• YouTube（會限／私人影片／頻道）\n"
-                "• B 站 Bilibili / 圖奇 Twitch\n"
-                "• FB / X / IG / Threads / 微博 / 抖音\n\n"
-                "登入一次就會自動記住（下次不需重登），\n"
-                "登入完成後可直接按「測試登入」確認，視窗可關閉或保留皆可。"
-            )
-            ttk.Button(tip, text="我知道了", width=12, command=tip.destroy).pack(side="bottom", pady=(4, 12))
-            ttk.Label(tip, text=msg, justify="left", wraplength=435).pack(side="top", anchor="w", padx=16, pady=(14, 8))
-            self._fit_dialog_to_content(tip, min_w=470, min_h=220)
+        def _worker() -> None:
+            try:
+                label, _profile_dir = launch_cdp_login_browser(prefer=prefer)
 
-            def _keep_on_top() -> None:
-                if tip.winfo_exists():
+                def _on_ok() -> None:
+                    self._cdp_login_launching = False
+                    if getattr(self, "_shutdown_started", False):
+                        return
+                    try:
+                        if not self.winfo_exists():
+                            return
+                    except (tk.TclError, RuntimeError):
+                        return
+                    self.log(
+                        tr_log(f"[{label} 專屬登入] 已開啟獨立登入視窗（設定檔獨立儲存於使用者本機目錄，不留存於專案資料夾）。")
+                    )
+                    # 使用置頂提示視窗並延遲再次抬升，確保不會被剛跳出來的 Chrome / Edge 視窗蓋住
+                    tip = tk.Toplevel(self)
+                    tip.title(tr_text(f"已開啟 {label} 專屬登入視窗"))
+                    tip.transient(self)
                     tip.attributes("-topmost", True)
-                    tip.lift()
-                    tip.focus_force()
+                    msg = (
+                        f"已在獨立視窗開啟 {label}！\n\n"
+                        "請在該視窗中登入需要下載權限的平台：\n"
+                        "• YouTube（會限／私人影片／頻道）\n"
+                        "• B 站 Bilibili / 圖奇 Twitch\n"
+                        "• FB / X / IG / Threads / 微博 / 抖音\n\n"
+                        "登入一次就會自動記住（下次不需重登），\n"
+                        "登入完成後可直接按「測試登入」確認，視窗可關閉或保留皆可。"
+                    )
+                    ttk.Button(tip, text="我知道了", width=12, command=tip.destroy).pack(side="bottom", pady=(4, 12))
+                    ttk.Label(tip, text=msg, justify="left", wraplength=435).pack(side="top", anchor="w", padx=16, pady=(14, 8))
+                    self._fit_dialog_to_content(tip, min_w=470, min_h=220)
 
-            _keep_on_top()
-            self.after(700, _keep_on_top)
-        except Exception as exc:
-            self.log(tr_log(f"[錯誤] 無法開啟專屬瀏覽器登入視窗：{exc}"))
-            messagebox.showerror(tr_log("開啟失敗"), str(exc))
+                    def _keep_on_top() -> None:
+                        if not getattr(self, "_shutdown_started", False) and tip.winfo_exists():
+                            tip.attributes("-topmost", True)
+                            tip.lift()
+                            tip.focus_force()
+
+                    _keep_on_top()
+                    self.after(700, _keep_on_top)
+
+                try:
+                    self.after(0, _on_ok)
+                except (tk.TclError, RuntimeError):
+                    self._cdp_login_launching = False
+            except Exception as exc:
+                safe_err = sanitize_cdp_log_text(exc) or exc.__class__.__name__
+
+                def _on_err(err_txt: str = safe_err) -> None:
+                    self._cdp_login_launching = False
+                    if getattr(self, "_shutdown_started", False):
+                        return
+                    try:
+                        if not self.winfo_exists():
+                            return
+                    except (tk.TclError, RuntimeError):
+                        return
+                    self.log(tr_log(f"[錯誤] 無法開啟專屬瀏覽器登入視窗：{err_txt}"))
+                    messagebox.showerror(tr_log("開啟失敗"), err_txt)
+
+                try:
+                    self.after(0, _on_err)
+                except (tk.TclError, RuntimeError):
+                    self._cdp_login_launching = False
+
+        self._run_in_thread(_worker)
 
     def run_test_yt_login(self) -> None:
-        """在背景測試目前選擇的瀏覽器三平台登入狀態（YouTube / B站 / 圖奇）"""
+        """在背景測試目前選擇的瀏覽器三平台登入狀態（YouTube / B站 / 圖奇；僅本機模式攔截、防並發與脫敏）"""
+        if ClipperApp._is_local_only_active(self):
+            messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.cdp_login_blocked"))
+            return
         browser = self._get_selected_browser()
         if not browser:
             messagebox.showinfo(
@@ -18858,15 +19636,42 @@ class ClipperApp(tk.Tk):
                 "若要下載 YT 會限、B站高畫質或 Twitch 訂閱 VOD，請先選擇瀏覽器（推薦 Firefox）。"),
             )
             return
+        if getattr(self, "_yt_login_testing", False):
+            return
+        self._yt_login_testing = True
 
         def _worker() -> None:
-            self.log(tr_log(f"[瀏覽器登入] 正在檢查 {browser} 的三平台登入狀態..."))
-            ok, msg = test_browser_yt_login(browser)
-            self.log(tr_log(f"[瀏覽器登入] {'檢測完成' if ok else '未偵測到登入'}：\n{msg}"))
-            if ok:
-                self.after(0, lambda: messagebox.showinfo(tr_log("瀏覽器登入狀態"), msg))
-            else:
-                self.after(0, lambda: messagebox.showwarning(tr_log("瀏覽器登入測試"), msg))
+            ok = False
+            msg = ""
+            try:
+                self.log(tr_log(f"[瀏覽器登入] 正在檢查 {browser} 的三平台登入狀態..."))
+                ok, raw_msg = test_browser_yt_login(browser)
+                msg = str(raw_msg or "")
+                self.log(tr_log(f"[瀏覽器登入] {'檢測完成' if ok else '未偵測到登入'}：\n{msg}"))
+            except Exception as exc:
+                safe_err = sanitize_cdp_log_text(exc) or exc.__class__.__name__
+                ok = False
+                msg = tr_log(f"檢測瀏覽器登入狀態時發生錯誤：{safe_err}")
+                self.log(tr_log(f"[瀏覽器登入] 檢測異常：{safe_err}"))
+
+            def _done(is_ok: bool = ok, disp_msg: str = msg) -> None:
+                self._yt_login_testing = False
+                if getattr(self, "_shutdown_started", False):
+                    return
+                try:
+                    if not self.winfo_exists():
+                        return
+                except (tk.TclError, RuntimeError):
+                    return
+                if is_ok:
+                    messagebox.showinfo(tr_log("瀏覽器登入狀態"), disp_msg)
+                else:
+                    messagebox.showwarning(tr_log("瀏覽器登入測試"), disp_msg)
+
+            try:
+                self.after(0, _done)
+            except (tk.TclError, RuntimeError):
+                self._yt_login_testing = False
 
         self._run_in_thread(_worker)
 
@@ -18924,7 +19729,15 @@ class ClipperApp(tk.Tk):
         split_preview_lines: Optional[List[str]] = None,
     ) -> tuple[str, str]:
         """下載前顯示來源資訊、預估大小與剩餘空間（可選直接修改存檔檔名），回傳 (action, custom_stem)"""
-        if self.skip_download_confirm_var.get():
+        if bool(
+            ClipperApp._read_pref_snapshot(
+                self,
+                "_snap_skip_download_confirm",
+                "skip_download_confirm_var",
+                False,
+                bridge_key="skip_download_confirm",
+            )
+        ):
             return "full", ""
         result_holder: List[str] = ["cancel", ""]
         done_evt = threading.Event()
@@ -19039,7 +19852,10 @@ class ClipperApp(tk.Tk):
             dlg = _show()
             self.wait_window(dlg)
         else:
-            self.after(0, _show)
+            try:
+                self.after(0, _show)
+            except (tk.TclError, RuntimeError):
+                return "cancel", ""
             done_evt.wait()
         return result_holder[0], result_holder[1]
 
@@ -19312,7 +20128,10 @@ class ClipperApp(tk.Tk):
             dlg = _show()
             self.wait_window(dlg)
         else:
-            self.after(0, _show)
+            try:
+                self.after(0, _show)
+            except (tk.TclError, RuntimeError):
+                return "cancel", ""
             done_evt.wait()
         return result_holder[0], result_holder[1]
 
@@ -19425,11 +20244,29 @@ class ClipperApp(tk.Tk):
         eff_prog_cb = progress_cb_override if progress_cb_override is not None else (self.set_progress if use_progress else None)
         base_dir = download_dir or (Path(__file__).resolve().parent / "downloads")
         prefix_msg = f"[{tag}] " if tag else ""
-        browser = browser_override if browser_override is not None else self._get_selected_browser()
+        if browser_override is not None:
+            browser = browser_override
+        elif threading.current_thread() is threading.main_thread():
+            browser = self._get_selected_browser()
+        else:
+            snap_dict = getattr(self, "_bridge_snapshot", None)
+            browser = str(snap_dict.get("browser") or "").strip() if isinstance(snap_dict, dict) else ""
         eff_video_only = bool(video_only)
         has_custom_range = (start_sec is not None) or (end_sec is not None)
 
-        configured_cloud_cut = bool(self.cloud_cut_mode_var.get()) if cloud_cut_mode_override is None else bool(cloud_cut_mode_override)
+        configured_cloud_cut = (
+            bool(
+                ClipperApp._read_pref_snapshot(
+                    self,
+                    "_snap_cloud_cut_mode",
+                    "cloud_cut_mode_var",
+                    False,
+                    bridge_key="cloud_cut_mode",
+                )
+            )
+            if cloud_cut_mode_override is None
+            else bool(cloud_cut_mode_override)
+        )
         is_cloud_cut = configured_cloud_cut and (not eff_video_only)
 
         # 若使用者指定了「局部下載範圍」（如只抓中間 2 小時），直接下載該範圍新檔，不誤用整場原片
@@ -19583,17 +20420,41 @@ class ClipperApp(tk.Tk):
             live_from_start=(
                 bool(live_from_start_override)
                 if live_from_start_override is not None
-                else (bool(self.live_from_start_var.get()) if hasattr(self, "live_from_start_var") else False)
+                else bool(
+                    ClipperApp._read_pref_snapshot(
+                        self,
+                        "_snap_live_from_start",
+                        "live_from_start_var",
+                        False,
+                        bridge_key="live_from_start",
+                    )
+                )
             ),
             prefer_streamlink_twitch=(
                 bool(prefer_streamlink_twitch_override)
                 if prefer_streamlink_twitch_override is not None
-                else (bool(self.prefer_streamlink_twitch_var.get()) if hasattr(self, "prefer_streamlink_twitch_var") else True)
+                else bool(
+                    ClipperApp._read_pref_snapshot(
+                        self,
+                        "_snap_prefer_streamlink_twitch",
+                        "prefer_streamlink_twitch_var",
+                        True,
+                        bridge_key="prefer_streamlink_twitch",
+                    )
+                )
             ),
             youtube_sponsorblock=(
                 bool(youtube_sponsorblock_override)
                 if youtube_sponsorblock_override is not None
-                else (bool(self.youtube_sponsorblock_var.get()) if hasattr(self, "youtube_sponsorblock_var") else False)
+                else bool(
+                    ClipperApp._read_pref_snapshot(
+                        self,
+                        "_snap_youtube_sponsorblock",
+                        "youtube_sponsorblock_var",
+                        False,
+                        bridge_key="youtube_sponsorblock",
+                    )
+                )
             ),
             cancel_token=self._vod_cancel_token if not self._batch_running else None,
             log=self.log,
@@ -20085,6 +20946,9 @@ class ClipperApp(tk.Tk):
             self.after(0, lambda: _set_dl_state(False))
 
     def run_download_and_load(self) -> None:
+        if ClipperApp._is_local_only_active(self):
+            messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.download_blocked"))
+            return
         if self._vod_cancel_token is not None:
             messagebox.showinfo(tr_log("提示"), tr_log("目前已有直播下載正在執行中，請先等待完成或按「停止下載」。"))
             return
@@ -20264,8 +21128,10 @@ class ClipperApp(tk.Tk):
                     model_size=mdl_k,
                     language=lang_k,
                 )
-                if ck in self.transcript_cache:
-                    _s, txt = self.transcript_cache[ck]
+                with ClipperApp._get_transcript_cache_lock(self):
+                    cached_entry = self.transcript_cache.get(ck)
+                if cached_entry is not None:
+                    _s, txt = cached_entry
                     return str(txt or "")
                 src, txt = get_transcript_for_window(
                     video_path=media_path,
@@ -20281,7 +21147,8 @@ class ClipperApp(tk.Tk):
                     ggml_cli_path=srt_ggml_cli,
                     ggml_model_path=srt_ggml_model,
                 )
-                self.transcript_cache[ck] = [src, txt]
+                with ClipperApp._get_transcript_cache_lock(self):
+                    self.transcript_cache[ck] = [src, txt]
                 cache_dirty = True
                 return str(txt or "")
             except Exception:
@@ -21152,8 +22019,10 @@ class ClipperApp(tk.Tk):
                     language=_step_b_lang,
                     glossary_sig=_step_b_gloss_sig,
                 )
-                if cache_key in self.transcript_cache:
-                    source, transcript = self.transcript_cache[cache_key]
+                with ClipperApp._get_transcript_cache_lock(self):
+                    cached_step_b = self.transcript_cache.get(cache_key)
+                if cached_step_b is not None:
+                    source, transcript = cached_step_b
                     self.log(tr_log(f"[{idx:02d}] 命中本機快取逐字稿（{win_start}s~{win_end}s，來源：{source}，{len(transcript)} 字元）"))
                 else:
                     if "_step_b_init_prompt" not in locals():
@@ -21199,7 +22068,8 @@ class ClipperApp(tk.Tk):
                         ggml_cli_path=_step_b_ggml_cli,
                         ggml_model_path=_step_b_ggml_model,
                     )
-                    self.transcript_cache[cache_key] = [source, transcript]
+                    with ClipperApp._get_transcript_cache_lock(self):
+                        self.transcript_cache[cache_key] = [source, transcript]
                     cache_dirty = True
                     self.log(tr_log(f"[{idx:02d}] 取得逐字稿（{win_start}s~{win_end}s，來源：{source}，{len(transcript)} 字元）"))
                 batch_items.append((idx, cluster, transcript))
@@ -21439,6 +22309,7 @@ class ClipperApp(tk.Tk):
     def _on_toggle_local_only_privacy(self) -> None:
         _enabled = bool(self.local_only_privacy_var.get())
         os.environ["VTCLIP_LOCAL_ONLY_PRIVACY"] = "1" if _enabled else "0"
+        self._sync_thread_safe_pref_snapshots()
         self._save_config()
         if _enabled:
             self.log(
@@ -21899,6 +22770,9 @@ class ClipperApp(tk.Tk):
         url_val = extract_first_url(raw_url) or raw_url
         has_url = bool(url_val)
         if has_url:
+            if ClipperApp._is_local_only_active(self):
+                messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.download_blocked"))
+                return
             parsed_u = urllib.parse.urlsplit(url_val)
             if parsed_u.scheme not in ("http", "https") or not parsed_u.netloc:
                 messagebox.showwarning(

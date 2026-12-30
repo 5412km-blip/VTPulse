@@ -10,6 +10,7 @@ import copy
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
@@ -29,9 +30,13 @@ from ui_theme import (
     style_toplevel_window,
 )
 
+from auth_cdp import is_symlink_or_reparse_point, sanitize_cdp_log_text
 
-
-from mcp_client import test_mcp_connection
+from mcp_client import (
+    McpTestResult,
+    _sanitize_error_text as _sanitize_mcp_error_text,
+    test_mcp_connection,
+)
 
 from models import (
 
@@ -2858,40 +2863,358 @@ def build_codex_mcp_toml_block(
     ])
 
 
-_TOML_HEADER_RE = re.compile(r"^\s*(\[{1,2})\s*([^\[\]]+?)\s*(\]{1,2})\s*(?:#.*)?$")
+_MCP_CONFIG_MAX_BYTES = 2 * 1024 * 1024  # 外部 AI MCP 設定檔讀取上限（2 MB）
+_TOML_HEADER_RE = re.compile(r"^\s*(\[{1,2})\s*(.+?)\s*(\]{1,2})\s*(?:#.*)?$")
+_TOML_BARE_KEY_SEG_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_mcp_path_no_reparse(path: Path) -> None:
+    """檢查目標 MCP 設定檔（或其 .vtpulse.bak）與所有現存父目錄鏈是否含符號連結／NTFS 重解析點。"""
+    p = Path(path)
+    if is_symlink_or_reparse_point(p):
+        raise OSError("Refusing to access symlink or reparse point MCP config path")
+    cur = p.parent
+    visited: set[str] = set()
+    while True:
+        key = os.path.normcase(str(cur))
+        if key in visited:
+            break
+        visited.add(key)
+        if is_symlink_or_reparse_point(cur):
+            raise OSError("Refusing to traverse symlink or reparse point parent directory")
+        nxt = cur.parent
+        if nxt == cur:
+            break
+        cur = nxt
+
+
+def _read_mcp_config_bytes(path: Path, max_bytes: int = _MCP_CONFIG_MAX_BYTES) -> bytes:
+    """安全讀取外部 AI MCP 設定檔（拒符號連結／重解析點、非一般檔與超過 2 MB 檔案）。"""
+    _validate_mcp_path_no_reparse(path)
+    st = os.lstat(str(path))
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError("Target MCP config path is not a regular file")
+    if st.st_size > max_bytes:
+        raise ValueError(f"MCP config file exceeds size limit ({max_bytes} bytes)")
+    with open(path, "rb") as fh:
+        raw = fh.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise ValueError(f"MCP config file exceeds size limit ({max_bytes} bytes)")
+    return raw
+
+
+def _parse_toml_dotted_key(raw_key: str) -> Optional[Tuple[str, ...]]:
+    """解析 TOML 點分鍵（支援裸鍵與單／雙引號鍵），非法語法回傳 None。"""
+    s = raw_key.strip()
+    if not s:
+        return None
+    parts: List[str] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        while i < n and s[i] in " \t":
+            i += 1
+        if i >= n:
+            return None
+        ch = s[i]
+        if ch == '"':
+            i += 1
+            buf: List[str] = []
+            closed = False
+            while i < n:
+                c = s[i]
+                if c == "\\":
+                    if i + 1 >= n:
+                        return None
+                    buf.append(s[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    closed = True
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            if not closed:
+                return None
+            parts.append("".join(buf))
+        elif ch == "'":
+            i += 1
+            start_i = i
+            end_i = s.find("'", start_i)
+            if end_i < 0:
+                return None
+            parts.append(s[start_i:end_i])
+            i = end_i + 1
+        else:
+            start_i = i
+            while i < n and s[i] not in ". \t":
+                i += 1
+            seg = s[start_i:i]
+            if not seg or not _TOML_BARE_KEY_SEG_RE.match(seg):
+                return None
+            parts.append(seg)
+        while i < n and s[i] in " \t":
+            i += 1
+        if i < n:
+            if s[i] != ".":
+                return None
+            i += 1
+            if i >= n:
+                return None
+    return tuple(parts) if parts else None
+
+
+def _scan_toml_line_state(
+    line: str,
+    ml_quote: Optional[str],
+    array_depth: int,
+) -> Tuple[Optional[str], int, int, Optional[int], str, bool]:
+    """掃描單行 TOML，追蹤多行字串與引號／括號閉合。
+
+    回傳 `(next_ml_quote, next_array_depth, brace_delta, eq_pos, code_part, syntax_ok)`：
+    - `code_part` 為該行去除註解後之可見程式碼（多行字串內部內容以空白替代）。
+    - `eq_pos` 為該行頂層（非字串／非括號內）第一個 `=` 索引。
+    - `syntax_ok` 若偵測到未閉合單行引號或負括號深度則為 False。
+    """
+    n = len(line)
+    i = 0
+    in_single = False
+    in_double = False
+    brace_depth = 0
+    eq_pos: Optional[int] = None
+    code_chars: List[str] = []
+
+    while i < n:
+        if ml_quote is not None:
+            if ml_quote == '"""':
+                if line[i] == "\\":
+                    i += 2
+                    continue
+                if line.startswith('"""', i):
+                    ml_quote = None
+                    i += 3
+                    code_chars.append(" ")
+                    continue
+                i += 1
+                continue
+            else:
+                if line.startswith("'''", i):
+                    ml_quote = None
+                    i += 3
+                    code_chars.append(" ")
+                    continue
+                i += 1
+                continue
+
+        ch = line[i]
+        if in_double:
+            code_chars.append(ch)
+            if ch == "\\":
+                if i + 1 < n:
+                    code_chars.append(line[i + 1])
+                    i += 2
+                    continue
+                return None, array_depth, brace_depth, eq_pos, "".join(code_chars), False
+            if ch == '"':
+                in_double = False
+            i += 1
+            continue
+        if in_single:
+            code_chars.append(ch)
+            if ch == "'":
+                in_single = False
+            i += 1
+            continue
+
+        if ch == "#":
+            break
+        if line.startswith('"""', i):
+            ml_quote = '"""'
+            code_chars.append('""')
+            i += 3
+            continue
+        if line.startswith("'''", i):
+            ml_quote = "'''"
+            code_chars.append("''")
+            i += 3
+            continue
+        if ch == '"':
+            in_double = True
+            code_chars.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            in_single = True
+            code_chars.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            array_depth += 1
+            code_chars.append(ch)
+            i += 1
+            continue
+        if ch == "]":
+            array_depth -= 1
+            if array_depth < 0:
+                return ml_quote, array_depth, brace_depth, eq_pos, "".join(code_chars), False
+            code_chars.append(ch)
+            i += 1
+            continue
+        if ch == "{":
+            brace_depth += 1
+            code_chars.append(ch)
+            i += 1
+            continue
+        if ch == "}":
+            brace_depth -= 1
+            if brace_depth < 0:
+                return ml_quote, array_depth, brace_depth, eq_pos, "".join(code_chars), False
+            code_chars.append(ch)
+            i += 1
+            continue
+        if ch == "=" and array_depth == 0 and brace_depth == 0 and eq_pos is None:
+            eq_pos = i
+        code_chars.append(ch)
+        i += 1
+
+    if in_single or in_double or brace_depth != 0:
+        return ml_quote, array_depth, brace_depth, eq_pos, "".join(code_chars), False
+    return ml_quote, array_depth, brace_depth, eq_pos, "".join(code_chars), True
+
+
+def _validate_codex_toml_structure(text: str) -> Tuple[bool, str]:
+    """純標準庫（Python 3.9+）TOML 結構預檢與內聯表衝突偵測；Python 3.11+ 優先加驗 tomllib.loads。"""
+    if "\x00" in text:
+        return False, "nul byte in toml"
+    try:
+        import tomllib as _tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        _tomllib = None
+    if _tomllib is not None:
+        try:
+            _tomllib.loads(text)
+        except Exception as exc:
+            return False, f"tomllib decode error: {exc}"
+
+    lines = text.splitlines()
+    ml_quote: Optional[str] = None
+    array_depth = 0
+    current_section: Tuple[str, ...] = ()
+
+    for line in lines:
+        started_in_ml = ml_quote is not None
+        started_in_array = array_depth > 0
+        if not started_in_ml and not started_in_array:
+            stripped = line.lstrip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            if stripped.startswith("["):
+                m = _TOML_HEADER_RE.match(line)
+                if not m or len(m.group(1)) != len(m.group(3)):
+                    return False, "invalid toml section header"
+                is_array_table = len(m.group(1)) == 2
+                header_parts = _parse_toml_dotted_key(m.group(2))
+                if header_parts is None:
+                    return False, "invalid toml section key"
+                low_parts = tuple(seg.lower() for seg in header_parts)
+                if is_array_table and (
+                    low_parts == ("mcp_servers",)
+                    or low_parts[:2] == ("mcp_servers", "vtpulse")
+                ):
+                    return False, "conflicting array table for mcp_servers.vtpulse"
+                current_section = low_parts
+                continue
+
+        ml_quote, array_depth, _brace_d, eq_pos, code_part, ok_line = _scan_toml_line_state(
+            line, ml_quote, array_depth
+        )
+        if not ok_line:
+            return False, "unclosed quote or bracket in toml"
+        if started_in_ml or started_in_array:
+            continue
+        code_stripped = code_part.strip()
+        if not code_stripped:
+            continue
+        if eq_pos is None:
+            return False, "invalid non-assignment toml line"
+        lhs_raw = line[:eq_pos]
+        rhs_code = code_part[eq_pos + 1 :].strip() if eq_pos < len(code_part) else ""
+        key_parts = _parse_toml_dotted_key(lhs_raw)
+        if key_parts is None or not rhs_code:
+            return False, "invalid key-value assignment in toml"
+        low_key = tuple(seg.lower() for seg in key_parts)
+        # 偵測內聯表／頂層點分鍵衝突（Fail-Closed 拒絕覆蓋）
+        if current_section == ():
+            if low_key == ("mcp_servers",) or low_key[:2] == ("mcp_servers", "vtpulse"):
+                return False, "conflicting inline or dotted mcp_servers definition"
+        elif current_section == ("mcp_servers",):
+            if low_key == ("vtpulse",) or (len(low_key) >= 1 and low_key[0] == "vtpulse"):
+                return False, "conflicting inline vtpulse entry under [mcp_servers]"
+
+    if ml_quote is not None or array_depth != 0:
+        return False, "unclosed multiline string or array in toml"
+    return True, ""
 
 
 def _find_toml_section_spans(lines: List[str], section_name: str = "mcp_servers.vtpulse") -> List[Tuple[int, int]]:
-    """找出 TOML 中指定單層區段（含其子表 section_name.*）的起訖行索引 [(start, end), ...]，並以 [[...]] 正確切斷邊界。"""
+    """找出 TOML 中指定單層區段（含其子表 section_name.*）的起訖行索引 [(start, end), ...]，略過多行字串內部行並以 [[...]] 切斷邊界。"""
     target_low = section_name.strip().lower()
-    target_prefix = target_low + "."
-    headers: List[Tuple[int, str, bool]] = []
+    target_parts = tuple(seg.strip().lower() for seg in target_low.split(".") if seg.strip())
+    headers: List[Tuple[int, Tuple[str, ...], bool]] = []
+    ml_quote: Optional[str] = None
+    array_depth = 0
     for idx, line in enumerate(lines):
-        m = _TOML_HEADER_RE.match(line)
-        if m and len(m.group(1)) == len(m.group(3)):
-            is_array_table = len(m.group(1)) == 2
-            headers.append((idx, m.group(2).strip().lower(), is_array_table))
+        if ml_quote is None and array_depth == 0:
+            m = _TOML_HEADER_RE.match(line)
+            if m and len(m.group(1)) == len(m.group(3)):
+                parsed = _parse_toml_dotted_key(m.group(2))
+                if parsed is not None:
+                    is_array_table = len(m.group(1)) == 2
+                    headers.append((idx, tuple(seg.lower() for seg in parsed), is_array_table))
+                    continue
+        ml_quote, array_depth, _bd, _eq, _cp, _ok = _scan_toml_line_state(line, ml_quote, array_depth)
     spans: List[Tuple[int, int]] = []
-    for pos, (start_idx, name, is_array_table) in enumerate(headers):
-        if (not is_array_table) and (name == target_low or name.startswith(target_prefix)):
+    for pos, (start_idx, parts, is_array_table) in enumerate(headers):
+        if (not is_array_table) and len(parts) >= len(target_parts) and parts[: len(target_parts)] == target_parts:
             end_idx = headers[pos + 1][0] if (pos + 1 < len(headers)) else len(lines)
             spans.append((start_idx, end_idx))
     return spans
 
 
-def _atomic_write_text_file(path: Path, text: str) -> None:
-    """以同目錄暫存檔＋os.replace() 原子寫入 UTF-8 文字檔。"""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+def _atomic_write_bytes_file(path: Path, data: bytes) -> None:
+    """以符號連結／重解析點檢核＋同目錄唯一暫存檔＋flush/fsync＋Windows 鎖檔短重試＋os.replace() 原子寫入位元組檔。"""
+    p = Path(path)
+    _validate_mcp_path_no_reparse(p)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _validate_mcp_path_no_reparse(p)
+    tmp_path = p.with_name(f".{p.name}.{os.getpid()}.{threading.get_ident()}.{os.urandom(4).hex()}.tmp")
     try:
-        tmp_path.write_text(text, encoding="utf-8")
-        os.replace(str(tmp_path), str(path))
+        with open(tmp_path, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        _validate_mcp_path_no_reparse(p)
+        max_attempts = 4
+        for attempt in range(max_attempts):
+            try:
+                os.replace(str(tmp_path), str(p))
+                break
+            except (PermissionError, OSError):
+                if attempt >= max_attempts - 1:
+                    raise
+                time.sleep(0.05)
     except Exception:
         try:
             tmp_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+
+
+def _atomic_write_text_file(path: Path, text: str) -> None:
+    """以同目錄暫存檔＋flush/fsync＋os.replace() 原子寫入 UTF-8 文字檔（含重解析點防護）。"""
+    _atomic_write_bytes_file(path, text.encode("utf-8"))
 
 
 def get_mcp_client_config_path(
@@ -2931,16 +3254,25 @@ def get_mcp_client_config_path(
 
 
 def _inspect_codex_toml_registration(path: Path, info: Dict[str, Any]) -> Dict[str, Any]:
-    """純標準庫唯讀檢查 Codex config.toml 是否已登錄 [mcp_servers.vtpulse]。"""
+    """純標準庫唯讀檢查 Codex config.toml 是否已登錄 [mcp_servers.vtpulse]（含重解析點、大小上限與 TOML 結構預檢）。"""
+    try:
+        _validate_mcp_path_no_reparse(path)
+    except OSError:
+        info["invalid_json"] = True
+        return info
     if not path.is_file():
         return info
     try:
-        raw_bytes = path.read_bytes()
+        raw_bytes = _read_mcp_config_bytes(path)
         if b"\x00" in raw_bytes:
             info["invalid_json"] = True
             return info
         text = raw_bytes.decode("utf-8-sig")
     except Exception:
+        info["invalid_json"] = True
+        return info
+    ok_toml, _toml_err = _validate_codex_toml_structure(text)
+    if not ok_toml:
         info["invalid_json"] = True
         return info
     lines = text.splitlines()
@@ -3002,10 +3334,16 @@ def inspect_mcp_client_registration(
     }
     if target_id == MCP_TARGET_CODEX:
         return _inspect_codex_toml_registration(path, info)
+    try:
+        _validate_mcp_path_no_reparse(path)
+    except OSError:
+        info["invalid_json"] = True
+        return info
     if not path.is_file():
         return info
     try:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        raw_bytes = _read_mcp_config_bytes(path)
+        raw = json.loads(raw_bytes.decode("utf-8-sig"))
     except Exception:
         info["invalid_json"] = True
         return info
@@ -3040,6 +3378,11 @@ def _install_vtpulse_mcp_to_codex_toml(
     project_root: Optional[Path] = None,
 ) -> Tuple[bool, str]:
     """純標準庫安全寫入或更新 Codex config.toml 的 [mcp_servers.vtpulse] 區塊（保留其他設定與註解）。"""
+    try:
+        _validate_mcp_path_no_reparse(path)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
+
     new_block = build_codex_mcp_toml_block(
         python_exe=python_exe,
         server_script=server_script,
@@ -3049,19 +3392,24 @@ def _install_vtpulse_mcp_to_codex_toml(
     )
     orig_text = ""
     orig_bytes: Optional[bytes] = None
-    if path.is_file():
+    if path.exists() or path.is_file():
         try:
-            orig_bytes = path.read_bytes()
+            orig_bytes = _read_mcp_config_bytes(path)
             if b"\x00" in orig_bytes:
                 return False, t("mcp_adv.install_corrupt_toml", path=str(path))
             orig_text = orig_bytes.decode("utf-8-sig")
+        except OSError as exc:
+            return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
         except Exception:
+            return False, t("mcp_adv.install_corrupt_toml", path=str(path))
+        ok_toml, _toml_err = _validate_codex_toml_structure(orig_text)
+        if not ok_toml:
             return False, t("mcp_adv.install_corrupt_toml", path=str(path))
         try:
             bak_path = path.with_name(path.name + ".vtpulse.bak")
-            bak_path.write_bytes(orig_bytes)
+            _atomic_write_bytes_file(bak_path, orig_bytes)
         except OSError as exc:
-            return False, t("mcp_adv.install_write_failed", error=str(exc))
+            return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
 
     lines = orig_text.splitlines()
     spans = _find_toml_section_spans(lines, "mcp_servers.vtpulse")
@@ -3094,20 +3442,30 @@ def _install_vtpulse_mcp_to_codex_toml(
     try:
         _atomic_write_text_file(path, final_text)
     except OSError as exc:
-        return False, t("mcp_adv.install_write_failed", error=str(exc))
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
     return True, t("mcp_adv.install_ok_codex", path=str(path))
 
 
 def _uninstall_vtpulse_mcp_from_codex_toml(path: Path) -> Tuple[bool, str]:
     """純標準庫安全移除 Codex config.toml 的 [mcp_servers.vtpulse] 區塊（保留其他設定與註解）。"""
+    try:
+        _validate_mcp_path_no_reparse(path)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
     if not path.is_file():
         return True, t("mcp_adv.uninstall_not_found")
     try:
-        orig_bytes = path.read_bytes()
+        orig_bytes = _read_mcp_config_bytes(path)
         if b"\x00" in orig_bytes:
             return False, t("mcp_adv.install_corrupt_toml", path=str(path))
         orig_text = orig_bytes.decode("utf-8-sig")
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
     except Exception:
+        return False, t("mcp_adv.install_corrupt_toml", path=str(path))
+
+    ok_toml, _toml_err = _validate_codex_toml_structure(orig_text)
+    if not ok_toml:
         return False, t("mcp_adv.install_corrupt_toml", path=str(path))
 
     lines = orig_text.splitlines()
@@ -3125,10 +3483,10 @@ def _uninstall_vtpulse_mcp_from_codex_toml(path: Path) -> Tuple[bool, str]:
 
     try:
         bak_path = path.with_name(path.name + ".vtpulse.bak")
-        bak_path.write_bytes(orig_bytes)
+        _atomic_write_bytes_file(bak_path, orig_bytes)
         _atomic_write_text_file(path, final_text)
     except OSError as exc:
-        return False, t("mcp_adv.install_write_failed", error=str(exc))
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
     return True, t("mcp_adv.uninstall_ok", path=str(path))
 
 
@@ -3172,12 +3530,19 @@ def install_vtpulse_mcp_to_client(
             project_root=project_root,
         )
 
+    try:
+        _validate_mcp_path_no_reparse(path)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
+
     data: Dict[str, Any] = {}
     orig_bytes: Optional[bytes] = None
-    if path.is_file():
+    if path.exists() or path.is_file():
         try:
-            orig_bytes = path.read_bytes()
+            orig_bytes = _read_mcp_config_bytes(path)
             parsed = json.loads(orig_bytes.decode("utf-8-sig"))
+        except OSError as exc:
+            return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
         except Exception:
             return False, t("mcp_adv.install_corrupt_json", path=str(path))
         if not isinstance(parsed, dict):
@@ -3193,9 +3558,9 @@ def install_vtpulse_mcp_to_client(
     if orig_bytes is not None:
         try:
             bak_path = path.with_name(path.name + ".vtpulse.bak")
-            bak_path.write_bytes(orig_bytes)
+            _atomic_write_bytes_file(bak_path, orig_bytes)
         except OSError as exc:
-            return False, t("mcp_adv.install_write_failed", error=str(exc))
+            return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
 
     data["mcpServers"]["vtpulse"] = build_vtpulse_mcp_server_entry(
         python_exe=python_exe,
@@ -3207,7 +3572,7 @@ def install_vtpulse_mcp_to_client(
     try:
         _atomic_write_json_file(path, data)
     except OSError as exc:
-        return False, t("mcp_adv.install_write_failed", error=str(exc))
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
 
     ok_key = "mcp_adv.install_ok_antigravity" if target_id == MCP_TARGET_ANTIGRAVITY else "mcp_adv.install_ok_claude"
     return True, t(ok_key, path=str(path))
@@ -3239,11 +3604,18 @@ def uninstall_vtpulse_mcp_from_client(
     if target_id == MCP_TARGET_CODEX:
         return _uninstall_vtpulse_mcp_from_codex_toml(path)
 
+    try:
+        _validate_mcp_path_no_reparse(path)
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
+
     if not path.is_file():
         return True, t("mcp_adv.uninstall_not_found")
     try:
-        orig_bytes = path.read_bytes()
+        orig_bytes = _read_mcp_config_bytes(path)
         data = json.loads(orig_bytes.decode("utf-8-sig"))
+    except OSError as exc:
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
     except Exception:
         return False, t("mcp_adv.install_corrupt_json", path=str(path))
     if not isinstance(data, dict):
@@ -3255,11 +3627,11 @@ def uninstall_vtpulse_mcp_from_client(
 
     try:
         bak_path = path.with_name(path.name + ".vtpulse.bak")
-        bak_path.write_bytes(orig_bytes)
+        _atomic_write_bytes_file(bak_path, orig_bytes)
         del servers["vtpulse"]
         _atomic_write_json_file(path, data)
     except OSError as exc:
-        return False, t("mcp_adv.install_write_failed", error=str(exc))
+        return False, t("mcp_adv.install_write_failed", error=sanitize_cdp_log_text(exc))
 
     return True, t("mcp_adv.uninstall_ok", path=str(path))
 
@@ -3427,6 +3799,7 @@ class AdvancedMcpDialog(tk.Toplevel):
         self.mcp_transport_var = tk.StringVar(value=app.mcp_transport_var.get() or "http")
         self.mcp_endpoint_var = tk.StringVar(value=app.mcp_endpoint_var.get() or "http://127.0.0.1:8000/mcp")
         self._testing = False
+        self._mcp_test_cancel_event: Optional[threading.Event] = None
         self._dirty_trace_records: List[Tuple[tk.Variable, str]] = []
         self._initial_snapshot: Dict[str, Any] = {}
 
@@ -3918,15 +4291,31 @@ class AdvancedMcpDialog(tk.Toplevel):
             return
         transport = self.mcp_transport_var.get().strip() or "http"
         endpoint = self.mcp_endpoint_var.get().strip()
+        cancel_evt = threading.Event()
+        self._mcp_test_cancel_event = cancel_evt
         self._testing = True
         self.test_btn.configure(state="disabled", text=tr_text("測試中..."))
         self.mcp_badge_lbl.configure(text=tr_text("● 正在測試 MCP 連線..."), bg="#fef3c7", fg="#92400e")
         self._set_tools_text(t("mcp_adv.client_testing_detail") + "\n")
 
         def _worker() -> None:
-            res = test_mcp_connection(transport, endpoint, timeout_sec=6.0)
+            try:
+                res = test_mcp_connection(
+                    transport,
+                    endpoint,
+                    timeout_sec=6.0,
+                    cancel_event=cancel_evt,
+                )
+            except Exception as exc:
+                safe_err = _sanitize_mcp_error_text(exc) or sanitize_cdp_log_text(exc) or exc.__class__.__name__
+                res = McpTestResult(
+                    ok=False,
+                    message=tr_log(f"MCP 連線測試發生異常：{safe_err}"),
+                )
 
             def _done() -> None:
+                if self._mcp_test_cancel_event is cancel_evt:
+                    self._mcp_test_cancel_event = None
                 self._testing = False
                 if not self.winfo_exists():
                     return
@@ -3952,7 +4341,9 @@ class AdvancedMcpDialog(tk.Toplevel):
             try:
                 self.after(0, _done)
             except (tk.TclError, RuntimeError):
-                pass
+                if self._mcp_test_cancel_event is cancel_evt:
+                    self._mcp_test_cancel_event = None
+                self._testing = False
 
         threading.Thread(target=_worker, daemon=True, name="vtp-mcp-test").start()
 
@@ -4001,6 +4392,12 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._on_close()
 
     def _on_close(self) -> None:
+        cancel_evt = getattr(self, "_mcp_test_cancel_event", None)
+        if cancel_evt is not None:
+            try:
+                cancel_evt.set()
+            except Exception:
+                pass
         for var, tid in self._dirty_trace_records:
             try:
                 var.trace_remove("write", tid)
@@ -4040,10 +4437,22 @@ class AppUpdateDialog(tk.Toplevel):
 
         self.withdraw()
         self.title(t("update_dlg.title"))
+        # 若主視窗目前隱藏於系統匣（withdrawn 或不可見），不可設 transient(owner)，否則 Windows 會一併隱藏更新視窗
+        owner_hidden = False
         try:
-            self.transient(owner)
+            owner_hidden = (owner.state() == "withdrawn") or (not owner.winfo_viewable())
         except tk.TclError:
-            pass
+            owner_hidden = True
+        if not owner_hidden:
+            try:
+                self.transient(owner)
+            except tk.TclError:
+                pass
+        else:
+            try:
+                self.attributes("-topmost", True)
+            except tk.TclError:
+                pass
 
         self._build_ui()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
