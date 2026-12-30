@@ -155,6 +155,8 @@ VTPulse 的誕生仰賴眾多優秀開源專案與社群貢獻者，特此致謝
 
 此外，本專案亦借鏡了 `zhouxiaoka/autoclip`（MIT）、`naufaljct48/youtube-heatmap-clipper`（MIT）、`mutonby/openshorts`（MIT）與 `Anil-matcha/AI-Youtube-Shorts-Generator`（MIT）等開源社群的精華剪輯理念（所有功能皆為本專案重新設計與實作）。
 
+- **社群素材與語音致謝**：感謝 X 使用者 **彼得與狼（@tn604000）** 建置的 [灰妲語音博物館（dada-vtuber-button.vercel.app）](https://dada-vtuber-button.vercel.app) 提供片段參考，並感謝語音本尊 **灰妲（[@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa)）**。相關音效僅作本機趣味彩蛋致謝用途，非官方背書；若權利人有調整或移除需求，請透過 Issue／聯絡管道告知。
+
 完整的第三方授權條款與再散布說明請見：[THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（分享含 `bin/` 二進位檔的發行包時請務必一併保留該檔案，且勿打包各選配模型權重）。
 
 ## 🤝 連動多視角

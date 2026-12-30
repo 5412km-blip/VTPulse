@@ -72,3 +72,5 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 ## ライセンスと謝辞
 
 本プロジェクトは **MIT License** で公開されています（[LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（繁体字中国語））。[yt-dlp](https://github.com/yt-dlp/yt-dlp)、[FFmpeg](https://ffmpeg.org/)、[faster-whisper](https://github.com/SYSTRAN/faster-whisper)、[whisper.cpp](https://github.com/ggerganov/whisper.cpp)、[Const-me/Whisper](https://github.com/Const-me/Whisper)、[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)、[BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training)、[HTDemucs](https://github.com/facebookresearch/demucs)、[Cohere Transcribe](https://huggingface.co/CohereLabs)、[PySide6](https://doc.qt.io/qtforpython-6/) など多くのオープンソースプロジェクトに感謝いたします。
+
+- **コミュニティ素材・音声への謝辞**：クリップの参考となる [灰妲語音博物館（dada-vtuber-button.vercel.app）](https://dada-vtuber-button.vercel.app) を制作された X ユーザー **彼得與狼（@tn604000）** 氏、および音声ご本人の **灰妲（[@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa)）** 氏に深く感謝いたします。関連音声はローカル環境でのお楽しみイースターエッグ・謝辞目的のみに使用しており、公式の推奨を意味するものではありません。権利者様より調整または削除のご要望がある場合は、Issue または連絡窓口よりお知らせください。

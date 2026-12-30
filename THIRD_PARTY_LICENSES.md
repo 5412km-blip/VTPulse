@@ -93,6 +93,12 @@ Whisper GPU 一鍵安裝會依主 `.venv` 內的 CTranslate2 版本，按需從 
 
 ---
 
+## 四、社群素材與語音致謝（Community Material & Voice Acknowledgments）
+
+- **社群素材與語音致謝**：感謝 X 使用者 **彼得與狼（@tn604000）** 建置的 [灰妲語音博物館（dada-vtuber-button.vercel.app）](https://dada-vtuber-button.vercel.app) 提供片段參考，並感謝語音本尊 **灰妲（[@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa)）**。相關音效僅作本機趣味彩蛋致謝用途，非官方背書；若權利人有調整或移除需求，請透過 Issue／聯絡管道告知。
+
+---
+
 ## MIT License 通用條款摘要（適用於本專案及上述 MIT 授權元件）
 
 ```text

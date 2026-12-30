@@ -72,3 +72,5 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 ## 라이선스 및 감사
 
 본 프로젝트는 **MIT License** 로 배포됩니다([LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (번체 중국어)). [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggerganov/whisper.cpp), [Const-me/Whisper](https://github.com/Const-me/Whisper), [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator), [BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training), [HTDemucs](https://github.com/facebookresearch/demucs), [Cohere Transcribe](https://huggingface.co/CohereLabs), [PySide6](https://doc.qt.io/qtforpython-6/) 등 오픈소스 프로젝트에 감사드립니다.
+
+- **커뮤니티 자료 및 음성 감사**: 클립 참고용으로 [灰妲語音博物館 (dada-vtuber-button.vercel.app)](https://dada-vtuber-button.vercel.app)을 구축해 주신 X 사용자 **彼得與狼 (@tn604000)** 님과 음성 본인인 **灰妲 ([@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa))** 님께 감사드립니다. 관련 효과음은 로컬 재미용 이스터에그 및 감사 표시 목적으로만 사용되며 공식 보증을 의미하지 않습니다. 권리자께서 수정이나 삭제를 원하실 경우 Issue 또는 연락 채널로 알려주시기 바랍니다.
