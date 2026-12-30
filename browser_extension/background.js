@@ -104,7 +104,7 @@ async function bridgeRequest(path, payload, needsToken = true, retryToken = true
   } catch (_error) {
     body = {};
   }
-  if (response.status === 403 && needsToken && retryToken) {
+  if (response.status === 403 && needsToken && retryToken && !body.local_only_blocked) {
     try {
       await chrome.storage.local.set({ manualOverride: false });
       return await bridgeRequest(path, payload, needsToken, false);
@@ -113,7 +113,10 @@ async function bridgeRequest(path, payload, needsToken = true, retryToken = true
     }
   }
   if (!response.ok || body.ok === false) {
-    throw new Error(body.error || _t("bridge_resp_err", { status: response.status }));
+    const err = new Error(body.error || _t("bridge_resp_err", { status: response.status }));
+    err.status = response.status;
+    err.localOnlyBlocked = Boolean(body.local_only_blocked);
+    throw err;
   }
   return body;
 }
@@ -129,6 +132,130 @@ async function getPing() {
   return await bridgeRequest("/api/ping", null, false);
 }
 
+const IMAGE_FOLDERS_CACHE_KEY = "vtpulseImageFoldersCache";
+const IMAGE_FOLDER_COLORS_CACHE_KEY = "vtpulseImageFolderColorsCache";
+const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+
+function sanitizeFolderColorsMap(raw) {
+  const out = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+  let count = 0;
+  for (const [rawKey, rawVal] of Object.entries(raw)) {
+    const key = typeof rawKey === "string" ? rawKey.trim() : "";
+    const val = typeof rawVal === "string" ? rawVal.trim() : "";
+    if (!key || !SAFE_HEX_COLOR_RE.test(val)) continue;
+    out[key] = val.toUpperCase();
+    count += 1;
+    if (count >= 500) break;
+  }
+  return out;
+}
+
+async function fetchMediaFolders(scope = "image") {
+  const safeScope = String(scope || "image").trim().toLowerCase() === "video" ? "video" : "image";
+  try {
+    const res = await bridgeRequest(`/api/media_folders?scope=${encodeURIComponent(safeScope)}`, null, true);
+    const folders = Array.isArray(res && res.folders)
+      ? res.folders.filter((item) => typeof item === "string" && item.trim())
+      : [];
+    const folderColors = sanitizeFolderColorsMap(res && res.folder_colors);
+    if (safeScope === "image") {
+      try {
+        await chrome.storage.local.set({
+          [IMAGE_FOLDERS_CACHE_KEY]: folders,
+          [IMAGE_FOLDER_COLORS_CACHE_KEY]: folderColors
+        });
+      } catch (_e) {}
+    }
+    return { ok: true, scope: safeScope, count: folders.length, folders, folder_colors: folderColors };
+  } catch (error) {
+    const msg = String((error && error.message) || "");
+    const isOffline = Boolean(error && error.isOffline) || msg.includes("Failed to fetch") || msg.includes("NetworkError");
+    let cached = [];
+    let cachedColors = {};
+    if (safeScope === "image") {
+      try {
+        const st = await chrome.storage.local.get({
+          [IMAGE_FOLDERS_CACHE_KEY]: [],
+          [IMAGE_FOLDER_COLORS_CACHE_KEY]: {}
+        });
+        if (Array.isArray(st && st[IMAGE_FOLDERS_CACHE_KEY])) {
+          cached = st[IMAGE_FOLDERS_CACHE_KEY].filter((item) => typeof item === "string" && item.trim());
+        }
+        cachedColors = sanitizeFolderColorsMap(st && st[IMAGE_FOLDER_COLORS_CACHE_KEY]);
+      } catch (_e) {}
+    }
+    return {
+      ok: false,
+      offline: isOffline,
+      scope: safeScope,
+      folders: cached,
+      folder_colors: cachedColors,
+      error: msg || _t("need_open_app")
+    };
+  }
+}
+
+async function createMediaFolder(scope = "image", folder = "") {
+  const safeScope = String(scope || "image").trim().toLowerCase() === "video" ? "video" : "image";
+  const rawFolder = typeof folder === "string" ? folder.trim() : "";
+  try {
+    const res = await bridgeRequest("/api/media_folders", { scope: safeScope, folder: rawFolder }, true);
+    const folders = Array.isArray(res && res.folders)
+      ? res.folders.filter((item) => typeof item === "string" && item.trim())
+      : [];
+    const hasColors = Boolean(res && typeof res.folder_colors === "object" && res.folder_colors !== null);
+    const folderColors = hasColors ? sanitizeFolderColorsMap(res.folder_colors) : null;
+    if (safeScope === "image") {
+      try {
+        const cacheUpdate = { [IMAGE_FOLDERS_CACHE_KEY]: folders };
+        if (folderColors !== null) {
+          cacheUpdate[IMAGE_FOLDER_COLORS_CACHE_KEY] = folderColors;
+        }
+        await chrome.storage.local.set(cacheUpdate);
+      } catch (_e) {}
+    }
+    return {
+      ok: true,
+      scope: safeScope,
+      folder: String((res && res.folder) || rawFolder),
+      count: folders.length,
+      folders,
+      ...(folderColors !== null ? { folder_colors: folderColors } : {})
+    };
+  } catch (error) {
+    const msg = String((error && error.message) || "");
+    const isOffline = Boolean(error && error.isOffline) || msg.includes("Failed to fetch") || msg.includes("NetworkError");
+    return {
+      ok: false,
+      offline: isOffline,
+      local_only_blocked: Boolean(error && error.localOnlyBlocked),
+      status: Number(error && error.status) || 0,
+      error: msg || _t("err_send_fail")
+    };
+  }
+}
+
+async function saveDraggedMedia(payload) {
+  const safePayload = payload && typeof payload === "object" ? { ...payload } : {};
+  safePayload.action = "download_media";
+  safePayload.mode = "direct";
+  try {
+    const res = await bridgeRequest("/api/send_url", safePayload, true);
+    return { ok: true, ...(res && typeof res === "object" ? res : {}) };
+  } catch (error) {
+    const msg = String((error && error.message) || "");
+    const isOffline = Boolean(error && error.isOffline) || msg.includes("Failed to fetch") || msg.includes("NetworkError");
+    return {
+      ok: false,
+      offline: isOffline,
+      local_only_blocked: Boolean(error && error.localOnlyBlocked),
+      status: Number(error && error.status) || 0,
+      error: msg || _t("err_send_fail")
+    };
+  }
+}
+
 async function getDetailedStatus() {
   const res = await bridgeRequest("/api/status", null, true);
   if (res && typeof res.ui_language === "string" && res.ui_language.trim()) {
@@ -142,6 +269,7 @@ async function getDetailedStatus() {
       broadcastUiLanguage(res.ui_language.trim()).catch(() => {});
     }
   }
+  fetchMediaFolders("image").catch(() => {});
   return res;
 }
 
@@ -1337,6 +1465,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   if (message.type === "bridge.add_marker") {
     sendMarker(message.payload || {}).then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message.type === "bridge.get_media_folders") {
+    const p = message.payload || {};
+    fetchMediaFolders(p.scope || "image").then(sendResponse).catch((error) => sendResponse({ ok: false, folders: [], error: error.message }));
+    return true;
+  }
+  if (message.type === "bridge.create_media_folder") {
+    const p = message.payload || {};
+    createMediaFolder(p.scope || "image", p.folder || "").then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
+    return true;
+  }
+  if (message.type === "bridge.save_dragged_media") {
+    saveDraggedMedia(message.payload || {}).then(sendResponse).catch((error) => sendResponse({ ok: false, error: error.message }));
     return true;
   }
   return false;

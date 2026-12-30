@@ -633,6 +633,32 @@ from ui_keyword_search import (  # noqa: F401,E402
 from ui_vocal_sep import (  # noqa: F401,E402
     VocalSeparatorTab,
 )
+from ui_media_folders import (  # noqa: F401,E402
+    BUILTIN_ALL_KEY,
+    BUILTIN_ROOT_KEY,
+    MAX_MEDIA_FOLDER_DEPTH,
+    MEDIA_FOLDER_SEP,
+    MediaFolderTreePanel,
+    create_media_folder as create_managed_media_folder,
+    ensure_safe_managed_root,
+    format_folder_combo_label,
+    get_relative_folder_key_for_path,
+    is_folder_descendant_or_self,
+    media_folder_selection_matches,
+    move_media_files_batch,
+    normalize_media_folder_key,
+    purge_folder_colors_for_deleted,
+    purge_history_records_for_deleted_paths,
+    remap_folder_colors_for_rename_or_move,
+    remap_history_records_for_moved_files,
+    remap_history_records_for_moved_folder,
+    resolve_safe_subfolder_path,
+    sanitize_folder_colors_map,
+    scan_media_folders,
+    scan_media_tree_files,
+    show_scrollable_error_list_dialog,
+    validate_folder_color,
+)
 from lyrics_aligner import (  # noqa: F401,E402
     LyricsAlignDialog,
     align_lyrics_lines_to_segments,
@@ -1302,6 +1328,9 @@ def is_ollama_installed_locally() -> bool:
     return False
 
 
+_FALLBACK_MEDIA_FOLDER_LOCK = threading.RLock()
+
+
 class ClipperApp(tk.Tk):
     BRIDGE_STREAM_MODE_LABELS = BRIDGE_STREAM_MODE_LABELS
     GENERIC_QUALITY_MAP = GENERIC_QUALITY_MAP
@@ -1420,10 +1449,19 @@ class ClipperApp(tk.Tk):
         self._generic_dragging: bool = False
         self._media_cancel_token: Optional[DownloadCancelToken] = None
         self._generic_dl_history: List[tuple[str, str, Path]] = []
+        self._generic_history_folder_keys: List[str] = []
         self._generic_moved_source_dirs: dict[str, str] = {}
         self._generic_moving_to_tab1: bool = False
         self._media_dl_history: List[tuple[str, str, Path]] = []
-        self._folder_sig_cache: dict[str, tuple[tuple[str, int], ...]] = {}
+        self._media_history_folder_keys: List[str] = []
+        self._folder_sig_cache: dict[str, Any] = {}
+        self._video_target_combo_map: dict[str, str] = {}
+        self._image_target_combo_map: dict[str, str] = {}
+        self._generic_folder_collapsed: bool = False
+        self._media_folder_collapsed: bool = False
+        self.video_folder_colors: dict[str, str] = {}
+        self.image_folder_colors: dict[str, str] = {}
+        self._media_folder_lock = threading.RLock()
         self._last_folder_sync_ts: float = 0.0
         self._current_vod_url: str = ""
         self._last_cut_count = 0
@@ -2367,6 +2405,8 @@ class ClipperApp(tk.Tk):
     def _build_generic_download_tab(self, parent: ttk.Frame) -> None:
         """分頁 2：全平台純下載影片（YouTube / B站 / Twitch / FB / X / IG / Threads / 微博 / 抖音）"""
         self.generic_out_dir_var = tk.StringVar(value=str((Path(__file__).resolve().parent / "video_downloads").resolve()))
+        self.video_target_folder_var = tk.StringVar(value="")
+        self.video_target_folder_disp_var = tk.StringVar(value=t("media_folder.root_label"))
         self.generic_quality_var = tk.StringVar(value="最高畫質 MP4（預設）")
         self.generic_range_start_var = tk.StringVar()
         self.generic_range_end_var = tk.StringVar()
@@ -2381,8 +2421,8 @@ class ClipperApp(tk.Tk):
         )
         url_frame.pack(fill="x", padx=8, pady=(6, 3))
 
-        self.generic_url_text = scrolledtext.ScrolledText(url_frame, height=3, font=("Consolas", 10))
-        self.generic_url_text.pack(fill="x", padx=8, pady=(4, 4))
+        self.generic_url_text = scrolledtext.ScrolledText(url_frame, height=2, font=("Consolas", 10))
+        self.generic_url_text.pack(fill="x", padx=8, pady=(3, 3))
         self._bind_auto_extract_urls(self.generic_url_text, log_fn=self.log_generic)
 
         # 操作列與進度條（緊接於網址輸入區正下方，貼完即可按）
@@ -2406,35 +2446,38 @@ class ClipperApp(tk.Tk):
         opt_frame.pack(fill="x", padx=8, pady=3)
 
         # Row 0: 下載範圍（支援 30→000030、0100→000100、開始留空→000000、複數分段）
-        ttk.Label(opt_frame, text="下載範圍(選填)：").grid(row=0, column=0, sticky="e", padx=6, pady=3)
+        ttk.Label(opt_frame, text="下載範圍(選填)：").grid(row=0, column=0, sticky="e", padx=6, pady=1)
         g_rng = ttk.Frame(opt_frame)
-        g_rng.grid(row=0, column=1, columnspan=2, sticky="w", padx=4, pady=3)
+        g_rng.grid(row=0, column=1, columnspan=2, sticky="ew", padx=4, pady=1)
         ttk.Label(g_rng, text="開始").pack(side="left")
-        ttk.Entry(g_rng, textvariable=self.generic_range_start_var, width=14).pack(side="left", padx=(4, 4))
+        ttk.Entry(g_rng, textvariable=self.generic_range_start_var, width=12).pack(side="left", padx=(4, 4))
         ttk.Label(g_rng, text="~ 結束").pack(side="left")
         ttk.Entry(g_rng, textvariable=self.generic_range_end_var, width=10).pack(side="left", padx=(4, 6))
         ttk.Button(g_rng, text="＋ 加入分段", command=self._add_generic_range_segment).pack(side="left", padx=(0, 4))
         ttk.Button(g_rng, text="清空範圍", width=10, command=self._clear_generic_ranges).pack(side="left", padx=(0, 8))
-        ttk.Label(
+        _g_rng_hint = ttk.Label(
             g_rng,
             text="（例 30→000030、0100→000100；開始留空＝000000；可按「＋ 加入分段」或打 30-0100,0200-0330）",
             foreground="#555",
-        ).pack(side="left")
+            wraplength=240,
+            justify="left",
+        )
+        _g_rng_hint.pack(side="left", fill="x", expand=True)
 
         # Row 1: 已加入多段清單
-        ttk.Label(opt_frame, text="複數分段清單：").grid(row=1, column=0, sticky="e", padx=6, pady=(0, 3))
+        ttk.Label(opt_frame, text="複數分段清單：").grid(row=1, column=0, sticky="e", padx=6, pady=(0, 1))
         seg_row = ttk.Frame(opt_frame)
-        seg_row.grid(row=1, column=1, columnspan=2, sticky="w", padx=4, pady=(0, 3))
-        ttk.Label(seg_row, textvariable=self.generic_segments_var, foreground="#1a5fb4").pack(side="left", padx=(0, 8))
+        seg_row.grid(row=1, column=1, columnspan=2, sticky="ew", padx=4, pady=(0, 1))
+        ttk.Label(seg_row, textvariable=self.generic_segments_var, foreground="#1a5fb4", wraplength=480, justify="left").pack(side="left", padx=(0, 8))
         self.generic_rem_seg_btn = ttk.Button(
             seg_row, text="移除最後一段", width=13, state="disabled", command=self._remove_last_generic_segment
         )
         self.generic_rem_seg_btn.pack(side="left")
 
         # Row 2: 畫質（純影片／音訊，不抓彈幕；檔名於加入佇列前即確認完成）
-        ttk.Label(opt_frame, text="畫質 / 格式：").grid(row=2, column=0, sticky="e", padx=6, pady=3)
+        ttk.Label(opt_frame, text="畫質 / 格式：").grid(row=2, column=0, sticky="e", padx=6, pady=1)
         q_row = ttk.Frame(opt_frame)
-        q_row.grid(row=2, column=1, columnspan=2, sticky="w", padx=4, pady=3)
+        q_row.grid(row=2, column=1, columnspan=2, sticky="ew", padx=4, pady=1)
         _gq_cb = ttk.Combobox(
             q_row,
             textvariable=self.generic_quality_var,
@@ -2444,33 +2487,96 @@ class ClipperApp(tk.Tk):
         )
         _gq_cb.pack(side="left", padx=(0, 10))
         _gq_cb.bind("<<ComboboxSelected>>", lambda _e: self._schedule_save_config(), add="+")
-        ttk.Label(q_row, text="（純影片／純音訊不含彈幕；加入佇列前先確認檔名，排隊後自動連下不打斷）", foreground="#555").pack(side="left")
+        _g_q_hint = ttk.Label(
+            q_row,
+            text="（純影片／純音訊不含彈幕；加入佇列前先確認檔名，排隊後自動連下不打斷）",
+            foreground="#555",
+            wraplength=360,
+            justify="left",
+        )
+        _g_q_hint.pack(side="left", fill="x", expand=True)
+
+        def _sync_opt_hint_wraps(_e: object = None) -> None:
+            try:
+                rw = max(140, g_rng.winfo_width() - 400)
+                if _g_rng_hint.winfo_exists():
+                    _g_rng_hint.configure(wraplength=rw)
+                qw = max(160, q_row.winfo_width() - 230)
+                if _g_q_hint.winfo_exists():
+                    _g_q_hint.configure(wraplength=qw)
+            except tk.TclError:
+                pass
+
+        opt_frame.bind("<Configure>", _sync_opt_hint_wraps, add="+")
 
         # Row 3: 儲存位置
-        self._add_file_row(opt_frame, 3, "儲存位置：", self.generic_out_dir_var, self._pick_generic_out_dir)
+        self._add_file_row(
+            opt_frame,
+            3,
+            "儲存位置：",
+            self.generic_out_dir_var,
+            self._pick_generic_out_dir,
+            on_commit=lambda: self._on_media_root_dir_changed("video"),
+        )
 
-        # 動態下載佇列（滑鼠按住上下拖曳排序；拖到第 1 列或點「⚡ 優先下載此項」立刻停掉慢的改下它）
+        # Row 4: 存入資料夾（實體子資料夾選擇器＋快速新建按鈕，與左側資料夾樹同步）
+        v_tgt_lbl = ttk.Label(opt_frame, text=t("media_folder.target_folder_label"))
+        v_tgt_lbl._vtp_i18n_key = "media_folder.target_folder_label"
+        v_tgt_lbl.grid(row=4, column=0, sticky="e", padx=6, pady=(0, 3))
+        v_tgt_row = ttk.Frame(opt_frame)
+        v_tgt_row.grid(row=4, column=1, columnspan=2, sticky="w", padx=4, pady=(0, 3))
+        self.video_target_folder_cb = ttk.Combobox(
+            v_tgt_row,
+            textvariable=self.video_target_folder_disp_var,
+            values=[t("media_folder.root_label")],
+            state="readonly",
+            width=30,
+        )
+        self.video_target_folder_cb.pack(side="left", padx=(0, 4))
+        self.video_target_folder_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self._on_target_folder_combo_selected("video"),
+            add="+",
+        )
+        self.video_target_folder_add_btn = ttk.Button(
+            v_tgt_row,
+            text="＋",
+            width=3,
+            command=lambda: self._quick_create_target_folder("video"),
+        )
+        self.video_target_folder_add_btn.pack(side="left")
+
+        # 主體區：垂直 PanedWindow（上：下載佇列 64% ＋ 影片下載日誌 36%；下：全寬資料夾樹 ＋ 歷史清單）
+        # 採用垂直 PanedWindow 確保 800×600 低解析度下兩區均維持可視且可拖曳微調高度比例
+        self.generic_body_vpane = ttk.PanedWindow(parent, orient="vertical")
+        self.generic_body_vpane.pack(fill="both", expand=True, padx=8, pady=(2, 6))
+
+        # 中段：下載佇列（左 ~64%）與影片下載日誌（右 ~36%）左右並列，釋放下方歷史區與資料夾樹垂直高度
+        self.generic_queue_log_pane = ttk.PanedWindow(self.generic_body_vpane, orient="horizontal")
+        self.generic_body_vpane.add(self.generic_queue_log_pane, weight=42)
+
         q_frame = ttk.LabelFrame(
-            parent,
+            self.generic_queue_log_pane,
             text=t("ui.queue_drag_hint"),
         )
-        q_frame.pack(fill="both", expand=True, padx=8, pady=3)
+        self.generic_queue_frame = q_frame
+        self.generic_queue_log_pane.add(q_frame, weight=64)
         qb_box = ttk.Frame(q_frame)
-        qb_box.pack(fill="both", expand=True, padx=6, pady=(4, 2))
+        qb_box.pack(fill="both", expand=True, padx=6, pady=(3, 2))
 
         q_cols = ("idx", "status", "name", "quality", "note")
-        self.generic_queue_tree = ttk.Treeview(qb_box, columns=q_cols, show="headings", height=4, selectmode="extended")
+        self.generic_queue_tree = ttk.Treeview(qb_box, columns=q_cols, show="headings", height=2, selectmode="extended")
         enable_drag_multi_select(self.generic_queue_tree, exclude_drag=lambda ev: self.generic_queue_tree.identify_column(ev.x) == "#1")
         self.generic_queue_tree.heading("idx", text="#")
         self.generic_queue_tree.heading("status", text="狀態")
         self.generic_queue_tree.heading("name", text="檔案名稱")
         self.generic_queue_tree.heading("quality", text="畫質 / 格式")
         self.generic_queue_tree.heading("note", text="備註")
-        self.generic_queue_tree.column("idx", width=34, anchor="center", stretch=False)
-        self.generic_queue_tree.column("status", width=72, anchor="center", stretch=False)
-        self.generic_queue_tree.column("name", width=410, anchor="w")
-        self.generic_queue_tree.column("quality", width=155, anchor="center", stretch=False)
-        self.generic_queue_tree.column("note", width=180, anchor="w")
+        self.generic_queue_tree.column("idx", width=32, minwidth=28, anchor="center", stretch=False)
+        self.generic_queue_tree.column("status", width=62, minwidth=54, anchor="center", stretch=False)
+        self.generic_queue_tree.column("name", width=180, minwidth=96, anchor="w")
+        self.generic_queue_tree.column("quality", width=116, minwidth=108, anchor="center", stretch=False)
+        self.generic_queue_tree.column("note", width=84, minwidth=56, anchor="w")
 
         q_scroll = ttk.Scrollbar(qb_box, orient="vertical", command=self.generic_queue_tree.yview)
         self.generic_queue_tree.configure(yscrollcommand=q_scroll.set)
@@ -2486,54 +2592,125 @@ class ClipperApp(tk.Tk):
         )
 
         q_ctrl = ttk.Frame(q_frame)
-        q_ctrl.pack(fill="x", padx=6, pady=(0, 4))
-        ttk.Button(q_ctrl, text="⚡ 立即改下此項（先停目前）", command=self._prioritize_selected_generic_task).pack(side="left", padx=(0, 6))
-        ttk.Button(q_ctrl, text="▶ 接續剩餘 / 重試", command=self._retry_failed_generic_tasks).pack(side="left", padx=(0, 6))
-        ttk.Button(q_ctrl, text="移除選取", command=self._remove_selected_generic_task).pack(side="left", padx=(0, 6))
-        ttk.Button(q_ctrl, text="🧹 清除剩餘進度", command=self._clear_pending_generic_tasks).pack(side="left")
+        q_ctrl.pack(fill="x", padx=6, pady=(0, 3))
+        _q_btn_pri = ttk.Button(q_ctrl, text="⚡ 立即改下此項（先停目前）", command=self._prioritize_selected_generic_task)
+        _q_btn_res = ttk.Button(q_ctrl, text="▶ 接續剩餘 / 重試", command=self._retry_failed_generic_tasks)
+        _q_btn_rem = ttk.Button(q_ctrl, text="移除選取", command=self._remove_selected_generic_task)
+        _q_btn_clr = ttk.Button(q_ctrl, text="🧹 清除剩餘進度", command=self._clear_pending_generic_tasks)
+        _q_ctrl_state = {"wrapped": None}
 
-        # 下載歷史紀錄與執行日誌並排顯示（省垂直空間且同時好觀看）
-        g_bottom_row = ttk.Frame(parent)
-        g_bottom_row.pack(fill="both", expand=True, padx=12, pady=(4, 6))
-        g_bottom_row.columnconfigure(0, weight=4)
-        g_bottom_row.columnconfigure(1, weight=3, minsize=380)
-        g_bottom_row.rowconfigure(0, weight=1)
+        def _layout_q_ctrl(_e: object = None, *, force: bool = False) -> None:
+            try:
+                if force:
+                    q_ctrl.update_idletasks()
+                avail_w = q_ctrl.winfo_width()
+                req_sum = sum(b.winfo_reqwidth() for b in (_q_btn_pri, _q_btn_res, _q_btn_rem, _q_btn_clr)) + 24
+                need_wrap = avail_w > 40 and avail_w < req_sum
+                if not force and _q_ctrl_state["wrapped"] is need_wrap:
+                    return
+                _q_ctrl_state["wrapped"] = need_wrap
+                for b in (_q_btn_pri, _q_btn_res, _q_btn_rem, _q_btn_clr):
+                    b.grid_forget()
+                if need_wrap:
+                    _q_btn_pri.grid(row=0, column=0, sticky="w", padx=(0, 4), pady=(0, 2))
+                    _q_btn_res.grid(row=0, column=1, sticky="w", padx=(0, 4), pady=(0, 2))
+                    _q_btn_rem.grid(row=1, column=0, sticky="w", padx=(0, 4))
+                    _q_btn_clr.grid(row=1, column=1, sticky="w", padx=(0, 4))
+                else:
+                    _q_btn_pri.grid(row=0, column=0, sticky="w", padx=(0, 6))
+                    _q_btn_res.grid(row=0, column=1, sticky="w", padx=(0, 6))
+                    _q_btn_rem.grid(row=0, column=2, sticky="w", padx=(0, 6))
+                    _q_btn_clr.grid(row=0, column=3, sticky="w")
+            except tk.TclError:
+                pass
 
-        hist_frame = ttk.LabelFrame(g_bottom_row, text="4. 下載歷史紀錄（重開保留｜Ctrl/Shift 多選｜雙擊開啟，右鍵或 ⋮ 操作）")
-        hist_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        h_box = ttk.Frame(hist_frame)
-        h_box.pack(fill="both", expand=True, padx=6, pady=4)
+        self._relayout_tab4_q_ctrl = lambda: _layout_q_ctrl(force=True)
+        _layout_q_ctrl()
+        q_ctrl.bind("<Configure>", _layout_q_ctrl, add="+")
+
+        # 分頁 4 專屬執行日誌（與下載佇列左右並列）
+        g_log_frame = ttk.LabelFrame(self.generic_queue_log_pane, text="執行日誌（全平台純下載影片）")
+        self.generic_log_frame = g_log_frame
+        self.generic_queue_log_pane.add(g_log_frame, weight=36)
+        self.generic_log_box = scrolledtext.ScrolledText(g_log_frame, state="disabled", height=2, width=22, font=("Consolas", 9))
+        self.generic_log_box.pack(fill="both", expand=True, padx=6, pady=3)
+
+        _ql_sash_inited = {"done": False}
+
+        def _init_queue_log_sash(_e: object = None) -> None:
+            if _ql_sash_inited["done"]:
+                return
+            try:
+                pw = self.generic_queue_log_pane.winfo_width()
+                if pw >= 480:
+                    target_x = max(320, min(pw - 180, int(pw * 0.64)))
+                    self.generic_queue_log_pane.sashpos(0, target_x)
+                    _ql_sash_inited["done"] = True
+            except tk.TclError:
+                pass
+
+        self.generic_queue_log_pane.bind("<Configure>", _init_queue_log_sash, add="+")
+
+        # 下半部全寬：左側實體資料夾分類樹 ＋ 右側下載歷史紀錄
+        hist_frame = ttk.LabelFrame(self.generic_body_vpane, text="4. 下載歷史紀錄（重開保留｜Ctrl/Shift 多選｜雙擊開啟，右鍵或 ⋮ 操作）")
+        self.generic_hist_frame = hist_frame
+        self.generic_body_vpane.add(hist_frame, weight=58)
+
+        self.generic_hist_pane = ttk.PanedWindow(hist_frame, orient="horizontal")
+        self.generic_hist_pane.pack(fill="both", expand=True, padx=4, pady=3)
+
+        self.generic_folder_panel = MediaFolderTreePanel(
+            self.generic_hist_pane,
+            self,
+            scope="video",
+            get_root_dir=lambda: self._get_media_root_dir_threadsafe("video"),
+            on_filter_changed=lambda _keys: self._render_filtered_media_history_tree("generic"),
+            on_folders_mutated=lambda info: self._on_media_folder_mutated("video", info),
+            on_files_dropped=lambda paths, dest_key: self._on_media_files_dropped("video", paths, dest_key),
+            log_fn=self.log_generic,
+            on_toggle_collapse=lambda: self._toggle_media_folder_sidebar("video"),
+            get_folder_colors=lambda: self.get_media_folder_colors("video"),
+            on_folder_color_changed=lambda fk, hx: self.set_media_folder_color("video", fk, hx),
+        )
+        self.generic_hist_pane.add(self.generic_folder_panel, weight=0)
+
+        h_box = ttk.Frame(self.generic_hist_pane)
+        self.generic_hist_pane.add(h_box, weight=1)
+
+        self.generic_folder_expand_btn = ttk.Button(
+            h_box,
+            text="▶",
+            width=2,
+            command=lambda: self._toggle_media_folder_sidebar("video"),
+        )
 
         h_cols = ("idx", "status", "file", "url", "more")
-        self.generic_tree = ttk.Treeview(h_box, columns=h_cols, show="headings", height=4, selectmode="extended")
-        enable_drag_multi_select(self.generic_tree)
+        self.generic_tree = ttk.Treeview(h_box, columns=h_cols, show="headings", height=3, selectmode="extended")
         self.generic_tree.heading("idx", text="#")
         self.generic_tree.heading("status", text="狀態")
         self.generic_tree.heading("file", text="儲存檔案 / 資料夾")
         self.generic_tree.heading("url", text="來源網址")
         self.generic_tree.heading("more", text="⋮")
-        self.generic_tree.column("idx", width=36, anchor="center", stretch=False)
-        self.generic_tree.column("status", width=78, anchor="center", stretch=False)
-        self.generic_tree.column("file", width=340, anchor="w")
-        self.generic_tree.column("url", width=380, anchor="w")
-        self.generic_tree.column("more", width=34, anchor="center", stretch=False)
+        self.generic_tree.column("idx", width=36, minwidth=30, anchor="center", stretch=False)
+        self.generic_tree.column("status", width=66, minwidth=56, anchor="center", stretch=False)
+        self.generic_tree.column("file", width=300, minwidth=155, anchor="w")
+        self.generic_tree.column("url", width=280, minwidth=85, anchor="w")
+        self.generic_tree.column("more", width=34, minwidth=28, anchor="center", stretch=False)
 
         h_scroll = ttk.Scrollbar(h_box, orient="vertical", command=self.generic_tree.yview)
         self.generic_tree.configure(yscrollcommand=h_scroll.set)
         self.generic_tree.pack(side="left", fill="both", expand=True)
         h_scroll.pack(side="right", fill="y")
+        self.generic_folder_panel.attach_history_tree_drag(
+            self.generic_tree,
+            get_path_by_iid=lambda iid: self._get_history_path_by_iid("generic", iid),
+        )
         self.generic_tree.bind("<Double-1>", self._on_generic_tree_double_click)
         self.generic_tree.bind("<Button-1>", self._on_generic_tree_click)
         self.generic_tree.bind("<Button-3>", self._on_generic_tree_right_click)
         self.generic_tree.bind("<Delete>", lambda _e: self._generic_sel_delete())
         self.generic_tree.bind("<BackSpace>", lambda _e: self._generic_sel_delete())
         self._bind_tree_select_all(self.generic_tree)
-
-        # 分頁 4 專屬執行日誌（與歷史紀錄並排）
-        g_log_frame = ttk.LabelFrame(g_bottom_row, text="執行日誌（全平台純下載影片）")
-        g_log_frame.grid(row=0, column=1, sticky="nsew")
-        self.generic_log_box = scrolledtext.ScrolledText(g_log_frame, state="disabled", height=6, width=34, font=("Consolas", 9))
-        self.generic_log_box.pack(fill="both", expand=True, padx=6, pady=4)
 
     def _bind_tree_select_all(self, tree: ttk.Treeview) -> None:
         """為 Treeview 綁定 Ctrl+A 全選快捷鍵"""
@@ -2845,62 +3022,600 @@ class ClipperApp(tk.Tk):
                 except tk.TclError:
                     pass
 
-    def _sync_folder_history(self, tab: str, force: bool = True) -> bool:
-        """掃描指定分頁的儲存位置資料夾，即時反映新增／外部刪除，並將失效紀錄同步自 download_history.json 清除。"""
-        if tab == "generic":
-            out_dir = Path(self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads"))
-            tree = self.generic_tree
-            hist_list = self._generic_dl_history
+    def _update_media_preview_path_if_moved(
+        self,
+        old_path: Path,
+        new_path: Path,
+        *,
+        is_folder: bool = False,
+    ) -> bool:
+        """搬移或改名圖片／資料夾後，若分頁 5 目前正在預覽該圖片，同步更新預覽路徑而不破圖。"""
+        cur_preview = getattr(self, "_media_preview_path", None)
+        if cur_preview is None:
+            return False
+        cur_p = Path(cur_preview)
+        try:
+            cur_res = cur_p.resolve(strict=False)
+            old_res = Path(old_path).resolve(strict=False)
+            new_res = Path(new_path).resolve(strict=False)
+        except OSError:
+            return False
+        cur_norm = os.path.normcase(str(cur_res))
+        old_norm = os.path.normcase(str(old_res))
+        updated_target: Optional[Path] = None
+        if not is_folder and cur_norm == old_norm:
+            updated_target = new_res
+        elif is_folder and cur_norm.startswith(old_norm + os.sep):
+            try:
+                rel = cur_res.relative_to(old_res)
+                updated_target = new_res / rel
+            except ValueError:
+                rel_str = str(cur_res)[len(str(old_res)) :].lstrip("\\/")
+                updated_target = new_res / rel_str
+        if updated_target is None:
+            return False
+        self._media_preview_path = updated_target
+        refresh_fn = getattr(self, "_refresh_media_preview", None)
+        if callable(refresh_fn) and updated_target.is_file():
+            try:
+                refresh_fn(updated_target)
+            except Exception:
+                pass
+        return True
+
+    # --- 分頁 4 / 分頁 5 實體子資料夾管理與第二階段預留共用介面（執行緒安全） ---
+
+    @staticmethod
+    def _normalize_media_scope(scope: str) -> str:
+        s = str(scope or "").strip().lower()
+        if s in ("video", "generic"):
+            return "video"
+        if s in ("image", "media"):
+            return "image"
+        raise ValueError(t("media_folder.err_invalid_scope", scope=str(scope)))
+
+    def _get_media_folder_lock(self) -> threading.RLock:
+        lock = _safe_inst_attr(self, "_media_folder_lock", None)
+        return lock if lock is not None else _FALLBACK_MEDIA_FOLDER_LOCK
+
+    def _get_media_root_dir_threadsafe(self, scope: str) -> Path:
+        norm = ClipperApp._normalize_media_scope(scope)
+        default_dir = (
+            Path(__file__).resolve().parent / ("video_downloads" if norm == "video" else "image_downloads")
+        ).resolve()
+        if norm == "video":
+            raw = str(
+                ClipperApp._read_pref_snapshot(
+                    self,
+                    "_snap_generic_out_dir",
+                    "generic_out_dir_var",
+                    str(default_dir),
+                    bridge_key="video_downloads_dir",
+                )
+                or ""
+            ).strip()
         else:
-            out_dir = Path(self.media_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "image_downloads"))
-            tree = self.media_tree
+            raw = str(
+                ClipperApp._read_pref_snapshot(
+                    self,
+                    "_snap_media_out_dir",
+                    "media_out_dir_var",
+                    str(default_dir),
+                    bridge_key="image_downloads_dir",
+                )
+                or ""
+            ).strip()
+        return Path(raw) if raw else default_dir
+
+    def _get_media_target_folder_threadsafe(self, scope: str) -> str:
+        norm = ClipperApp._normalize_media_scope(scope)
+        if norm == "video":
+            raw = str(
+                ClipperApp._read_pref_snapshot(
+                    self,
+                    "_snap_video_target_folder",
+                    "video_target_folder_var",
+                    "",
+                    bridge_key="video_target_folder",
+                )
+                or ""
+            ).strip()
+        else:
+            raw = str(
+                ClipperApp._read_pref_snapshot(
+                    self,
+                    "_snap_image_target_folder",
+                    "image_target_folder_var",
+                    "",
+                    bridge_key="image_target_folder",
+                )
+                or ""
+            ).strip()
+        if not raw:
+            return ""
+        try:
+            return normalize_media_folder_key(raw, allow_empty=True)
+        except ValueError:
+            return ""
+
+    def list_media_folders(self, scope: str) -> List[str]:
+        """執行緒安全查詢分頁 4（video）或分頁 5（image）輸出根目錄下的全部實體子資料夾邏輯鍵。"""
+        norm = ClipperApp._normalize_media_scope(scope)
+        with ClipperApp._get_media_folder_lock(self):
+            root_dir = ClipperApp._get_media_root_dir_threadsafe(self, norm)
+            return scan_media_folders(root_dir, max_depth=MAX_MEDIA_FOLDER_DEPTH)
+
+    def _get_folder_colors_store(self, scope: str) -> dict[str, str]:
+        norm = ClipperApp._normalize_media_scope(scope)
+        attr = "video_folder_colors" if norm == "video" else "image_folder_colors"
+        store = _safe_inst_attr(self, attr, None)
+        if not isinstance(store, dict):
+            store = {}
+            setattr(self, attr, store)
+        return store
+
+    def get_media_folder_colors(
+        self,
+        scope: str,
+        *,
+        existing_folders: Optional[Sequence[str]] = None,
+    ) -> dict[str, str]:
+        """執行緒安全讀取指定分頁的合法資料夾顏色對照表（可選擇僅限現存實體資料夾）。"""
+        norm = ClipperApp._normalize_media_scope(scope)
+        with ClipperApp._get_media_folder_lock(self):
+            store = ClipperApp._get_folder_colors_store(self, norm)
+            return sanitize_folder_colors_map(
+                store,
+                valid_folders=existing_folders,
+                max_depth=MAX_MEDIA_FOLDER_DEPTH,
+            )
+
+    def set_media_folder_color(
+        self,
+        scope: str,
+        folder_key: str,
+        color_hex: Optional[str],
+        *,
+        save: bool = True,
+        refresh: bool = True,
+    ) -> Optional[str]:
+        """設定或重置分頁 4／分頁 5 單一實體資料夾的自訂顏色（嚴格驗證 #RRGGBB），並立即刷新與儲存。"""
+        norm = ClipperApp._normalize_media_scope(scope)
+        canon_key = normalize_media_folder_key(folder_key, allow_empty=False, max_depth=MAX_MEDIA_FOLDER_DEPTH)
+        valid_color: Optional[str] = None
+        if color_hex is not None and str(color_hex).strip() != "":
+            valid_color = validate_folder_color(color_hex)
+            if not valid_color:
+                raise ValueError(t("media_folder.err_invalid_color", color=str(color_hex)))
+
+        with ClipperApp._get_media_folder_lock(self):
+            store = ClipperApp._get_folder_colors_store(self, norm)
+            # 先移除大小寫不敏感的舊鍵，避免 Windows 上重複鍵殘留
+            for existing_k in [k for k in list(store.keys()) if str(k).casefold() == canon_key.casefold()]:
+                store.pop(existing_k, None)
+            if valid_color:
+                store[canon_key] = valid_color
+
+        tab = "generic" if norm == "video" else "media"
+        logger = getattr(self, "log_generic" if norm == "video" else "log_media", None)
+        if callable(logger):
+            if valid_color:
+                logger(t("media_folder.log_color_changed", folder=canon_key, color=valid_color))
+            else:
+                logger(t("media_folder.log_color_reset", folder=canon_key))
+        if refresh and hasattr(self, "_sync_folder_history"):
+            sig_cache = getattr(self, "_folder_sig_cache", None)
+            if isinstance(sig_cache, dict):
+                sig_cache.pop(tab, None)
+            try:
+                self._sync_folder_history(tab, force=True)
+            except (tk.TclError, RuntimeError):
+                pass
+        if save and hasattr(self, "_save_config"):
+            self._save_config()
+        return valid_color
+
+    def create_media_folder(self, scope: str, rel_folder: str) -> str:
+        """執行緒安全於分頁 4（video）或分頁 5（image）建立實體子資料夾並回傳正規化邏輯鍵。"""
+        norm = ClipperApp._normalize_media_scope(scope)
+        with ClipperApp._get_media_folder_lock(self):
+            root_dir = ClipperApp._get_media_root_dir_threadsafe(self, norm)
+            _created_path, canon_key = create_managed_media_folder(
+                root_dir, rel_folder, max_depth=MAX_MEDIA_FOLDER_DEPTH
+            )
+        tab = "generic" if norm == "video" else "media"
+
+        def _refresh_ui() -> None:
+            if getattr(self, "_shutdown_started", False):
+                return
+            try:
+                if hasattr(self, "winfo_exists") and self.winfo_exists():
+                    ClipperApp._sync_folder_history(self, tab, force=True)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        if threading.current_thread() is threading.main_thread():
+            _refresh_ui()
+        else:
+            after_fn = getattr(self, "after", None)
+            if callable(after_fn) and not getattr(self, "_shutdown_started", False):
+                try:
+                    after_fn(0, _refresh_ui)
+                except (tk.TclError, RuntimeError):
+                    pass
+        return canon_key
+
+    def resolve_media_target_dir(
+        self,
+        scope: str,
+        rel_folder: str = "",
+        *,
+        ensure_exists: bool = True,
+    ) -> Path:
+        """執行緒安全解析實際輸出目錄（根目錄或受管實體子資料夾），全程防路徑穿越與重解析點。"""
+        norm = ClipperApp._normalize_media_scope(scope)
+        with ClipperApp._get_media_folder_lock(self):
+            root_dir = ClipperApp._get_media_root_dir_threadsafe(self, norm)
+            root_res = ensure_safe_managed_root(root_dir, create=ensure_exists)
+            raw_rel = str(rel_folder or "")
+            if raw_rel == "":
+                return root_res
+            if ensure_exists:
+                created_path, _canon = create_managed_media_folder(
+                    root_res, raw_rel, max_depth=MAX_MEDIA_FOLDER_DEPTH
+                )
+                return created_path
+            target_path, _canon = resolve_safe_subfolder_path(
+                root_res, raw_rel, allow_empty=True, max_depth=MAX_MEDIA_FOLDER_DEPTH
+            )
+            return target_path
+
+    def _get_history_path_by_iid(self, tab: str, iid: str) -> Optional[Path]:
+        try:
+            idx = int(iid)
+        except (TypeError, ValueError):
+            return None
+        hist_list = self._generic_dl_history if tab == "generic" else self._media_dl_history
+        if 0 <= idx < len(hist_list):
+            status, _url, fpath = hist_list[idx]
+            if status != "_deleted" and fpath and str(fpath) not in ("", "."):
+                return fpath
+        return None
+
+    def _toggle_media_folder_sidebar(self, scope: str) -> None:
+        norm = self._normalize_media_scope(scope)
+        if norm == "video":
+            pane = getattr(self, "generic_hist_pane", None)
+            panel = getattr(self, "generic_folder_panel", None)
+            exp_btn = getattr(self, "generic_folder_expand_btn", None)
+            tree = getattr(self, "generic_tree", None)
+            collapsed = bool(getattr(self, "_generic_folder_collapsed", False))
+        else:
+            pane = getattr(self, "media_hist_pane", None)
+            panel = getattr(self, "media_folder_panel", None)
+            exp_btn = getattr(self, "media_folder_expand_btn", None)
+            tree = getattr(self, "media_tree", None)
+            collapsed = bool(getattr(self, "_media_folder_collapsed", False))
+        if pane is None or panel is None:
+            return
+        try:
+            if not collapsed:
+                pane.forget(panel)
+                if exp_btn is not None and tree is not None:
+                    exp_btn.pack(side="left", anchor="n", padx=(0, 3), before=tree)
+                new_state = True
+            else:
+                if exp_btn is not None:
+                    exp_btn.pack_forget()
+                pane.insert(0, panel, weight=0)
+                new_state = False
+            if norm == "video":
+                self._generic_folder_collapsed = new_state
+            else:
+                self._media_folder_collapsed = new_state
+        except tk.TclError:
+            pass
+
+    def _refresh_media_target_folder_combo(self, scope: str, folders: Optional[Sequence[str]] = None) -> None:
+        """同步分頁 4／分頁 5 的「存入資料夾」下拉選單選項與目前持久化值。"""
+        norm = ClipperApp._normalize_media_scope(scope)
+        if norm == "video":
+            cb = getattr(self, "video_target_folder_cb", None)
+            key_var = getattr(self, "video_target_folder_var", None)
+            disp_var = getattr(self, "video_target_folder_disp_var", None)
+            combo_map = getattr(self, "_video_target_combo_map", None)
+            if combo_map is None:
+                combo_map = {}
+                self._video_target_combo_map = combo_map
+        else:
+            cb = getattr(self, "image_target_folder_cb", None)
+            key_var = getattr(self, "image_target_folder_var", None)
+            disp_var = getattr(self, "image_target_folder_disp_var", None)
+            combo_map = getattr(self, "_image_target_combo_map", None)
+            if combo_map is None:
+                combo_map = {}
+                self._image_target_combo_map = combo_map
+        if cb is None or key_var is None or disp_var is None:
+            return
+
+        folder_list = list(folders) if folders is not None else ClipperApp.list_media_folders(self, norm)
+        root_label = format_folder_combo_label("")
+        combo_map.clear()
+        combo_map[root_label] = ""
+        values: List[str] = [root_label]
+        key_to_label: Dict[str, str] = {"": root_label}
+
+        for fkey in folder_list:
+            base_lbl = format_folder_combo_label(fkey, max_chars=26)
+            lbl = base_lbl
+            suffix_n = 2
+            while lbl in combo_map:
+                lbl = f"{base_lbl[:22]} ({suffix_n})"
+                suffix_n += 1
+            combo_map[lbl] = fkey
+            key_to_label[fkey] = lbl
+            values.append(lbl)
+
+        cur_key = str(key_var.get() or "").strip()
+        if cur_key and cur_key not in key_to_label:
+            # 依大小寫不敏感比對（相容 Windows 路徑）
+            matched_k = next((fk for fk in folder_list if fk.casefold() == cur_key.casefold()), "")
+            cur_key = matched_k
+            key_var.set(cur_key)
+
+        try:
+            cb.configure(values=values)
+            disp_var.set(key_to_label.get(cur_key, root_label))
+        except tk.TclError:
+            pass
+
+    def _on_target_folder_combo_selected(self, scope: str) -> None:
+        norm = self._normalize_media_scope(scope)
+        if norm == "video":
+            disp = str(self.video_target_folder_disp_var.get() or "")
+            key = self._video_target_combo_map.get(disp, "")
+            self.video_target_folder_var.set(key)
+        else:
+            disp = str(self.image_target_folder_disp_var.get() or "")
+            key = self._image_target_combo_map.get(disp, "")
+            self.image_target_folder_var.set(key)
+        self._schedule_save_config()
+
+    def _quick_create_target_folder(self, scope: str) -> None:
+        norm = self._normalize_media_scope(scope)
+        panel = getattr(self, "generic_folder_panel" if norm == "video" else "media_folder_panel", None)
+        if panel is None:
+            return
+        cur_key = (
+            self.video_target_folder_var.get().strip()
+            if norm == "video"
+            else self.image_target_folder_var.get().strip()
+        )
+        created_key = panel.prompt_create_folder(parent_key=cur_key)
+        if created_key:
+            if norm == "video":
+                self.video_target_folder_var.set(created_key)
+            else:
+                self.image_target_folder_var.set(created_key)
+            self._refresh_media_target_folder_combo(norm)
+            self._save_config()
+
+    def _on_media_root_dir_changed(self, scope: str) -> None:
+        norm = self._normalize_media_scope(scope)
+        tab = "generic" if norm == "video" else "media"
+        panel = getattr(self, "generic_folder_panel" if norm == "video" else "media_folder_panel", None)
+        if panel is not None:
+            panel.reset_filter_to_all()
+        self._folder_sig_cache.pop(tab, None)
+        self._sync_folder_history(tab, force=True)
+        self._save_config()
+
+    def _on_media_folder_mutated(self, scope: str, info: Dict[str, Any]) -> None:
+        norm = self._normalize_media_scope(scope)
+        tab = "generic" if norm == "video" else "media"
+        hist_list = self._generic_dl_history if norm == "video" else self._media_dl_history
+        key_var = self.video_target_folder_var if norm == "video" else self.image_target_folder_var
+        cur_target = str(key_var.get() or "").strip()
+        action = str(info.get("action") or "")
+        cfg_changed = False
+        hist_changed = False
+
+        if action in ("renamed", "moved_folder"):
+            old_path = Path(info["old_path"])
+            new_path = Path(info["new_path"])
+            old_key = str(info.get("old_key") or "")
+            new_key = str(info.get("new_key") or "")
+            remap_history_records_for_moved_folder(old_path, new_path, hist_list, self._url_map_by_path)
+            hist_changed = True
+            with ClipperApp._get_media_folder_lock(self):
+                if remap_folder_colors_for_rename_or_move(
+                    ClipperApp._get_folder_colors_store(self, norm), old_key, new_key
+                ):
+                    cfg_changed = True
+            if norm == "image":
+                self._update_media_preview_path_if_moved(old_path, new_path, is_folder=True)
+            if cur_target and is_folder_descendant_or_self(cur_target, old_key):
+                new_target = new_key + cur_target[len(old_key) :]
+                key_var.set(new_target)
+                cfg_changed = True
+        elif action == "deleted_move_to_root":
+            moved_pairs = list(info.get("moved") or [])
+            del_key = str(info.get("key") or "")
+            if moved_pairs:
+                remap_history_records_for_moved_files(moved_pairs, hist_list, self._url_map_by_path)
+                hist_changed = True
+                if norm == "image":
+                    for old_p, new_p in moved_pairs:
+                        self._update_media_preview_path_if_moved(old_p, new_p, is_folder=False)
+            if info.get("folder_removed"):
+                with ClipperApp._get_media_folder_lock(self):
+                    if purge_folder_colors_for_deleted(ClipperApp._get_folder_colors_store(self, norm), del_key):
+                        cfg_changed = True
+                if cur_target and is_folder_descendant_or_self(cur_target, del_key):
+                    key_var.set("")
+                    cfg_changed = True
+        elif action == "deleted_permanent":
+            deleted_files = list(info.get("deleted_files") or [])
+            del_key = str(info.get("key") or "")
+            if norm == "image":
+                self._clear_media_preview_if_needed(deleted_files or [Path(info["path"])])
+            if deleted_files:
+                purge_history_records_for_deleted_paths(deleted_files, hist_list, self._url_map_by_path)
+                hist_changed = True
+            if info.get("folder_removed"):
+                with ClipperApp._get_media_folder_lock(self):
+                    if purge_folder_colors_for_deleted(ClipperApp._get_folder_colors_store(self, norm), del_key):
+                        cfg_changed = True
+                if cur_target and is_folder_descendant_or_self(cur_target, del_key):
+                    key_var.set("")
+                    cfg_changed = True
+        elif action == "deleted_empty":
+            del_key = str(info.get("key") or "")
+            with ClipperApp._get_media_folder_lock(self):
+                if purge_folder_colors_for_deleted(ClipperApp._get_folder_colors_store(self, norm), del_key):
+                    cfg_changed = True
+            if cur_target and is_folder_descendant_or_self(cur_target, del_key):
+                key_var.set("")
+                cfg_changed = True
+
+        self._folder_sig_cache.pop(tab, None)
+        self._sync_folder_history(tab, force=True)
+        if hist_changed:
+            self._save_download_history()
+        if cfg_changed:
+            self._save_config()
+
+    def _on_media_files_dropped(self, scope: str, paths: Sequence[Path], dest_folder_key: str) -> None:
+        """處理右側下載歷史清單拖曳至左側資料夾樹的實體搬移歸類與歷史同步。"""
+        norm = self._normalize_media_scope(scope)
+        tab = "generic" if norm == "video" else "media"
+        root_dir = self._get_media_root_dir_threadsafe(norm)
+        hist_list = self._generic_dl_history if norm == "video" else self._media_dl_history
+        logger = self.log_generic if norm == "video" else self.log_media
+
+        eligible: List[Path] = []
+        failures: List[tuple[Path, str]] = []
+        for p in paths:
+            fp = Path(p)
+            if norm == "video" and self._is_generic_path_downloading(fp):
+                failures.append((fp, t("media_folder.err_file_downloading")))
+                continue
+            eligible.append(fp)
+
+        moved_pairs, batch_failures = move_media_files_batch(root_dir, eligible, dest_folder_key)
+        failures.extend(batch_failures)
+
+        if moved_pairs:
+            remap_history_records_for_moved_files(moved_pairs, hist_list, self._url_map_by_path)
+            if norm == "image":
+                for old_p, new_p in moved_pairs:
+                    self._update_media_preview_path_if_moved(old_p, new_p, is_folder=False)
+            self._save_download_history()
+            dest_disp = dest_folder_key if dest_folder_key else t("media_folder.root_label")
+            logger(t("media_folder.log_moved_files", count=len(moved_pairs), target=dest_disp))
+
+        self._folder_sig_cache.pop(tab, None)
+        self._sync_folder_history(tab, force=True)
+
+        if failures:
+            show_scrollable_error_list_dialog(
+                self,
+                self,
+                t("media_folder.err_move_files_title"),
+                t("media_folder.err_move_files_header", count=len(failures)),
+                failures,
+            )
+
+    def _render_filtered_media_history_tree(self, tab: str) -> None:
+        """依左側 MediaFolderTreePanel 目前多選節點（聯集）即時重繪右側下載歷史 Treeview。"""
+        if tab == "generic":
+            tree = getattr(self, "generic_tree", None)
+            panel = getattr(self, "generic_folder_panel", None)
+            hist_list = self._generic_dl_history
+            folder_keys = getattr(self, "_generic_history_folder_keys", [])
+        else:
+            tree = getattr(self, "media_tree", None)
+            panel = getattr(self, "media_folder_panel", None)
             hist_list = self._media_dl_history
+            folder_keys = getattr(self, "_media_history_folder_keys", [])
+        if tree is None:
+            return
+
+        selected_keys = panel.get_selected_keys() if panel is not None else [BUILTIN_ALL_KEY]
+        for item in tree.get_children():
+            tree.delete(item)
+
+        row_no = 0
+        for full_idx, (status, url, p) in enumerate(hist_list):
+            if status == "_deleted":
+                continue
+            fkey = folder_keys[full_idx] if full_idx < len(folder_keys) else ""
+            if not media_folder_selection_matches(selected_keys, fkey):
+                continue
+            row_no += 1
+            if p and p.is_dir():
+                disp_name = f"📁 {p.name}"
+            elif fkey:
+                disp_name = f"[{fkey}] {p.name}"
+            else:
+                disp_name = p.name if p and p.name else "-"
+            disp_status = t("tab4.status_moved_tab1") if status == TAB4_MOVED_TO_TAB1_STATUS else status
+            tree.insert(
+                "",
+                "end",
+                iid=str(full_idx),
+                values=(f"{row_no:02d}", disp_status, disp_name, url or t("media_folder.local_existing_file"), "⋮"),
+            )
+
+    def _sync_folder_history(self, tab: str, force: bool = True) -> bool:
+        """掃描指定分頁的儲存位置根目錄與實體子資料夾，同步左側資料夾樹、下拉選單與下載歷史。"""
+        if tab == "generic":
+            scope = "video"
+            out_dir = Path(self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads"))
+            hist_list = self._generic_dl_history
+            folder_keys_list = getattr(self, "_generic_history_folder_keys", None)
+            if folder_keys_list is None:
+                folder_keys_list = []
+                self._generic_history_folder_keys = folder_keys_list
+            panel = getattr(self, "generic_folder_panel", None)
+        else:
+            scope = "image"
+            out_dir = Path(self.media_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "image_downloads"))
+            hist_list = self._media_dl_history
+            folder_keys_list = getattr(self, "_media_history_folder_keys", None)
+            if folder_keys_list is None:
+                folder_keys_list = []
+                self._media_history_folder_keys = folder_keys_list
+            panel = getattr(self, "media_folder_panel", None)
 
         prev_keys: set[str] = set()
         for s_old, _u_old, p_old in hist_list:
             if s_old != "_deleted" and p_old and str(p_old) not in ("", "."):
-                try:
-                    prev_keys.add(str(Path(p_old).resolve()).lower())
-                except OSError:
-                    prev_keys.add(str(p_old).lower())
+                prev_keys.add(_download_history_path_key(p_old))
 
-        entries: List[tuple[float, str, str, Path]] = []
+        folders, file_rows, folder_counts, root_file_count = scan_media_tree_files(
+            out_dir, max_depth=MAX_MEDIA_FOLDER_DEPTH
+        )
+
+        entries: List[tuple[float, str, str, Path, str]] = []
         sig_items: List[tuple[str, int]] = []
         cur_keys: set[str] = set()
         try:
             base_resolved = str(out_dir.resolve()).lower()
         except OSError:
             base_resolved = str(out_dir).lower()
-        if out_dir.is_dir():
-            try:
-                with os.scandir(out_dir) as it:
-                    for de in it:
-                        name = de.name
-                        if name.startswith(".") or name.endswith(".part") or name.endswith(".ytdl"):
-                            continue
-                        try:
-                            st = de.stat(follow_symlinks=False)
-                            mtime = st.st_mtime
-                        except OSError:
-                            mtime = 0.0
-                        norm = os.path.join(base_resolved, name.lower())
-                        cur_keys.add(norm)
-                        url = self._url_map_by_path.get(norm, "")
-                        p = Path(de.path)
-                        if de.is_dir(follow_symlinks=False):
-                            try:
-                                with os.scandir(de.path) as sub_it:
-                                    cnt = sum(1 for f in sub_it if f.is_file(follow_symlinks=False) and not f.name.endswith(".part"))
-                            except OSError:
-                                cnt = 0
-                            status = f"資料夾({cnt})"
-                            sig_items.append((name, cnt))
-                        else:
-                            status = "已完成"
-                            sig_items.append((name, int(mtime)))
-                        entries.append((mtime, status, url, p))
-            except OSError:
-                pass
+
+        url_map_by_path = getattr(self, "_url_map_by_path", None)
+        if not isinstance(url_map_by_path, dict):
+            url_map_by_path = {}
+            self._url_map_by_path = url_map_by_path
+
+        for mtime, fp, fkey in file_rows:
+            norm = _download_history_path_key(fp)
+            cur_keys.add(norm)
+            url = url_map_by_path.get(norm, "")
+            entries.append((mtime, "已完成", url, fp, fkey))
+            sig_items.append((f"{fkey}/{fp.name}", int(mtime)))
 
         moved_src_map = getattr(self, "_generic_moved_source_dirs", None)
         if tab == "generic":
@@ -2922,11 +3637,11 @@ class ClipperApp(tk.Tk):
                     mt_old = 0.0
                 cur_keys.add(norm_old)
                 eff_u = (u_old or self._url_map_by_path.get(norm_old, "")).strip()
-                entries.append((mt_old, TAB4_MOVED_TO_TAB1_STATUS, eff_u, p_old))
+                entries.append((mt_old, TAB4_MOVED_TO_TAB1_STATUS, eff_u, p_old, ""))
                 sig_items.append((f"moved:{norm_old}", int(mt_old)))
 
         removed_keys = prev_keys - cur_keys
-        sig = tuple(sorted(sig_items))
+        sig = (base_resolved, tuple(folders), tuple(sorted(sig_items)))
         if not force and not removed_keys and self._folder_sig_cache.get(tab) == sig:
             if tab == "media":
                 self._clear_media_preview_if_needed()
@@ -2939,15 +3654,23 @@ class ClipperApp(tk.Tk):
                 moved_src_map.pop(rk, None)
 
         entries.sort(key=lambda x: x[0], reverse=True)
+        capped = entries[:DOWNLOAD_HISTORY_MAX_PER_TAB]
         hist_list.clear()
-        for item in tree.get_children():
-            tree.delete(item)
-
-        for idx, (_mt, status, url, p) in enumerate(entries[:DOWNLOAD_HISTORY_MAX_PER_TAB]):
+        folder_keys_list.clear()
+        for _mt, status, url, p, fkey in capped:
             hist_list.append((status, url, p))
-            disp_name = f"📁 {p.name}" if p.is_dir() else p.name
-            disp_status = t("tab4.status_moved_tab1") if status == TAB4_MOVED_TO_TAB1_STATUS else status
-            tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", disp_status, disp_name, url or "（本機既有檔案）", "⋮"))
+            folder_keys_list.append(fkey)
+
+        if panel is not None:
+            panel.refresh_tree(
+                folders,
+                folder_counts,
+                total_count=len(capped),
+                root_count=root_file_count,
+                folder_colors=ClipperApp.get_media_folder_colors(self, scope, existing_folders=folders),
+            )
+        ClipperApp._refresh_media_target_folder_combo(self, scope, folders=folders)
+        ClipperApp._render_filtered_media_history_tree(self, tab)
 
         if tab == "media":
             self._clear_media_preview_if_needed()
@@ -3385,8 +4108,7 @@ class ClipperApp(tk.Tk):
         p = filedialog.askdirectory()
         if p:
             self.generic_out_dir_var.set(p)
-            self._save_config()
-            self._sync_folder_history("generic", force=True)
+            self._on_media_root_dir_changed("video")
 
     def _on_generic_tree_double_click(self, _event: object = None) -> None:
         sel = self.generic_tree.selection()
@@ -3444,11 +4166,16 @@ class ClipperApp(tk.Tk):
                 pass
         if persist and fpath and fpath.exists():
             self._generic_dl_history.insert(0, (status, url, fpath))
+            self._generic_history_folder_keys.insert(
+                0,
+                get_relative_folder_key_for_path(fpath, self._get_media_root_dir_threadsafe("video")) or "",
+            )
             self._save_download_history()
-            self.after(0, lambda: self._sync_folder_history("generic"))
+            self.after(0, lambda: self._sync_folder_history("generic", force=True))
             return
         idx = len(self._generic_dl_history)
         self._generic_dl_history.append((status, url, fpath))
+        self._generic_history_folder_keys.append("")
         def _ins() -> None:
             disp = f"📁 {fpath.name}" if fpath.is_dir() else (fpath.name if fpath.name else "-")
             self.generic_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
@@ -3670,6 +4397,9 @@ class ClipperApp(tk.Tk):
         if not skip_initial_zh_walk:
             self._i18n_applied_once = True
             apply_i18n_to_widget_tree(self)
+            relayout_q_ctrl = getattr(self, "_relayout_tab4_q_ctrl", None)
+            if callable(relayout_q_ctrl):
+                relayout_q_ctrl()
             refresh_glossary = getattr(self, "_refresh_srt_glossary_choices", None)
             if callable(refresh_glossary):
                 refresh_glossary()
@@ -3712,6 +4442,14 @@ class ClipperApp(tk.Tk):
         try:
             if hasattr(self, "vocal_sep_tab") and self.vocal_sep_tab is not None and hasattr(self.vocal_sep_tab, "refresh_i18n"):
                 self.vocal_sep_tab.refresh_i18n()
+        except Exception:
+            pass
+        try:
+            for scope, panel_attr in (("video", "generic_folder_panel"), ("image", "media_folder_panel")):
+                panel = getattr(self, panel_attr, None)
+                if panel is not None and hasattr(panel, "refresh_i18n"):
+                    panel.refresh_i18n()
+                self._refresh_media_target_folder_combo(scope)
         except Exception:
             pass
         try:
@@ -5070,7 +5808,7 @@ class ClipperApp(tk.Tk):
             done_evt.wait()
         return result_holder[0]
 
-    def run_generic_download(self) -> None:
+    def run_generic_download(self, folder: Optional[str] = None) -> None:
         """進佇列前先檢查時間軸重疊／超長並確認檔名（支援返回上一步），確認後排進佇列並自動開始下載"""
         if ClipperApp._is_local_only_active(self):
             messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.download_blocked"))
@@ -5104,7 +5842,16 @@ class ClipperApp(tk.Tk):
                 if ov_act != "continue":
                     return
 
-        out_dir = Path(self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads"))
+        target_folder = (
+            str(folder or "")
+            if folder is not None
+            else (self.video_target_folder_var.get().strip() if hasattr(self, "video_target_folder_var") else "")
+        )
+        try:
+            out_dir = self.resolve_media_target_dir("video", target_folder, ensure_exists=True)
+        except Exception as exc:
+            messagebox.showerror(t("common.error"), str(exc))
+            return
         quality = to_canonical_zh(self.generic_quality_var.get().strip()) or "最高畫質 MP4（預設）"
         browser = self._get_selected_browser()
         self._save_config()
@@ -5200,6 +5947,7 @@ class ClipperApp(tk.Tk):
     ) -> None:
         added_cnt = 0
         ext_lbl = ".mp3" if quality == "僅下載音訊 (MP3)" else ".mp4"
+        generic_root_dir = self._get_media_root_dir_threadsafe("video")
         for idx, raw_u in enumerate(urls, start=1):
             ok_pre, err_pre = preflight_video_download_url(raw_u)
             if not ok_pre:
@@ -5255,7 +6003,8 @@ class ClipperApp(tk.Tk):
                     self.log_generic(tr_log(f"[已在佇列中] 相同影片與格式已在下載佇列排隊／下載中，自動略過：{target_u}"))
                     continue
                 quick_existing = find_existing_generic_file(
-                    out_dir, "", ext_lbl, url=target_u, url_map_by_path=url_map_snap, range_prefix=""
+                    out_dir, "", ext_lbl, url=target_u, url_map_by_path=url_map_snap, range_prefix="",
+                    search_root=generic_root_dir,
                 )
                 if quick_existing is not None:
                     act = self._handle_existing_file_action(quick_existing, out_dir, ext_lbl, "generic", self.log_generic)
@@ -5430,6 +6179,7 @@ class ClipperApp(tk.Tk):
                             url=target_u,
                             url_map_by_path=url_map_snap,
                             range_prefix=seg_pfx,
+                            search_root=generic_root_dir,
                         )
                         if seg_existing is not None:
                             act = self._handle_existing_file_action(seg_existing, out_dir, ext_lbl, "generic", self.log_generic)
@@ -5485,6 +6235,7 @@ class ClipperApp(tk.Tk):
                 url=target_u,
                 url_map_by_path=url_map_snap,
                 range_prefix=item_range_prefix,
+                search_root=generic_root_dir,
             )
             if existing_file is not None:
                 act = self._handle_existing_file_action(existing_file, out_dir, ext_lbl, "generic", self.log_generic)
@@ -5887,6 +6638,8 @@ class ClipperApp(tk.Tk):
     def _build_media_tools_tab(self, parent: ttk.Frame) -> None:
         """分頁 3：圖片 / GIF 下載（下載確認視窗可改檔名、WebP 直接轉 PNG/JPEG、歷史紀錄與 ⋮ 選單、獨立執行日誌）"""
         self.media_out_dir_var = tk.StringVar(value=str((Path(__file__).resolve().parent / "image_downloads").resolve()))
+        self.image_target_folder_var = tk.StringVar(value="")
+        self.image_target_folder_disp_var = tk.StringVar(value=t("media_folder.root_label"))
         self.media_webp_auto_var = tk.StringVar(value="自動轉為 PNG")
 
         # 區塊 1：網址下載圖片 / GIF
@@ -5933,7 +6686,14 @@ class ClipperApp(tk.Tk):
 
         path_row = ttk.Frame(img_frame)
         path_row.pack(fill="x", padx=8, pady=(2, 6))
-        self._add_file_row(path_row, 0, "儲存位置：", self.media_out_dir_var, self._pick_media_out_dir)
+        self._add_file_row(
+            path_row,
+            0,
+            "儲存位置：",
+            self.media_out_dir_var,
+            self._pick_media_out_dir,
+            on_commit=lambda: self._on_media_root_dir_changed("image"),
+        )
         self.open_screenshots_btn = ttk.Button(
             path_row,
             text=t("trim.open_screenshots_btn"),
@@ -5941,36 +6701,92 @@ class ClipperApp(tk.Tk):
         )
         self.open_screenshots_btn.grid(row=0, column=3, padx=(6, 0), sticky="e")
 
-        # 區塊 2：下載歷史紀錄與執行日誌並排顯示
+        # 存入資料夾選擇器（實體子資料夾＋快速新建按鈕，與左側資料夾樹同步）
+        i_tgt_lbl = ttk.Label(path_row, text=t("media_folder.target_folder_label"))
+        i_tgt_lbl._vtp_i18n_key = "media_folder.target_folder_label"
+        i_tgt_lbl.grid(row=1, column=0, sticky="e", padx=6, pady=(2, 0))
+        i_tgt_row = ttk.Frame(path_row)
+        i_tgt_row.grid(row=1, column=1, columnspan=3, sticky="w", padx=4, pady=(2, 0))
+        self.image_target_folder_cb = ttk.Combobox(
+            i_tgt_row,
+            textvariable=self.image_target_folder_disp_var,
+            values=[t("media_folder.root_label")],
+            state="readonly",
+            width=30,
+        )
+        self.image_target_folder_cb.pack(side="left", padx=(0, 4))
+        self.image_target_folder_cb.bind(
+            "<<ComboboxSelected>>",
+            lambda _e: self._on_target_folder_combo_selected("image"),
+            add="+",
+        )
+        self.image_target_folder_add_btn = ttk.Button(
+            i_tgt_row,
+            text="＋",
+            width=3,
+            command=lambda: self._quick_create_target_folder("image"),
+        )
+        self.image_target_folder_add_btn.pack(side="left")
+
+        # 區塊 2：下載歷史紀錄（含左側實體資料夾分類樹）與執行日誌並排顯示
         m_bottom_row = ttk.Frame(parent)
         m_bottom_row.pack(fill="both", expand=True, padx=12, pady=(4, 6))
-        m_bottom_row.columnconfigure(0, weight=4)
-        m_bottom_row.columnconfigure(1, weight=3, minsize=380)
+        m_bottom_row.columnconfigure(0, weight=5)
+        m_bottom_row.columnconfigure(1, weight=2, minsize=160)
         m_bottom_row.rowconfigure(0, weight=1)
 
         m_hist_frame = ttk.LabelFrame(m_bottom_row, text="2. 下載歷史紀錄（重開保留｜雙擊預覽｜右鍵或 ⋮ 批次操作）")
         m_hist_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 8))
-        mh_box = ttk.Frame(m_hist_frame)
-        mh_box.pack(fill="both", expand=True, padx=6, pady=4)
+
+        self.media_hist_pane = ttk.PanedWindow(m_hist_frame, orient="horizontal")
+        self.media_hist_pane.pack(fill="both", expand=True, padx=4, pady=4)
+
+        self.media_folder_panel = MediaFolderTreePanel(
+            self.media_hist_pane,
+            self,
+            scope="image",
+            get_root_dir=lambda: self._get_media_root_dir_threadsafe("image"),
+            on_filter_changed=lambda _keys: self._render_filtered_media_history_tree("media"),
+            on_folders_mutated=lambda info: self._on_media_folder_mutated("image", info),
+            on_files_dropped=lambda paths, dest_key: self._on_media_files_dropped("image", paths, dest_key),
+            log_fn=self.log_media,
+            on_toggle_collapse=lambda: self._toggle_media_folder_sidebar("image"),
+            get_folder_colors=lambda: self.get_media_folder_colors("image"),
+            on_folder_color_changed=lambda fk, hx: self.set_media_folder_color("image", fk, hx),
+        )
+        self.media_hist_pane.add(self.media_folder_panel, weight=0)
+
+        mh_box = ttk.Frame(self.media_hist_pane)
+        self.media_hist_pane.add(mh_box, weight=1)
+
+        self.media_folder_expand_btn = ttk.Button(
+            mh_box,
+            text="▶",
+            width=2,
+            command=lambda: self._toggle_media_folder_sidebar("image"),
+        )
 
         mh_cols = ("idx", "status", "file", "url", "more")
         self.media_tree = ttk.Treeview(mh_box, columns=mh_cols, show="headings", height=6, selectmode="extended")
-        enable_drag_multi_select(self.media_tree)
         self.media_tree.heading("idx", text="#")
         self.media_tree.heading("status", text="狀態")
         self.media_tree.heading("file", text="儲存檔案")
         self.media_tree.heading("url", text="來源網址")
         self.media_tree.heading("more", text="⋮")
-        self.media_tree.column("idx", width=36, anchor="center", stretch=False)
-        self.media_tree.column("status", width=70, anchor="center", stretch=False)
-        self.media_tree.column("file", width=340, anchor="w")
-        self.media_tree.column("url", width=380, anchor="w")
-        self.media_tree.column("more", width=34, anchor="center", stretch=False)
+        self.media_tree.column("idx", width=36, minwidth=30, anchor="center", stretch=False)
+        self.media_tree.column("status", width=66, minwidth=56, anchor="center", stretch=False)
+        self.media_tree.column("file", width=260, minwidth=130, anchor="w")
+        self.media_tree.column("url", width=240, minwidth=85, anchor="w")
+        self.media_tree.column("more", width=34, minwidth=28, anchor="center", stretch=False)
 
         mh_scroll = ttk.Scrollbar(mh_box, orient="vertical", command=self.media_tree.yview)
         self.media_tree.configure(yscrollcommand=mh_scroll.set)
         self.media_tree.pack(side="left", fill="both", expand=True)
         mh_scroll.pack(side="right", fill="y")
+        self.media_folder_panel.attach_history_tree_drag(
+            self.media_tree,
+            get_path_by_iid=lambda iid: self._get_history_path_by_iid("media", iid),
+        )
         self.media_tree.bind("<Double-1>", self._on_media_tree_double_click)
         self.media_tree.bind("<Button-1>", self._on_media_tree_click)
         self.media_tree.bind("<Button-3>", self._on_media_tree_right_click)
@@ -5981,7 +6797,7 @@ class ClipperApp(tk.Tk):
         # 區塊 3：分頁 5 專屬執行日誌（與歷史紀錄並排）
         m_log_frame = ttk.LabelFrame(m_bottom_row, text="執行日誌（圖片 / GIF 下載）")
         m_log_frame.grid(row=0, column=1, sticky="nsew")
-        self.media_log_box = scrolledtext.ScrolledText(m_log_frame, state="disabled", height=7, width=34, font=("Consolas", 9))
+        self.media_log_box = scrolledtext.ScrolledText(m_log_frame, state="disabled", height=7, width=26, font=("Consolas", 9))
         self.media_log_box.pack(fill="both", expand=True, padx=6, pady=4)
 
     def _append_media_history(self, status: str, url: str, fpath: Path, persist: bool = True) -> None:
@@ -5998,11 +6814,16 @@ class ClipperApp(tk.Tk):
                 pass
         if persist and fpath and fpath.exists():
             self._media_dl_history.insert(0, (status, url, fpath))
+            self._media_history_folder_keys.insert(
+                0,
+                get_relative_folder_key_for_path(fpath, self._get_media_root_dir_threadsafe("image")) or "",
+            )
             self._save_download_history()
-            self.after(0, lambda: self._sync_folder_history("media"))
+            self.after(0, lambda: self._sync_folder_history("media", force=True))
             return
         idx = len(self._media_dl_history)
         self._media_dl_history.append((status, url, fpath))
+        self._media_history_folder_keys.append("")
         def _ins() -> None:
             disp = f"📁 {fpath.name}" if fpath.is_dir() else (fpath.name if fpath.name else "-")
             self.media_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
@@ -6118,8 +6939,7 @@ class ClipperApp(tk.Tk):
         p = filedialog.askdirectory()
         if p:
             self.media_out_dir_var.set(p)
-            self._save_config()
-            self._sync_folder_history("media", force=True)
+            self._on_media_root_dir_changed("image")
 
     def _set_media_progress(self, pct: float, status: str) -> None:
         v = max(0.0, min(100.0, float(pct)))
@@ -6137,7 +6957,7 @@ class ClipperApp(tk.Tk):
         except (tk.TclError, RuntimeError):
             pass
 
-    def run_media_download(self) -> None:
+    def run_media_download(self, folder: Optional[str] = None) -> None:
         """執行分頁 3 圖片／GIF 下載（開始下載後自動清空網址欄位）"""
         if ClipperApp._is_local_only_active(self):
             messagebox.showwarning(tr_log("🔒 僅本機模式"), t("local_only.download_blocked"))
@@ -6150,7 +6970,17 @@ class ClipperApp(tk.Tk):
             messagebox.showwarning(tr_log("提示"), tr_log("請先貼上至少一個圖片、GIF 或社群貼文網址！"))
             return
 
-        out_dir = Path(self.media_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "image_downloads"))
+        media_root_dir = self._get_media_root_dir_threadsafe("image")
+        target_folder = (
+            str(folder or "")
+            if folder is not None
+            else (self.image_target_folder_var.get().strip() if hasattr(self, "image_target_folder_var") else "")
+        )
+        try:
+            out_dir = self.resolve_media_target_dir("image", target_folder, ensure_exists=True)
+        except Exception as exc:
+            messagebox.showerror(t("common.error"), str(exc))
+            return
         webp_action = normalize_webp_action(self.media_webp_auto_var.get())
         browser = self._get_selected_browser()
         self._save_config()
@@ -6163,7 +6993,7 @@ class ClipperApp(tk.Tk):
         for u_item in urls:
             stem_guess = sanitize_download_title(Path(urllib.parse.urlsplit(u_item).path).stem) or "image"
             existing_media = find_existing_media_file(
-                out_dir, stem_guess, u_item, webp_action, self._url_map_by_path
+                out_dir, stem_guess, u_item, webp_action, self._url_map_by_path, search_root=media_root_dir
             )
             if existing_media is not None:
                 act = self._handle_existing_file_action(
@@ -6306,12 +7136,17 @@ class ClipperApp(tk.Tk):
         label: str,
         var: tk.StringVar,
         cmd: Callable[[], None],
+        on_commit: Optional[Callable[[], None]] = None,
     ) -> None:
         ttk.Label(parent, text=label).grid(row=row, column=0, sticky="e", padx=6, pady=3)
         ent = ttk.Entry(parent, textvariable=var, width=72)
         ent.grid(row=row, column=1, sticky="ew", padx=4, pady=3)
-        ent.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
-        ent.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
+        if on_commit is not None:
+            ent.bind("<FocusOut>", lambda _e: on_commit(), add="+")
+            ent.bind("<Return>", lambda _e: on_commit(), add="+")
+        else:
+            ent.bind("<FocusOut>", lambda _e: self._schedule_save_config(), add="+")
+            ent.bind("<Return>", lambda _e: self._schedule_save_config(), add="+")
         ttk.Button(parent, text="瀏覽...", command=cmd).grid(row=row, column=2, padx=6, pady=3)
         parent.columnconfigure(1, weight=1)
 
@@ -9184,6 +10019,24 @@ class ClipperApp(tk.Tk):
                 self.generic_out_dir_var.set(_resolve_portable_dir(str(data["generic_out_dir"]), "video_downloads"))
             if "media_out_dir" in data and str(data["media_out_dir"]).strip():
                 self.media_out_dir_var.set(_resolve_portable_dir(str(data["media_out_dir"]), "image_downloads"))
+            if "video_target_folder" in data and hasattr(self, "video_target_folder_var"):
+                try:
+                    self.video_target_folder_var.set(
+                        normalize_media_folder_key(str(data.get("video_target_folder") or ""), allow_empty=True)
+                    )
+                except ValueError:
+                    self.video_target_folder_var.set("")
+            if "image_target_folder" in data and hasattr(self, "image_target_folder_var"):
+                try:
+                    self.image_target_folder_var.set(
+                        normalize_media_folder_key(str(data.get("image_target_folder") or ""), allow_empty=True)
+                    )
+                except ValueError:
+                    self.image_target_folder_var.set("")
+            if "video_folder_colors" in data:
+                self.video_folder_colors = sanitize_folder_colors_map(data.get("video_folder_colors"))
+            if "image_folder_colors" in data:
+                self.image_folder_colors = sanitize_folder_colors_map(data.get("image_folder_colors"))
             if "media_webp_auto" in data and hasattr(self, "media_webp_auto_var"):
                 saved_webp = to_canonical_zh(str(data["media_webp_auto"]).strip())
                 if saved_webp:
@@ -9580,6 +10433,14 @@ class ClipperApp(tk.Tk):
                 "out_dir": self.out_dir_var.get().strip(),
                 "generic_out_dir": self.generic_out_dir_var.get().strip(),
                 "media_out_dir": self.media_out_dir_var.get().strip(),
+                "video_target_folder": (
+                    self.video_target_folder_var.get().strip() if hasattr(self, "video_target_folder_var") else ""
+                ),
+                "image_target_folder": (
+                    self.image_target_folder_var.get().strip() if hasattr(self, "image_target_folder_var") else ""
+                ),
+                "video_folder_colors": ClipperApp.get_media_folder_colors(self, "video"),
+                "image_folder_colors": ClipperApp.get_media_folder_colors(self, "image"),
                 "media_webp_auto": to_canonical_zh(self.media_webp_auto_var.get().strip()) if hasattr(self, "media_webp_auto_var") else "自動轉為 PNG",
                 "generic_quality": to_canonical_zh(self.generic_quality_var.get().strip()),
                 "cloud_cut_mode": bool(self.cloud_cut_mode_var.get()),
@@ -12951,6 +13812,10 @@ class ClipperApp(tk.Tk):
             "generic_quality_var",
             "cloud_cut_mode_var",
             "live_from_start_var",
+            "generic_out_dir_var",
+            "media_out_dir_var",
+            "video_target_folder_var",
+            "image_target_folder_var",
         )
         for attr in tracked:
             var = getattr(self, attr, None)
@@ -12979,6 +13844,14 @@ class ClipperApp(tk.Tk):
                 self._snap_cloud_cut_mode = bool(self.cloud_cut_mode_var.get())
             if hasattr(self, "live_from_start_var"):
                 self._snap_live_from_start = bool(self.live_from_start_var.get())
+            if hasattr(self, "generic_out_dir_var"):
+                self._snap_generic_out_dir = str(self.generic_out_dir_var.get() or "").strip()
+            if hasattr(self, "media_out_dir_var"):
+                self._snap_media_out_dir = str(self.media_out_dir_var.get() or "").strip()
+            if hasattr(self, "video_target_folder_var"):
+                self._snap_video_target_folder = str(self.video_target_folder_var.get() or "").strip()
+            if hasattr(self, "image_target_folder_var"):
+                self._snap_image_target_folder = str(self.image_target_folder_var.get() or "").strip()
         except Exception:
             pass
         snap = getattr(self, "_bridge_snapshot", None)
@@ -12991,6 +13864,10 @@ class ClipperApp(tk.Tk):
             updated["default_live_quality"] = str(getattr(self, "_snap_default_live_quality", "best") or "best")
             updated["cloud_cut_mode"] = bool(getattr(self, "_snap_cloud_cut_mode", False))
             updated["live_from_start"] = bool(getattr(self, "_snap_live_from_start", False))
+            updated["video_downloads_dir"] = str(getattr(self, "_snap_generic_out_dir", "") or "")
+            updated["image_downloads_dir"] = str(getattr(self, "_snap_media_out_dir", "") or "")
+            updated["video_target_folder"] = str(getattr(self, "_snap_video_target_folder", "") or "")
+            updated["image_target_folder"] = str(getattr(self, "_snap_image_target_folder", "") or "")
             self._bridge_snapshot = updated
 
     def _read_pref_snapshot(
@@ -13075,6 +13952,10 @@ class ClipperApp(tk.Tk):
             "cloud_cut_mode": bool(self._snap_cloud_cut_mode),
             "live_from_start": bool(self._snap_live_from_start),
             "clips_dir": self.out_dir_var.get().strip() if hasattr(self, "out_dir_var") else "",
+            "video_downloads_dir": str(getattr(self, "_snap_generic_out_dir", "") or ""),
+            "image_downloads_dir": str(getattr(self, "_snap_media_out_dir", "") or ""),
+            "video_target_folder": str(getattr(self, "_snap_video_target_folder", "") or ""),
+            "image_target_folder": str(getattr(self, "_snap_image_target_folder", "") or ""),
             "whisper_device": str(self.whisper_device_var.get() or "auto").strip() if hasattr(self, "whisper_device_var") else "auto",
             "llm_provider": str(self.llm_provider_var.get() or "gemini").strip() if hasattr(self, "llm_provider_var") else "gemini",
             "llm_base_url": str(self.llm_base_url_var.get() or "").strip() if hasattr(self, "llm_base_url_var") else "",
@@ -15360,6 +16241,8 @@ class ClipperApp(tk.Tk):
             on_start_relay=self._bridge_start_relay,
             on_get_relay_status=self._bridge_get_relay_status,
             on_cancel_relay=self._bridge_cancel_relay,
+            on_list_media_folders=self._bridge_list_media_folders,
+            on_create_media_folder=self._bridge_create_media_folder,
         )
         project_root = Path(__file__).resolve().parent
         def _bg_launcher_setup() -> None:
@@ -16121,6 +17004,28 @@ class ClipperApp(tk.Tk):
         except tk.TclError:
             pass
 
+    def _bridge_list_media_folders(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """本機橋接端點 GET /api/media_folders：執行緒安全查詢分頁 4／分頁 5 實體子資料夾清單與自訂顏色（不外洩本機絕對路徑）。"""
+        scope = ClipperApp._normalize_media_scope(str(payload.get("scope") or "image"))
+        folders = ClipperApp.list_media_folders(self, scope)
+        folder_colors = ClipperApp.get_media_folder_colors(self, scope, existing_folders=folders)
+        return {"scope": scope, "count": len(folders), "folders": folders, "folder_colors": folder_colors}
+
+    def _bridge_create_media_folder(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """本機橋接端點 POST /api/media_folders：執行緒安全建立實體子資料夾並自動重整分頁資料夾樹與下拉選單。"""
+        scope = ClipperApp._normalize_media_scope(str(payload.get("scope") or "image"))
+        raw_folder = str(payload.get("folder") or "")
+        canon_folder = ClipperApp.create_media_folder(self, scope, raw_folder)
+        folders = ClipperApp.list_media_folders(self, scope)
+        folder_colors = ClipperApp.get_media_folder_colors(self, scope, existing_folders=folders)
+        return {
+            "scope": scope,
+            "folder": canon_folder,
+            "count": len(folders),
+            "folders": folders,
+            "folder_colors": folder_colors,
+        }
+
     def _handle_bridge_url(self, payload: dict[str, Any]) -> Any:
         url = str(payload.get("url") or "").strip()
         action = str(payload.get("action") or "").strip()
@@ -16218,6 +17123,8 @@ class ClipperApp(tk.Tk):
                                 media_payload["referer"] = referer
                             if user_agent:
                                 media_payload["user_agent"] = user_agent
+                            if snap_payload.get("folder"):
+                                media_payload["folder"] = str(snap_payload.get("folder") or "").strip()
                             try:
                                 self.after(0, lambda p=media_payload: self._enqueue_bridge_media_download(p))
                             except (tk.TclError, RuntimeError):
@@ -16306,7 +17213,12 @@ class ClipperApp(tk.Tk):
             return "已送至主程式圖片／GIF 分頁。"
         raise ValueError(tr_log("不支援的操作類型。"))
 
-    def _enqueue_direct_bridge_download(self, payload: Mapping[str, Any]) -> Any:
+    def _enqueue_direct_bridge_download(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        folder: Optional[str] = None,
+    ) -> Any:
         if ClipperApp._is_local_only_active(self):
             return {
                 "ok": False,
@@ -16332,13 +17244,17 @@ class ClipperApp(tk.Tk):
         if self._is_generic_task_in_queue(url, quality, start_sec, end_sec):
             self.log_generic(tr_log(f"[瀏覽器插件] 相同網址與範圍已在佇列中：{url}"))
             return "相同網址與時間範圍已在下載佇列中。"
-        out_dir = Path(self.generic_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "video_downloads"))
+        raw_folder = str(folder if folder is not None else (payload.get("folder") or "")).strip()
+        generic_root_dir = ClipperApp._get_media_root_dir_threadsafe(self, "video")
+        out_dir = ClipperApp.resolve_media_target_dir(self, "video", raw_folder, ensure_exists=True)
         title = str(payload.get("title") or "").strip()
         segment_note = str(payload.get("note") or "").strip()[:500]
         guessed_stem = sanitize_download_title(title or Path(urllib.parse.urlsplit(url).path).stem or "video")
         ext = ".mp3" if "MP3" in quality else ".mp4"
         range_prefix = format_range_prefix(start_sec, end_sec) if (start_sec is not None or end_sec is not None) else ""
-        existing_file = find_existing_generic_file(out_dir, guessed_stem, ext, url, self._url_map_by_path, range_prefix)
+        existing_file = find_existing_generic_file(
+            out_dir, guessed_stem, ext, url, self._url_map_by_path, range_prefix, search_root=generic_root_dir
+        )
         if existing_file is not None:
             self.log_generic(tr_log(f"[瀏覽器插件] 偵測到重複檔案，已略過：{existing_file}"))
             return f"檔案已存在，已略過重複下載：{existing_file.name}"
@@ -16643,6 +17559,8 @@ class ClipperApp(tk.Tk):
             media_payload["referer"] = referer
         if user_agent:
             media_payload["user_agent"] = user_agent
+        if payload.get("folder"):
+            media_payload["folder"] = str(payload.get("folder") or "").strip()
         return self._enqueue_bridge_media_download(media_payload)
 
     def _get_screenshots_dir(self) -> Path:
@@ -16655,7 +17573,12 @@ class ClipperApp(tk.Tk):
         """開啟截圖專用目錄 screenshots/。"""
         self._action_open_in_folder(self._get_screenshots_dir())
 
-    def _enqueue_bridge_media_download(self, payload: Mapping[str, Any]) -> Any:
+    def _enqueue_bridge_media_download(
+        self,
+        payload: Mapping[str, Any],
+        *,
+        folder: Optional[str] = None,
+    ) -> Any:
         if ClipperApp._is_local_only_active(self):
             return {
                 "ok": False,
@@ -16679,10 +17602,14 @@ class ClipperApp(tk.Tk):
                     custom_filename = f"twitch_{tw_ch}_avatar"
             else:
                 url = resolve_twitch_avatar_high_res_url(url, referer=referer, user_agent=user_agent)
-        out_dir = Path(self.media_out_dir_var.get().strip() or (Path(__file__).resolve().parent / "image_downloads"))
+        raw_folder = str(folder if folder is not None else (payload.get("folder") or "")).strip()
+        media_root_dir = ClipperApp._get_media_root_dir_threadsafe(self, "image")
+        out_dir = ClipperApp.resolve_media_target_dir(self, "image", raw_folder, ensure_exists=True)
         webp_action = normalize_webp_action(self.media_webp_auto_var.get())
         stem = sanitize_download_title(custom_filename) if custom_filename else (sanitize_download_title(Path(urllib.parse.urlsplit(url).path).stem) or "image")
-        existing = find_existing_media_file(out_dir, stem, url, webp_action, self._url_map_by_path)
+        existing = find_existing_media_file(
+            out_dir, stem, url, webp_action, self._url_map_by_path, search_root=media_root_dir
+        )
         if existing is not None:
             self.log_media(tr_log(f"[瀏覽器插件] 偵測到重複媒體，已略過：{existing}"))
             return f"檔案已存在，已略過重複下載：{existing.name}"

@@ -24,5 +24,59 @@
   },
   "card_detected_media": {
     "message": "📡 Detected Page Media"
+  },
+  "toggle_drag_image_save": {
+    "message": "🖼️ Webpage Drag-to-Save (Images / Avatars)"
+  },
+  "drag_drawer_badge": {
+    "message": "VTPulse Quick Save"
+  },
+  "drag_kind_image": {
+    "message": "Image"
+  },
+  "drag_kind_avatar": {
+    "message": "Avatar"
+  },
+  "drag_slot_root": {
+    "message": "🖼️ Default (Uncategorized)"
+  },
+  "drag_slot_new_folder": {
+    "message": "＋ New Folder & Save"
+  },
+  "drag_toast_saved_root": {
+    "message": "Saved to \"Default (Uncategorized)\""
+  },
+  "drag_toast_local_only": {
+    "message": "🔒 Blocked by Local-Only Mode"
+  },
+  "drag_toast_app_offline": {
+    "message": "VTPulse app is not running"
+  },
+  "btn_collection_settings": {
+    "message": "📁 Collection Settings"
+  },
+  "collection_settings_title": {
+    "message": "Collection Settings"
+  },
+  "collection_mode_popup": {
+    "message": "Popup"
+  },
+  "collection_mode_bottom": {
+    "message": "Bottom Bar"
+  },
+  "collection_mode_off": {
+    "message": "Off"
+  },
+  "collection_theme_section": {
+    "message": "Quick-Save Appearance"
+  },
+  "collection_theme_system": {
+    "message": "System"
+  },
+  "collection_theme_light": {
+    "message": "Light"
+  },
+  "collection_theme_dark": {
+    "message": "Dark"
   }
 }

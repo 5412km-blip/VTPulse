@@ -179,7 +179,42 @@
       msg_unlock_right_click_ok: "已嘗試解除本頁右鍵鎖定（重整頁面將恢復原狀）。",
       err_unlock_protected_page: "此頁面受瀏覽器保護（例如 chrome:// 或擴充功能商店），無法解除右鍵鎖。",
       msg_thumb_queued: "已將影片封面圖片加入分頁 5 下載佇列。",
-      err_thumbnail_not_found: "找不到可下載的影片封面圖片。"
+      err_thumbnail_not_found: "找不到可下載的影片封面圖片。",
+      toggle_drag_image_save: "🖼️ 網頁拖曳存圖（圖片／頭像）",
+      msg_drag_save_on: "已開啟網頁拖曳存圖功能。",
+      msg_drag_save_off: "已關閉網頁拖曳存圖功能。",
+      drag_drawer_badge: "VTPulse 快存",
+      drag_kind_image: "圖片",
+      drag_kind_avatar: "頭像",
+      drag_slot_root: "🖼️ 預設（未分類）",
+      drag_search_placeholder: "搜尋資料夾…",
+      drag_folders_empty: "尚無自訂子資料夾",
+      drag_slot_new_folder: "＋ 新增資料夾並存入",
+      drag_new_folder_placeholder: "資料夾名稱（可用 / 分層，例如 Hololive / 熙歌）",
+      drag_new_folder_confirm: "建立並存入",
+      drag_new_folder_cancel: "取消",
+      drag_err_folder_required: "請輸入資料夾名稱。",
+      drag_toast_saved: "已存入「{folder}」",
+      drag_toast_saved_root: "已存入「預設（未分類）」",
+      drag_toast_local_only: "🔒 僅本機模式已攔截",
+      drag_toast_app_offline: "主程式未啟動",
+      drag_toast_failed: "存入失敗：{error}",
+      btn_collection_settings: "📁 收藏設定",
+      collection_settings_title: "收藏設定",
+      collection_back_title: "返回主畫面",
+      collection_mode_section: "收藏設定",
+      collection_mode_popup: "彈跳視窗",
+      collection_mode_bottom: "置底",
+      collection_mode_off: "關閉",
+      collection_mode_desc_popup: "拖曳圖片或頭像時，在圖片右側就近彈出快存視窗。",
+      collection_mode_desc_bottom: "拖曳圖片或頭像時，於視窗底部滑出精簡橫向快存列。",
+      collection_mode_desc_off: "完全停用網頁拖曳存圖功能，與其他工具零衝突。",
+      collection_theme_section: "快存視窗外觀",
+      collection_theme_system: "跟隨系統",
+      collection_theme_light: "淺色",
+      collection_theme_dark: "深色",
+      msg_collection_mode_saved: "已切換收藏模式：{mode}",
+      msg_collection_theme_saved: "已切換快存視窗外觀：{theme}"
     },
     "en": {
       checking_conn: "Checking connection…",
@@ -359,7 +394,42 @@
       msg_unlock_right_click_ok: "Attempted to unlock right-click on this page (reloading restores the original state).",
       err_unlock_protected_page: "This page is protected by the browser (e.g. chrome:// or Web Store) and cannot be unlocked.",
       msg_thumb_queued: "Video thumbnail added to Tab 5 image download queue.",
-      err_thumbnail_not_found: "No downloadable video thumbnail found."
+      err_thumbnail_not_found: "No downloadable video thumbnail found.",
+      toggle_drag_image_save: "🖼️ Webpage Drag-to-Save (Images / Avatars)",
+      msg_drag_save_on: "Webpage drag-to-save enabled.",
+      msg_drag_save_off: "Webpage drag-to-save disabled.",
+      drag_drawer_badge: "VTPulse Quick Save",
+      drag_kind_image: "Image",
+      drag_kind_avatar: "Avatar",
+      drag_slot_root: "🖼️ Default (Uncategorized)",
+      drag_search_placeholder: "Filter folders...",
+      drag_folders_empty: "No custom subfolders yet",
+      drag_slot_new_folder: "＋ New Folder & Save",
+      drag_new_folder_placeholder: "Folder name (use / for levels, e.g. Hololive / Talent)",
+      drag_new_folder_confirm: "Create & Save",
+      drag_new_folder_cancel: "Cancel",
+      drag_err_folder_required: "Please enter a folder name.",
+      drag_toast_saved: "Saved to \"{folder}\"",
+      drag_toast_saved_root: "Saved to \"Default (Uncategorized)\"",
+      drag_toast_local_only: "🔒 Blocked by Local-Only Mode",
+      drag_toast_app_offline: "VTPulse app is not running",
+      drag_toast_failed: "Save failed: {error}",
+      btn_collection_settings: "📁 Collection Settings",
+      collection_settings_title: "Collection Settings",
+      collection_back_title: "Back",
+      collection_mode_section: "Collection Mode",
+      collection_mode_popup: "Popup",
+      collection_mode_bottom: "Bottom Bar",
+      collection_mode_off: "Off",
+      collection_mode_desc_popup: "Shows a floating quick-save panel right next to the dragged image.",
+      collection_mode_desc_bottom: "Slides up a compact horizontal quick-save bar at the bottom of the page.",
+      collection_mode_desc_off: "Completely disables webpage drag-to-save with zero conflicts.",
+      collection_theme_section: "Quick-Save Appearance",
+      collection_theme_system: "System",
+      collection_theme_light: "Light",
+      collection_theme_dark: "Dark",
+      msg_collection_mode_saved: "Collection mode saved: {mode}",
+      msg_collection_theme_saved: "Quick-save appearance saved: {theme}"
     },
     "ja": {
       checking_conn: "接続を確認中…",
@@ -539,7 +609,42 @@
       msg_unlock_right_click_ok: "このページの右クリック制限の解除を試みました（再読み込みで元に戻ります）。",
       err_unlock_protected_page: "このページはブラウザ保護対象（chrome:// やストア等）のため解除できません。",
       msg_thumb_queued: "動画サムネイル画像をタブ 5 の保存キューに追加しました。",
-      err_thumbnail_not_found: "保存可能な動画サムネイル画像が見つかりませんでした。"
+      err_thumbnail_not_found: "保存可能な動画サムネイル画像が見つかりませんでした。",
+      toggle_drag_image_save: "🖼️ Web ドラッグ画像保存（画像／アイコン）",
+      msg_drag_save_on: "Web ドラッグ画像保存を有効にしました。",
+      msg_drag_save_off: "Web ドラッグ画像保存を無効にしました。",
+      drag_drawer_badge: "VTPulse クイック保存",
+      drag_kind_image: "画像",
+      drag_kind_avatar: "アイコン",
+      drag_slot_root: "🖼️ デフォルト（未分類）",
+      drag_search_placeholder: "フォルダを検索…",
+      drag_folders_empty: "サブフォルダはまだありません",
+      drag_slot_new_folder: "＋ 新規フォルダ作成して保存",
+      drag_new_folder_placeholder: "フォルダ名（/ で階層化可、例：Hololive / 推し）",
+      drag_new_folder_confirm: "作成して保存",
+      drag_new_folder_cancel: "キャンセル",
+      drag_err_folder_required: "フォルダ名を入力してください。",
+      drag_toast_saved: "「{folder}」に保存しました",
+      drag_toast_saved_root: "「デフォルト（未分類）」に保存しました",
+      drag_toast_local_only: "🔒 ローカル専用モードでブロックされました",
+      drag_toast_app_offline: "VTPulse 本体が起動していません",
+      drag_toast_failed: "保存に失敗しました：{error}",
+      btn_collection_settings: "📁 コレクション設定",
+      collection_settings_title: "コレクション設定",
+      collection_back_title: "メイン画面へ戻る",
+      collection_mode_section: "コレクション表示",
+      collection_mode_popup: "ポップアップ",
+      collection_mode_bottom: "下部バー",
+      collection_mode_off: "オフ",
+      collection_mode_desc_popup: "画像やアイコンのドラッグ時、画像の右側にクイック保存パネルを表示します。",
+      collection_mode_desc_bottom: "画像やアイコンのドラッグ時、画面下部にコンパクトな横長保存バーを表示します。",
+      collection_mode_desc_off: "Web ドラッグ画像保存を完全に無効化し、他のツールとの競合を防ぎます。",
+      collection_theme_section: "クイック保存パネルの外観",
+      collection_theme_system: "システム",
+      collection_theme_light: "ライト",
+      collection_theme_dark: "ダーク",
+      msg_collection_mode_saved: "コレクション表示を切り替えました：{mode}",
+      msg_collection_theme_saved: "クイック保存パネルの外観を切り替えました：{theme}"
     },
     "ko": {
       checking_conn: "연결 확인 중…",
@@ -719,7 +824,42 @@
       msg_unlock_right_click_ok: "이 페이지의 우클릭 잠금 해제를 시도했습니다(새로고침 시 원래 상태로 복구).",
       err_unlock_protected_page: "브라우저 보호 페이지(chrome:// 또는 웹 스토어 등)에서는 우클릭 잠금을 해제할 수 없습니다.",
       msg_thumb_queued: "영상 썸네일 이미지를 탭 5 다운로드 대기열에 추가했습니다.",
-      err_thumbnail_not_found: "다운로드할 수 있는 영상 썸네일 이미지를 찾을 수 없습니다."
+      err_thumbnail_not_found: "다운로드할 수 있는 영상 썸네일 이미지를 찾을 수 없습니다.",
+      toggle_drag_image_save: "🖼️ 웹 드래그 이미지 저장(이미지／프로필)",
+      msg_drag_save_on: "웹 드래그 이미지 저장 기능을 켰습니다.",
+      msg_drag_save_off: "웹 드래그 이미지 저장 기능을 껐습니다.",
+      drag_drawer_badge: "VTPulse 빠른 저장",
+      drag_kind_image: "이미지",
+      drag_kind_avatar: "프로필",
+      drag_slot_root: "🖼️ 기본(미분류)",
+      drag_search_placeholder: "폴더 검색…",
+      drag_folders_empty: "사용자 지정 하위 폴더 없음",
+      drag_slot_new_folder: "＋ 새 폴더 만들고 저장",
+      drag_new_folder_placeholder: "폴더 이름(/로 하위 폴더 구분, 예: Hololive / 멤버)",
+      drag_new_folder_confirm: "만들고 저장",
+      drag_new_folder_cancel: "취소",
+      drag_err_folder_required: "폴더 이름을 입력하세요.",
+      drag_toast_saved: "\"{folder}\"에 저장했습니다",
+      drag_toast_saved_root: "\"기본(미분류)\"에 저장했습니다",
+      drag_toast_local_only: "🔒 로컬 전용 모드에서 차단됨",
+      drag_toast_app_offline: "VTPulse 메인 앱이 실행 중이지 않습니다",
+      drag_toast_failed: "저장 실패: {error}",
+      btn_collection_settings: "📁 컬렉션 설정",
+      collection_settings_title: "컬렉션 설정",
+      collection_back_title: "메인 화면으로 돌아가기",
+      collection_mode_section: "컬렉션 모드",
+      collection_mode_popup: "팝업 창",
+      collection_mode_bottom: "하단 바",
+      collection_mode_off: "끄기",
+      collection_mode_desc_popup: "이미지나 프로필을 드래그할 때 이미지 오른쪽에 빠른 저장 창을 띄웁니다.",
+      collection_mode_desc_bottom: "이미지나 프로필을 드래그할 때 화면 하단에 컴팩트한 가로 저장 바를 띄웁니다.",
+      collection_mode_desc_off: "웹 드래그 이미지 저장 기능을 완전히 비활성화하여 다른 도구와 충돌하지 않습니다.",
+      collection_theme_section: "빠른 저장 창 테마",
+      collection_theme_system: "시스템 설정",
+      collection_theme_light: "라이트",
+      collection_theme_dark: "다크",
+      msg_collection_mode_saved: "컬렉션 모드를 변경했습니다: {mode}",
+      msg_collection_theme_saved: "빠른 저장 창 테마를 변경했습니다: {theme}"
     }
   };
 
@@ -786,6 +926,21 @@
     }
     setText("media", "btn_download_media");
     setText("unlockRightClick", "btn_unlock_right_click");
+    setText("openCollectionSettings", "btn_collection_settings");
+    setText("collectionSettingsTitle", "collection_settings_title");
+    const backBtn = doc.getElementById("collectionBackBtn");
+    if (backBtn) {
+      backBtn.title = t("collection_back_title");
+      backBtn.setAttribute("aria-label", t("collection_back_title"));
+    }
+    setText("collectionModeTitle", "collection_mode_section");
+    setText("dragModePopupLabel", "collection_mode_popup");
+    setText("dragModeBottomLabel", "collection_mode_bottom");
+    setText("dragModeOffLabel", "collection_mode_off");
+    setText("collectionThemeTitle", "collection_theme_section");
+    setText("dragThemeSystemLabel", "collection_theme_system");
+    setText("dragThemeLightLabel", "collection_theme_light");
+    setText("dragThemeDarkLabel", "collection_theme_dark");
     setText("cardRangeTitle", "card_range_title");
     setText("cardRangeSub", "card_range_sub");
     setText("urlMismatchWarn", "url_mismatch_warn");

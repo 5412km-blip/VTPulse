@@ -867,6 +867,104 @@ def run_gui_smoke() -> int:
                 app.vocal_sep_tab.set_output_mode(uvs.OUTPUT_MODE_AUDIO_ONLY)
                 app.geometry(orig_geom)
 
+                # 檢查分頁 4（影片）與分頁 5（圖片／GIF）含新資料夾分類側欄於四語與 800x600 零裁切
+                for tab_label, tab_widget, panel_attr, cb_attr, add_btn_attr, scope_name in (
+                    ("分頁 4", app._dl_tab, "generic_folder_panel", "video_target_folder_cb", "video_target_folder_add_btn", "video"),
+                    ("分頁 5", app._media_tab, "media_folder_panel", "image_target_folder_cb", "image_target_folder_add_btn", "image"),
+                ):
+                    app.notebook.select(tab_widget)
+                    for lang_code in ("zh-TW", "en", "ja", "ko"):
+                        app.geometry("800x600")
+                        app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS[lang_code])
+                        app._apply_ui_language(save=False, force=True)
+                        app.update_idletasks()
+                        app.update()
+                        panel_w = getattr(app, panel_attr, None)
+                        cb_w = getattr(app, cb_attr, None)
+                        add_w = getattr(app, add_btn_attr, None)
+                        tab_issues = _audit_real_pixels(tab_widget, f"{tab_label}-800x600-{lang_code}")
+                        mapped_ok = bool(
+                            panel_w is not None and panel_w.winfo_ismapped()
+                            and cb_w is not None and cb_w.winfo_ismapped()
+                            and add_w is not None and add_w.winfo_ismapped()
+                        )
+                        _check(
+                            f"{tab_label}含新資料夾側欄於 800x600 零裁切（{lang_code}）",
+                            mapped_ok and len(tab_issues) == 0,
+                            "; ".join(tab_issues[:5]) if tab_issues else f"mapped_ok={mapped_ok}",
+                        )
+                    # 驗證側欄折疊與展開切換正常
+                    app._toggle_media_folder_sidebar(scope_name)
+                    app.update_idletasks()
+                    app._toggle_media_folder_sidebar(scope_name)
+                    app.update_idletasks()
+                    # 驗證資料夾樹自訂彩色 16x16 圖示渲染不影響 800x600 零裁切
+                    panel_w = getattr(app, panel_attr, None)
+                    if panel_w is not None:
+                        orig_folders = list(panel_w._folders)
+                        orig_counts = dict(panel_w._folder_counts)
+                        orig_total = panel_w._total_count
+                        orig_root = panel_w._root_count
+                        orig_colors = dict(panel_w._folder_colors)
+                        try:
+                            panel_w.refresh_tree(
+                                ["Hololive", "Hololive / 熙歌"],
+                                {"Hololive": 2, "Hololive / 熙歌": 1},
+                                total_count=2,
+                                root_count=0,
+                                folder_colors={"Hololive": "#EF4444", "Hololive / 熙歌": "#0EA5E9"},
+                            )
+                            app.update_idletasks()
+                            app.update()
+                            has_icon_0 = bool(panel_w.tree.item("mf_0", "image"))
+                            has_icon_1 = bool(panel_w.tree.item("mf_1", "image"))
+                            color_issues = _audit_real_pixels(tab_widget, f"{tab_label}-color-icons-800x600")
+                            _check(
+                                f"{tab_label}彩色資料夾圖示於 800x600 正常渲染零裁切",
+                                has_icon_0 and has_icon_1 and len(color_issues) == 0,
+                                "; ".join(color_issues[:5]) if color_issues else f"icons=({has_icon_0},{has_icon_1})",
+                            )
+                        finally:
+                            panel_w.refresh_tree(
+                                orig_folders,
+                                orig_counts,
+                                total_count=orig_total,
+                                root_count=orig_root,
+                                folder_colors=orig_colors,
+                            )
+
+                # 驗證獨立資料夾配色視窗於 800x600 與四語零裁切
+                import ui_media_folders as _umf
+                for lang_code in ("zh-TW", "en", "ja", "ko"):
+                    app.geometry("800x600")
+                    app.ui_language_var.set(i18n.UI_LANGUAGE_LABELS[lang_code])
+                    app._apply_ui_language(save=False, force=True)
+                    app.update_idletasks()
+                    color_dlg, _color_state = _umf.ask_media_folder_color_dialog(
+                        app,
+                        app,
+                        folder_key="Hololive / 熙歌",
+                        current_color="#0EA5E9",
+                        wait=False,
+                    )
+                    try:
+                        color_dlg.update_idletasks()
+                        color_dlg.update()
+                        dlg_w = color_dlg.winfo_width()
+                        dlg_h = color_dlg.winfo_height()
+                        dlg_issues = _audit_real_pixels(color_dlg, f"folder-color-dlg-800x600-{lang_code}")
+                        _check(
+                            f"資料夾配色視窗於 800x600 零裁切（{lang_code}）",
+                            dlg_w <= 800 and dlg_h <= 600 and len(dlg_issues) == 0,
+                            "; ".join(dlg_issues[:5]) if dlg_issues else f"size={dlg_w}x{dlg_h}",
+                        )
+                    finally:
+                        try:
+                            color_dlg.destroy()
+                        except Exception:
+                            pass
+                app.geometry(orig_geom)
+
                 # 還原為繁體中文
                 app._update_cuda_runtime_widgets({"has_nvidia": False, "runtime_ready": False})
                 app.notebook.select(0)

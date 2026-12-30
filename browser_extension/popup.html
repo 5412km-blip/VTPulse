@@ -61,6 +61,18 @@
     .task-empty { color: #64748b; font-size: 11.5px; padding: 2px 0; }
     .stop-mini-btn { padding: 3px 7px; font-size: 11px; color: #b91c1c; border-color: #fca5a5; background: #ffffff; flex-shrink: 0; white-space: nowrap; }
     .stop-mini-btn:hover:not(:disabled) { background: #fee2e2; border-color: #dc2626; }
+    .subview-header { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; padding-bottom: 8px; border-bottom: 1px solid #e2e8f0; }
+    .subview-back { width: 30px; height: 28px; padding: 0; display: inline-flex; align-items: center; justify-content: center; font-size: 15px; font-weight: 700; text-align: center; flex-shrink: 0; }
+    .subview-title { font-size: 14.5px; font-weight: 700; color: #0f172a; }
+    .option-grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; }
+    .option-card { display: flex; flex-direction: column; align-items: center; justify-content: flex-start; gap: 6px; padding: 8px 5px; border: 1.5px solid #cbd5e1; border-radius: 10px; background: #f8fafc; color: #334155; cursor: pointer; text-align: center; transition: border-color .14s, background .14s, box-shadow .14s; }
+    .option-card:hover:not(:disabled) { background: #eff6ff; border-color: #93c5fd; }
+    .option-card.is-active { background: #eff6ff; border-color: #2563eb; color: #1d4ed8; box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.16); }
+    .option-card svg { display: block; width: 64px; height: 42px; flex-shrink: 0; }
+    .option-card.theme-card svg { width: 42px; height: 30px; }
+    .option-card-label { font-size: 11.5px; font-weight: 700; line-height: 1.25; }
+    .subview-desc { margin-top: 7px; color: #64748b; font-size: 11.5px; line-height: 1.45; }
+    #collectionSettingsMessage { min-height: 16px; margin-top: 8px; color: #475569; font-size: 12px; line-height: 1.45; }
     details { border-top: 1px solid #e2e8f0; padding-top: 8px; margin-top: 8px; }
     summary { cursor: pointer; font-size: 12px; color: #475569; }
     label { display: block; margin-top: 8px; font-size: 12px; }
@@ -69,6 +81,7 @@
   </style>
 </head>
 <body>
+  <div id="popupMainView">
   <h1 style="justify-content: space-between;">
     <span style="display:flex; align-items:center; gap:8px;"><img src="icons/icon32.png" alt="VTPulse"><span>VTPulse</span></span>
     <select id="langSelect" aria-label="Language" style="font-size:11px; padding:2px 4px; border:1px solid #cbd5e1; border-radius:5px; background:#fff; color:#334155;">
@@ -153,8 +166,9 @@
     <button id="focusApp">🪟 顯示主視窗</button>
     <button id="openSettings">⚙️ 開啟主程式設定</button>
   </div>
-  <div style="margin-top: 6px;">
-    <button id="unlockRightClick" style="width:100%; text-align:center;">🔓 解除本頁右鍵鎖</button>
+  <div class="row2">
+    <button id="unlockRightClick">🔓 解除本頁右鍵鎖</button>
+    <button id="openCollectionSettings">📁 收藏設定</button>
   </div>
   <details>
     <summary id="advSummary">進階手動設定</summary>
@@ -164,6 +178,99 @@
     <button id="automatic" style="margin-top: 6px;">恢復自動配對</button>
   </details>
   <div id="message" role="status"></div>
+  </div>
+
+  <div id="collectionSettingsView" style="display:none;">
+    <div class="subview-header">
+      <button id="collectionBackBtn" class="subview-back" type="button" aria-label="Back">←</button>
+      <span id="collectionSettingsTitle" class="subview-title">收藏設定</span>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span id="collectionModeTitle">收藏設定</span></div>
+      <div class="option-grid-3" role="group" aria-labelledby="collectionModeTitle">
+        <button id="dragModePopupCard" class="option-card is-active" type="button" data-drag-mode="popup" aria-pressed="true">
+          <svg viewBox="0 0 64 42" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="60" height="38" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+            <rect x="7" y="9" width="23" height="24" rx="4" fill="#dbeafe" stroke="#60a5fa" stroke-width="1.4"/>
+            <circle cx="14" cy="16" r="2.5" fill="#3b82f6"/>
+            <path d="M9.5 29l5.5-6 4 4 3.5-3.5 5 5.5H9.5z" fill="#60a5fa"/>
+            <path d="M31.5 21h4.5m0 0l-2-2m2 2l-2 2" stroke="#2563eb" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="38" y="7" width="19" height="28" rx="4" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+            <rect x="41" y="11" width="13" height="4" rx="1.5" fill="#38bdf8"/>
+            <rect x="41" y="17.5" width="13" height="3.5" rx="1.5" fill="#475569"/>
+            <rect x="41" y="23" width="13" height="3.5" rx="1.5" fill="#475569"/>
+            <rect x="41" y="28.5" width="13" height="3.5" rx="1.5" fill="#10b981"/>
+          </svg>
+          <span id="dragModePopupLabel" class="option-card-label">彈跳視窗</span>
+        </button>
+        <button id="dragModeBottomCard" class="option-card" type="button" data-drag-mode="bottom" aria-pressed="false">
+          <svg viewBox="0 0 64 42" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="60" height="38" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+            <rect x="22" y="6" width="20" height="14" rx="3.5" fill="#dbeafe" stroke="#60a5fa" stroke-width="1.3"/>
+            <circle cx="27.5" cy="11" r="1.8" fill="#3b82f6"/>
+            <path d="M24 18l4.5-4.5 3 2.5 3-2.5 5 4.5H24z" fill="#60a5fa"/>
+            <path d="M32 21.5v3m0 0l-2-1.8m2 1.8l2-1.8" stroke="#2563eb" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            <rect x="7" y="26" width="50" height="11" rx="4.5" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+            <rect x="10" y="29" width="7" height="5" rx="1.5" fill="#38bdf8"/>
+            <rect x="20" y="29.5" width="11" height="4" rx="2" fill="#475569"/>
+            <rect x="33" y="29.5" width="11" height="4" rx="2" fill="#f59e0b"/>
+            <rect x="46" y="29.5" width="8" height="4" rx="2" fill="#10b981"/>
+          </svg>
+          <span id="dragModeBottomLabel" class="option-card-label">置底</span>
+        </button>
+        <button id="dragModeOffCard" class="option-card" type="button" data-drag-mode="off" aria-pressed="false">
+          <svg viewBox="0 0 64 42" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="60" height="38" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1.5"/>
+            <rect x="18" y="9" width="28" height="24" rx="4" fill="#e2e8f0" stroke="#94a3b8" stroke-width="1.4"/>
+            <circle cx="26" cy="16" r="2.5" fill="#94a3b8"/>
+            <path d="M21 29l6-6 4 4 4-3.5 6 5.5H21z" fill="#cbd5e1"/>
+            <circle cx="44" cy="28" r="8" fill="#fef2f2" stroke="#ef4444" stroke-width="1.8"/>
+            <path d="M39.5 23.5l9 9" stroke="#ef4444" stroke-width="1.9" stroke-linecap="round"/>
+          </svg>
+          <span id="dragModeOffLabel" class="option-card-label">關閉</span>
+        </button>
+      </div>
+      <div id="dragModeDescHint" class="subview-desc">拖曳圖片或頭像時，在圖片右側就近彈出快存視窗。</div>
+    </div>
+
+    <div class="card">
+      <div class="card-title"><span id="collectionThemeTitle">快存視窗外觀</span></div>
+      <div class="option-grid-3" role="group" aria-labelledby="collectionThemeTitle">
+        <button id="dragThemeSystemCard" class="option-card theme-card is-active" type="button" data-drag-theme="system" aria-pressed="true">
+          <svg viewBox="0 0 42 30" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="38" height="26" rx="5" fill="#ffffff" stroke="#94a3b8" stroke-width="1.5"/>
+            <path d="M21 2h14a5 5 0 0 1 5 5v16a5 5 0 0 1-5 5H21V2z" fill="#0f172a"/>
+            <rect x="6" y="8" width="11" height="3.5" rx="1.5" fill="#cbd5e1"/>
+            <rect x="6" y="14" width="11" height="3.5" rx="1.5" fill="#93c5fd"/>
+            <rect x="25" y="8" width="11" height="3.5" rx="1.5" fill="#334155"/>
+            <rect x="25" y="14" width="11" height="3.5" rx="1.5" fill="#38bdf8"/>
+          </svg>
+          <span id="dragThemeSystemLabel" class="option-card-label">跟隨系統</span>
+        </button>
+        <button id="dragThemeLightCard" class="option-card theme-card" type="button" data-drag-theme="light" aria-pressed="false">
+          <svg viewBox="0 0 42 30" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="38" height="26" rx="5" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+            <circle cx="11" cy="11" r="3.5" fill="#f59e0b"/>
+            <rect x="18" y="8.5" width="16" height="3.5" rx="1.5" fill="#cbd5e1"/>
+            <rect x="8" y="17" width="26" height="4" rx="1.8" fill="#dbeafe" stroke="#60a5fa" stroke-width="1"/>
+          </svg>
+          <span id="dragThemeLightLabel" class="option-card-label">淺色</span>
+        </button>
+        <button id="dragThemeDarkCard" class="option-card theme-card" type="button" data-drag-theme="dark" aria-pressed="false">
+          <svg viewBox="0 0 42 30" fill="none" aria-hidden="true">
+            <rect x="2" y="2" width="38" height="26" rx="5" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>
+            <path d="M13 8.5a4.5 4.5 0 1 0 4.2 6.2A3.6 3.6 0 0 1 13 8.5z" fill="#38bdf8"/>
+            <rect x="19" y="8.5" width="15" height="3.5" rx="1.5" fill="#334155"/>
+            <rect x="8" y="17" width="26" height="4" rx="1.8" fill="#1e293b" stroke="#38bdf8" stroke-width="1"/>
+          </svg>
+          <span id="dragThemeDarkLabel" class="option-card-label">深色</span>
+        </button>
+      </div>
+    </div>
+
+    <div id="collectionSettingsMessage" role="status"></div>
+  </div>
   <script src="i18n.js"></script>
   <script src="popup.js"></script>
 </body>

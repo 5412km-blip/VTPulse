@@ -4,11 +4,13 @@ duplicate_guard.py - 檔案重複偵測、全形檔名正規化、時間軸前�
 
 from __future__ import annotations
 
+import os
 import re
 import urllib.parse
 from pathlib import Path
-from typing import Optional
+from typing import Iterator, Optional
 
+from auth_cdp import is_symlink_or_reparse_point
 from bot import extract_video_id, sanitize_download_title
 
 _FULLWIDTH_TO_UNDER = str.maketrans({
@@ -63,6 +65,57 @@ def _canonical_stem_key(stem: str) -> str:
     return s
 
 
+def _iter_safe_managed_dirs(base_dir: Path, max_depth: int = 5) -> Iterator[Path]:
+    """安全走訪受管目錄與其實體子資料夾（上限 5 層，自動跳過隱藏夾、暫存夾與符號連結／接合點）。"""
+    if not base_dir.is_dir() or is_symlink_or_reparse_point(base_dir):
+        return
+    try:
+        root_res = base_dir.resolve()
+    except OSError:
+        return
+    if is_symlink_or_reparse_point(root_res):
+        return
+    yield root_res
+
+    def _walk(cur: Path, depth: int) -> Iterator[Path]:
+        if depth >= max_depth:
+            return
+        try:
+            with os.scandir(str(cur)) as it:
+                entries = list(it)
+        except OSError:
+            return
+        for de in entries:
+            if de.name.startswith("."):
+                continue
+            ep = Path(de.path)
+            if is_symlink_or_reparse_point(ep):
+                continue
+            try:
+                if not de.is_dir(follow_symlinks=False):
+                    continue
+                ep_res = ep.resolve()
+                ep_res.relative_to(root_res)
+            except (OSError, ValueError):
+                continue
+            yield ep_res
+            yield from _walk(ep_res, depth + 1)
+
+    yield from _walk(root_res, 0)
+
+
+def _is_path_within_safe_root(candidate: Path, scope_root: Path) -> bool:
+    """檢查檔案不為符號連結／重解析點，且解析路徑嚴格落於 scope_root 內。"""
+    if is_symlink_or_reparse_point(candidate):
+        return False
+    try:
+        cand_res = candidate.resolve()
+        cand_res.relative_to(scope_root)
+        return cand_res != scope_root
+    except (OSError, ValueError):
+        return False
+
+
 def find_existing_generic_file(
     out_dir: Path,
     stem: str,
@@ -70,18 +123,21 @@ def find_existing_generic_file(
     url: str = "",
     url_map_by_path: Optional[dict[str, str]] = None,
     range_prefix: str = "",
+    search_root: Optional[Path] = None,
 ) -> Optional[Path]:
     """
-    檢查目標資料夾內是否已存在「相同名稱＋相同格式（副檔名）＋相同下載時間範圍」的影片／音訊檔：
+    檢查目標資料夾（及受管實體子資料夾）內是否已存在「相同名稱＋相同格式（副檔名）＋相同下載時間範圍」的影片／音訊檔：
     - 若檔案格式不同（如 .mp4 vs .mp3）或下載時間範圍不同（如完整版 vs (000100-000230)），不視為重複
     - 若同格式且同範圍，優先依網址／YouTube ID 秒速命中，其次以正規化檔名比對（相容 yt-dlp 全形符號）
+    - 支援檔案已搬移至受管實體子資料夾後仍可正確防重複偵測
     """
     norm_ext = (ext if ext.startswith(".") else f".{ext}").lower()
     want_prefix = _normalize_range_prefix(range_prefix)
+    scope_base = search_root if search_root is not None else out_dir
 
-    if url and url_map_by_path and out_dir.is_dir():
+    if url and url_map_by_path and scope_base.is_dir() and not is_symlink_or_reparse_point(scope_base):
         try:
-            out_resolved = out_dir.resolve()
+            scope_resolved = scope_base.resolve()
             req_vid = extract_video_id(url)
             for p_str, saved_u in url_map_by_path.items():
                 if not saved_u:
@@ -94,22 +150,34 @@ def find_existing_generic_file(
                     if (
                         p.is_file()
                         and p.suffix.lower() == norm_ext
-                        and p.parent.resolve() == out_resolved
+                        and _is_path_within_safe_root(p, scope_resolved)
                         and _extract_range_prefix(p.stem) == want_prefix
                     ):
                         return p
         except Exception:
             pass
 
-    if not stem or not stem.strip() or not out_dir.is_dir():
+    if not stem or not stem.strip() or not scope_base.is_dir():
         return None
+
+    dirs_to_check: list[Path] = []
+    if out_dir.is_dir() and not is_symlink_or_reparse_point(out_dir):
+        dirs_to_check.append(out_dir)
+    if search_root is not None or bool(url):
+        seen_dirs = {str(d.resolve()).casefold() for d in dirs_to_check}
+        for d in _iter_safe_managed_dirs(scope_base):
+            dk = str(d).casefold()
+            if dk not in seen_dirs:
+                seen_dirs.add(dk)
+                dirs_to_check.append(d)
 
     eff_stem = stem if (not want_prefix or stem.startswith(want_prefix)) else f"{want_prefix}{stem}"
     safe = sanitize_download_title(eff_stem)[:76]
     if safe:
-        cand = out_dir / f"{safe}{norm_ext}"
-        if cand.is_file() and _extract_range_prefix(cand.stem) == want_prefix:
-            return cand
+        for check_dir in dirs_to_check:
+            cand = check_dir / f"{safe}{norm_ext}"
+            if not is_symlink_or_reparse_point(cand) and cand.is_file() and _extract_range_prefix(cand.stem) == want_prefix:
+                return cand
 
     base_stem_only = _RANGE_PREFIX_RE.sub("", stem.strip())
     target_key = _canonical_stem_key(base_stem_only)
@@ -117,18 +185,23 @@ def find_existing_generic_file(
         return None
     target_key_60 = _canonical_stem_key(base_stem_only[:60])
 
-    for p in out_dir.iterdir():
-        if not p.is_file() or p.suffix.lower() != norm_ext:
+    for check_dir in dirs_to_check:
+        try:
+            children = list(check_dir.iterdir())
+        except OSError:
             continue
-        if _extract_range_prefix(p.stem) != want_prefix:
-            continue
-        pk = _canonical_stem_key(_RANGE_PREFIX_RE.sub("", p.stem.strip()))
-        if not pk:
-            continue
-        if pk == target_key or pk == target_key_60:
-            return p
-        if len(pk) >= 40 and len(target_key) >= 40 and pk[:40] == target_key[:40]:
-            return p
+        for p in children:
+            if is_symlink_or_reparse_point(p) or not p.is_file() or p.suffix.lower() != norm_ext:
+                continue
+            if _extract_range_prefix(p.stem) != want_prefix:
+                continue
+            pk = _canonical_stem_key(_RANGE_PREFIX_RE.sub("", p.stem.strip()))
+            if not pk:
+                continue
+            if pk == target_key or pk == target_key_60:
+                return p
+            if len(pk) >= 40 and len(target_key) >= 40 and pk[:40] == target_key[:40]:
+                return p
     return None
 
 
@@ -150,26 +223,41 @@ def find_existing_media_file(
     url: str,
     webp_action: str = "png",
     url_map_by_path: Optional[dict[str, str]] = None,
+    search_root: Optional[Path] = None,
 ) -> Optional[Path]:
-    """檢查目標資料夾內是否已存在相同名稱與格式的圖片／GIF（或同網址先前已下載且仍存在的檔案）"""
+    """檢查目標資料夾（及受管實體子資料夾）內是否已存在相同名稱與格式的圖片／GIF（或同網址先前已下載且仍存在的檔案）"""
+    scope_base = search_root if search_root is not None else out_dir
+    dirs_to_check: list[Path] = []
+    if out_dir.is_dir() and not is_symlink_or_reparse_point(out_dir):
+        dirs_to_check.append(out_dir)
+    if search_root is not None or bool(url):
+        seen_dirs = {str(d.resolve()).casefold() for d in dirs_to_check}
+        for d in _iter_safe_managed_dirs(scope_base):
+            dk = str(d).casefold()
+            if dk not in seen_dirs:
+                seen_dirs.add(dk)
+                dirs_to_check.append(d)
+
     safe = sanitize_download_title(stem)[:60] if stem.strip() else ""
     pred_ext = predict_media_ext(url, webp_action)
     if safe and pred_ext:
-        cand = out_dir / f"{safe}{pred_ext}"
-        if cand.is_file():
-            return cand
-    elif safe:
-        for ext in (".gif", ".png", ".jpg", ".jpeg", ".webp"):
-            cand = out_dir / f"{safe}{ext}"
-            if cand.is_file():
+        for check_dir in dirs_to_check:
+            cand = check_dir / f"{safe}{pred_ext}"
+            if not is_symlink_or_reparse_point(cand) and cand.is_file():
                 return cand
-    if url and url_map_by_path:
+    elif safe:
+        for check_dir in dirs_to_check:
+            for ext in (".gif", ".png", ".jpg", ".jpeg", ".webp"):
+                cand = check_dir / f"{safe}{ext}"
+                if not is_symlink_or_reparse_point(cand) and cand.is_file():
+                    return cand
+    if url and url_map_by_path and scope_base.is_dir() and not is_symlink_or_reparse_point(scope_base):
         try:
-            out_resolved = out_dir.resolve()
+            scope_resolved = scope_base.resolve()
             for p_str, saved_u in url_map_by_path.items():
                 if saved_u == url:
                     p = Path(p_str)
-                    if p.is_file() and p.parent.resolve() == out_resolved:
+                    if p.is_file() and _is_path_within_safe_root(p, scope_resolved):
                         return p
         except Exception:
             pass

@@ -24,5 +24,59 @@
   },
   "card_detected_media": {
     "message": "📡 감지된 페이지 미디어"
+  },
+  "toggle_drag_image_save": {
+    "message": "🖼️ 웹 드래그 이미지 저장(이미지／프로필)"
+  },
+  "drag_drawer_badge": {
+    "message": "VTPulse 빠른 저장"
+  },
+  "drag_kind_image": {
+    "message": "이미지"
+  },
+  "drag_kind_avatar": {
+    "message": "프로필"
+  },
+  "drag_slot_root": {
+    "message": "🖼️ 기본(미분류)"
+  },
+  "drag_slot_new_folder": {
+    "message": "＋ 새 폴더 만들고 저장"
+  },
+  "drag_toast_saved_root": {
+    "message": "\"기본(미분류)\"에 저장했습니다"
+  },
+  "drag_toast_local_only": {
+    "message": "🔒 로컬 전용 모드에서 차단됨"
+  },
+  "drag_toast_app_offline": {
+    "message": "VTPulse 메인 앱이 실행 중이지 않습니다"
+  },
+  "btn_collection_settings": {
+    "message": "📁 컬렉션 설정"
+  },
+  "collection_settings_title": {
+    "message": "컬렉션 설정"
+  },
+  "collection_mode_popup": {
+    "message": "팝업 창"
+  },
+  "collection_mode_bottom": {
+    "message": "하단 바"
+  },
+  "collection_mode_off": {
+    "message": "끄기"
+  },
+  "collection_theme_section": {
+    "message": "빠른 저장 창 테마"
+  },
+  "collection_theme_system": {
+    "message": "시스템 설정"
+  },
+  "collection_theme_light": {
+    "message": "라이트"
+  },
+  "collection_theme_dark": {
+    "message": "다크"
   }
 }

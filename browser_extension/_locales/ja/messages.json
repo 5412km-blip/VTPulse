@@ -24,5 +24,59 @@
   },
   "card_detected_media": {
     "message": "📡 検出されたページメディア"
+  },
+  "toggle_drag_image_save": {
+    "message": "🖼️ Web ドラッグ画像保存（画像／アイコン）"
+  },
+  "drag_drawer_badge": {
+    "message": "VTPulse クイック保存"
+  },
+  "drag_kind_image": {
+    "message": "画像"
+  },
+  "drag_kind_avatar": {
+    "message": "アイコン"
+  },
+  "drag_slot_root": {
+    "message": "🖼️ デフォルト（未分類）"
+  },
+  "drag_slot_new_folder": {
+    "message": "＋ 新規フォルダ作成して保存"
+  },
+  "drag_toast_saved_root": {
+    "message": "「デフォルト（未分類）」に保存しました"
+  },
+  "drag_toast_local_only": {
+    "message": "🔒 ローカル専用モードでブロックされました"
+  },
+  "drag_toast_app_offline": {
+    "message": "VTPulse 本体が起動していません"
+  },
+  "btn_collection_settings": {
+    "message": "📁 コレクション設定"
+  },
+  "collection_settings_title": {
+    "message": "コレクション設定"
+  },
+  "collection_mode_popup": {
+    "message": "ポップアップ"
+  },
+  "collection_mode_bottom": {
+    "message": "下部バー"
+  },
+  "collection_mode_off": {
+    "message": "オフ"
+  },
+  "collection_theme_section": {
+    "message": "クイック保存パネルの外観"
+  },
+  "collection_theme_system": {
+    "message": "システム"
+  },
+  "collection_theme_light": {
+    "message": "ライト"
+  },
+  "collection_theme_dark": {
+    "message": "ダーク"
   }
 }

@@ -24,5 +24,59 @@
   },
   "card_detected_media": {
     "message": "📡 偵測到的頁面媒體"
+  },
+  "toggle_drag_image_save": {
+    "message": "🖼️ 網頁拖曳存圖（圖片／頭像）"
+  },
+  "drag_drawer_badge": {
+    "message": "VTPulse 快存"
+  },
+  "drag_kind_image": {
+    "message": "圖片"
+  },
+  "drag_kind_avatar": {
+    "message": "頭像"
+  },
+  "drag_slot_root": {
+    "message": "🖼️ 預設（未分類）"
+  },
+  "drag_slot_new_folder": {
+    "message": "＋ 新增資料夾並存入"
+  },
+  "drag_toast_saved_root": {
+    "message": "已存入「預設（未分類）」"
+  },
+  "drag_toast_local_only": {
+    "message": "🔒 僅本機模式已攔截"
+  },
+  "drag_toast_app_offline": {
+    "message": "主程式未啟動"
+  },
+  "btn_collection_settings": {
+    "message": "📁 收藏設定"
+  },
+  "collection_settings_title": {
+    "message": "收藏設定"
+  },
+  "collection_mode_popup": {
+    "message": "彈跳視窗"
+  },
+  "collection_mode_bottom": {
+    "message": "置底"
+  },
+  "collection_mode_off": {
+    "message": "關閉"
+  },
+  "collection_theme_section": {
+    "message": "快存視窗外觀"
+  },
+  "collection_theme_system": {
+    "message": "跟隨系統"
+  },
+  "collection_theme_light": {
+    "message": "淺色"
+  },
+  "collection_theme_dark": {
+    "message": "深色"
   }
 }

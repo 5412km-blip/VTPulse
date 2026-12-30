@@ -170,6 +170,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "relay_job_id_required": "請提供有效的接力作業 job_id。",
         "relay_job_not_found": "找不到對應的接力作業 job_id。",
         "relay_invalid_on_error": "不支援的 on_error 策略（僅允許 continue 或 stop）。",
+        "media_folders_not_enabled": "主程式尚未啟用實體子資料夾管理橋接功能。",
+        "media_folders_read_failed": "讀取實體子資料夾清單時發生錯誤。",
+        "media_folders_create_failed": "建立實體子資料夾時發生錯誤。",
+        "invalid_media_scope": "不支援的資料夾範圍（僅允許 image 或 video）。",
+        "invalid_media_folder": "無效的資料夾路徑（最多 5 層，禁止路徑穿越、非法字元、控制字元與 Windows 保留名稱）。",
     },
     "en": {
         "live_range_blocked": (
@@ -303,6 +308,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "relay_job_id_required": "Please provide a valid relay job_id.",
         "relay_job_not_found": "No relay job found for the specified job_id.",
         "relay_invalid_on_error": "Unsupported on_error policy (allowed: continue, stop).",
+        "media_folders_not_enabled": "Media folder management bridge endpoints are not enabled in the main app.",
+        "media_folders_read_failed": "Failed to read media folders list.",
+        "media_folders_create_failed": "Failed to create media folder.",
+        "invalid_media_scope": "Unsupported media folder scope (allowed: image, video).",
+        "invalid_media_folder": "Invalid folder path (max 5 levels; path traversal, invalid/control characters, and Windows reserved names are forbidden).",
     },
     "ja": {
         "live_range_blocked": (
@@ -436,6 +446,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "relay_job_id_required": "有効なリレー作業の job_id を指定してください。",
         "relay_job_not_found": "指定された job_id のリレー作業が見つかりません。",
         "relay_invalid_on_error": "未対応の on_error 方針です（continue または stop のみ対応）。",
+        "media_folders_not_enabled": "メインアプリでフォルダ管理ブリッジ機能が有効になっていません。",
+        "media_folders_read_failed": "フォルダ一覧の読み込み中にエラーが発生しました。",
+        "media_folders_create_failed": "フォルダの作成中にエラーが発生しました。",
+        "invalid_media_scope": "未対応のフォルダ種別です（image または video のみ対応）。",
+        "invalid_media_folder": "フォルダパスが無効です（最大 5 階層、パス走査・禁止文字・制御文字・Windows 予約名は使用できません）。",
     },
     "ko": {
         "live_range_blocked": (
@@ -569,6 +584,11 @@ _BRIDGE_I18N: dict[str, dict[str, str]] = {
         "relay_job_id_required": "유효한 릴레이 작업 job_id를 입력하세요.",
         "relay_job_not_found": "해당 job_id의 릴레이 작업을 찾을 수 없습니다.",
         "relay_invalid_on_error": "지원하지 않는 on_error 정책입니다 (continue 또는 stop만 허용).",
+        "media_folders_not_enabled": "메인 앱에서 폴더 관리 브리지 기능이 활성화되어 있지 않습니다.",
+        "media_folders_read_failed": "폴더 목록을 읽는 중 오류가 발생했습니다.",
+        "media_folders_create_failed": "폴더를 생성하는 중 오류가 발생했습니다.",
+        "invalid_media_scope": "지원하지 않는 폴더 범위입니다 (image 또는 video만 허용).",
+        "invalid_media_folder": "유효하지 않은 폴더 경로입니다 (최대 5단계, 경로 탐색·금지 문자·제어 문자·Windows 예약 이름 불가).",
     },
 }
 
@@ -3021,6 +3041,70 @@ class _LoopbackThreadingHTTPServer(ThreadingHTTPServer):
             self.shutdown_request(request)
 
 
+def _validate_bridge_media_scope(raw_scope: Any, *, default: str = "image") -> str:
+    """白名單驗證資料夾範圍參數（僅接受 image 與 video）。"""
+    if raw_scope is None or raw_scope == "":
+        return default
+    if not isinstance(raw_scope, str):
+        raise ValueError(_bt("invalid_media_scope"))
+    scope = raw_scope.strip().lower()
+    if scope not in ("image", "video"):
+        raise ValueError(_bt("invalid_media_scope"))
+    return scope
+
+
+def _validate_bridge_media_folder(raw_folder: Any, *, allow_empty: bool = True) -> str:
+    """共用 ui_media_folders 嚴格規則驗證橋接請求中的目標資料夾路徑。"""
+    if raw_folder is None:
+        if allow_empty:
+            return ""
+        raise ValueError(_bt("invalid_media_folder"))
+    if not isinstance(raw_folder, str):
+        raise ValueError(_bt("invalid_media_folder"))
+    if raw_folder == "":
+        if allow_empty:
+            return ""
+        raise ValueError(_bt("invalid_media_folder"))
+    if len(raw_folder) > 640:
+        raise ValueError(_bt("invalid_media_folder"))
+    from ui_media_folders import MAX_MEDIA_FOLDER_DEPTH, normalize_media_folder_key
+
+    return normalize_media_folder_key(raw_folder, allow_empty=allow_empty, max_depth=MAX_MEDIA_FOLDER_DEPTH)
+
+
+_BRIDGE_FOLDER_COLOR_HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
+
+
+def _sanitize_bridge_folder_colors(raw_colors: Any, valid_folders: Sequence[str]) -> dict[str, str]:
+    """嚴格過濾橋接回傳的資料夾顏色對照表：僅保留現存合法資料夾與 #RRGGBB 色碼，絕不外洩磁碟路徑。"""
+    if not isinstance(raw_colors, Mapping):
+        return {}
+    valid_lookup: dict[str, str] = {}
+    for folder in valid_folders:
+        if isinstance(folder, str) and folder.strip():
+            valid_lookup[folder.casefold()] = folder
+    if not valid_lookup:
+        return {}
+    cleaned: dict[str, str] = {}
+    for raw_k, raw_v in raw_colors.items():
+        if not isinstance(raw_k, str) or not isinstance(raw_v, str):
+            continue
+        hex_val = raw_v.strip()
+        if not _BRIDGE_FOLDER_COLOR_HEX_RE.match(hex_val):
+            continue
+        try:
+            canon_k = _validate_bridge_media_folder(raw_k, allow_empty=False)
+        except ValueError:
+            continue
+        matched = valid_lookup.get(canon_k.casefold())
+        if not matched:
+            continue
+        cleaned[matched] = hex_val.upper()
+        if len(cleaned) >= 500:
+            break
+    return cleaned
+
+
 class LocalBridgeServer:
     """以背景執行緒提供只綁定 127.0.0.1 的小型 JSON API。"""
 
@@ -3062,6 +3146,8 @@ class LocalBridgeServer:
         on_start_relay: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_get_relay_status: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
         on_cancel_relay: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_list_media_folders: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
+        on_create_media_folder: Optional[Callable[[dict[str, Any]], Mapping[str, Any]]] = None,
     ) -> None:
         self.port = int(port) if not isinstance(port, bool) else -1
         self.token = str(token or "").strip()
@@ -3099,6 +3185,8 @@ class LocalBridgeServer:
         self.on_start_relay = on_start_relay
         self.on_get_relay_status = on_get_relay_status
         self.on_cancel_relay = on_cancel_relay
+        self.on_list_media_folders = on_list_media_folders
+        self.on_create_media_folder = on_create_media_folder
         self._server: Optional[_LoopbackThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -3858,6 +3946,72 @@ class LocalBridgeServer:
                     self._send_json(http_code, safe_res)
                     return
 
+                if path == "/api/media_folders":
+                    if not self._authorized():
+                        return
+                    if bridge.on_list_media_folders is None:
+                        self._send_json(501, {"ok": False, "error": _bt("media_folders_not_enabled")})
+                        return
+                    qs = parse_qs(urlsplit(self.path).query)
+                    raw_scope = (qs.get("scope") or ["image"])[0]
+                    try:
+                        scope_val = _validate_bridge_media_scope(raw_scope, default="image")
+                    except ValueError as exc:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("invalid_media_scope"), bridge.token)},
+                        )
+                        return
+                    try:
+                        raw_res = bridge.on_list_media_folders({"scope": scope_val})
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("media_folders_read_failed"), bridge.token)},
+                        )
+                        return
+                    except OSError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("media_folders_read_failed"), bridge.token)},
+                        )
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("media_folders_read_failed")})
+                        return
+                    raw_folders = raw_res.get("folders") if isinstance(raw_res, Mapping) else raw_res
+                    if not isinstance(raw_folders, list):
+                        raw_folders = []
+                    clean_folders: list[str] = []
+                    for item in raw_folders:
+                        if not isinstance(item, str):
+                            continue
+                        try:
+                            clean_folders.append(_validate_bridge_media_folder(item, allow_empty=False))
+                        except ValueError:
+                            continue
+                        if len(clean_folders) >= 500:
+                            break
+                    raw_colors = raw_res.get("folder_colors") if isinstance(raw_res, Mapping) else {}
+                    clean_colors = _sanitize_bridge_folder_colors(raw_colors, clean_folders)
+                    self._send_json(
+                        200,
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "scope": scope_val,
+                                "count": len(clean_folders),
+                                "folders": clean_folders,
+                                "folder_colors": clean_colors,
+                            },
+                            token=bridge.token,
+                        ),
+                    )
+                    return
+
                 self._send_json(404, {"ok": False, "error": _bt("not_found")})
 
             def do_POST(self) -> None:
@@ -3888,6 +4042,7 @@ class LocalBridgeServer:
                     "/api/schedules/relay_or_collab",
                     "/api/relay/start",
                     "/api/relay/cancel",
+                    "/api/media_folders",
                 ):
                     self._send_json(404, {"ok": False, "error": _bt("not_found")})
                     return
@@ -3897,6 +4052,86 @@ class LocalBridgeServer:
                 if body is None:
                     return
                 local_only_now = _is_bridge_local_only(bridge)
+                if path == "/api/media_folders":
+                    if bridge.on_create_media_folder is None:
+                        self._send_json(501, {"ok": False, "error": _bt("media_folders_not_enabled")})
+                        return
+                    try:
+                        scope_val = _validate_bridge_media_scope(body.get("scope"), default="image")
+                        canon_folder = _validate_bridge_media_folder(body.get("folder"), allow_empty=False)
+                    except ValueError as exc:
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("invalid_media_folder"), bridge.token)},
+                        )
+                        return
+                    try:
+                        raw_res = bridge.on_create_media_folder({"scope": scope_val, "folder": canon_folder})
+                    except ValueError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("invalid_media_folder"), bridge.token)},
+                        )
+                        return
+                    except FileExistsError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            409,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("media_folders_create_failed"), bridge.token)},
+                        )
+                        return
+                    except OSError as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(
+                            400,
+                            {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("media_folders_create_failed"), bridge.token)},
+                        )
+                        return
+                    except Exception as exc:
+                        _log_bridge_exception(path, exc, bridge.token)
+                        self._send_json(500, {"ok": False, "error": _bt("media_folders_create_failed")})
+                        return
+                    created_folder = canon_folder
+                    raw_folders: Any = []
+                    if isinstance(raw_res, Mapping):
+                        if isinstance(raw_res.get("folder"), str) and raw_res["folder"].strip():
+                            try:
+                                created_folder = _validate_bridge_media_folder(raw_res["folder"], allow_empty=False)
+                            except ValueError:
+                                created_folder = canon_folder
+                        raw_folders = raw_res.get("folders") or []
+                    elif isinstance(raw_res, str) and raw_res.strip():
+                        created_folder = raw_res.strip()
+                    clean_folders_post: list[str] = []
+                    if isinstance(raw_folders, list):
+                        for item in raw_folders:
+                            if not isinstance(item, str):
+                                continue
+                            try:
+                                clean_folders_post.append(_validate_bridge_media_folder(item, allow_empty=False))
+                            except ValueError:
+                                continue
+                            if len(clean_folders_post) >= 500:
+                                break
+                    raw_colors_post = raw_res.get("folder_colors") if isinstance(raw_res, Mapping) else {}
+                    clean_colors_post = _sanitize_bridge_folder_colors(raw_colors_post, clean_folders_post)
+                    self._send_json(
+                        200,
+                        _sanitize_bridge_response_obj(
+                            {
+                                "ok": True,
+                                "scope": scope_val,
+                                "folder": created_folder,
+                                "count": len(clean_folders_post),
+                                "folders": clean_folders_post,
+                                "folder_colors": clean_colors_post,
+                            },
+                            token=bridge.token,
+                        ),
+                    )
+                    return
+
                 if path == "/api/env_install":
                     if bridge.on_install_env_component is None:
                         self._send_json(501, {"ok": False, "error": _bt("env_not_enabled")})
@@ -5167,6 +5402,17 @@ class LocalBridgeServer:
                         valid_cfn = _validate_bridge_identifier(body.get("custom_filename"), max_len=120)
                         if valid_cfn is not None:
                             clean_send_payload["custom_filename"] = valid_cfn
+                    if "folder" in body and body.get("folder") is not None:
+                        try:
+                            clean_folder = _validate_bridge_media_folder(body.get("folder"), allow_empty=True)
+                        except ValueError as exc:
+                            self._send_json(
+                                400,
+                                {"ok": False, "error": _sanitize_bridge_error_message(exc, _bt("invalid_media_folder"), bridge.token)},
+                            )
+                            return
+                        if clean_folder:
+                            clean_send_payload["folder"] = clean_folder
                     for bool_key in ("auto_pipeline", "auto_load"):
                         if bool_key in body and body[bool_key] is not None:
                             if not isinstance(body[bool_key], bool):

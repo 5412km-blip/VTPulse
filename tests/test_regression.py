@@ -29887,6 +29887,765 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                 converter.ClipperApp._dismiss_browser_extension_update_banner(fp_app, save_fp=True)
             self.assertEqual(len(fp_logs), 1)
 
+    def test_media_folders_validation_security_ops_and_history_sync(self) -> None:
+        """分頁 4／分頁 5 實體子資料夾分類系統：路徑驗證、接合點防禦、實體建夾／改名／搬移／防撞名／雙模式刪夾與預留介面。"""
+        import subprocess
+        import types
+        import converter
+        import duplicate_guard
+        import ui_media_folders as mf
+
+        # 1. 路徑正規化與非法段／保留裝置名／深度上限嚴格驗證
+        self.assertEqual(mf.normalize_media_folder_key("Hololive / 熙歌"), "Hololive / 熙歌")
+        self.assertEqual(mf.normalize_media_folder_key("Hololive/熙歌"), "Hololive / 熙歌")
+        self.assertEqual(mf.normalize_media_folder_key(["A", "B", "C", "D", "E"]), "A / B / C / D / E")
+        self.assertEqual(mf.normalize_media_folder_key("", allow_empty=True), "")
+
+        invalid_samples = [
+            "   ",
+            ".",
+            "..",
+            "../escape",
+            "Hololive/../escape",
+            "Hololive//熙歌",
+            "Hololive / / 熙歌",
+            "/LeadingSlash",
+            "TrailingSlash/",
+            "bad\\slash",
+            "bad:colon",
+            "bad$dollar",
+            "bad*star",
+            "bad?quest",
+            'bad"quote',
+            "bad<lt",
+            "bad>gt",
+            "bad|pipe",
+            "ctrl\x07char",
+            "trailing_dot.",
+            "trailing_space ",
+            " leading_space",
+            "CON",
+            "prn",
+            "AUX",
+            "nul.txt",
+            "COM1",
+            "com9",
+            "LPT1",
+            "lpt9.png",
+            "L1 / L2 / L3 / L4 / L5 / L6",
+        ]
+        for bad in invalid_samples:
+            with self.assertRaises(ValueError, msg=f"應拒絕非法資料夾路徑：{bad!r}"):
+                mf.normalize_media_folder_key(bad, allow_empty=False)
+
+        # 多選聯集篩選邏輯驗證
+        self.assertTrue(mf.media_folder_selection_matches([mf.BUILTIN_ALL_KEY], ""))
+        self.assertTrue(mf.media_folder_selection_matches([mf.BUILTIN_ALL_KEY], "Hololive / 熙歌"))
+        self.assertTrue(mf.media_folder_selection_matches([mf.BUILTIN_ROOT_KEY], ""))
+        self.assertFalse(mf.media_folder_selection_matches([mf.BUILTIN_ROOT_KEY], "Hololive"))
+        self.assertTrue(mf.media_folder_selection_matches(["Hololive"], "Hololive / 熙歌"))
+        self.assertTrue(mf.media_folder_selection_matches([mf.BUILTIN_ROOT_KEY, "Hololive"], ""))
+        self.assertTrue(mf.media_folder_selection_matches([mf.BUILTIN_ROOT_KEY, "Hololive"], "Hololive / 熙歌"))
+        self.assertFalse(mf.media_folder_selection_matches(["Hololive"], "Nijisanji"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "video_downloads"
+            root.mkdir()
+            outside = Path(tmp) / "outside_secret"
+            outside.mkdir()
+            outside_file = outside / "secret.txt"
+            outside_file.write_text("keep", encoding="utf-8")
+
+            # 2. 實體建夾、掃描（跳過 . 開頭暫存夾）、改名、階層搬移與循環搬移拒絕
+            p_sub, key_sub = mf.create_media_folder(root, "Hololive / 熙歌")
+            self.assertEqual(key_sub, "Hololive / 熙歌")
+            self.assertTrue(p_sub.is_dir())
+            (root / ".hidden_tmp").mkdir()
+            mf.create_media_folder(root, "VShojo")
+
+            scanned = mf.scan_media_folders(root)
+            self.assertEqual(scanned, ["Hololive", "Hololive / 熙歌", "VShojo"])
+
+            # 改名並確認子資料夾與檔案一併跟隨
+            f1 = p_sub / "clip.mp4"
+            f1.write_bytes(b"video-data-1")
+            old_p, new_p, old_k, new_k = mf.rename_media_folder(root, "Hololive / 熙歌", "熙歌精華")
+            self.assertEqual((old_k, new_k), ("Hololive / 熙歌", "Hololive / 熙歌精華"))
+            self.assertTrue((new_p / "clip.mp4").is_file())
+            self.assertFalse(old_p.exists())
+
+            # 循環搬移（搬入自己或子目錄）必須拒絕
+            with self.assertRaises(ValueError):
+                mf.move_media_folder(root, "Hololive", "Hololive")
+            with self.assertRaises(ValueError):
+                mf.move_media_folder(root, "Hololive", "Hololive / 熙歌精華")
+
+            # 合法階層搬移：將「Hololive / 熙歌精華」拉回頂層，再移入 VShojo，並驗證超過 5 層被拒絕
+            _s1, _d1, _ok1, nk1 = mf.move_media_folder(root, "Hololive / 熙歌精華", "")
+            self.assertEqual(nk1, "熙歌精華")
+            self.assertTrue((root / "熙歌精華" / "clip.mp4").is_file())
+            _s2, d2, _ok2, nk2 = mf.move_media_folder(root, "熙歌精華", "VShojo")
+            self.assertEqual(nk2, "VShojo / 熙歌精華")
+            self.assertTrue((d2 / "clip.mp4").is_file())
+
+            # 同名碰撞拒絕
+            mf.create_media_folder(root, "Hololive / 熙歌精華")
+            with self.assertRaises(FileExistsError):
+                mf.move_media_folder(root, "VShojo / 熙歌精華", "Hololive")
+
+            # 深度超限拒絕（4 層 + 帶 1 層子夾的資料夾 = 6 層 > 5）
+            mf.create_media_folder(root, "D1 / D2 / D3 / D4")
+            with self.assertRaises(ValueError):
+                mf.move_media_folder(root, "VShojo", "D1 / D2 / D3 / D4")
+
+            # 3. 檔案實體搬移防撞名、歷史路徑同步、防重複下載與鎖檔錯誤不吞錯
+            root_dup = root / "clip.mp4"
+            root_dup.write_bytes(b"existing-root-video")
+            url_map: dict[str, str] = {}
+            moved_src = d2 / "clip.mp4"
+            url_map[str(moved_src.resolve()).lower()] = "https://youtu.be/dQw4w9WgXcQ"
+            hist: list[tuple[str, str, Path]] = [("已完成", "https://youtu.be/dQw4w9WgXcQ", moved_src)]
+
+            # 先確認檔案位於子資料夾時，duplicate_guard 仍可命中防重複
+            found_dup = duplicate_guard.find_existing_generic_file(
+                root,
+                "clip",
+                ".mp4",
+                url="https://youtu.be/dQw4w9WgXcQ",
+                url_map_by_path=url_map,
+                search_root=root,
+            )
+            self.assertEqual(found_dup.resolve(), moved_src.resolve())
+
+            # 搬回根目錄撞名 clip.mp4 -> 自動補 _2 不覆蓋原檔
+            moved_pairs, move_fails = mf.move_media_files_batch(root, [moved_src, root / "missing_file.mp4"], "")
+            self.assertEqual(len(moved_pairs), 1)
+            self.assertEqual(len(move_fails), 1)  # 缺失檔明確回報失敗，不靜默吞錯
+            self.assertEqual(moved_pairs[0][1].name, "clip_2.mp4")
+            self.assertEqual(root_dup.read_bytes(), b"existing-root-video")
+            self.assertEqual(moved_pairs[0][1].read_bytes(), b"video-data-1")
+
+            updated_cnt = mf.remap_history_records_for_moved_files(moved_pairs, hist, url_map)
+            self.assertEqual(updated_cnt, 1)
+            self.assertEqual(hist[0][2].resolve(), moved_pairs[0][1].resolve())
+            self.assertIn(str(moved_pairs[0][1].resolve()).lower(), url_map)
+            self.assertNotIn(str(moved_src.resolve()).lower(), url_map)
+
+            # 4. Windows NTFS 接合點／符號連結攔截（真實 Junction 若權限允許＋mock 雙重覆蓋）
+            junc_dir = root / "EvilJunction"
+            created_real_junction = False
+            if os.name == "nt":
+                try:
+                    proc = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(junc_dir), str(outside)],
+                        capture_output=True,
+                        text=True,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    created_real_junction = proc.returncode == 0 and os.path.lexists(str(junc_dir))
+                except OSError:
+                    created_real_junction = False
+            if created_real_junction:
+                try:
+                    self.assertNotIn("EvilJunction", mf.scan_media_folders(root))
+                    with self.assertRaises(OSError):
+                        mf.create_media_folder(root, "EvilJunction / Sub")
+                    with self.assertRaises(OSError):
+                        mf.rename_media_folder(root, "EvilJunction", "SafeName")
+                    with self.assertRaises(OSError):
+                        mf.delete_media_folder_permanent(root, "EvilJunction")
+                    j_del_files, j_del_fails = mf.safe_rmtree_no_reparse(junc_dir, root)
+                    self.assertEqual(j_del_files, [])
+                    self.assertTrue(len(j_del_fails) >= 1)
+                    # 外部目錄內容絕不可被穿透刪除
+                    self.assertTrue(outside_file.is_file())
+                finally:
+                    try:
+                        os.rmdir(str(junc_dir))
+                    except OSError:
+                        pass
+            else:
+                # 非 Windows 或權限受限環境下以 mock 驗證重解析點全鏈路攔截
+                fake_j = root / "MockJunction"
+                fake_j.mkdir()
+                with mock.patch.object(mf, "is_symlink_or_reparse_point", side_effect=lambda p: Path(p).name == "MockJunction"):
+                    self.assertNotIn("MockJunction", mf.scan_media_folders(root))
+                    with self.assertRaises(OSError):
+                        mf.create_media_folder(root, "MockJunction / Sub")
+                    del_res = mf.safe_rmtree_no_reparse(fake_j, root)
+                    self.assertTrue(len(del_res[1]) >= 1)
+
+            # 5. 非空資料夾刪除：模式 1（移回根目錄後刪夾，含鎖檔中止保護）與模式 2（防重解析點永久刪除）
+            f_move_dir, _ = mf.create_media_folder(root, "MoveBackTest / Nested")
+            (f_move_dir / "clip.mp4").write_bytes(b"nested-clip")
+            (root / "MoveBackTest" / "note.mp4").write_bytes(b"top-clip")
+            # 模擬單檔 PermissionError 鎖定：應中止刪夾並回報殘留，不遺失檔案
+            orig_move_file = mf.move_media_file
+            with mock.patch.object(
+                mf,
+                "move_media_file",
+                side_effect=lambda rd, sp, dk="", **kw: (
+                    (_ for _ in ()).throw(PermissionError("locked"))
+                    if Path(sp).name == "note.mp4"
+                    else orig_move_file(rd, sp, dk, **kw)
+                ),
+            ):
+                locked_res = mf.delete_media_folder_move_to_root(root, "MoveBackTest")
+            self.assertFalse(locked_res["ok"])
+            self.assertFalse(locked_res["folder_removed"])
+            self.assertTrue((root / "MoveBackTest" / "note.mp4").is_file())
+            self.assertGreaterEqual(len(locked_res["failures"]), 1)
+
+            # 解除鎖定後模式 1 成功移回根目錄並刪除空夾
+            ok_move_res = mf.delete_media_folder_move_to_root(root, "MoveBackTest")
+            self.assertTrue(ok_move_res["ok"])
+            self.assertTrue(ok_move_res["folder_removed"])
+            self.assertFalse((root / "MoveBackTest").exists())
+            self.assertTrue((root / "note.mp4").is_file())
+
+            # 模式 2：永久刪除資料夾與檔案，並絕不允許刪除根目錄本身
+            perm_dir, _ = mf.create_media_folder(root, "PermDel / Deep")
+            perm_file = perm_dir / "gone.mp4"
+            perm_file.write_bytes(b"bye")
+            perm_res = mf.delete_media_folder_permanent(root, "PermDel")
+            self.assertTrue(perm_res["ok"])
+            self.assertTrue(perm_res["folder_removed"])
+            self.assertFalse((root / "PermDel").exists())
+            self.assertEqual(len(perm_res["deleted_files"]), 1)
+
+            root_del_files, root_del_fails = mf.safe_rmtree_no_reparse(root, root)
+            self.assertEqual(root_del_files, [])
+            self.assertTrue(len(root_del_fails) >= 1)
+            self.assertTrue(root.is_dir())
+
+            # 6. 第二階段預留執行緒安全介面：list_media_folders / create_media_folder / resolve_media_target_dir
+            img_root = Path(tmp) / "image_downloads"
+            img_root.mkdir()
+            fake_app = types.SimpleNamespace(
+                _media_folder_lock=threading.RLock(),
+                _shutdown_started=True,
+                _bridge_snapshot={
+                    "video_downloads_dir": str(root),
+                    "image_downloads_dir": str(img_root),
+                    "video_target_folder": "",
+                    "image_target_folder": "",
+                },
+                _snap_generic_out_dir=str(root),
+                _snap_media_out_dir=str(img_root),
+            )
+            fake_app._read_pref_snapshot = types.MethodType(converter.ClipperApp._read_pref_snapshot, fake_app)
+            fake_app._normalize_media_scope = converter.ClipperApp._normalize_media_scope
+            fake_app._get_media_root_dir_threadsafe = types.MethodType(
+                converter.ClipperApp._get_media_root_dir_threadsafe, fake_app
+            )
+            fake_app.list_media_folders = types.MethodType(converter.ClipperApp.list_media_folders, fake_app)
+            fake_app.create_media_folder = types.MethodType(converter.ClipperApp.create_media_folder, fake_app)
+            fake_app.resolve_media_target_dir = types.MethodType(
+                converter.ClipperApp.resolve_media_target_dir, fake_app
+            )
+
+            # 從背景執行緒呼叫確認 100% 執行緒安全且 video/image 兩分頁完全隔離
+            bg_out: dict[str, Any] = {}
+
+            def _bg_call() -> None:
+                k_img = fake_app.create_media_folder("image", "表情包 / 可愛")
+                bg_out["img_created"] = k_img
+                bg_out["img_list"] = fake_app.list_media_folders("image")
+                bg_out["vid_list"] = fake_app.list_media_folders("video")
+                bg_out["img_dir"] = fake_app.resolve_media_target_dir("image", "表情包 / 可愛")
+                bg_out["img_root"] = fake_app.resolve_media_target_dir("image", "")
+
+            th = threading.Thread(target=_bg_call)
+            th.start()
+            th.join(timeout=5.0)
+            self.assertEqual(bg_out["img_created"], "表情包 / 可愛")
+            self.assertEqual(bg_out["img_list"], ["表情包", "表情包 / 可愛"])
+            self.assertNotIn("表情包", bg_out["vid_list"])
+            self.assertEqual(bg_out["img_dir"].resolve(), (img_root / "表情包" / "可愛").resolve())
+            self.assertEqual(bg_out["img_root"].resolve(), img_root.resolve())
+
+    def test_bridge_media_folders_api_and_send_url_folder_security(self) -> None:
+        """第二階段離線測試：GET/POST /api/media_folders、防路徑穿越／保留名／重解析點、POST /api/send_url 帶 folder 與僅本機模式 403"""
+        import http.client
+        import os
+        import subprocess
+        import tempfile
+        import threading
+        import types
+        from pathlib import Path
+        import converter
+        import local_bridge
+        import ui_media_folders as mf
+
+        with tempfile.TemporaryDirectory() as tmp:
+            vid_root = Path(tmp) / "video_downloads"
+            img_root = Path(tmp) / "image_downloads"
+            outside = Path(tmp) / "outside_dir"
+            vid_root.mkdir()
+            img_root.mkdir()
+            outside.mkdir()
+            mf.create_media_folder(img_root, "熙歌")
+            mf.create_media_folder(img_root, "Hololive / 熙歌")
+            mf.create_media_folder(vid_root, "精華")
+
+            # 建立假 App 掛載執行緒安全介面
+            fake_app = types.SimpleNamespace(
+                _media_folder_lock=threading.RLock(),
+                _shutdown_started=True,
+                _bridge_snapshot={
+                    "video_downloads_dir": str(vid_root),
+                    "image_downloads_dir": str(img_root),
+                    "video_target_folder": "",
+                    "image_target_folder": "",
+                },
+                _snap_generic_out_dir=str(vid_root),
+                _snap_media_out_dir=str(img_root),
+            )
+            fake_app._read_pref_snapshot = types.MethodType(converter.ClipperApp._read_pref_snapshot, fake_app)
+            fake_app._normalize_media_scope = converter.ClipperApp._normalize_media_scope
+            fake_app._get_media_root_dir_threadsafe = types.MethodType(
+                converter.ClipperApp._get_media_root_dir_threadsafe, fake_app
+            )
+            fake_app.list_media_folders = types.MethodType(converter.ClipperApp.list_media_folders, fake_app)
+            fake_app.create_media_folder = types.MethodType(converter.ClipperApp.create_media_folder, fake_app)
+            fake_app.resolve_media_target_dir = types.MethodType(
+                converter.ClipperApp.resolve_media_target_dir, fake_app
+            )
+            fake_app._bridge_list_media_folders = types.MethodType(
+                converter.ClipperApp._bridge_list_media_folders, fake_app
+            )
+            fake_app._bridge_create_media_folder = types.MethodType(
+                converter.ClipperApp._bridge_create_media_folder, fake_app
+            )
+
+            received_urls: list[dict[str, Any]] = []
+            local_only_flag = {"on": False}
+
+            def _on_url(payload: dict[str, Any]):
+                if local_only_flag["on"]:
+                    return {"ok": False, "local_only_blocked": True, "error": "blocked"}
+                received_urls.append(dict(payload))
+                return {"ok": True, "queued": True}
+
+            token = "test-phase2-secret-token"
+            import socket as _sock
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                port = _s.getsockname()[1]
+            srv = local_bridge.LocalBridgeServer(
+                port=port,
+                token=token,
+                get_status=lambda: {"busy": False, "local_only": local_only_flag["on"]},
+                on_send_url=_on_url,
+                on_add_marker=lambda _p: None,
+                on_list_media_folders=fake_app._bridge_list_media_folders,
+                on_create_media_folder=fake_app._bridge_create_media_folder,
+            )
+            srv.start()
+            try:
+                def _req(method: str, path_str: str, body: Optional[dict[str, Any]] = None, tok: str = token):
+                    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                    headers = {"Host": f"127.0.0.1:{port}"}
+                    if tok:
+                        headers["X-Clipper-Token"] = tok
+                    raw = None
+                    if body is not None:
+                        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+                        headers["Content-Type"] = "application/json"
+                    conn.request(method, path_str, body=raw, headers=headers)
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8"))
+                    conn.close()
+                    return resp.status, data
+
+                # 1. GET /api/media_folders：驗證權限、scope 白名單與絕不洩漏磁碟絕對路徑
+                st_no_tok, _ = _req("GET", "/api/media_folders?scope=image", tok="")
+                self.assertEqual(st_no_tok, 403)
+
+                st_bad_scope, _ = _req("GET", "/api/media_folders?scope=system")
+                self.assertEqual(st_bad_scope, 400)
+
+                st_img, body_img = _req("GET", "/api/media_folders?scope=image")
+                self.assertEqual(st_img, 200)
+                self.assertTrue(body_img["ok"])
+                self.assertEqual(body_img["scope"], "image")
+                self.assertEqual(body_img["folders"], ["Hololive", "Hololive / 熙歌", "熙歌"])
+                self.assertNotIn(str(tmp).lower(), json.dumps(body_img).lower())
+
+                st_vid, body_vid = _req("GET", "/api/media_folders?scope=video")
+                self.assertEqual(st_vid, 200)
+                self.assertEqual(body_vid["folders"], ["精華"])
+
+                # 2. POST /api/media_folders：合法建夾與非法路徑／保留名／深度超限／重解析點攔截
+                st_create, body_create = _req("POST", "/api/media_folders", {"scope": "image", "folder": "素材 / 頭像"})
+                self.assertEqual(st_create, 200)
+                self.assertEqual(body_create["folder"], "素材 / 頭像")
+                self.assertIn("素材 / 頭像", body_create["folders"])
+                self.assertTrue((img_root / "素材" / "頭像").is_dir())
+                self.assertNotIn(str(tmp).lower(), json.dumps(body_create).lower())
+
+                for bad_folder in [
+                    "",
+                    "../escape",
+                    "A / .. / B",
+                    "foo\\bar",
+                    "CON",
+                    "safe / NUL",
+                    "a:b",
+                    "L1 / L2 / L3 / L4 / L5 / L6",
+                ]:
+                    st_bad, bad_resp = _req("POST", "/api/media_folders", {"scope": "image", "folder": bad_folder})
+                    self.assertEqual(st_bad, 400, f"expected 400 for bad folder {bad_folder!r}, got {st_bad}: {bad_resp}")
+                    self.assertNotIn(str(tmp).lower(), json.dumps(bad_resp).lower())
+
+                # 重解析點（NTFS Junction 或 mock）透過 POST /api/media_folders 必須被攔截
+                junc_dir = img_root / "BridgeJunc"
+                created_junc = False
+                if os.name == "nt":
+                    try:
+                        proc = subprocess.run(
+                            ["cmd", "/c", "mklink", "/J", str(junc_dir), str(outside)],
+                            capture_output=True,
+                            text=True,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                        created_junc = proc.returncode == 0 and os.path.lexists(str(junc_dir))
+                    except OSError:
+                        created_junc = False
+                if created_junc:
+                    try:
+                        st_j, j_resp = _req("POST", "/api/media_folders", {"scope": "image", "folder": "BridgeJunc / Evil"})
+                        self.assertEqual(st_j, 400)
+                        self.assertNotIn(str(tmp).lower(), json.dumps(j_resp).lower())
+                        self.assertFalse((outside / "Evil").exists())
+                    finally:
+                        try:
+                            os.rmdir(str(junc_dir))
+                        except OSError:
+                            pass
+
+                # 3. POST /api/send_url 帶合法 folder 透傳並解析至實體子資料夾；非法 folder 立即回 400
+                with mock.patch.object(local_bridge, "_validate_bridge_url_with_cache", return_value=True):
+                    st_send, send_resp = _req(
+                        "POST",
+                        "/api/send_url",
+                        {
+                            "url": "https://pbs.twimg.com/media/Demo01?format=png&name=orig",
+                            "action": "download_media",
+                            "folder": "素材 / 頭像",
+                        },
+                    )
+                    self.assertIn(st_send, (200, 202), send_resp)
+                    self.assertEqual(len(received_urls), 1)
+                    self.assertEqual(received_urls[0]["folder"], "素材 / 頭像")
+                    resolved_dir = fake_app.resolve_media_target_dir("image", received_urls[0]["folder"])
+                    self.assertEqual(resolved_dir.resolve(), (img_root / "素材" / "頭像").resolve())
+
+                    st_bad_send, _ = _req(
+                        "POST",
+                        "/api/send_url",
+                        {
+                            "url": "https://pbs.twimg.com/media/Demo01?format=png&name=orig",
+                            "action": "download_media",
+                            "folder": "../secret",
+                        },
+                    )
+                    self.assertEqual(st_bad_send, 400)
+                    self.assertEqual(len(received_urls), 1)
+
+                    # 4. 「僅本機模式」下帶 folder 送圖仍嚴格回 403 local_only_blocked
+                    local_only_flag["on"] = True
+                    st_lo, lo_resp = _req(
+                        "POST",
+                        "/api/send_url",
+                        {
+                            "url": "https://pbs.twimg.com/media/Demo02?format=png&name=orig",
+                            "action": "download_media",
+                            "folder": "素材 / 頭像",
+                        },
+                    )
+                    self.assertEqual(st_lo, 403)
+                    self.assertTrue(lo_resp.get("local_only_blocked"))
+                    self.assertEqual(len(received_urls), 1)
+            finally:
+                srv.stop()
+
+    def test_tab4_queue_and_log_same_row_paned_layout(self) -> None:
+        """需求一離線測試：驗證分頁 4「動態下載佇列」與「影片下載日誌」同排左右並列，下方為全寬資料夾側欄＋歷史清單"""
+        import tempfile
+        import tkinter as tk
+        from tkinter import ttk
+        import converter
+        import ui_media_folders
+
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            with tempfile.TemporaryDirectory() as tmp_tab4:
+                class _DummyTab4App:
+                    def __init__(self) -> None:
+                        self.root = root
+                        self._generic_tasks = []
+                        self._generic_history = []
+                        self._generic_history_url_by_path = {}
+                        self._generic_selected_folders = {ui_media_folders.BUILTIN_ALL_KEY}
+                        self._generic_folder_combo_map = {}
+                        self._generic_folder_keys = []
+                        self._media_folder_lock = threading.RLock()
+                        self._ui_font_scale = 1.0
+                        self._generic_history_sort_col = None
+                        self._generic_history_sort_desc = False
+                        self._generic_queue_sort_col = None
+                        self._generic_queue_sort_desc = False
+
+                    def after(self, *args, **kwargs):
+                        return root.after(*args, **kwargs)
+
+                    def _get_media_root_dir(self, _scope: str) -> Path:
+                        return Path(tmp_tab4)
+
+                    def _is_generic_item_in_selected_folders(self, _p) -> bool:
+                        return True
+
+                    def __getattr__(self, _name: str):
+                        return lambda *_a, **_kw: None
+
+                dummy = _DummyTab4App()
+                host = ttk.Frame(root)
+                host.pack(fill="both", expand=True)
+                converter.ClipperApp._build_generic_download_tab(dummy, host)
+                root.update_idletasks()
+
+                pane = getattr(dummy, "generic_queue_log_pane", None)
+                q_frame = getattr(dummy, "generic_queue_frame", None)
+                log_frame = getattr(dummy, "generic_log_frame", None)
+                hist_frame = getattr(dummy, "generic_hist_frame", None)
+                self.assertIsInstance(pane, ttk.PanedWindow)
+                self.assertEqual(str(pane.cget("orient")), "horizontal")
+                panes = list(pane.panes())
+                self.assertEqual(len(panes), 2)
+                self.assertEqual(panes[0], str(q_frame))
+                self.assertEqual(panes[1], str(log_frame))
+                self.assertGreater(int(pane.pane(q_frame, "weight")), int(pane.pane(log_frame, "weight")))
+                self.assertNotIn(str(hist_frame), panes)
+                self.assertIsNotNone(getattr(dummy, "generic_folder_panel", None))
+                self.assertIsNotNone(getattr(dummy, "generic_log_box", None))
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_media_folder_colors_validation_lifecycle_and_bridge_api(self) -> None:
+        """第三階段離線測試：資料夾色碼嚴格驗證 #RRGGBB、設定／重置、改名／搬移／刪除同步清理與 GET /api/media_folders 回傳 folder_colors"""
+        import http.client
+        import socket as _sock
+        import tempfile
+        import threading
+        import types
+        from pathlib import Path
+        import converter
+        import local_bridge
+        import ui_media_folders as mf
+
+        # 1. 色碼白名單驗證與防 CSS 注入
+        self.assertEqual(mf.validate_folder_color("#ef4444"), "#EF4444")
+        self.assertEqual(mf.validate_folder_color("  #0ea5e9  "), "#0EA5E9")
+        for bad_color in [
+            None,
+            "",
+            "   ",
+            "#123",
+            "#12345678",
+            "EF4444",
+            "#GGGGGG",
+            "red",
+            "rgb(255,0,0)",
+            "#EF4444; background:url(javascript:alert(1))",
+        ]:
+            self.assertIsNone(mf.validate_folder_color(bad_color), f"must reject invalid color {bad_color!r}")
+
+        self.assertEqual(len(mf.FOLDER_COLOR_PRESETS), 12)
+        for _lbl_key, preset_hex in mf.FOLDER_COLOR_PRESETS:
+            self.assertIsNotNone(mf.validate_folder_color(preset_hex))
+
+        # 2. sanitize_folder_colors_map 僅保留合法鍵與現存資料夾
+        sanitized = mf.sanitize_folder_colors_map(
+            {
+                "Hololive/熙歌": "#10b981",
+                "熙歌": "bad-color",
+                "../escape": "#EF4444",
+                "孤兒資料夾": "#F59E0B",
+            },
+            valid_folders=["Hololive", "Hololive / 熙歌", "熙歌"],
+        )
+        self.assertEqual(sanitized, {"Hololive / 熙歌": "#10B981"})
+
+        # 3. 生命週期遷移與清理（改名、搬移、刪除）涵蓋父夾與所有子孫，絕不殘留孤兒鍵
+        with tempfile.TemporaryDirectory() as tmp:
+            vid_root = Path(tmp) / "video_downloads"
+            img_root = Path(tmp) / "image_downloads"
+            vid_root.mkdir()
+            img_root.mkdir()
+            mf.create_media_folder(img_root, "Hololive / 熙歌 / 歌回")
+            mf.create_media_folder(img_root, "VShojo")
+            mf.create_media_folder(vid_root, "精華")
+
+            saved_calls = {"count": 0}
+            fake_app = types.SimpleNamespace(
+                _media_folder_lock=threading.RLock(),
+                _shutdown_started=True,
+                video_folder_colors={},
+                image_folder_colors={},
+                _generic_dl_history=[],
+                _media_dl_history=[],
+                _url_map_by_path={},
+                _folder_sig_cache={},
+                video_target_folder_var=types.SimpleNamespace(get=lambda: "", set=lambda _v: None),
+                image_target_folder_var=types.SimpleNamespace(get=lambda: "", set=lambda _v: None),
+                _bridge_snapshot={
+                    "video_downloads_dir": str(vid_root),
+                    "image_downloads_dir": str(img_root),
+                    "video_target_folder": "",
+                    "image_target_folder": "",
+                },
+                _snap_generic_out_dir=str(vid_root),
+                _snap_media_out_dir=str(img_root),
+            )
+            fake_app._read_pref_snapshot = types.MethodType(converter.ClipperApp._read_pref_snapshot, fake_app)
+            fake_app._normalize_media_scope = converter.ClipperApp._normalize_media_scope
+            fake_app._get_media_root_dir_threadsafe = types.MethodType(
+                converter.ClipperApp._get_media_root_dir_threadsafe, fake_app
+            )
+            fake_app.list_media_folders = types.MethodType(converter.ClipperApp.list_media_folders, fake_app)
+            fake_app.create_media_folder = types.MethodType(converter.ClipperApp.create_media_folder, fake_app)
+            fake_app.get_media_folder_colors = types.MethodType(converter.ClipperApp.get_media_folder_colors, fake_app)
+            fake_app.set_media_folder_color = types.MethodType(converter.ClipperApp.set_media_folder_color, fake_app)
+            fake_app._bridge_list_media_folders = types.MethodType(
+                converter.ClipperApp._bridge_list_media_folders, fake_app
+            )
+            fake_app._bridge_create_media_folder = types.MethodType(
+                converter.ClipperApp._bridge_create_media_folder, fake_app
+            )
+            fake_app._on_media_folder_mutated = types.MethodType(
+                converter.ClipperApp._on_media_folder_mutated, fake_app
+            )
+            fake_app._update_media_preview_path_if_moved = lambda *_a, **_kw: None
+            fake_app._clear_media_preview_if_needed = lambda *_a, **_kw: None
+            fake_app._sync_folder_history = lambda *_a, **_kw: False
+            fake_app._save_download_history = lambda: None
+            fake_app._save_config = lambda: saved_calls.__setitem__("count", saved_calls["count"] + 1)
+
+            # 設定分頁 4 與分頁 5 各自獨立顏色，並驗證非法色碼拋 ValueError
+            self.assertEqual(fake_app.set_media_folder_color("image", "Hololive", "#ef4444"), "#EF4444")
+            self.assertEqual(fake_app.set_media_folder_color("image", "Hololive / 熙歌", "#0ea5e9"), "#0EA5E9")
+            self.assertEqual(fake_app.set_media_folder_color("image", "Hololive / 熙歌 / 歌回", "#8b5cf6"), "#8B5CF6")
+            self.assertEqual(fake_app.set_media_folder_color("video", "精華", "#10b981"), "#10B981")
+            with self.assertRaises(ValueError):
+                fake_app.set_media_folder_color("image", "Hololive", "not-a-hex")
+
+            self.assertEqual(fake_app.get_media_folder_colors("video"), {"精華": "#10B981"})
+            self.assertEqual(
+                fake_app.get_media_folder_colors("image"),
+                {
+                    "Hololive": "#EF4444",
+                    "Hololive / 熙歌": "#0EA5E9",
+                    "Hololive / 熙歌 / 歌回": "#8B5CF6",
+                },
+            )
+
+            # 重置單一資料夾顏色
+            self.assertIsNone(fake_app.set_media_folder_color("image", "Hololive", ""))
+            self.assertNotIn("Hololive", fake_app.image_folder_colors)
+
+            # 改名父資料夾 -> 連帶子孫資料夾顏色鍵自動遷移
+            old_p, new_p, old_k, new_k = mf.rename_media_folder(img_root, "Hololive / 熙歌", "熙歌精華")
+            fake_app._on_media_folder_mutated(
+                "image",
+                {"action": "renamed", "old_key": old_k, "new_key": new_k, "old_path": old_p, "new_path": new_p},
+            )
+            self.assertEqual(
+                fake_app.image_folder_colors,
+                {
+                    "Hololive / 熙歌精華": "#0EA5E9",
+                    "Hololive / 熙歌精華 / 歌回": "#8B5CF6",
+                },
+            )
+
+            # 搬移資料夾階層 -> 連帶子孫資料夾顏色鍵自動遷移
+            m_old_p, m_new_p, m_old_k, m_new_k = mf.move_media_folder(img_root, "Hololive / 熙歌精華", "VShojo")
+            fake_app._on_media_folder_mutated(
+                "image",
+                {"action": "moved_folder", "old_key": m_old_k, "new_key": m_new_k, "old_path": m_old_p, "new_path": m_new_p},
+            )
+            self.assertEqual(
+                fake_app.image_folder_colors,
+                {
+                    "VShojo / 熙歌精華": "#0EA5E9",
+                    "VShojo / 熙歌精華 / 歌回": "#8B5CF6",
+                },
+            )
+
+            # 4. GET /api/media_folders 回傳合法 folder_colors、濾除孤兒鍵與非法色碼且絕不洩漏磁碟路徑
+            fake_app.image_folder_colors["已消失孤兒"] = "#EC4899"
+            fake_app.image_folder_colors["VShojo"] = "red; evil:1"
+            token = "test-phase3-color-token"
+            with _sock.socket(_sock.AF_INET, _sock.SOCK_STREAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                port = _s.getsockname()[1]
+            srv = local_bridge.LocalBridgeServer(
+                port=port,
+                token=token,
+                get_status=lambda: {"busy": False},
+                on_send_url=lambda _p: {"ok": True},
+                on_add_marker=lambda _p: None,
+                on_list_media_folders=fake_app._bridge_list_media_folders,
+                on_create_media_folder=fake_app._bridge_create_media_folder,
+            )
+            srv.start()
+            try:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5.0)
+                conn.request(
+                    "GET",
+                    "/api/media_folders?scope=image",
+                    headers={"Host": f"127.0.0.1:{port}", "X-Clipper-Token": token},
+                )
+                resp = conn.getresponse()
+                body = json.loads(resp.read().decode("utf-8"))
+                conn.close()
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(body["ok"])
+                self.assertIn("VShojo / 熙歌精華", body["folders"])
+                self.assertEqual(body["count"], len(body["folders"]))
+                self.assertEqual(
+                    body["folder_colors"],
+                    {
+                        "VShojo / 熙歌精華": "#0EA5E9",
+                        "VShojo / 熙歌精華 / 歌回": "#8B5CF6",
+                    },
+                )
+                self.assertNotIn("已消失孤兒", body["folder_colors"])
+                self.assertNotIn("VShojo", body["folder_colors"])
+                self.assertNotIn(str(tmp).lower(), json.dumps(body).lower())
+            finally:
+                srv.stop()
+
+            # 刪除資料夾（移回根目錄與永久刪除皆自動清理自身與子孫色碼鍵）
+            del_res = mf.delete_media_folder_permanent(img_root, "VShojo")
+            fake_app._on_media_folder_mutated(
+                "image",
+                {
+                    "action": "deleted_permanent",
+                    "key": "VShojo",
+                    "path": del_res["path"],
+                    "deleted_files": del_res["deleted_files"],
+                    "folder_removed": del_res["folder_removed"],
+                },
+            )
+            self.assertNotIn("VShojo / 熙歌精華", fake_app.image_folder_colors)
+            self.assertNotIn("VShojo / 熙歌精華 / 歌回", fake_app.image_folder_colors)
+            self.assertEqual(fake_app.video_folder_colors, {"精華": "#10B981"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,7 @@ async function initPopupLanguage() {
   if (_i18n) _i18n.applyPopupDom(document);
   applyLiveRangeLockUI();
   updateRangeSummary();
+  renderCollectionSettingsState();
   setStatus(false);
   renderActiveTasks(null, false);
 }
@@ -25,6 +26,7 @@ function applyPopupLanguage(code, manual = false) {
   _i18n.applyPopupDom(document);
   applyLiveRangeLockUI();
   updateRangeSummary();
+  renderCollectionSettingsState();
   if (lastDetailedStatus) {
     setStatus(true, Boolean(lastDetailedStatus.busy));
     renderActiveTasks(lastDetailedStatus, true);
@@ -1579,7 +1581,208 @@ if ($("langSelect")) {
   });
 }
 
+const VALID_DRAG_SAVE_MODES = new Set(["popup", "bottom", "off"]);
+const VALID_DRAG_DRAWER_THEMES = new Set(["system", "light", "dark"]);
+let currentDragSaveMode = "popup";
+let currentDragDrawerTheme = "system";
+
+function normalizeDragSaveMode(rawMode, legacyVtpEnabled, legacyDragEnabled) {
+  const s = typeof rawMode === "string" ? rawMode.trim().toLowerCase() : "";
+  if (VALID_DRAG_SAVE_MODES.has(s)) return s;
+  if (legacyVtpEnabled === false || legacyDragEnabled === false) return "off";
+  return "popup";
+}
+
+function normalizeDragDrawerTheme(rawTheme) {
+  const s = typeof rawTheme === "string" ? rawTheme.trim().toLowerCase() : "";
+  return VALID_DRAG_DRAWER_THEMES.has(s) ? s : "system";
+}
+
+function showCollectionMessage(message, isError = false) {
+  const el = $("collectionSettingsMessage");
+  if (!el) return;
+  el.textContent = message;
+  el.style.color = isError ? "#b91c1c" : "#475569";
+}
+
+function renderCollectionSettingsState() {
+  const modeCards = [
+    ["dragModePopupCard", "popup"],
+    ["dragModeBottomCard", "bottom"],
+    ["dragModeOffCard", "off"]
+  ];
+  for (const [id, modeVal] of modeCards) {
+    const btn = $(id);
+    if (!btn) continue;
+    const active = currentDragSaveMode === modeVal;
+    if (btn.classList && typeof btn.classList.toggle === "function") {
+      btn.classList.toggle("is-active", active);
+    }
+    if (typeof btn.setAttribute === "function") {
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+  const descEl = $("dragModeDescHint");
+  if (descEl) {
+    const descKey = currentDragSaveMode === "bottom"
+      ? "collection_mode_desc_bottom"
+      : (currentDragSaveMode === "off" ? "collection_mode_desc_off" : "collection_mode_desc_popup");
+    descEl.textContent = _t(descKey);
+  }
+  const themeCards = [
+    ["dragThemeSystemCard", "system"],
+    ["dragThemeLightCard", "light"],
+    ["dragThemeDarkCard", "dark"]
+  ];
+  for (const [id, themeVal] of themeCards) {
+    const btn = $(id);
+    if (!btn) continue;
+    const active = currentDragDrawerTheme === themeVal;
+    if (btn.classList && typeof btn.classList.toggle === "function") {
+      btn.classList.toggle("is-active", active);
+    }
+    if (typeof btn.setAttribute === "function") {
+      btn.setAttribute("aria-pressed", active ? "true" : "false");
+    }
+  }
+}
+
+function setPopupSubview(viewName) {
+  const mainView = $("popupMainView");
+  const subView = $("collectionSettingsView");
+  const showCollection = viewName === "collection";
+  if (mainView && mainView.style) mainView.style.display = showCollection ? "none" : "block";
+  if (subView && subView.style) subView.style.display = showCollection ? "block" : "none";
+  if (showCollection) {
+    showCollectionMessage("", false);
+    renderCollectionSettingsState();
+  }
+}
+
+let collectionSettingsEventsBound = false;
+
+async function notifyActiveTabDragSettings(patch) {
+  try {
+    let tabId = currentTabId;
+    if (tabId === null || tabId === undefined) {
+      const tab = await activeTab();
+      tabId = tab && tab.id !== undefined ? tab.id : null;
+    }
+    if (tabId !== null && tabId !== undefined && chrome.tabs && typeof chrome.tabs.sendMessage === "function") {
+      const p = chrome.tabs.sendMessage(tabId, {
+        type: "vtpulse.dragSettingsChanged",
+        ...(patch || {})
+      });
+      if (p && typeof p.catch === "function") p.catch(() => {});
+    }
+  } catch (_e) {}
+}
+
+async function selectDragSaveMode(mode) {
+  const norm = normalizeDragSaveMode(mode);
+  currentDragSaveMode = norm;
+  renderCollectionSettingsState();
+  try {
+    await chrome.storage.local.set({ vtpulseDragSaveMode: norm });
+  } catch (_e) {}
+  notifyActiveTabDragSettings({ mode: norm, theme: currentDragDrawerTheme });
+  const lblKey = norm === "bottom"
+    ? "collection_mode_bottom"
+    : (norm === "off" ? "collection_mode_off" : "collection_mode_popup");
+  showCollectionMessage(_t("msg_collection_mode_saved", { mode: _t(lblKey) }), false);
+}
+
+async function selectDragDrawerTheme(theme) {
+  const norm = normalizeDragDrawerTheme(theme);
+  currentDragDrawerTheme = norm;
+  renderCollectionSettingsState();
+  try {
+    await chrome.storage.local.set({ vtpulseDragDrawerTheme: norm });
+  } catch (_e) {}
+  notifyActiveTabDragSettings({ mode: currentDragSaveMode, theme: norm });
+  const lblKey = norm === "light"
+    ? "collection_theme_light"
+    : (norm === "dark" ? "collection_theme_dark" : "collection_theme_system");
+  showCollectionMessage(_t("msg_collection_theme_saved", { theme: _t(lblKey) }), false);
+}
+
+function bindCollectionSettingsEvents() {
+  if (collectionSettingsEventsBound) return;
+  collectionSettingsEventsBound = true;
+  const openBtn = $("openCollectionSettings");
+  if (openBtn) {
+    openBtn.addEventListener("click", () => setPopupSubview("collection"));
+  }
+  const backBtn = $("collectionBackBtn");
+  if (backBtn) {
+    backBtn.addEventListener("click", () => setPopupSubview("main"));
+  }
+  const modeBindings = [
+    ["dragModePopupCard", "popup"],
+    ["dragModeBottomCard", "bottom"],
+    ["dragModeOffCard", "off"]
+  ];
+  for (const [id, modeVal] of modeBindings) {
+    const btn = $(id);
+    if (btn) btn.addEventListener("click", () => selectDragSaveMode(modeVal));
+  }
+  const themeBindings = [
+    ["dragThemeSystemCard", "system"],
+    ["dragThemeLightCard", "light"],
+    ["dragThemeDarkCard", "dark"]
+  ];
+  for (const [id, themeVal] of themeBindings) {
+    const btn = $(id);
+    if (btn) btn.addEventListener("click", () => selectDragDrawerTheme(themeVal));
+  }
+  if (typeof document !== "undefined" && typeof document.addEventListener === "function") {
+    document.addEventListener("keydown", (ev) => {
+      const subView = $("collectionSettingsView");
+      if (ev && ev.key === "Escape" && subView && subView.style && subView.style.display !== "none") {
+        setPopupSubview("main");
+      }
+    });
+  }
+}
+
+async function initCollectionSettings() {
+  bindCollectionSettingsEvents();
+  try {
+    const st = await chrome.storage.local.get([
+      "vtpulseDragSaveMode",
+      "vtpulseDragDrawerTheme",
+      "vtpulseDragSaveEnabled",
+      "dragImageSaveEnabled"
+    ]);
+    const rawMode = st && typeof st.vtpulseDragSaveMode === "string"
+      ? st.vtpulseDragSaveMode.trim().toLowerCase()
+      : "";
+    const hadNewMode = VALID_DRAG_SAVE_MODES.has(rawMode);
+    currentDragSaveMode = normalizeDragSaveMode(
+      rawMode,
+      st ? st.vtpulseDragSaveEnabled : null,
+      st ? st.dragImageSaveEnabled : null
+    );
+    currentDragDrawerTheme = normalizeDragDrawerTheme(st ? st.vtpulseDragDrawerTheme : "system");
+    if (!hadNewMode) {
+      await chrome.storage.local.set({
+        vtpulseDragSaveMode: currentDragSaveMode,
+        vtpulseDragDrawerTheme: currentDragDrawerTheme
+      });
+    }
+  } catch (_e) {
+    currentDragSaveMode = "popup";
+    currentDragDrawerTheme = "system";
+  }
+  renderCollectionSettingsState();
+}
+
+bindCollectionSettingsEvents();
 initPopupLanguage().then(() => {
+  initCollectionSettings();
   Promise.all([loadConfig().then(refreshStatus), initTargetUrlFromTab()]);
+  try {
+    chrome.runtime.sendMessage({ type: "bridge.get_media_folders", payload: { scope: "image" } }).catch(() => {});
+  } catch (_e) {}
 });
 setInterval(refreshStatus, 3000);

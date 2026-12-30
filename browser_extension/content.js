@@ -76,13 +76,14 @@
   }
 
   async function safeStorageGet(defaults) {
+    const fallback = Array.isArray(defaults) ? {} : { ...(defaults || {}) };
     if (!isExtensionContextAlive() || !chrome.storage || !chrome.storage.local) {
-      return { ...(defaults || {}) };
+      return fallback;
     }
     try {
       return await chrome.storage.local.get(defaults);
     } catch (_err) {
-      return { ...(defaults || {}) };
+      return fallback;
     }
   }
 
@@ -848,9 +849,15 @@
     showQuickToast(_tC("toast_single_set", { which: whichField === "in_sec" ? "IN" : "OUT", time: clock(nowSec) }));
   }
 
-  // Alt+I/O 設定時間點、Alt+A 加入清單、Alt+M 循環設定 IN -> OUT，Alt+Shift+M 開啟備註標記列
+  // Alt+I/O 設定時間點、Alt+A 加入清單、Alt+M 循環設定 IN -> OUT，Alt+Shift+M 開啟備註標記列；Escape 關閉拖曳存圖抽屜
   document.addEventListener("keydown", (event) => {
     if (event.repeat) return;
+    if (event.key === "Escape" && dragDrawerHost && dragDrawerHost.isConnected) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeDragSaveDrawer();
+      return;
+    }
     if (!event.altKey || event.ctrlKey || event.metaKey) return;
     if (event.isComposing) return;
     const path = typeof event.composedPath === "function" ? event.composedPath() : [];
@@ -951,12 +958,1406 @@
     if (!lang || !window.VTPulseI18n) return;
     window.VTPulseI18n.setLang(lang);
     applyInjectedBarI18n();
+    applyDragDrawerI18n();
   }
 
-  // 載入時主動讀取目前語系並向 background.js 拉取一次主程式最新語系
+  // ==================== 網頁拖曳圖片／頭像快存至分頁 5 實體資料夾 ====================
+  const DRAG_SAVE_HOST_ID = "vtpulse-drag-save-host";
+  const IMAGE_FOLDERS_CACHE_KEY = "vtpulseImageFoldersCache";
+  const IMAGE_FOLDER_COLORS_CACHE_KEY = "vtpulseImageFolderColorsCache";
+  const VALID_DRAG_SAVE_MODES = new Set(["popup", "bottom", "off"]);
+  const VALID_DRAG_DRAWER_THEMES = new Set(["system", "light", "dark"]);
+  const SAFE_HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
+  const POPUP_PANEL_WIDTH = 268;
+  const POPUP_EDGE_MARGIN = 12;
+  const POPUP_ANCHOR_GAP = 14;
+  const POPUP_CURSOR_GAP = 24;
+
+  let dragSaveMode = "popup";
+  let dragDrawerTheme = "system";
+  let cachedImageFolders = [];
+  let cachedImageFolderColors = {};
+  let dragDrawerHost = null;
+  let dragDrawerPinnedForCreate = false;
+  let activeDraggedTarget = null;
+  let pendingCreateTarget = null;
+  let dragAutoCloseTimer = null;
+  let dragFilterText = "";
+
+  function normalizeDragSaveMode(rawMode, legacyVtpEnabled, legacyDragEnabled) {
+    const s = typeof rawMode === "string" ? rawMode.trim().toLowerCase() : "";
+    if (VALID_DRAG_SAVE_MODES.has(s)) return s;
+    if (legacyVtpEnabled === false || legacyDragEnabled === false) return "off";
+    return "popup";
+  }
+
+  function normalizeDragDrawerTheme(rawTheme) {
+    const s = typeof rawTheme === "string" ? rawTheme.trim().toLowerCase() : "";
+    return VALID_DRAG_DRAWER_THEMES.has(s) ? s : "system";
+  }
+
+  function resolveEffectiveDrawerTheme(themePref) {
+    const norm = normalizeDragDrawerTheme(themePref !== undefined ? themePref : dragDrawerTheme);
+    if (norm === "light" || norm === "dark") return norm;
+    try {
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function") {
+        return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+    } catch (_e) {}
+    return "dark";
+  }
+
+  function sanitizeFolderColorHex(raw) {
+    const s = typeof raw === "string" ? raw.trim() : "";
+    return SAFE_HEX_COLOR_RE.test(s) ? s.toUpperCase() : "";
+  }
+
+  function _normalizeFolderColorsCache(raw) {
+    const out = {};
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return out;
+    let count = 0;
+    for (const [k, v] of Object.entries(raw)) {
+      const key = typeof k === "string" ? k.trim() : "";
+      const hex = sanitizeFolderColorHex(v);
+      if (!key || !hex) continue;
+      out[key] = hex;
+      count += 1;
+      if (count >= 500) break;
+    }
+    return out;
+  }
+
+  function _readElementRect(el) {
+    if (!el || typeof el.getBoundingClientRect !== "function") return null;
+    try {
+      const r = el.getBoundingClientRect();
+      if (!r) return null;
+      const left = Number(r.left);
+      const top = Number(r.top);
+      const width = Number(r.width);
+      const height = Number(r.height);
+      const right = Number.isFinite(Number(r.right)) ? Number(r.right) : (left + width);
+      const bottom = Number.isFinite(Number(r.bottom)) ? Number(r.bottom) : (top + height);
+      if (
+        !Number.isFinite(left) || !Number.isFinite(top) ||
+        !Number.isFinite(right) || !Number.isFinite(bottom) ||
+        !(width > 0) || !(height > 0)
+      ) {
+        return null;
+      }
+      return { left, top, right, bottom, width, height };
+    } catch (_e) {
+      return null;
+    }
+  }
+
+  function computePopupDrawerPosition(anchorRect, cursorPoint, panelSize, viewport) {
+    const vw = Math.max(320, Number(viewport && viewport.width) || (typeof window !== "undefined" && Number(window.innerWidth)) || 1280);
+    const vh = Math.max(240, Number(viewport && viewport.height) || (typeof window !== "undefined" && Number(window.innerHeight)) || 720);
+    const pw = Math.max(180, Number(panelSize && panelSize.width) || POPUP_PANEL_WIDTH);
+    const ph = Math.min(Math.max(160, Number(panelSize && panelSize.height) || 340), Math.max(160, vh - POPUP_EDGE_MARGIN * 2));
+
+    const hasRect = Boolean(
+      anchorRect &&
+      Number.isFinite(anchorRect.left) &&
+      Number.isFinite(anchorRect.right) &&
+      Number.isFinite(anchorRect.top) &&
+      Number.isFinite(anchorRect.bottom) &&
+      anchorRect.width > 0 &&
+      anchorRect.height > 0
+    );
+    const hasCx = Boolean(cursorPoint && Number.isFinite(cursorPoint.x));
+    const hasCy = Boolean(cursorPoint && Number.isFinite(cursorPoint.y));
+
+    let left = POPUP_EDGE_MARGIN;
+    let placement = "image-right";
+
+    if (hasRect) {
+      const rightCandidate = anchorRect.right + POPUP_ANCHOR_GAP;
+      const leftCandidate = anchorRect.left - pw - POPUP_ANCHOR_GAP;
+      if (rightCandidate + pw <= vw - POPUP_EDGE_MARGIN) {
+        left = rightCandidate;
+        placement = "image-right";
+      } else if (leftCandidate >= POPUP_EDGE_MARGIN) {
+        left = leftCandidate;
+        placement = "image-left";
+      } else {
+        const cx = hasCx ? cursorPoint.x : (anchorRect.left + anchorRect.width / 2);
+        if (cx + POPUP_CURSOR_GAP + pw <= vw - POPUP_EDGE_MARGIN) {
+          left = cx + POPUP_CURSOR_GAP;
+          placement = "cursor-right";
+        } else {
+          left = cx - pw - POPUP_CURSOR_GAP;
+          placement = "cursor-left";
+        }
+      }
+    } else {
+      const cx = hasCx ? cursorPoint.x : Math.round(vw / 2);
+      if (cx + POPUP_CURSOR_GAP + pw <= vw - POPUP_EDGE_MARGIN) {
+        left = cx + POPUP_CURSOR_GAP;
+        placement = "cursor-right";
+      } else {
+        left = cx - pw - POPUP_CURSOR_GAP;
+        placement = "cursor-left";
+      }
+    }
+
+    const maxLeft = Math.max(POPUP_EDGE_MARGIN, vw - pw - POPUP_EDGE_MARGIN);
+    left = Math.max(POPUP_EDGE_MARGIN, Math.min(left, maxLeft));
+
+    let top = POPUP_EDGE_MARGIN;
+    if (hasRect && hasCy) {
+      const preferred = cursorPoint.y - 36;
+      if ((anchorRect.bottom - anchorRect.top) > 64) {
+        top = Math.max(anchorRect.top, Math.min(preferred, anchorRect.bottom - 48));
+      } else {
+        top = anchorRect.top;
+      }
+    } else if (hasRect) {
+      top = anchorRect.top;
+    } else if (hasCy) {
+      top = cursorPoint.y - 36;
+    } else {
+      top = Math.round((vh - ph) / 2);
+    }
+
+    const maxTop = Math.max(POPUP_EDGE_MARGIN, vh - ph - POPUP_EDGE_MARGIN);
+    top = Math.max(POPUP_EDGE_MARGIN, Math.min(top, maxTop));
+
+    return {
+      left: Math.round(left),
+      top: Math.round(top),
+      placement
+    };
+  }
+
+  function _normalizeFolderCacheList(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      const key = String(item || "").trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      out.push(key);
+      if (out.length >= 500) break;
+    }
+    return out;
+  }
+
+  function _isNodeInsideVtpulseUi(node) {
+    let cur = node;
+    for (let depth = 0; cur && depth < 16; depth += 1) {
+      const id = String(cur.id || "");
+      if (
+        id === DRAG_SAVE_HOST_ID ||
+        id === "vtuber-clipper-marker-host" ||
+        id === "vtpulse-quick-toast-host"
+      ) {
+        return true;
+      }
+      cur = cur.parentElement || (cur.host || null);
+    }
+    return false;
+  }
+
+  function _isTinyDecorativeImage(imgEl) {
+    if (!imgEl) return false;
+    let rectW = 0;
+    let rectH = 0;
+    if (typeof imgEl.getBoundingClientRect === "function") {
+      try {
+        const rect = imgEl.getBoundingClientRect();
+        if (rect) {
+          rectW = Number(rect.width) || 0;
+          rectH = Number(rect.height) || 0;
+        }
+      } catch (_e) {}
+    }
+    const natW = Number(imgEl.naturalWidth) || 0;
+    const natH = Number(imgEl.naturalHeight) || 0;
+    const cliW = Number(imgEl.clientWidth) || 0;
+    const cliH = Number(imgEl.clientHeight) || 0;
+    const w = natW || cliW || rectW;
+    const h = natH || cliH || rectH;
+    return w > 0 && h > 0 && w < 24 && h < 24;
+  }
+
+  function _isLikelyAvatarElement(imgEl, urlStr) {
+    const lowUrl = String(urlStr || "").toLowerCase();
+    if (
+      /jtv_user_pictures.*profile_image/.test(lowUrl) ||
+      /yt3\.(?:ggpht|googleusercontent)\.com/.test(lowUrl) ||
+      /pbs\.twimg\.com\/profile_images\//.test(lowUrl)
+    ) {
+      return true;
+    }
+    if (!imgEl) return false;
+    const alt = typeof imgEl.getAttribute === "function" ? String(imgEl.getAttribute("alt") || "") : String(imgEl.alt || "");
+    const cls = String(imgEl.className || "");
+    const id = String(imgEl.id || "");
+    if (/(?:avatar|profile[-_\s]?(?:image|pic|icon|photo)|頭像|アイコン|프로필)/i.test(`${alt} ${cls} ${id}`)) {
+      return true;
+    }
+    return false;
+  }
+
+  function upgradeDraggedImageUrl(rawUrl, opts = {}) {
+    const raw = String(rawUrl || "").trim();
+    if (!raw) return null;
+    if (/^(?:data|blob|javascript|file):/i.test(raw)) return null;
+    let u;
+    try {
+      u = new URL(raw, location.href);
+    } catch (_err) {
+      return null;
+    }
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    const fullStr = u.toString();
+    if (TWITCH_GENERIC_LOGO_RE.test(fullStr)) return null;
+
+    const hostLow = (u.hostname || "").toLowerCase();
+    const pathStr = u.pathname || "";
+
+    // 1. Twitch 實況主頭像：統一升格 600x600
+    if (/jtv_user_pictures/i.test(fullStr) && /profile_image/i.test(fullStr)) {
+      const upgraded = fullStr.replace(/-\d+x\d+\.(png|jpe?g|webp)(?=[?#]|$)/i, "-600x600.$1");
+      const ch = String(opts.channel || "").trim();
+      return {
+        url: upgraded,
+        kind: "avatar",
+        customFilename: ch ? `twitch_${ch}_avatar` : ""
+      };
+    }
+
+    // 2. X / Twitter 圖片原圖升格（保留 format，name=orig）與頭像原圖
+    if (hostLow === "pbs.twimg.com") {
+      if (pathStr.startsWith("/media/")) {
+        const cleanedPath = pathStr.replace(/:(?:large|medium|small|thumb|orig|4096x4096)$/i, "");
+        u.pathname = cleanedPath;
+        if (!u.searchParams.get("format")) {
+          const extMatch = cleanedPath.match(/\.([a-z0-9]{2,5})$/i);
+          if (!extMatch) {
+            u.searchParams.set("format", "jpg");
+          }
+        }
+        u.searchParams.set("name", "orig");
+        return { url: u.toString(), kind: "image", customFilename: "" };
+      }
+      if (pathStr.startsWith("/profile_images/")) {
+        u.pathname = pathStr.replace(/_(?:normal|bigger|mini|200x200|400x400)(\.[a-z0-9]{2,5})$/i, "$1");
+        return { url: u.toString(), kind: "avatar", customFilename: "" };
+      }
+    }
+
+    // 3. YouTube 頻道頭像升格至 =s0 原圖
+    if (hostLow === "yt3.ggpht.com" || hostLow === "yt3.googleusercontent.com") {
+      if (/=[sw]\d+[^/?#]*/i.test(u.pathname)) {
+        u.pathname = u.pathname.replace(/=[sw]\d+[^/?#]*/i, "=s0");
+      } else if (!/=s0(?:[/?#]|$)/i.test(u.pathname)) {
+        u.pathname = `${u.pathname}=s0`;
+      }
+      return { url: u.toString(), kind: "avatar", customFilename: "" };
+    }
+
+    return {
+      url: fullStr,
+      kind: opts.isAvatar ? "avatar" : "image",
+      customFilename: ""
+    };
+  }
+
+  function _readImgRawSrc(imgEl) {
+    if (!imgEl) return "";
+    const cur = String(imgEl.currentSrc || "").trim();
+    if (cur && !/^(?:data|blob):/i.test(cur)) return cur;
+    const direct = String(imgEl.src || "").trim();
+    if (direct && !/^(?:data|blob):/i.test(direct)) return direct;
+    const attr = typeof imgEl.getAttribute === "function" ? String(imgEl.getAttribute("src") || "").trim() : "";
+    return attr;
+  }
+
+  function _isOnTwitchHost() {
+    const h = (location.hostname || "").toLowerCase();
+    return h === "twitch.tv" || h.endsWith(".twitch.tv");
+  }
+
+  function _extractTwitchAvatarFromDragTarget(target, event) {
+    if (!_isOnTwitchHost() || !target) return null;
+    if (_isInTwitchSideNav(target)) return null;
+    const pageChannel = _extractTwitchChannelFromHref(location.href);
+    let nearChannel = "";
+    let cur = target;
+    for (let depth = 0; cur && depth < 6; depth += 1) {
+      if (_isInTwitchSideNav(cur)) return null;
+      if (!nearChannel && String(cur.tagName || "").toUpperCase() === "A") {
+        nearChannel = _extractTwitchChannelFromHref(cur.href || (typeof cur.getAttribute === "function" ? cur.getAttribute("href") : ""));
+      }
+      const hit = _pickTwitchAvatarFromNode(cur);
+      if (hit) {
+        const up = upgradeDraggedImageUrl(hit, { channel: nearChannel || pageChannel, isAvatar: true });
+        if (up) return { ...up, previewUrl: hit };
+      }
+      cur = cur.parentElement || null;
+    }
+    if (event && typeof event.clientX === "number" && typeof event.clientY === "number" && typeof document.elementsFromPoint === "function") {
+      try {
+        const stack = document.elementsFromPoint(event.clientX, event.clientY) || [];
+        for (const el of stack) {
+          if (!el || _isInTwitchSideNav(el)) continue;
+          if (!nearChannel && String(el.tagName || "").toUpperCase() === "A") {
+            nearChannel = _extractTwitchChannelFromHref(el.href || (typeof el.getAttribute === "function" ? el.getAttribute("href") : ""));
+          }
+          const hit = _pickTwitchAvatarFromNode(el);
+          if (hit) {
+            const up = upgradeDraggedImageUrl(hit, { channel: nearChannel || pageChannel, isAvatar: true });
+            if (up) return { ...up, previewUrl: hit };
+          }
+        }
+      } catch (_e) {}
+    }
+    return null;
+  }
+
+  function extractDraggedImageTarget(event) {
+    if (dragSaveMode === "off") return null;
+    const path = event && typeof event.composedPath === "function" ? (event.composedPath() || []) : [];
+    const target = (event && event.target) || (path.length ? path[0] : null);
+    if (!target) return null;
+    if (_isNodeInsideVtpulseUi(target)) return null;
+
+    // 嚴格排除純文字節點、影片、音訊、表單與可編輯區
+    if (target.nodeType === 3) return null;
+    const tag = String(target.tagName || "").toUpperCase();
+    if (
+      target.isContentEditable ||
+      tag === "VIDEO" ||
+      tag === "AUDIO" ||
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      tag === "OPTION"
+    ) {
+      return null;
+    }
+
+    // 若使用者反白拖曳純文字，且目標並非直接 <img> / <picture>，絕不彈出
+    if (tag !== "IMG" && tag !== "PICTURE" && typeof window !== "undefined" && typeof window.getSelection === "function") {
+      try {
+        const sel = window.getSelection();
+        if (sel && String(sel.toString() || "").trim().length > 0) {
+          return null;
+        }
+      } catch (_e) {}
+    }
+
+    const ua = typeof navigator !== "undefined" && navigator && navigator.userAgent ? String(navigator.userAgent) : "";
+    const cursorX = event && typeof event.clientX === "number" && Number.isFinite(event.clientX) ? event.clientX : null;
+    const cursorY = event && typeof event.clientY === "number" && Number.isFinite(event.clientY) ? event.clientY : null;
+    const makePayload = (upgraded, previewUrl, anchorEl) => ({
+      url: upgraded.url,
+      previewUrl: previewUrl || upgraded.url,
+      kind: upgraded.kind || "image",
+      customFilename: upgraded.customFilename || "",
+      referer: location.href,
+      pageUrl: location.href,
+      userAgent: ua,
+      anchorRect: _readElementRect(anchorEl) || _readElementRect(target),
+      clientX: cursorX,
+      clientY: cursorY
+    });
+
+    // 1. Twitch 開台紅框外層／頭像容器穿透（排除 side-nav 與紫色通用 Logo）
+    if (_isOnTwitchHost()) {
+      if (_isInTwitchSideNav(target)) return null;
+      const twHit = _extractTwitchAvatarFromDragTarget(target, event);
+      if (twHit) {
+        return makePayload(twHit, twHit.previewUrl, target);
+      }
+    }
+
+    // 2. 直接拖曳 <img> 或 <picture>
+    let imgEl = null;
+    if (tag === "IMG") {
+      imgEl = target;
+    } else if (tag === "PICTURE") {
+      imgEl = typeof target.querySelector === "function" ? target.querySelector("img") : null;
+    } else if (["A", "DIV", "SPAN", "FIGURE", "BUTTON", "LI"].includes(tag)) {
+      // 僅允許「包裹單張圖片／頭像的容器或連結」，排除內含影片／音訊的容器與一般純文字連結
+      if (typeof target.querySelector === "function") {
+        try {
+          if (target.querySelector("video, audio")) return null;
+        } catch (_e) {}
+      }
+      if (typeof target.querySelectorAll === "function") {
+        let imgs = [];
+        try {
+          imgs = Array.from(target.querySelectorAll("img"));
+        } catch (_e) {
+          imgs = [];
+        }
+        const candidates = imgs.filter((el) => {
+          if (!el || _isTinyDecorativeImage(el)) return false;
+          if (_isOnTwitchHost() && _isInTwitchSideNav(el)) return false;
+          const s = _readImgRawSrc(el);
+          return Boolean(s) && !/^(?:data|blob|javascript|file):/i.test(s) && !TWITCH_GENERIC_LOGO_RE.test(s);
+        });
+        if (candidates.length === 1) {
+          imgEl = candidates[0];
+        }
+      }
+    }
+
+    if (!imgEl) return null;
+    if (_isTinyDecorativeImage(imgEl)) return null;
+    if (_isOnTwitchHost() && _isInTwitchSideNav(imgEl)) return null;
+
+    const rawSrc = _readImgRawSrc(imgEl);
+    if (!rawSrc) return null;
+    const channel = _isOnTwitchHost()
+      ? (_findAncestorTwitchChannel(imgEl) || _extractTwitchChannelFromHref(location.href))
+      : "";
+    const upgraded = upgradeDraggedImageUrl(rawSrc, {
+      channel,
+      isAvatar: _isLikelyAvatarElement(imgEl, rawSrc)
+    });
+    if (!upgraded) return null;
+    return makePayload(upgraded, rawSrc, imgEl);
+  }
+
+  function _clearDragAutoCloseTimer() {
+    if (dragAutoCloseTimer !== null) {
+      clearTimeout(dragAutoCloseTimer);
+      dragAutoCloseTimer = null;
+    }
+  }
+
+  function _armDragAutoCloseTimer(ms = 20000) {
+    _clearDragAutoCloseTimer();
+    if (dragDrawerPinnedForCreate) return;
+    dragAutoCloseTimer = setTimeout(() => {
+      dragAutoCloseTimer = null;
+      if (!dragDrawerPinnedForCreate) {
+        closeDragSaveDrawer();
+      }
+    }, ms);
+  }
+
+  function closeDragSaveDrawer() {
+    _clearDragAutoCloseTimer();
+    dragDrawerPinnedForCreate = false;
+    activeDraggedTarget = null;
+    pendingCreateTarget = null;
+    dragFilterText = "";
+    if (dragDrawerHost) {
+      try {
+        dragDrawerHost.remove();
+      } catch (_e) {}
+      dragDrawerHost = null;
+    }
+  }
+
+  function _showDragSaveToast(res, folderKey) {
+    if (res && res.ok) {
+      const msg = folderKey
+        ? _tC("drag_toast_saved", { folder: folderKey })
+        : _tC("drag_toast_saved_root");
+      showQuickToast(msg, false);
+      return;
+    }
+    if (res && res.local_only_blocked) {
+      showQuickToast(_tC("drag_toast_local_only"), true);
+      return;
+    }
+    if (res && res.offline) {
+      showQuickToast(_tC("drag_toast_app_offline"), true);
+      return;
+    }
+    const errMsg = String((res && res.error) || _tC("no_app_reply"));
+    showQuickToast(_tC("drag_toast_failed", { error: errMsg }), true);
+  }
+
+  async function saveTargetToFolder(target, folderKey) {
+    if (!target || !target.url) return { ok: false, error: _tC("toast_invalid_url") };
+    const cleanFolder = String(folderKey || "").trim();
+    const res = await send("bridge.save_dragged_media", {
+      url: target.url,
+      folder: cleanFolder,
+      referer: target.referer || location.href,
+      page_url: target.pageUrl || location.href,
+      user_agent: target.userAgent || "",
+      custom_filename: target.customFilename || ""
+    });
+    _showDragSaveToast(res, cleanFolder);
+    return res;
+  }
+
+  async function submitNewFolderAndSave(rawFolderName, targetOverride) {
+    const folderInputVal = String(rawFolderName || "").trim();
+    const target = targetOverride || pendingCreateTarget || activeDraggedTarget;
+    if (!folderInputVal) {
+      showQuickToast(_tC("drag_err_folder_required"), true);
+      return { ok: false, error: _tC("drag_err_folder_required") };
+    }
+    const created = await send("bridge.create_media_folder", {
+      scope: "image",
+      folder: folderInputVal
+    });
+    if (!created || !created.ok) {
+      _showDragSaveToast(created, folderInputVal);
+      return created || { ok: false, error: _tC("no_app_reply") };
+    }
+    if (Array.isArray(created.folders)) {
+      cachedImageFolders = _normalizeFolderCacheList(created.folders);
+    }
+    if (created.folder_colors && typeof created.folder_colors === "object") {
+      cachedImageFolderColors = _normalizeFolderColorsCache(created.folder_colors);
+    }
+    const resolvedFolder = String(created.folder || folderInputVal).trim();
+    closeDragSaveDrawer();
+    return await saveTargetToFolder(target, resolvedFolder);
+  }
+
+  function _bindDropZone(el, onDropHandler) {
+    if (!el || typeof el.addEventListener !== "function") return;
+    el.addEventListener("dragenter", (e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      if (el.classList && typeof el.classList.add === "function") el.classList.add("is-over");
+      _armDragAutoCloseTimer(20000);
+    });
+    el.addEventListener("dragover", (e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      if (e && e.dataTransfer) {
+        try { e.dataTransfer.dropEffect = "copy"; } catch (_err) {}
+      }
+      if (el.classList && typeof el.classList.add === "function") el.classList.add("is-over");
+      _armDragAutoCloseTimer(20000);
+    });
+    el.addEventListener("dragleave", () => {
+      if (el.classList && typeof el.classList.remove === "function") el.classList.remove("is-over");
+    });
+    el.addEventListener("drop", (e) => {
+      if (e && typeof e.preventDefault === "function") e.preventDefault();
+      if (e && typeof e.stopPropagation === "function") e.stopPropagation();
+      if (el.classList && typeof el.classList.remove === "function") el.classList.remove("is-over");
+      onDropHandler(e);
+    });
+  }
+
+  function _enterDrawerCreateMode(sr, target) {
+    if (!sr) return;
+    dragDrawerPinnedForCreate = true;
+    pendingCreateTarget = target || activeDraggedTarget;
+    _clearDragAutoCloseTimer();
+    const createBox = sr.querySelector(".vp-create-box");
+    const newSlot = sr.querySelector(".vp-new-slot");
+    const newInput = sr.querySelector(".vp-new-input");
+    if (createBox && createBox.style) createBox.style.display = "flex";
+    if (newSlot && newSlot.style) newSlot.style.display = "none";
+    if (newInput) {
+      newInput.value = "";
+      if (typeof newInput.focus === "function") {
+        try { newInput.focus(); } catch (_e) {}
+      }
+    }
+  }
+
+  function _renderDragDrawerFolders() {
+    if (!dragDrawerHost || !dragDrawerHost.isConnected || !dragDrawerHost.shadowRoot) return;
+    const sr = dragDrawerHost.shadowRoot;
+    const listBox = sr.querySelector(".vp-folder-list");
+    if (!listBox) return;
+    listBox.innerHTML = "";
+
+    const isBottom = dragSaveMode === "bottom";
+    const kw = isBottom ? "" : String(dragFilterText || "").trim().toLowerCase();
+    const filtered = cachedImageFolders.filter((key) => !kw || key.toLowerCase().includes(kw));
+    if (!filtered.length) {
+      if (!isBottom) {
+        const empty = document.createElement("div");
+        empty.className = "vp-empty";
+        empty.textContent = _tC("drag_folders_empty");
+        listBox.appendChild(empty);
+      }
+      return;
+    }
+
+    for (const folderKey of filtered) {
+      const parts = folderKey.split(" / ").filter(Boolean);
+      const depth = Math.max(0, parts.length - 1);
+      const leaf = parts.length ? parts[parts.length - 1] : folderKey;
+      const safeColor = sanitizeFolderColorHex(cachedImageFolderColors[folderKey]);
+
+      const item = document.createElement("div");
+      item.className = isBottom ? "vp-folder-item vp-pill" : "vp-folder-item";
+      item.setAttribute("data-folder", folderKey);
+      item.setAttribute("title", folderKey);
+      if (safeColor) {
+        item.setAttribute("data-folder-color", safeColor);
+      }
+      if (!isBottom && item.style) {
+        item.style.paddingLeft = `${10 + Math.min(depth, 4) * 14}px`;
+      }
+
+      const dot = document.createElement("span");
+      dot.className = safeColor ? "vp-folder-dot has-color" : "vp-folder-dot";
+      if (safeColor && dot.style) {
+        dot.style.backgroundColor = safeColor;
+      }
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "vp-folder-label";
+      if (isBottom) {
+        labelEl.textContent = folderKey;
+      } else {
+        const prefix = depth > 0 ? "└ " : "";
+        labelEl.textContent = `${prefix}${leaf}`;
+      }
+
+      item.appendChild(dot);
+      item.appendChild(labelEl);
+
+      _bindDropZone(item, () => {
+        const snap = activeDraggedTarget || pendingCreateTarget;
+        closeDragSaveDrawer();
+        saveTargetToFolder(snap, folderKey);
+      });
+      item.addEventListener("click", () => {
+        const snap = activeDraggedTarget || pendingCreateTarget;
+        if (!snap) return;
+        closeDragSaveDrawer();
+        saveTargetToFolder(snap, folderKey);
+      });
+      listBox.appendChild(item);
+    }
+  }
+
+  function applyDragDrawerI18n() {
+    if (!dragDrawerHost || !dragDrawerHost.isConnected || !dragDrawerHost.shadowRoot) return;
+    const sr = dragDrawerHost.shadowRoot;
+    const badge = sr.querySelector(".vp-badge");
+    const kindPill = sr.querySelector(".vp-kind");
+    const rootSlot = sr.querySelector(".vp-root-slot");
+    const searchInput = sr.querySelector(".vp-search");
+    const newSlot = sr.querySelector(".vp-new-slot");
+    const newInput = sr.querySelector(".vp-new-input");
+    const confirmBtn = sr.querySelector(".vp-create-confirm");
+    const cancelBtn = sr.querySelector(".vp-create-cancel");
+    if (badge) badge.textContent = _tC("drag_drawer_badge");
+    if (kindPill) {
+      const isAvatar = activeDraggedTarget && activeDraggedTarget.kind === "avatar";
+      kindPill.textContent = _tC(isAvatar ? "drag_kind_avatar" : "drag_kind_image");
+    }
+    if (rootSlot) rootSlot.textContent = _tC("drag_slot_root");
+    if (searchInput) searchInput.placeholder = _tC("drag_search_placeholder");
+    if (newSlot) newSlot.textContent = _tC("drag_slot_new_folder");
+    if (newInput) newInput.placeholder = _tC("drag_new_folder_placeholder");
+    if (confirmBtn) confirmBtn.textContent = _tC("drag_new_folder_confirm");
+    if (cancelBtn) cancelBtn.textContent = _tC("drag_new_folder_cancel");
+    _renderDragDrawerFolders();
+  }
+
+  function _clearPanelInlinePosition(panel) {
+    if (!panel || !panel.style) return;
+    panel.style.left = "";
+    panel.style.top = "";
+    panel.style.right = "";
+    panel.style.bottom = "";
+    panel.style.width = "";
+    panel.style.maxWidth = "";
+    panel.style.transform = "";
+  }
+
+  function _setElementDataAttr(el, key, value) {
+    if (!el) return;
+    if (el.dataset) {
+      el.dataset[key] = value;
+    }
+    if (typeof el.setAttribute === "function") {
+      el.setAttribute(`data-${key}`, value);
+    }
+  }
+
+  function _getDrawerPanel() {
+    if (!dragDrawerHost || !dragDrawerHost.isConnected || !dragDrawerHost.shadowRoot) return null;
+    return dragDrawerHost.shadowRoot.querySelector("#vtpulse-drag-drawer");
+  }
+
+  function _applyDragDrawerThemeAndMode(target) {
+    if (!dragDrawerHost || !dragDrawerHost.isConnected || !dragDrawerHost.shadowRoot) return;
+    const panel = _getDrawerPanel();
+    const effectiveTheme = resolveEffectiveDrawerTheme();
+    const isBottom = dragSaveMode === "bottom";
+
+    _clearPanelInlinePosition(panel);
+    _setElementDataAttr(dragDrawerHost, "mode", dragSaveMode);
+    _setElementDataAttr(dragDrawerHost, "theme", effectiveTheme);
+
+    if (panel) {
+      panel.className = `vp-drawer ${isBottom ? "vp-mode-bottom" : "vp-mode-popup"} ${effectiveTheme === "light" ? "vp-theme-light" : "vp-theme-dark"}`;
+      _setElementDataAttr(panel, "mode", dragSaveMode);
+      _setElementDataAttr(panel, "theme", effectiveTheme);
+    }
+
+    if (isBottom) {
+      _setElementDataAttr(dragDrawerHost, "placement", "bottom");
+      if (panel) {
+        _setElementDataAttr(panel, "placement", "bottom");
+      }
+      return;
+    }
+
+    const estHeight = Math.min(440, 220 + Math.min(cachedImageFolders.length, 6) * 34);
+    const pos = computePopupDrawerPosition(
+      target ? target.anchorRect : null,
+      target ? { x: target.clientX, y: target.clientY } : null,
+      { width: POPUP_PANEL_WIDTH, height: estHeight },
+      null
+    );
+    _setElementDataAttr(dragDrawerHost, "placement", pos.placement);
+    if (panel) {
+      _setElementDataAttr(panel, "placement", pos.placement);
+      if (panel.style) {
+        panel.style.left = `${pos.left}px`;
+        panel.style.top = `${pos.top}px`;
+      }
+    }
+  }
+
+  function openDragSaveDrawer(target) {
+    if (dragSaveMode === "off" || !target || !target.url) return;
+    activeDraggedTarget = target;
+    pendingCreateTarget = null;
+    dragDrawerPinnedForCreate = false;
+    dragFilterText = "";
+
+    if (!dragDrawerHost || !dragDrawerHost.isConnected) {
+      dragDrawerHost = document.createElement("div");
+      dragDrawerHost.id = DRAG_SAVE_HOST_ID;
+      dragDrawerHost.style.cssText =
+        "all:initial;position:fixed;top:0;left:0;width:0;height:0;overflow:visible;z-index:2147483647;pointer-events:none;font-family:'Microsoft JhengHei UI','Noto Sans TC','Segoe UI',sans-serif;";
+      const shadow = dragDrawerHost.attachShadow({ mode: "open" });
+      shadow.innerHTML = `
+        <style>
+          * { box-sizing: border-box; }
+          #vtpulse-drag-drawer {
+            --vp-bg: rgba(13, 20, 36, 0.92);
+            --vp-border: rgba(56, 189, 248, 0.36);
+            --vp-shadow: 0 20px 50px rgba(2, 6, 23, 0.60), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+            --vp-fg: #e2e8f0;
+            --vp-fg-strong: #f8fafc;
+            --vp-muted: #94a3b8;
+            --vp-divider: rgba(148, 163, 184, 0.16);
+            --vp-item-bg: rgba(30, 41, 59, 0.68);
+            --vp-item-border: rgba(148, 163, 184, 0.16);
+            --vp-item-hover-bg: rgba(37, 99, 235, 0.42);
+            --vp-item-hover-border: #60a5fa;
+            --vp-item-hover-fg: #ffffff;
+            --vp-input-bg: rgba(15, 23, 42, 0.78);
+            --vp-input-border: rgba(148, 163, 184, 0.28);
+            --vp-root-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.22), rgba(99, 102, 241, 0.18));
+            --vp-root-border: rgba(56, 189, 248, 0.40);
+            --vp-root-hover-bg: linear-gradient(135deg, rgba(14, 165, 233, 0.44), rgba(99, 102, 241, 0.34));
+            --vp-kind-bg: rgba(14, 165, 233, 0.22);
+            --vp-kind-fg: #bae6fd;
+            --vp-kind-border: rgba(56, 189, 248, 0.35);
+            --vp-new-bg: rgba(16, 185, 129, 0.16);
+            --vp-new-border: rgba(52, 211, 153, 0.38);
+            --vp-new-fg: #a7f3d0;
+            --vp-new-hover-bg: rgba(16, 185, 129, 0.34);
+            --vp-new-hover-fg: #ecfdf5;
+            --vp-create-bg: rgba(15, 23, 42, 0.90);
+            --vp-cancel-bg: #334155;
+            --vp-cancel-fg: #e2e8f0;
+            --vp-thumb-bg: #0f172a;
+            --vp-dot-default: #94a3b8;
+            position: fixed;
+            z-index: 2147483647;
+            pointer-events: auto;
+            width: 268px;
+            max-height: 78vh;
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            padding: 12px;
+            color: var(--vp-fg);
+            background: var(--vp-bg);
+            backdrop-filter: blur(18px) saturate(145%);
+            -webkit-backdrop-filter: blur(18px) saturate(145%);
+            border: 1px solid var(--vp-border);
+            border-radius: 16px;
+            box-shadow: var(--vp-shadow);
+            font-size: 12.5px;
+            line-height: 1.4;
+          }
+          #vtpulse-drag-drawer[data-theme="light"] {
+            --vp-bg: rgba(255, 255, 255, 0.95);
+            --vp-border: rgba(148, 163, 184, 0.45);
+            --vp-shadow: 0 16px 40px rgba(15, 23, 42, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.9);
+            --vp-fg: #1e293b;
+            --vp-fg-strong: #0f172a;
+            --vp-muted: #64748b;
+            --vp-divider: rgba(203, 213, 225, 0.7);
+            --vp-item-bg: #f8fafc;
+            --vp-item-border: #e2e8f0;
+            --vp-item-hover-bg: #dbeafe;
+            --vp-item-hover-border: #3b82f6;
+            --vp-item-hover-fg: #1d4ed8;
+            --vp-input-bg: #ffffff;
+            --vp-input-border: #cbd5e1;
+            --vp-root-bg: linear-gradient(135deg, #eff6ff, #eef2ff);
+            --vp-root-border: #93c5fd;
+            --vp-root-hover-bg: linear-gradient(135deg, #dbeafe, #e0e7ff);
+            --vp-kind-bg: #e0f2fe;
+            --vp-kind-fg: #0369a1;
+            --vp-kind-border: #7dd3fc;
+            --vp-new-bg: #ecfdf5;
+            --vp-new-border: #6ee7b7;
+            --vp-new-fg: #047857;
+            --vp-new-hover-bg: #d1fae5;
+            --vp-new-hover-fg: #065f46;
+            --vp-create-bg: #f8fafc;
+            --vp-cancel-bg: #e2e8f0;
+            --vp-cancel-fg: #334155;
+            --vp-thumb-bg: #e2e8f0;
+            --vp-dot-default: #64748b;
+          }
+          .vp-head {
+            display: flex;
+            align-items: center;
+            gap: 8px;
+            padding-bottom: 8px;
+            border-bottom: 1px solid var(--vp-divider);
+          }
+          .vp-thumb {
+            width: 38px;
+            height: 38px;
+            border-radius: 9px;
+            object-fit: cover;
+            background: var(--vp-thumb-bg);
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            flex-shrink: 0;
+          }
+          .vp-head-meta {
+            display: flex;
+            flex-direction: column;
+            gap: 3px;
+            min-width: 0;
+            flex: 1;
+          }
+          .vp-badge-row {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+          }
+          .vp-dot {
+            width: 7px;
+            height: 7px;
+            border-radius: 999px;
+            background: #38bdf8;
+            box-shadow: 0 0 8px rgba(56, 189, 248, 0.85);
+            flex-shrink: 0;
+          }
+          .vp-badge {
+            font-weight: 700;
+            font-size: 12.5px;
+            color: var(--vp-fg-strong);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+          }
+          .vp-kind {
+            display: inline-block;
+            align-self: flex-start;
+            padding: 1px 7px;
+            border-radius: 999px;
+            font-size: 10.5px;
+            font-weight: 700;
+            color: var(--vp-kind-fg);
+            background: var(--vp-kind-bg);
+            border: 1px solid var(--vp-kind-border);
+          }
+          .vp-close {
+            border: 0;
+            background: transparent;
+            color: var(--vp-muted);
+            cursor: pointer;
+            font-size: 16px;
+            line-height: 1;
+            padding: 2px 5px;
+            border-radius: 6px;
+            flex-shrink: 0;
+          }
+          .vp-close:hover {
+            color: var(--vp-fg-strong);
+            background: rgba(148, 163, 184, 0.18);
+          }
+          .vp-middle {
+            display: flex;
+            flex-direction: column;
+            gap: 8px;
+            min-width: 0;
+          }
+          .vp-root-slot {
+            padding: 9px 11px;
+            border-radius: 10px;
+            background: var(--vp-root-bg);
+            border: 1px solid var(--vp-root-border);
+            color: var(--vp-fg-strong);
+            font-weight: 600;
+            cursor: pointer;
+            transition: transform .12s, background .12s, border-color .12s;
+            white-space: nowrap;
+          }
+          .vp-root-slot.is-over, .vp-root-slot:hover {
+            background: var(--vp-root-hover-bg);
+            border-color: #38bdf8;
+            transform: translateY(-1px);
+          }
+          .vp-search {
+            width: 100%;
+            padding: 6px 9px;
+            border-radius: 8px;
+            border: 1px solid var(--vp-input-border);
+            background: var(--vp-input-bg);
+            color: var(--vp-fg-strong);
+            font-size: 12px;
+            outline: none;
+          }
+          .vp-search:focus {
+            border-color: #38bdf8;
+          }
+          .vp-folder-list {
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            max-height: 230px;
+            overflow-y: auto;
+            padding-right: 2px;
+          }
+          .vp-folder-item {
+            display: flex;
+            align-items: center;
+            gap: 7px;
+            padding: 7px 10px;
+            border-radius: 9px;
+            background: var(--vp-item-bg);
+            border: 1px solid var(--vp-item-border);
+            color: var(--vp-fg);
+            cursor: pointer;
+            transition: transform .1s, background .1s, border-color .1s;
+            min-width: 0;
+          }
+          .vp-folder-item.is-over, .vp-folder-item:hover {
+            background: var(--vp-item-hover-bg);
+            border-color: var(--vp-item-hover-border);
+            color: var(--vp-item-hover-fg);
+            transform: translateY(-1px);
+          }
+          .vp-folder-dot {
+            width: 9px;
+            height: 9px;
+            border-radius: 3px;
+            background: var(--vp-dot-default);
+            box-shadow: inset 0 0 0 1px rgba(0, 0, 0, 0.16);
+            flex-shrink: 0;
+          }
+          .vp-folder-label {
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+          }
+          .vp-empty {
+            text-align: center;
+            color: var(--vp-muted);
+            font-size: 11.5px;
+            padding: 12px 6px;
+          }
+          .vp-actions {
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+            flex-shrink: 0;
+          }
+          .vp-new-slot {
+            padding: 8px 10px;
+            border-radius: 10px;
+            background: var(--vp-new-bg);
+            border: 1px solid var(--vp-new-border);
+            color: var(--vp-new-fg);
+            font-weight: 600;
+            text-align: center;
+            cursor: pointer;
+            white-space: nowrap;
+            transition: background .12s, border-color .12s;
+          }
+          .vp-new-slot.is-over, .vp-new-slot:hover {
+            background: var(--vp-new-hover-bg);
+            border-color: #34d399;
+            color: var(--vp-new-hover-fg);
+          }
+          .vp-create-box {
+            display: none;
+            flex-direction: column;
+            gap: 6px;
+            padding: 8px;
+            border-radius: 10px;
+            background: var(--vp-create-bg);
+            border: 1px solid rgba(52, 211, 153, 0.48);
+          }
+          .vp-new-input {
+            width: 100%;
+            padding: 6px 8px;
+            border-radius: 7px;
+            border: 1px solid var(--vp-input-border);
+            background: var(--vp-input-bg);
+            color: var(--vp-fg-strong);
+            font-size: 12px;
+            outline: none;
+          }
+          .vp-new-input:focus {
+            border-color: #34d399;
+          }
+          .vp-create-actions {
+            display: flex;
+            gap: 6px;
+          }
+          .vp-create-confirm, .vp-create-cancel {
+            flex: 1;
+            border: 0;
+            border-radius: 7px;
+            padding: 6px 8px;
+            font-size: 12px;
+            font-weight: 600;
+            cursor: pointer;
+          }
+          .vp-create-confirm {
+            background: #059669;
+            color: #ffffff;
+          }
+          .vp-create-cancel {
+            background: var(--vp-cancel-bg);
+            color: var(--vp-cancel-fg);
+          }
+          .vp-close-bottom {
+            display: none;
+          }
+
+          /* 置底精簡橫向快存列（高權重 ID + 屬性選擇器覆蓋基礎直式卡片） */
+          #vtpulse-drag-drawer[data-mode="bottom"] {
+            position: fixed;
+            left: 50%;
+            bottom: 16px;
+            top: auto;
+            right: auto;
+            transform: translateX(-50%);
+            width: min(92vw, 760px);
+            max-width: calc(100vw - 24px);
+            max-height: none;
+            flex-direction: row;
+            align-items: center;
+            gap: 10px;
+            padding: 9px 12px;
+            border-radius: 16px;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-head {
+            padding-bottom: 0;
+            padding-right: 10px;
+            border-bottom: 0;
+            border-right: 1px solid var(--vp-divider);
+            flex-shrink: 0;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-badge-row {
+            display: none;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-head .vp-close {
+            display: none;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-middle {
+            flex: 1;
+            min-width: 0;
+            flex-direction: row;
+            align-items: center;
+            gap: 6px;
+            overflow-x: auto;
+            padding: 2px 0;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-search {
+            display: none;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-root-slot {
+            padding: 6px 11px;
+            border-radius: 999px;
+            font-size: 12px;
+            flex-shrink: 0;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-folder-list {
+            flex-direction: row;
+            align-items: center;
+            flex-wrap: nowrap;
+            gap: 6px;
+            max-height: none;
+            overflow: visible;
+            padding-right: 0;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-folder-item.vp-pill {
+            padding: 6px 11px;
+            border-radius: 999px;
+            font-size: 12px;
+            flex-shrink: 0;
+            max-width: 210px;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-actions {
+            flex-direction: row;
+            align-items: center;
+            gap: 6px;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-new-slot {
+            padding: 6px 11px;
+            border-radius: 999px;
+            font-size: 12px;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-create-box {
+            flex-direction: row;
+            align-items: center;
+            padding: 4px 6px;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-new-input {
+            width: 170px;
+          }
+          #vtpulse-drag-drawer[data-mode="bottom"] .vp-close-bottom {
+            display: inline-flex;
+          }
+        </style>
+        <div id="vtpulse-drag-drawer" class="vp-drawer vp-mode-popup vp-theme-dark" data-mode="popup" data-theme="dark" role="region" aria-label="VTPulse Quick Save">
+          <div class="vp-head">
+            <img class="vp-thumb" alt="" />
+            <div class="vp-head-meta">
+              <div class="vp-badge-row">
+                <span class="vp-dot"></span>
+                <span class="vp-badge"></span>
+              </div>
+              <span class="vp-kind"></span>
+            </div>
+            <button class="vp-close" type="button" aria-label="Close">×</button>
+          </div>
+          <div class="vp-middle">
+            <div class="vp-root-slot" data-folder=""></div>
+            <input class="vp-search" type="text" autocomplete="off" />
+            <div class="vp-folder-list"></div>
+          </div>
+          <div class="vp-actions">
+            <div class="vp-new-slot"></div>
+            <div class="vp-create-box">
+              <input class="vp-new-input" type="text" autocomplete="off" />
+              <div class="vp-create-actions">
+                <button class="vp-create-confirm" type="button"></button>
+                <button class="vp-create-cancel" type="button"></button>
+              </div>
+            </div>
+            <button class="vp-close vp-close-bottom" type="button" aria-label="Close">×</button>
+          </div>
+        </div>`;
+
+      const rootSlot = shadow.querySelector(".vp-root-slot");
+      _bindDropZone(rootSlot, () => {
+        const snap = activeDraggedTarget || pendingCreateTarget;
+        closeDragSaveDrawer();
+        saveTargetToFolder(snap, "");
+      });
+      rootSlot.addEventListener("click", () => {
+        const snap = activeDraggedTarget || pendingCreateTarget;
+        if (!snap) return;
+        closeDragSaveDrawer();
+        saveTargetToFolder(snap, "");
+      });
+
+      const newSlot = shadow.querySelector(".vp-new-slot");
+      _bindDropZone(newSlot, () => {
+        _enterDrawerCreateMode(shadow, activeDraggedTarget);
+      });
+      newSlot.addEventListener("click", () => {
+        _enterDrawerCreateMode(shadow, activeDraggedTarget);
+      });
+
+      const searchInput = shadow.querySelector(".vp-search");
+      searchInput.addEventListener("input", () => {
+        dragFilterText = String(searchInput.value || "");
+        _renderDragDrawerFolders();
+      });
+
+      const newInput = shadow.querySelector(".vp-new-input");
+      newInput.addEventListener("keydown", (e) => {
+        if (e && e.key === "Enter") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          submitNewFolderAndSave(newInput.value, pendingCreateTarget || activeDraggedTarget);
+        } else if (e && e.key === "Escape") {
+          if (typeof e.preventDefault === "function") e.preventDefault();
+          closeDragSaveDrawer();
+        }
+      });
+
+      shadow.querySelector(".vp-create-confirm").addEventListener("click", () => {
+        submitNewFolderAndSave(newInput.value, pendingCreateTarget || activeDraggedTarget);
+      });
+      shadow.querySelector(".vp-create-cancel").addEventListener("click", () => {
+        closeDragSaveDrawer();
+      });
+      shadow.querySelector(".vp-close").addEventListener("click", () => {
+        closeDragSaveDrawer();
+      });
+      const closeBottomBtn = shadow.querySelector(".vp-close-bottom");
+      if (closeBottomBtn) {
+        closeBottomBtn.addEventListener("click", () => {
+          closeDragSaveDrawer();
+        });
+      }
+
+      document.documentElement.appendChild(dragDrawerHost);
+    }
+
+    const sr = dragDrawerHost.shadowRoot;
+    const thumb = sr.querySelector(".vp-thumb");
+    if (thumb) {
+      thumb.src = target.previewUrl || target.url;
+      thumb.setAttribute("src", target.previewUrl || target.url);
+    }
+    const createBox = sr.querySelector(".vp-create-box");
+    const newSlot = sr.querySelector(".vp-new-slot");
+    const searchInput = sr.querySelector(".vp-search");
+    if (createBox && createBox.style) createBox.style.display = "none";
+    if (newSlot && newSlot.style) newSlot.style.display = "block";
+    if (searchInput) searchInput.value = "";
+
+    _applyDragDrawerThemeAndMode(target);
+    applyDragDrawerI18n();
+    _armDragAutoCloseTimer(20000);
+  }
+
+  function refreshImageFoldersSilently() {
+    if (!isExtensionContextAlive()) return;
+    send("bridge.get_media_folders", { scope: "image" }).then((res) => {
+      if (res && res.ok && Array.isArray(res.folders)) {
+        cachedImageFolders = _normalizeFolderCacheList(res.folders);
+        if (res.folder_colors && typeof res.folder_colors === "object") {
+          cachedImageFolderColors = _normalizeFolderColorsCache(res.folder_colors);
+        }
+        if (dragDrawerHost && dragDrawerHost.isConnected) {
+          _renderDragDrawerFolders();
+        }
+      }
+    }).catch(() => {});
+  }
+
+  document.addEventListener("dragstart", (event) => {
+    if (dragSaveMode === "off") return;
+    const target = extractDraggedImageTarget(event);
+    if (!target) return;
+    openDragSaveDrawer(target);
+    refreshImageFoldersSilently();
+  }, true);
+
+  document.addEventListener("dragend", () => {
+    if (dragDrawerHost && dragDrawerHost.isConnected && !dragDrawerPinnedForCreate) {
+      closeDragSaveDrawer();
+    }
+  }, true);
+
+  if (typeof window !== "undefined") {
+    window.__vtpulseDragSave = {
+      upgradeDraggedImageUrl,
+      extractDraggedImageTarget,
+      openDragSaveDrawer,
+      closeDragSaveDrawer,
+      saveTargetToFolder,
+      submitNewFolderAndSave,
+      computePopupDrawerPosition,
+      sanitizeFolderColorHex,
+      normalizeDragSaveMode,
+      normalizeDragDrawerTheme,
+      resolveEffectiveDrawerTheme,
+      isDrawerOpen: () => Boolean(dragDrawerHost && dragDrawerHost.isConnected),
+      getDrawerHost: () => dragDrawerHost,
+      getDrawerPanel: _getDrawerPanel,
+      getCachedFolders: () => cachedImageFolders.slice(),
+      getCachedFolderColors: () => ({ ...cachedImageFolderColors }),
+      setCachedFolderColors: (map) => {
+        cachedImageFolderColors = _normalizeFolderColorsCache(map);
+        if (dragDrawerHost && dragDrawerHost.isConnected) _renderDragDrawerFolders();
+      },
+      getMode: () => dragSaveMode,
+      setMode: (mode) => {
+        dragSaveMode = normalizeDragSaveMode(mode);
+        if (dragSaveMode === "off") {
+          closeDragSaveDrawer();
+        } else if (dragDrawerHost && dragDrawerHost.isConnected) {
+          _applyDragDrawerThemeAndMode(activeDraggedTarget);
+          _renderDragDrawerFolders();
+        }
+      },
+      getTheme: () => dragDrawerTheme,
+      setTheme: (theme) => {
+        dragDrawerTheme = normalizeDragDrawerTheme(theme);
+        if (dragDrawerHost && dragDrawerHost.isConnected) {
+          _applyDragDrawerThemeAndMode(activeDraggedTarget);
+        }
+      },
+      setEnabled: (flag) => {
+        dragSaveMode = flag ? (dragSaveMode === "off" ? "popup" : dragSaveMode) : "off";
+        if (dragSaveMode === "off") closeDragSaveDrawer();
+      }
+    };
+  }
+
+  function _applyLiveDragSettingsUpdate(nextMode, nextTheme) {
+    let modeChanged = false;
+    let themeChanged = false;
+    if (typeof nextMode === "string") {
+      const normMode = normalizeDragSaveMode(nextMode);
+      if (normMode !== dragSaveMode) {
+        dragSaveMode = normMode;
+        modeChanged = true;
+      }
+      if (dragSaveMode === "off") {
+        closeDragSaveDrawer();
+        return;
+      }
+    }
+    if (typeof nextTheme === "string") {
+      const normTheme = normalizeDragDrawerTheme(nextTheme);
+      if (normTheme !== dragDrawerTheme) {
+        dragDrawerTheme = normTheme;
+        themeChanged = true;
+      }
+    }
+    if ((modeChanged || themeChanged) && dragDrawerHost && dragDrawerHost.isConnected) {
+      _applyDragDrawerThemeAndMode(activeDraggedTarget);
+      if (modeChanged) _renderDragDrawerFolders();
+    }
+  }
+
+  // 載入時主動讀取目前語系、收藏模式、外觀主題與資料夾／顏色快取，並向 background.js 拉取最新語系
   if (isExtensionContextAlive()) {
-    safeStorageGet({ uiLang: "zh-TW" }).then((st) => {
-      syncContentLanguage(st.uiLang || "zh-TW");
+    safeStorageGet([
+      "uiLang",
+      "vtpulseDragSaveMode",
+      "vtpulseDragDrawerTheme",
+      "vtpulseDragSaveEnabled",
+      "dragImageSaveEnabled",
+      IMAGE_FOLDERS_CACHE_KEY,
+      IMAGE_FOLDER_COLORS_CACHE_KEY
+    ]).then((st) => {
+      const data = st && typeof st === "object" ? st : {};
+      syncContentLanguage(data.uiLang || "zh-TW");
+      dragSaveMode = normalizeDragSaveMode(
+        data.vtpulseDragSaveMode,
+        data.vtpulseDragSaveEnabled,
+        data.dragImageSaveEnabled
+      );
+      dragDrawerTheme = normalizeDragDrawerTheme(data.vtpulseDragDrawerTheme);
+      cachedImageFolders = _normalizeFolderCacheList(data[IMAGE_FOLDERS_CACHE_KEY]);
+      cachedImageFolderColors = _normalizeFolderColorsCache(data[IMAGE_FOLDER_COLORS_CACHE_KEY]);
     }).catch(() => {});
     try {
       chrome.runtime.sendMessage({ type: "bridge.status" }).then((detail) => {
@@ -967,12 +2368,46 @@
     } catch (_err) {}
   }
 
-  // 監聽主程式或彈窗觸發的語系變更，免重整網頁即刻重繪所有注入元件
+  // 監聽主程式或彈窗觸發的語系、收藏模式、主題與資料夾／顏色快取變更，免重整網頁即刻套用
   if (isExtensionContextAlive() && chrome.storage && chrome.storage.onChanged) {
     try {
       chrome.storage.onChanged.addListener((changes, areaName) => {
-        if (areaName === "local" && changes.uiLang && changes.uiLang.newValue) {
+        if (areaName !== "local" || !changes) return;
+        if (changes.uiLang && changes.uiLang.newValue) {
           syncContentLanguage(changes.uiLang.newValue);
+        }
+        if (Object.prototype.hasOwnProperty.call(changes, "vtpulseDragSaveMode")) {
+          _applyLiveDragSettingsUpdate(changes.vtpulseDragSaveMode.newValue, undefined);
+        } else if (
+          Object.prototype.hasOwnProperty.call(changes, "vtpulseDragSaveEnabled") ||
+          Object.prototype.hasOwnProperty.call(changes, "dragImageSaveEnabled")
+        ) {
+          const vtpVal = Object.prototype.hasOwnProperty.call(changes, "vtpulseDragSaveEnabled")
+            ? changes.vtpulseDragSaveEnabled.newValue
+            : undefined;
+          const legacyVal = Object.prototype.hasOwnProperty.call(changes, "dragImageSaveEnabled")
+            ? changes.dragImageSaveEnabled.newValue
+            : undefined;
+          if (vtpVal === false || legacyVal === false) {
+            _applyLiveDragSettingsUpdate("off", undefined);
+          } else if ((vtpVal === true || legacyVal === true) && dragSaveMode === "off") {
+            _applyLiveDragSettingsUpdate("popup", undefined);
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(changes, "vtpulseDragDrawerTheme")) {
+          _applyLiveDragSettingsUpdate(undefined, changes.vtpulseDragDrawerTheme.newValue);
+        }
+        if (Object.prototype.hasOwnProperty.call(changes, IMAGE_FOLDERS_CACHE_KEY)) {
+          cachedImageFolders = _normalizeFolderCacheList(changes[IMAGE_FOLDERS_CACHE_KEY].newValue);
+          if (dragDrawerHost && dragDrawerHost.isConnected) {
+            _renderDragDrawerFolders();
+          }
+        }
+        if (Object.prototype.hasOwnProperty.call(changes, IMAGE_FOLDER_COLORS_CACHE_KEY)) {
+          cachedImageFolderColors = _normalizeFolderColorsCache(changes[IMAGE_FOLDER_COLORS_CACHE_KEY].newValue);
+          if (dragDrawerHost && dragDrawerHost.isConnected) {
+            _renderDragDrawerFolders();
+          }
         }
       });
     } catch (_err) {}
@@ -980,8 +2415,11 @@
   if (isExtensionContextAlive()) {
     try {
       chrome.runtime.onMessage.addListener((message) => {
-        if (message && message.type === "vtpulse.langChanged" && message.uiLang) {
+        if (!message || typeof message.type !== "string") return;
+        if (message.type === "vtpulse.langChanged" && message.uiLang) {
           syncContentLanguage(message.uiLang);
+        } else if (message.type === "vtpulse.dragSettingsChanged") {
+          _applyLiveDragSettingsUpdate(message.mode, message.theme);
         }
       });
     } catch (_err) {}

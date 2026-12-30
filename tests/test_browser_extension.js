@@ -28,6 +28,7 @@ class FakeElement {
     };
     this.id = "";
     this.attributes = {};
+    this.dataset = {};
   }
 
   set innerHTML(val) {
@@ -35,7 +36,12 @@ class FakeElement {
   }
 
   setAttribute(name, value) {
-    this.attributes[name] = String(value);
+    const strVal = String(value);
+    this.attributes[name] = strVal;
+    if (name.startsWith("data-")) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+      this.dataset[camel] = strVal;
+    }
   }
 
   attachShadow() {
@@ -63,9 +69,12 @@ class FakeElement {
 class FakeShadowRoot {
   constructor() {
     this.elements = new Map();
+    this.rawHTML = "";
   }
 
-  set innerHTML(_value) {}
+  set innerHTML(value) {
+    this.rawHTML = String(value || "");
+  }
 
   querySelector(selector) {
     if (!this.elements.has(selector)) {
@@ -74,6 +83,30 @@ class FakeShadowRoot {
     }
     return this.elements.get(selector);
   }
+}
+
+function mockStorageGet(backingStore, keys) {
+  if (Array.isArray(keys)) {
+    const out = {};
+    for (const k of keys) {
+      if (Object.prototype.hasOwnProperty.call(backingStore, k)) {
+        out[k] = backingStore[k];
+      }
+    }
+    return out;
+  }
+  if (typeof keys === "string") {
+    return Object.prototype.hasOwnProperty.call(backingStore, keys) ? { [keys]: backingStore[keys] } : {};
+  }
+  if (keys && typeof keys === "object") {
+    const out = {};
+    for (const [k, defVal] of Object.entries(keys)) {
+      if (defVal === undefined) continue;
+      out[k] = Object.prototype.hasOwnProperty.call(backingStore, k) ? backingStore[k] : defVal;
+    }
+    return out;
+  }
+  return Object.assign({}, backingStore);
 }
 
 function makeEnvironment(url, videoTime, seed, live, bridgeConnected, trimResponse) {
@@ -112,7 +145,7 @@ function makeEnvironment(url, videoTime, seed, live, bridgeConnected, trimRespon
     },
     storage: {
       local: {
-        async get(defaults) { return Object.assign({}, defaults || {}, storage); },
+        async get(defaults) { return mockStorageGet(storage, defaults); },
         async set(values) { Object.assign(storage, values); },
       },
       onChanged: { addListener() {} },
@@ -1613,6 +1646,757 @@ async function run() {
     assert.strictEqual(popupJs.indexOf("refreshDetectedMediaBtn"), -1, "popup.js should not reference refreshDetectedMediaBtn");
     assert.strictEqual(popupHtml.indexOf("resetUrlBtn"), -1, "popup.html should not contain resetUrlBtn");
     assert.strictEqual(popupJs.indexOf("resetUrlBtn"), -1, "popup.js should not reference resetUrlBtn");
+    assert.strictEqual(popupHtml.indexOf("dragImageSaveToggle"), -1, "popup.html should remove legacy dragImageSaveToggle from main view");
+    assert.strictEqual(popupHtml.indexOf("dragImageSaveLabel"), -1, "popup.html should remove legacy dragImageSaveLabel from main view");
+    assert.ok(popupHtml.includes('id="openCollectionSettings"'), "popup.html should contain openCollectionSettings button");
+    assert.ok(popupHtml.includes('id="collectionSettingsView"'), "popup.html should contain collectionSettingsView subview");
+    assert.ok(popupHtml.includes('id="dragModePopupCard"'), "popup.html should contain dragModePopupCard");
+    assert.ok(popupHtml.includes('id="dragModeBottomCard"'), "popup.html should contain dragModeBottomCard");
+    assert.ok(popupHtml.includes('id="dragModeOffCard"'), "popup.html should contain dragModeOffCard");
+    assert.ok(popupHtml.includes('id="dragThemeSystemCard"'), "popup.html should contain dragThemeSystemCard");
+    assert.ok(popupHtml.includes('id="dragThemeLightCard"'), "popup.html should contain dragThemeLightCard");
+    assert.ok(popupHtml.includes('id="dragThemeDarkCard"'), "popup.html should contain dragThemeDarkCard");
+  }
+
+  // --- 第二階段：網頁拖曳圖片／頭像快存至分頁 5 實體資料夾（僅圖片／頭像觸發、原圖升格、投遞與新增資料夾、開關停用） ---
+  {
+    const dragSent = [];
+    const dragStorage = {
+      dragImageSaveEnabled: true,
+      vtpulseImageFoldersCache: ["熙歌", "Hololive / 熙歌"],
+    };
+    const storageChangedListeners = [];
+    const dragDocListeners = {};
+    const dragHtml = new FakeElement("html");
+    let currentSelectionText = "";
+    const dragLocation = {
+      href: "https://x.com/vtuber_demo/status/123456",
+      hostname: "x.com",
+      pathname: "/vtuber_demo/status/123456",
+    };
+    const dragWindow = {
+      getSelection: () => ({ toString: () => currentSelectionText }),
+      VTPulseI18n: {
+        setLang() {},
+        t(key, values) {
+          const args = Object.entries(values || {}).map(([k, v]) => `${k}=${v}`).join(",");
+          return args ? `${key} ${args}` : key;
+        },
+      },
+    };
+    const dragCtx = {
+      chrome: {
+        runtime: {
+          id: "test-drag-save",
+          lastError: null,
+          onMessage: { addListener() {} },
+          sendMessage(message, callback) {
+            dragSent.push(message);
+            let resp = { ok: true };
+            if (message.type === "bridge.get_media_folders") {
+              resp = { ok: true, scope: "image", folders: ["熙歌", "Hololive / 熙歌", "表情包"] };
+            } else if (message.type === "bridge.create_media_folder") {
+              resp = {
+                ok: true,
+                scope: "image",
+                folder: message.payload.folder,
+                folders: ["熙歌", "Hololive / 熙歌", "表情包", message.payload.folder],
+              };
+            } else if (message.type === "bridge.save_dragged_media") {
+              resp = { ok: true, message: "queued" };
+            }
+            if (callback) callback(resp);
+            return Promise.resolve(resp);
+          },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return mockStorageGet(dragStorage, defaults); },
+            async set(values) { Object.assign(dragStorage, values); },
+          },
+          onChanged: { addListener(fn) { storageChangedListeners.push(fn); } },
+        },
+      },
+      document: {
+        title: "Drag Save Test",
+        documentElement: dragHtml,
+        addEventListener(type, fn) { dragDocListeners[type] = fn; },
+        createElement(tag) { return new FakeElement(tag); },
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+      },
+      window: dragWindow,
+      navigator: { userAgent: "Mozilla/5.0 DragTest/131.0" },
+      location: dragLocation,
+      URL, Date, Math, Number, String, Object, Array, Set, Promise, console,
+      setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      getComputedStyle: () => ({ display: "block" }),
+    };
+    vm.runInNewContext(contentSource, dragCtx, { filename: "content.js" });
+    await new Promise((r) => setImmediate(r));
+    const api = dragWindow.__vtpulseDragSave;
+    assert.ok(api, "content.js must expose __vtpulseDragSave for testing");
+
+    // 1. 原圖升格：X/Twitter media (name=orig + 保留 format)、X 頭像、YouTube 頭像 (=s0)、Twitch 頭像 (600x600) 與紫色 Logo 過濾
+    const xUp = api.upgradeDraggedImageUrl("https://pbs.twimg.com/media/AbCdEfG?format=png&name=small");
+    assert.strictEqual(xUp.url, "https://pbs.twimg.com/media/AbCdEfG?format=png&name=orig");
+    assert.strictEqual(xUp.kind, "image");
+
+    const xLegacy = api.upgradeDraggedImageUrl("https://pbs.twimg.com/media/AbCdEfG.jpg:large");
+    assert.strictEqual(xLegacy.url, "https://pbs.twimg.com/media/AbCdEfG.jpg?name=orig");
+
+    const xAvatar = api.upgradeDraggedImageUrl("https://pbs.twimg.com/profile_images/12345/pic_normal.jpg");
+    assert.strictEqual(xAvatar.url, "https://pbs.twimg.com/profile_images/12345/pic.jpg");
+    assert.strictEqual(xAvatar.kind, "avatar");
+
+    const ytUp1 = api.upgradeDraggedImageUrl("https://yt3.ggpht.com/ytc/demo_avatar=s176-c-k-c0x00ffffff-no-rj");
+    assert.strictEqual(ytUp1.url, "https://yt3.ggpht.com/ytc/demo_avatar=s0");
+    assert.strictEqual(ytUp1.kind, "avatar");
+
+    const ytUp2 = api.upgradeDraggedImageUrl("https://yt3.googleusercontent.com/abc123=s88-c-k-c0x00ffffff-no-rj");
+    assert.strictEqual(ytUp2.url, "https://yt3.googleusercontent.com/abc123=s0");
+    assert.strictEqual(ytUp2.kind, "avatar");
+
+    const twUp = api.upgradeDraggedImageUrl(
+      "https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-70x70.png",
+      { channel: "cygnus_vt" }
+    );
+    assert.strictEqual(twUp.url, "https://static-cdn.jtvnw.net/jtv_user_pictures/abc-profile_image-600x600.png");
+    assert.strictEqual(twUp.kind, "avatar");
+    assert.strictEqual(twUp.customFilename, "twitch_cygnus_vt_avatar");
+
+    assert.strictEqual(
+      api.upgradeDraggedImageUrl("https://static-cdn.jtvnw.net/ttv-static-metadata/twitch_logo_share.png"),
+      null,
+      "Twitch generic purple logo must be rejected"
+    );
+    assert.strictEqual(api.upgradeDraggedImageUrl("data:image/png;base64,AAAA"), null, "data: URL must be rejected");
+    assert.strictEqual(api.upgradeDraggedImageUrl("blob:https://x.com/1234"), null, "blob: URL must be rejected");
+
+    // 2. 僅圖片／頭像觸發：純文字、一般純文字超連結、影片、極小 <24px 圖示均不得觸發
+    assert.strictEqual(api.extractDraggedImageTarget({ target: { nodeType: 3, textContent: "hello" } }), null);
+    assert.strictEqual(
+      api.extractDraggedImageTarget({ target: { tagName: "A", href: "https://example.com", querySelectorAll: () => [], querySelector: () => null } }),
+      null,
+      "Plain text link must not trigger drag drawer"
+    );
+    assert.strictEqual(
+      api.extractDraggedImageTarget({ target: { tagName: "VIDEO", src: "https://example.com/v.mp4" } }),
+      null,
+      "Video element must not trigger drag drawer"
+    );
+    assert.strictEqual(
+      api.extractDraggedImageTarget({
+        target: { tagName: "IMG", src: "https://example.com/icon.png", naturalWidth: 16, naturalHeight: 16 },
+      }),
+      null,
+      "Tiny decorative <24px icon must not trigger drag drawer"
+    );
+    currentSelectionText = "selected text";
+    assert.strictEqual(
+      api.extractDraggedImageTarget({
+        target: { tagName: "DIV", querySelectorAll: () => [{ tagName: "IMG", src: "https://example.com/a.png", naturalWidth: 400, naturalHeight: 400 }], querySelector: () => null },
+      }),
+      null,
+      "Selected text drag on non-img container must not trigger drawer"
+    );
+    currentSelectionText = "";
+
+    // 3. 拖曳圖片啟動抽屜、投遞既有資料夾與「新增資料夾並存入」
+    const validImg = {
+      tagName: "IMG",
+      src: "https://pbs.twimg.com/media/TestImg01?format=jpg&name=medium",
+      currentSrc: "https://pbs.twimg.com/media/TestImg01?format=jpg&name=medium",
+      naturalWidth: 1200,
+      naturalHeight: 800,
+      getAttribute: () => "",
+    };
+    dragDocListeners.dragstart({ target: validImg });
+    assert.strictEqual(api.isDrawerOpen(), true, "Dragging valid image must open drawer immediately");
+    await new Promise((r) => setImmediate(r));
+
+    const drawerHost = dragHtml.children.find((el) => el.id === "vtpulse-drag-save-host");
+    assert.ok(drawerHost && drawerHost.shadowRoot, "Drawer must mount inside Shadow DOM");
+    const folderList = drawerHost.shadowRoot.querySelector(".vp-folder-list");
+    const targetItem = folderList.children.find((el) => el.attributes && el.attributes["data-folder"] === "Hololive / 熙歌");
+    assert.ok(targetItem, "Drawer must render cached nested folder");
+    targetItem.listeners.drop({ preventDefault() {}, stopPropagation() {} });
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(api.isDrawerOpen(), false, "Dropping onto folder must close drawer immediately");
+    const saveCall1 = dragSent.find((m) => m.type === "bridge.save_dragged_media");
+    assert.ok(saveCall1, "Must send bridge.save_dragged_media on drop");
+    assert.strictEqual(saveCall1.payload.url, "https://pbs.twimg.com/media/TestImg01?format=jpg&name=orig");
+    assert.strictEqual(saveCall1.payload.folder, "Hololive / 熙歌");
+
+    // 4. 拖曳到「＋ 新增資料夾並存入」→ 呼叫 bridge.create_media_folder 後立刻 bridge.save_dragged_media
+    dragSent.length = 0;
+    dragDocListeners.dragstart({ target: validImg });
+    await new Promise((r) => setImmediate(r));
+    const drawerHost2 = dragHtml.children.find((el) => el.id === "vtpulse-drag-save-host" && el.isConnected);
+    drawerHost2.shadowRoot.querySelector(".vp-new-slot").listeners.drop({ preventDefault() {}, stopPropagation() {} });
+    // dragend 在建夾輸入狀態下不得誤關抽屜
+    dragDocListeners.dragend({});
+    assert.strictEqual(api.isDrawerOpen(), true, "Drawer pinned for new-folder input must stay open after dragend");
+    await api.submitNewFolderAndSave("Hololive / 新分類");
+    const createCall = dragSent.find((m) => m.type === "bridge.create_media_folder");
+    const saveCall2 = dragSent.find((m) => m.type === "bridge.save_dragged_media");
+    assert.ok(createCall && createCall.payload.folder === "Hololive / 新分類", "Must create new folder first");
+    assert.ok(saveCall2 && saveCall2.payload.folder === "Hololive / 新分類", "Must immediately save image into created folder");
+    assert.strictEqual(api.isDrawerOpen(), false, "Drawer must close after create & save");
+
+    // 5. Twitch 開台紅框外層穿透抓 600x600 頭像＋排除左側 side-nav
+    dragLocation.href = "https://www.twitch.tv/pekora_demo";
+    dragLocation.hostname = "www.twitch.tv";
+    dragLocation.pathname = "/pekora_demo";
+    const twAvatarNode = {
+      tagName: "IMG",
+      src: "https://static-cdn.jtvnw.net/jtv_user_pictures/pekora-profile_image-70x70.png",
+      currentSrc: "https://static-cdn.jtvnw.net/jtv_user_pictures/pekora-profile_image-70x70.png",
+      naturalWidth: 70,
+      naturalHeight: 70,
+    };
+    const twRingOverlay = {
+      tagName: "DIV",
+      parentElement: {
+        tagName: "A",
+        href: "https://www.twitch.tv/pekora_demo",
+        getAttribute: (k) => (k === "href" ? "/pekora_demo" : ""),
+        querySelectorAll: (sel) => (sel.includes("jtv_user_pictures") ? [twAvatarNode] : []),
+        parentElement: null,
+      },
+      querySelectorAll: () => [],
+    };
+    const twDragHit = api.extractDraggedImageTarget({ target: twRingOverlay });
+    assert.ok(twDragHit, "Twitch live red-ring avatar wrapper must trigger drag target");
+    assert.strictEqual(twDragHit.url, "https://static-cdn.jtvnw.net/jtv_user_pictures/pekora-profile_image-600x600.png");
+    assert.strictEqual(twDragHit.kind, "avatar");
+    assert.strictEqual(twDragHit.customFilename, "twitch_pekora_demo_avatar");
+
+    const twSideNavAvatar = {
+      tagName: "IMG",
+      src: "https://static-cdn.jtvnw.net/jtv_user_pictures/other-profile_image-70x70.png",
+      currentSrc: "https://static-cdn.jtvnw.net/jtv_user_pictures/other-profile_image-70x70.png",
+      naturalWidth: 70,
+      naturalHeight: 70,
+      parentElement: { tagName: "ASIDE", className: "side-nav", parentElement: null },
+    };
+    assert.strictEqual(api.extractDraggedImageTarget({ target: twSideNavAvatar }), null, "Twitch side-nav avatar must be excluded");
+
+    // 6. 關閉開關後不啟動抽屜，且 storage.onChanged 立即停用
+    for (const fn of storageChangedListeners) {
+      fn({ dragImageSaveEnabled: { newValue: false } }, "local");
+    }
+    dragDocListeners.dragstart({ target: validImg });
+    assert.strictEqual(api.isDrawerOpen(), false, "Disabled dragImageSaveEnabled must not open drawer");
+
+    // 7. 驗證 background.js 資料夾快取與四語鍵完整對齊
+    const i18nAll = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const i18nCheckCtx = {};
+    i18nCheckCtx.globalThis = i18nCheckCtx;
+    vm.runInNewContext(i18nAll, i18nCheckCtx, { filename: "i18n.js" });
+    const requiredDragKeys = [
+      "toggle_drag_image_save", "msg_drag_save_on", "msg_drag_save_off",
+      "drag_drawer_badge", "drag_kind_image", "drag_kind_avatar",
+      "drag_slot_root", "drag_search_placeholder", "drag_folders_empty",
+      "drag_slot_new_folder", "drag_new_folder_placeholder", "drag_new_folder_confirm",
+      "drag_new_folder_cancel", "drag_err_folder_required",
+      "drag_toast_saved", "drag_toast_saved_root", "drag_toast_local_only",
+      "drag_toast_app_offline", "drag_toast_failed",
+      "btn_collection_settings", "collection_settings_title", "collection_back_title",
+      "collection_mode_section", "collection_mode_popup", "collection_mode_bottom", "collection_mode_off",
+      "collection_mode_desc_popup", "collection_mode_desc_bottom", "collection_mode_desc_off",
+      "collection_theme_section", "collection_theme_system", "collection_theme_light", "collection_theme_dark",
+      "msg_collection_mode_saved", "msg_collection_theme_saved",
+    ];
+    for (const lang of ["zh-TW", "en", "ja", "ko"]) {
+      for (const k of requiredDragKeys) {
+        assert.ok(i18nCheckCtx.VTPulseI18n.MESSAGES[lang][k], `missing ${k} in i18n.js[${lang}]`);
+      }
+    }
+  }
+
+  // --- 第三階段連動測試：收藏設定子頁、舊開關遷移、popup 就近定位與右緣翻轉、bottom 置底模式、主題切換與 folder_colors 防 CSS 注入 ---
+  {
+    const popupSrc3 = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "popup.js"), "utf8");
+    const i18nSrc4 = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "i18n.js"), "utf8");
+    const bgSrc4 = fs.readFileSync(path.join(__dirname, "..", "browser_extension", "background.js"), "utf8");
+
+    // 1. 舊鍵 vtpulseDragSaveEnabled=false 自動遷移為 vtpulseDragSaveMode="off"
+    const migStorage = { vtpulseDragSaveEnabled: false };
+    const migEls = new Map();
+    const getMigEl = (id) => {
+      if (!migEls.has(id)) {
+        const el = new FakeElement(id.includes("Input") ? "INPUT" : "DIV");
+        el.id = id;
+        migEls.set(id, el);
+      }
+      return migEls.get(id);
+    };
+    const migCtx = {
+      document: {
+        getElementById: getMigEl,
+        createElement: (tag) => new FakeElement(tag),
+        addEventListener() {},
+        body: new FakeElement("BODY"),
+      },
+      window: {},
+      navigator: { userAgent: "Mozilla/5.0 Phase3PopupTest" },
+      chrome: {
+        tabs: {
+          async query() { return [{ id: 101, url: "https://x.com/test", title: "X" }]; },
+          async sendMessage() { return { ok: false }; },
+        },
+        scripting: { async executeScript() { return []; } },
+        runtime: {
+          getURL: (p) => `chrome-extension://test/${p}`,
+          async sendMessage() { return { ok: true, active_lives: [], queued_count: 0 }; },
+          onMessage: { addListener() {} },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return mockStorageGet(migStorage, defaults); },
+            async set(values) { Object.assign(migStorage, values); },
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      fetch: async () => ({ ok: false }),
+      URL, Date, Math, Number, String, Object, Array, Set, Promise, console,
+      setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+    };
+    migCtx.globalThis = migCtx;
+    vm.runInNewContext(i18nSrc4, migCtx, { filename: "i18n.js" });
+    vm.runInNewContext(popupSrc3, migCtx, { filename: "popup.js" });
+    await new Promise((r) => setTimeout(r, 40));
+
+    assert.strictEqual(migStorage.vtpulseDragSaveMode, "off", "Legacy vtpulseDragSaveEnabled=false must migrate to mode='off'");
+    assert.strictEqual(migStorage.vtpulseDragDrawerTheme, "system", "Default drawer theme must be 'system'");
+
+    // 開啟「收藏設定」子頁、切換為 bottom 與 light、再返回主畫面
+    getMigEl("openCollectionSettings").listeners.click();
+    assert.strictEqual(getMigEl("popupMainView").style.display, "none");
+    assert.strictEqual(getMigEl("collectionSettingsView").style.display, "block");
+    await getMigEl("dragModeBottomCard").listeners.click();
+    assert.strictEqual(migStorage.vtpulseDragSaveMode, "bottom");
+    await getMigEl("dragThemeLightCard").listeners.click();
+    assert.strictEqual(migStorage.vtpulseDragDrawerTheme, "light");
+    getMigEl("collectionBackBtn").listeners.click();
+    assert.strictEqual(getMigEl("popupMainView").style.display, "block");
+    assert.strictEqual(getMigEl("collectionSettingsView").style.display, "none");
+
+    // 2. content.js：popup 就近定位（右側優先、右緣不足翻轉左側、超大圖改游標側）+ bottom 模式 + off 零注入 + 防 CSS 注入色碼
+    const p3Storage = {
+      vtpulseDragSaveMode: "popup",
+      vtpulseDragDrawerTheme: "system",
+      vtpulseImageFoldersCache: ["熙歌", "Hololive / 熙歌"],
+      vtpulseImageFolderColorsCache: {
+        "熙歌": "#ef4444",
+        "Hololive / 熙歌": "red; background-image:url(javascript:alert(1))",
+      },
+    };
+    const p3Listeners = {};
+    const p3Html = new FakeElement("html");
+    let mockPrefersDark = false;
+    const p3Window = {
+      innerWidth: 1280,
+      innerHeight: 720,
+      matchMedia: () => ({ matches: mockPrefersDark }),
+      getSelection: () => ({ toString: () => "" }),
+      VTPulseI18n: { setLang() {}, t: (k) => k },
+    };
+    const p3Ctx = {
+      chrome: {
+        runtime: {
+          id: "test-phase3-drag",
+          lastError: null,
+          onMessage: { addListener() {} },
+          sendMessage(message, callback) {
+            let resp = { ok: true };
+            if (message.type === "bridge.get_media_folders") {
+              resp = {
+                ok: true,
+                scope: "image",
+                folders: ["熙歌", "Hololive / 熙歌"],
+                folder_colors: {
+                  "熙歌": "#EF4444",
+                  "Hololive / 熙歌": "expression(alert(1))",
+                },
+              };
+            }
+            if (callback) callback(resp);
+            return Promise.resolve(resp);
+          },
+        },
+        storage: {
+          local: {
+            async get(defaults) { return mockStorageGet(p3Storage, defaults); },
+            async set(values) { Object.assign(p3Storage, values); },
+          },
+          onChanged: { addListener() {} },
+        },
+      },
+      document: {
+        title: "Phase 3 Drag Test",
+        documentElement: p3Html,
+        addEventListener(type, fn) { p3Listeners[type] = fn; },
+        createElement(tag) { return new FakeElement(tag); },
+        querySelectorAll() { return []; },
+        querySelector() { return null; },
+      },
+      window: p3Window,
+      navigator: { userAgent: "Mozilla/5.0 Phase3ContentTest" },
+      location: { href: "https://x.com/demo/status/999", hostname: "x.com", pathname: "/demo/status/999" },
+      URL, Date, Math, Number, String, Object, Array, Set, Promise, console,
+      setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+      getComputedStyle: () => ({ display: "block" }),
+    };
+    vm.runInNewContext(contentSource, p3Ctx, { filename: "content.js" });
+    await new Promise((r) => setImmediate(r));
+    const api3 = p3Window.__vtpulseDragSave;
+
+    // 2a. 圖片位於畫面左側 -> 應就近彈出於圖片右側 (rect.right + 14)
+    const leftImg = {
+      tagName: "IMG",
+      src: "https://pbs.twimg.com/media/PosTest01?format=jpg&name=medium",
+      currentSrc: "https://pbs.twimg.com/media/PosTest01?format=jpg&name=medium",
+      naturalWidth: 600,
+      naturalHeight: 400,
+      getAttribute: () => "",
+      getBoundingClientRect: () => ({ left: 100, top: 120, right: 400, bottom: 380, width: 300, height: 260 }),
+    };
+    p3Listeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+    await new Promise((r) => setImmediate(r));
+    const hostRight = api3.getDrawerHost();
+    const panelRight = api3.getDrawerPanel();
+    assert.ok(hostRight && hostRight.isConnected && panelRight, "popup mode must mount Shadow DOM panel");
+    assert.strictEqual(panelRight.dataset.mode, "popup");
+    assert.strictEqual(panelRight.dataset.placement, "image-right");
+    assert.strictEqual(panelRight.style.left, "414px", "panel must sit at rect.right + 14px");
+    assert.strictEqual(panelRight.dataset.theme, "light", "system theme with prefers-color-scheme:light must render light");
+
+    // 檢查合法色碼套用與惡意 CSS 注入字串攔截
+    assert.strictEqual(api3.sanitizeFolderColorHex("#ef4444"), "#EF4444");
+    assert.strictEqual(api3.sanitizeFolderColorHex("red; background:url(javascript:alert(1))"), "");
+    assert.strictEqual(api3.sanitizeFolderColorHex("#123"), "");
+    const fl = hostRight.shadowRoot.querySelector(".vp-folder-list");
+    const coloredRow = fl.children.find((el) => el.attributes["data-folder"] === "熙歌");
+    const badRow = fl.children.find((el) => el.attributes["data-folder"] === "Hololive / 熙歌");
+    assert.ok(coloredRow, "colored folder row must exist");
+    assert.strictEqual(coloredRow.attributes["data-folder-color"], "#EF4444");
+    assert.strictEqual(coloredRow.children[0].style.backgroundColor, "#EF4444");
+    assert.ok(badRow, "non-colored folder row must still render safely");
+    assert.strictEqual(badRow.attributes["data-folder-color"], undefined, "malicious CSS color string must never be applied");
+    assert.strictEqual(badRow.children[0].style.backgroundColor, undefined);
+
+    api3.closeDragSaveDrawer();
+
+    // 2b. 圖片緊貼右緣 -> 右側放不下，自動翻轉到圖片左側 (rect.left - 268 - 14)
+    const rightEdgeImg = {
+      tagName: "IMG",
+      src: "https://pbs.twimg.com/media/PosTest02?format=jpg&name=medium",
+      currentSrc: "https://pbs.twimg.com/media/PosTest02?format=jpg&name=medium",
+      naturalWidth: 600,
+      naturalHeight: 400,
+      getAttribute: () => "",
+      getBoundingClientRect: () => ({ left: 940, top: 100, right: 1250, bottom: 360, width: 310, height: 260 }),
+    };
+    p3Listeners.dragstart({ target: rightEdgeImg, clientX: 1100, clientY: 180 });
+    await new Promise((r) => setImmediate(r));
+    const panelFlipped = api3.getDrawerPanel();
+    assert.strictEqual(panelFlipped.dataset.placement, "image-left");
+    assert.strictEqual(panelFlipped.style.left, `${940 - 268 - 14}px`, "must flip cleanly to left side of image");
+    api3.closeDragSaveDrawer();
+
+    // 2c. 滿版寬圖（左右都放不下）-> 改定位在游標右側 +24px（靠右緣時翻游標左側）
+    const widePosRight = api3.computePopupDrawerPosition(
+      { left: 20, top: 20, right: 1260, bottom: 700, width: 1240, height: 680 },
+      { x: 400, y: 300 },
+      { width: 268, height: 300 },
+      { width: 1280, height: 720 }
+    );
+    assert.strictEqual(widePosRight.placement, "cursor-right");
+    assert.strictEqual(widePosRight.left, 424);
+    const widePosLeft = api3.computePopupDrawerPosition(
+      { left: 20, top: 20, right: 1260, bottom: 700, width: 1240, height: 680 },
+      { x: 1100, y: 300 },
+      { width: 268, height: 300 },
+      { width: 1280, height: 720 }
+    );
+    assert.strictEqual(widePosLeft.placement, "cursor-left");
+    assert.strictEqual(widePosLeft.left, 1100 - 268 - 24);
+
+    // 2d. bottom 置底模式與深色主題渲染
+    api3.setMode("bottom");
+    api3.setTheme("dark");
+    p3Listeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+    await new Promise((r) => setImmediate(r));
+    const hostBottom = api3.getDrawerHost();
+    const panelBottom = api3.getDrawerPanel();
+    assert.ok(hostBottom && hostBottom.isConnected && panelBottom);
+    assert.strictEqual(panelBottom.dataset.mode, "bottom");
+    assert.strictEqual(panelBottom.dataset.placement, "bottom");
+    assert.strictEqual(panelBottom.dataset.theme, "dark");
+    assert.strictEqual(panelBottom.style.left, "", "bottom mode must clear inline left");
+    assert.strictEqual(panelBottom.style.top, "", "bottom mode must clear inline top");
+    assert.strictEqual(panelBottom.style.right, "", "bottom mode must clear inline right");
+    assert.strictEqual(panelBottom.style.bottom, "", "bottom mode must let CSS rule control bottom");
+    const bottomList = hostBottom.shadowRoot.querySelector(".vp-folder-list");
+    const nestedPill = bottomList.children.find((el) => el.attributes["data-folder"] === "Hololive / 熙歌");
+    assert.ok(nestedPill && nestedPill.className.includes("vp-pill"), "bottom mode must render folder pill items");
+    assert.strictEqual(nestedPill.children[1].textContent, "Hololive / 熙歌", "bottom mode pill must display hierarchical folder name");
+    api3.closeDragSaveDrawer();
+
+    // 2e. off 模式：dragstart 直接提前返回，絕不注入任何 Shadow DOM
+    const childCountBeforeOff = p3Html.children.length;
+    api3.setMode("off");
+    p3Listeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+    await new Promise((r) => setImmediate(r));
+    assert.strictEqual(api3.isDrawerOpen(), false, "off mode must not open drawer");
+    assert.strictEqual(p3Html.children.length, childCountBeforeOff, "off mode must not inject any Shadow DOM node");
+
+    // 2f. 完整端到端切換測試：popup -> popup.js 點擊「置底」寫入 storage -> storage.onChanged -> bottom -> 切回 popup -> 切換 off
+    {
+      const e2eStore = {
+        vtpulseDragSaveMode: "popup",
+        vtpulseDragDrawerTheme: "dark",
+        vtpulseImageFoldersCache: ["熙歌", "Hololive / 熙歌"],
+        vtpulseImageFolderColorsCache: { "熙歌": "#EF4444" },
+      };
+      const e2eSetCalls = [];
+      const e2eOnChanged = [];
+      const e2eContentRuntimeListeners = [];
+      const sharedStorageLocal = {
+        async get(keys) {
+          return mockStorageGet(e2eStore, keys);
+        },
+        async set(values) {
+          e2eSetCalls.push(JSON.parse(JSON.stringify(values)));
+          const changes = {};
+          for (const [k, v] of Object.entries(values || {})) {
+            changes[k] = { oldValue: e2eStore[k], newValue: v };
+            e2eStore[k] = v;
+          }
+          for (const fn of e2eOnChanged) {
+            fn(changes, "local");
+          }
+        },
+      };
+
+      // 建立 content.js 執行環境
+      const e2eDocListeners = {};
+      const e2eHtml = new FakeElement("html");
+      const e2eWin = {
+        innerWidth: 1280,
+        innerHeight: 720,
+        matchMedia: () => ({ matches: true }),
+        getSelection: () => ({ toString: () => "" }),
+        VTPulseI18n: { setLang() {}, t: (k) => k },
+      };
+      const e2eContentCtx = {
+        chrome: {
+          runtime: {
+            id: "test-e2e-drag-mode",
+            lastError: null,
+            onMessage: { addListener(fn) { e2eContentRuntimeListeners.push(fn); } },
+            sendMessage(_m, cb) {
+              const r = { ok: true, folders: ["熙歌", "Hololive / 熙歌"], folder_colors: { "熙歌": "#EF4444" } };
+              if (cb) cb(r);
+              return Promise.resolve(r);
+            },
+          },
+          storage: {
+            local: sharedStorageLocal,
+            onChanged: { addListener(fn) { e2eOnChanged.push(fn); } },
+          },
+        },
+        document: {
+          title: "E2E Drag Test",
+          documentElement: e2eHtml,
+          addEventListener(type, fn) { e2eDocListeners[type] = fn; },
+          createElement: (tag) => new FakeElement(tag),
+          querySelectorAll: () => [],
+          querySelector: () => null,
+        },
+        window: e2eWin,
+        navigator: { userAgent: "Mozilla/5.0 E2ETest" },
+        location: { href: "https://x.com/e2e/status/1", hostname: "x.com", pathname: "/e2e/status/1" },
+        URL, Date, Math, Number, String, Object, Array, Set, Promise, console,
+        setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {},
+        getComputedStyle: () => ({ display: "block" }),
+      };
+      vm.runInNewContext(contentSource, e2eContentCtx, { filename: "content.js" });
+
+      // 建立 popup.js 執行環境（共用同一個 chrome.storage.local）
+      const e2ePopEls = new Map();
+      const getE2ePopEl = (id) => {
+        if (!e2ePopEls.has(id)) {
+          const el = new FakeElement(id.includes("Input") ? "INPUT" : "DIV");
+          el.id = id;
+          e2ePopEls.set(id, el);
+        }
+        return e2ePopEls.get(id);
+      };
+      const e2eTabMessages = [];
+      const e2ePopCtx = {
+        document: {
+          getElementById: getE2ePopEl,
+          createElement: (tag) => new FakeElement(tag),
+          addEventListener() {},
+          body: new FakeElement("BODY"),
+        },
+        window: {},
+        navigator: { userAgent: "Mozilla/5.0 E2EPopup" },
+        chrome: {
+          tabs: {
+            async query() { return [{ id: 777, url: "https://x.com/e2e/status/1", title: "E2E" }]; },
+            async sendMessage(tabId, msg) {
+              e2eTabMessages.push({ tabId, msg });
+              return { ok: true };
+            },
+          },
+          scripting: { async executeScript() { return []; } },
+          runtime: {
+            getURL: (p) => `chrome-extension://test/${p}`,
+            async sendMessage() { return { ok: true, active_lives: [], queued_count: 0 }; },
+            onMessage: { addListener() {} },
+          },
+          storage: {
+            local: sharedStorageLocal,
+            onChanged: { addListener() {} },
+          },
+        },
+        fetch: async () => ({ ok: false }),
+        URL, Date, Math, Number, String, Object, Array, Set, Promise, console,
+        setTimeout, clearTimeout, setInterval: () => 1, clearInterval() {},
+      };
+      e2ePopCtx.globalThis = e2ePopCtx;
+      vm.runInNewContext(i18nSrc4, e2ePopCtx, { filename: "i18n.js" });
+      vm.runInNewContext(popupSrc3, e2ePopCtx, { filename: "popup.js" });
+      await new Promise((r) => setTimeout(r, 40));
+
+      const e2eApi = e2eWin.__vtpulseDragSave;
+
+      // (1) 先以 "popup" 模式觸發一次 dragstart，確認產生 inline left/top 且 data-mode === "popup"
+      e2eDocListeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+      await new Promise((r) => setImmediate(r));
+      const p1 = e2eApi.getDrawerPanel();
+      assert.ok(p1, "Step 1 must mount #vtpulse-drag-drawer panel");
+      assert.strictEqual(p1.dataset.mode, "popup");
+      assert.strictEqual(p1.style.left, "414px");
+      assert.ok(p1.style.top && p1.style.top.endsWith("px"), "Step 1 popup mode must set inline top");
+      e2eDocListeners.dragend({});
+
+      // (2) 模擬從 popup.js 點擊「置底」卡片，驗證實際寫入 { vtpulseDragSaveMode: "bottom" }
+      e2eSetCalls.length = 0;
+      getE2ePopEl("openCollectionSettings").listeners.click();
+      await getE2ePopEl("dragModeBottomCard").listeners.click();
+      assert.ok(
+        e2eSetCalls.some((c) => JSON.stringify(c) === JSON.stringify({ vtpulseDragSaveMode: "bottom" })),
+        `popup.js must write exact { vtpulseDragSaveMode: "bottom" }, got: ${JSON.stringify(e2eSetCalls)}`
+      );
+      assert.strictEqual(e2eStore.vtpulseDragSaveMode, "bottom");
+      assert.ok(
+        e2eTabMessages.some((m) => m.msg && m.msg.type === "vtpulse.dragSettingsChanged" && m.msg.mode === "bottom"),
+        "popup.js should also notify active tab as double insurance"
+      );
+
+      // (3) 不重載頁面再次 dragstart，驗證已透過 storage.onChanged 生效為 bottom、清空 inline 定位並含高權重底列 CSS
+      assert.strictEqual(e2eApi.getMode(), "bottom", "content.js must update dragSaveMode via storage.onChanged without reload");
+      e2eDocListeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+      await new Promise((r) => setImmediate(r));
+      const h2 = e2eApi.getDrawerHost();
+      const p2 = e2eApi.getDrawerPanel();
+      assert.ok(h2 && h2.isConnected && p2, "Step 3 bottom mode must mount panel");
+      assert.strictEqual(p2.dataset.mode, "bottom");
+      assert.strictEqual(p2.style.left, "", "Step 3 bottom mode must clear inline left");
+      assert.strictEqual(p2.style.top, "", "Step 3 bottom mode must clear inline top");
+      assert.strictEqual(p2.style.right, "", "Step 3 bottom mode must clear inline right");
+      assert.strictEqual(p2.style.bottom, "", "Step 3 bottom mode must clear inline bottom");
+      assert.strictEqual(p2.style.width, "", "Step 3 bottom mode must clear inline width");
+      assert.strictEqual(p2.style.maxWidth, "", "Step 3 bottom mode must clear inline maxWidth");
+      assert.strictEqual(p2.style.transform, "", "Step 3 bottom mode must clear inline transform");
+      const shadowCss = h2.shadowRoot.rawHTML;
+      assert.match(
+        shadowCss,
+        /#vtpulse-drag-drawer\[data-mode="bottom"\][\s\S]*?bottom:\s*16px;[\s\S]*?flex-direction:\s*row;/,
+        "Shadow DOM <style> must define high-specificity #vtpulse-drag-drawer[data-mode=\"bottom\"] horizontal bottom bar rule"
+      );
+      e2eDocListeners.dragend({});
+
+      // (4) 切換回 "popup" 與 "off"，確認皆能正常還原與關閉
+      await getE2ePopEl("dragModePopupCard").listeners.click();
+      assert.strictEqual(e2eStore.vtpulseDragSaveMode, "popup");
+      assert.strictEqual(e2eApi.getMode(), "popup");
+      e2eDocListeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+      await new Promise((r) => setImmediate(r));
+      const p3 = e2eApi.getDrawerPanel();
+      assert.strictEqual(p3.dataset.mode, "popup");
+      assert.strictEqual(p3.style.left, "414px", "Switching back to popup must restore near-image inline left");
+      assert.ok(p3.style.top && p3.style.top.endsWith("px"), "Switching back to popup must restore inline top");
+
+      // 直接在面板開啟中切換至 "off" 必須立即收合且後續 dragstart 零注入
+      await getE2ePopEl("dragModeOffCard").listeners.click();
+      assert.strictEqual(e2eStore.vtpulseDragSaveMode, "off");
+      assert.strictEqual(e2eApi.isDrawerOpen(), false, "Switching to off must close active drawer immediately");
+      const beforeOffCount = e2eHtml.children.length;
+      e2eDocListeners.dragstart({ target: leftImg, clientX: 250, clientY: 200 });
+      await new Promise((r) => setImmediate(r));
+      assert.strictEqual(e2eApi.isDrawerOpen(), false);
+      assert.strictEqual(e2eHtml.children.length, beforeOffCount, "off mode must not inject any Shadow DOM");
+    }
+
+    // 3. background.js fetchMediaFolders 快取並過濾 folder_colors
+    const bgColorStorage = {};
+    const bgColorCtx = {
+      chrome: {
+        runtime: {
+          onInstalled: { addListener() {} },
+          onStartup: { addListener() {} },
+          onMessage: { addListener() {} },
+          getURL: (p) => `chrome-extension://test/${p}`,
+        },
+        contextMenus: { removeAll(cb) { if (cb) cb(); }, create() {}, onClicked: { addListener() {} } },
+        storage: {
+          local: {
+            async get(d) { return Object.assign({}, d || {}, bgColorStorage); },
+            async set(v) { Object.assign(bgColorStorage, v); },
+          },
+        },
+        tabs: { onActivated: { addListener() {} }, onRemoved: { addListener() {} }, onUpdated: { addListener() {} }, query: async () => [], sendMessage: async () => ({}) },
+        webRequest: { onBeforeRequest: { addListener() {} }, onHeadersReceived: { addListener() {} } },
+        scripting: { executeScript: async () => [] },
+      },
+      navigator: { userAgent: "Mozilla/5.0 Phase3BgTest" },
+      importScripts() {},
+      fetch: async (url) => {
+        if (String(url).endsWith("bridge_config.json")) {
+          return { ok: true, async json() { return { port: 17865, token: "tok123" }; } };
+        }
+        return {
+          ok: true,
+          async json() {
+            return {
+              ok: true,
+              scope: "image",
+              count: 2,
+              folders: ["熙歌", "Hololive / 熙歌"],
+              folder_colors: {
+                "熙歌": "#10b981",
+                "Hololive / 熙歌": "javascript:alert(1)",
+              },
+            };
+          },
+        };
+      },
+      URL, Map, Set, Date, Math, Number, String, Object, Array, Promise, console, setTimeout, clearTimeout,
+    };
+    bgColorCtx.globalThis = bgColorCtx;
+    vm.runInNewContext(i18nSrc4, bgColorCtx, { filename: "i18n.js" });
+    vm.runInNewContext(bgSrc4, bgColorCtx, { filename: "background.js" });
+    const fRes = await bgColorCtx.fetchMediaFolders("image");
+    assert.strictEqual(fRes.ok, true);
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(fRes.folder_colors)), { "熙歌": "#10B981" });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(bgColorStorage.vtpulseImageFolderColorsCache)), { "熙歌": "#10B981" });
   }
   process.stdout.write("browser extension offline regression tests: passed\n");
 }
