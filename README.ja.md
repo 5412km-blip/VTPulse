@@ -4,6 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+🏠 **公式紹介・ダウンロードページ**：[https://5412km-blip.github.io/VTPulse/](https://5412km-blip.github.io/VTPulse/) ｜ 📦 **最新版ダウンロード（Releases）**：[GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest)
+
 **VTPulse**（旧ディレクトリ構成 `vtuber_clipper` 互換）は、**Rust（高速コメント／ヒートマップ事前抽出、純 Python 自動フォールバック対応）＋ Whisper（ローカル音声文字起こし）＋ Gemini／OpenAI 互換／ローカル Ollama（AI 見どころ判定）＋ FFmpeg（無劣化・フレーム精度切り抜き）** を統合したデスクトップアプリです。4 か国語 UI（繁体字中国語／英語／日本語／韓国語）に対応し、YouTube・Twitch・Bilibili の配信 URL からタイムスタンプとタイトル付きの切り抜き素材を自動生成できます。
 
 ---
@@ -35,7 +37,7 @@
 
 ## 🚀 初心者向け 3 ステップ簡単導入（Windows 推奨）
 
-1. **ダウンロードと解凍**：GitHub ページ右上の緑色の **`Code` → `Download ZIP`** をクリックし、任意のフォルダに解凍します。
+1. **ダウンロードと解凍**：[公式紹介ページ](https://5412km-blip.github.io/VTPulse/) または [GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest) から最新版 `VTPulse-x.x.x.zip` をダウンロードし（GitHub 右上の緑色の **`Code` → `Download ZIP`** でも可）、半角英数字のみのフォルダ（例：`C:\VTPulse`）に解凍します。
 2. **ダブルクリックで起動**：フォルダ内の **`00_Windows Launch Tool.bat`** をダブルクリックします（仮想環境 `.venv` の作成・依存導入・デスクトップへの `VTPulse` ショートカット作成を自動で実施します。macOS は `00_macOS Launch Tool.command`、Linux は `00_Linux Launch Tool.sh` を実行してください）。
 3. **環境診断と AI 設定**：
    - 初回起動時に必須ツールが不足している場合、「**環境チェックウィザード**」が表示されます（ウィザード右上から即座に日本語へ切り替え可能）。
@@ -89,3 +91,13 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 本プロジェクトは **MIT License** で公開されています（[LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（繁体字中国語））。[yt-dlp](https://github.com/yt-dlp/yt-dlp)、[FFmpeg](https://ffmpeg.org/)、[faster-whisper](https://github.com/SYSTRAN/faster-whisper)、[whisper.cpp](https://github.com/ggerganov/whisper.cpp)、[Const-me/Whisper](https://github.com/Const-me/Whisper)、[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)、[BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training)、[HTDemucs](https://github.com/facebookresearch/demucs)、[Cohere Transcribe](https://huggingface.co/CohereLabs)、[PySide6](https://doc.qt.io/qtforpython-6/) など多くのオープンソースプロジェクトに感謝いたします。
 
 - **コミュニティ素材・音声への謝辞**：クリップの参考となる [灰妲語音博物館（dada-vtuber-button.vercel.app）](https://dada-vtuber-button.vercel.app) を制作された X ユーザー **彼得與狼（@tn604000）** 氏、および音声ご本人の **灰妲（[@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa)）** 氏に深く感謝いたします。関連音声はローカル環境でのお楽しみイースターエッグ・謝辞目的のみに使用しており、公式の推奨を意味するものではありません。権利者様より調整または削除のご要望がある場合は、Issue または連絡窓口よりお知らせください。
+
+---
+
+## 💬 不具合報告・ご意見フィードバック（Feedback & Support）
+
+ご利用しやすい窓口から直接ご連絡ください（**GitHub アカウントがなくても送信可能です**）：
+
+- 📝 **GitHub アカウント不要：ご感想・不具合報告（Google フォーム）** — [**Google フォームを開く**](https://forms.gle/W8M8junZjNhEzd7w7)（**GitHub 登録・ログイン不要**で、不具合の報告やご要望をそのまま送信できます）
+- 💡 **機能リクエスト・使い方相談（GitHub Discussions）** — [**GitHub Discussions へ**](https://github.com/5412km-blip/VTPulse/discussions)（**ログイン不要で閲覧可能**。ログインすると新機能の提案・投票やユーザー同士の交流に参加できます）
+- 🐛 **バグ報告（GitHub Issue フォーム）** — [**GitHub Issue フォームを開く**](https://github.com/5412km-blip/VTPulse/issues/new/choose)（**GitHub ログインが必要**。OS・モジュール・再現手順を記入して修正状況を追跡できます）

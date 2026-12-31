@@ -4,6 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+🏠 **공식 소개 및 빠른 다운로드 페이지**: [https://5412km-blip.github.io/VTPulse/](https://5412km-blip.github.io/VTPulse/) | 📦 **최신 버전 다운로드 (Releases)**: [GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest)
+
 **VTPulse**(기존 `vtuber_clipper` 폴더 구조와 하위 호환)는 **Rust(고속 채팅·히트맵 사전 필터링, 순수 Python 자동 폴백 지원) + Whisper(로컬 음성 인식) + Gemini / OpenAI 호환 / 로컬 Ollama(AI 하이라이트 분석) + FFmpeg(무손실·프레임 정밀 컷 편집)** 을 결합한 데스크톱 앱입니다. 4개 국어 UI(번체 중국어 / 영어 / 일본어 / 한국어)를 지원하며 YouTube, Twitch, Bilibili 방송 URL에서 타임코드와 제목이 포함된 하이라이트 클립을 자동으로 생성합니다.
 
 ---
@@ -35,7 +37,7 @@
 
 ## 🚀 초보자 3단계 간편 설치 (Windows 권장)
 
-1. **다운로드 및 압축 해제**: GitHub 페이지 우측 상단의 초록색 **`Code` → `Download ZIP`** 을 눌러 원하는 폴더에 압축을 풉니다.
+1. **다운로드 및 압축 해제**: [공식 소개 페이지](https://5412km-blip.github.io/VTPulse/) 또는 [GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest)에서 최신 `VTPulse-x.x.x.zip` 파일을 다운로드한 뒤(GitHub 우측 상단의 초록색 **`Code` → `Download ZIP`** 도 가능), 순수 영문 경로 폴더(예: `C:\VTPulse`)에 압축을 풉니다.
 2. **더블클릭으로 실행**: 폴더 안의 **`00_Windows Launch Tool.bat`** 을 더블클릭합니다(`.venv` 생성, 필수 패키지 설치, 바탕화면 `VTPulse` 바로가기 생성까지 자동 처리됩니다. macOS는 `00_macOS Launch Tool.command`, Linux는 `00_Linux Launch Tool.sh` 실행).
 3. **환경 점검 및 AI 설정**:
    - 첫 실행 시 필수 도구가 없으면 **환경 점검 마법사**가 표시됩니다(마법사 우측 상단에서 바로 한국어로 전환 가능).
@@ -89,3 +91,13 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 본 프로젝트는 **MIT License** 로 배포됩니다([LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (번체 중국어)). [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggerganov/whisper.cpp), [Const-me/Whisper](https://github.com/Const-me/Whisper), [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator), [BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training), [HTDemucs](https://github.com/facebookresearch/demucs), [Cohere Transcribe](https://huggingface.co/CohereLabs), [PySide6](https://doc.qt.io/qtforpython-6/) 등 오픈소스 프로젝트에 감사드립니다.
 
 - **커뮤니티 자료 및 음성 감사**: 클립 참고용으로 [灰妲語音博物館 (dada-vtuber-button.vercel.app)](https://dada-vtuber-button.vercel.app)을 구축해 주신 X 사용자 **彼得與狼 (@tn604000)** 님과 음성 본인인 **灰妲 ([@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa))** 님께 감사드립니다. 관련 효과음은 로컬 재미용 이스터에그 및 감사 표시 목적으로만 사용되며 공식 보증을 의미하지 않습니다. 권리자께서 수정이나 삭제를 원하실 경우 Issue 또는 연락 채널로 알려주시기 바랍니다.
+
+---
+
+## 💬 문제 제보 및 의견 피드백 (Feedback & Support)
+
+편하신 채널을 직접 선택해 의견을 보내주세요 (**GitHub 계정이 없어도 바로 제보할 수 있습니다**):
+
+- 📝 **GitHub 계정 불필요: 사용 후기 및 문제 제보 (Google 설문지)** — [**Google 설문지 열기**](https://forms.gle/W8M8junZjNhEzd7w7) (**GitHub 가입·로그인 불필요** — 누구나 바로 문제 제보나 개선 의견을 작성할 수 있습니다)
+- 💡 **기능 건의 및 사용 토론 (GitHub Discussions)** — [**GitHub Discussions 바로가기**](https://github.com/5412km-blip/VTPulse/discussions) (**비로그인 상태로 열람 가능**하며, 로그인 후 새 기능 제안·투표 및 사용 팁 교류에 참여할 수 있습니다)
+- 🐛 **버그 제보 (GitHub Issue 양식)** — [**GitHub Issue 양식 열기**](https://github.com/5412km-blip/VTPulse/issues/new/choose) (**GitHub 로그인 필요** — OS, 모듈, 재현 단계를 구조화된 양식으로 제출해 수정 진행 상황을 추적할 수 있습니다)

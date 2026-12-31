@@ -1,0 +1,1618 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VTPulse — VTuber 直播精華自動剪輯與媒體工具</title>
+  <meta name="description" content="VTPulse：VTuber 直播精華自動剪輯、多路抗損毀側錄、BS-RoFormer 人聲分離、本機 GPU 字幕與 FCPXML/EDL 時間軸匯出一條龍桌面工具。MIT 開源免費，支援繁中 / EN / 日本語 / 한국어。">
+  <meta name="theme-color" content="#071324">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://5412km-blip.github.io/VTPulse/">
+  <meta property="og:title" content="VTPulse — VTuber Stream Highlight Clipper &amp; Media Studio">
+  <meta property="og:description" content="Automated VTuber highlight clipping, multi-stream .mkv recording, BS-RoFormer vocal separation, local GPU SRT subtitles &amp; NLE timeline export.">
+  <meta property="og:image" content="https://5412km-blip.github.io/VTPulse/icon.png">
+  <link rel="icon" type="image/png" href="./icon.png">
+  <link rel="apple-touch-icon" href="./icon.png">
+  <style>
+    :root {
+      --bg-base: #071324;
+      --bg-surface: rgba(11, 27, 49, 0.86);
+      --bg-card: rgba(13, 31, 56, 0.78);
+      --bg-card-hover: rgba(18, 42, 74, 0.88);
+      --bg-code: rgba(56, 189, 248, 0.11);
+      --shrimp-start: #ff5a26;
+      --shrimp-end: #ff7a3d;
+      --shrimp-bright: #ff9a62;
+      --shrimp-tint: rgba(255, 90, 38, 0.14);
+      --wave-cyan: #38bdf8;
+      --wave-bright: #22d3ee;
+      --wave-soft: #7dd3fc;
+      --wave-foam: #e0f2fe;
+      --wave-tint: rgba(56, 189, 248, 0.13);
+      --border-subtle: rgba(56, 189, 248, 0.18);
+      --border-strong: rgba(56, 189, 248, 0.44);
+      --text-primary: #f1f7fd;
+      --text-secondary: #bfd3e8;
+      --text-muted: #84a0bd;
+      --safe-green: #34d399;
+      --safe-bg: rgba(52, 211, 153, 0.12);
+      --safe-border: rgba(52, 211, 153, 0.34);
+      --info-bg: rgba(56, 189, 248, 0.12);
+      --warn-amber: #fbbf24;
+      --warn-bg: rgba(251, 191, 36, 0.12);
+      --shadow-lg: 0 20px 50px rgba(2, 8, 18, 0.58);
+      --shadow-cta: 0 10px 30px rgba(255, 90, 38, 0.42);
+      --radius-lg: 18px;
+      --radius-md: 12px;
+      --radius-pill: 999px;
+      --max-w: 1120px;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html {
+      scroll-behavior: smooth;
+      -webkit-text-size-adjust: 100%;
+    }
+
+    body {
+      margin: 0;
+      background-color: var(--bg-base);
+      background-image:
+        radial-gradient(ellipse 82% 48% at 50% -10%, rgba(56, 189, 248, 0.22), transparent 68%),
+        radial-gradient(circle at 86% 14%, rgba(255, 90, 38, 0.14), transparent 38%),
+        radial-gradient(circle at 12% 42%, rgba(34, 211, 238, 0.10), transparent 44%);
+      color: var(--text-primary);
+      font-family: "Segoe UI", system-ui, -apple-system, "PingFang TC", "Microsoft JhengHei UI", "Microsoft JhengHei", sans-serif;
+      line-height: 1.68;
+      min-height: 100vh;
+      overflow-x: hidden;
+    }
+
+    html[lang="ja"] body {
+      font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic UI", "Meiryo", "Segoe UI", system-ui, sans-serif;
+    }
+
+    html[lang="ko"] body {
+      font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", "Segoe UI", system-ui, sans-serif;
+    }
+
+    html[lang="en"] body {
+      font-family: "Segoe UI", system-ui, -apple-system, BlinkMacSystemFont, sans-serif;
+    }
+
+    a {
+      color: var(--wave-cyan);
+      text-decoration: none;
+      transition: color 0.18s ease;
+    }
+
+    a:hover {
+      color: var(--wave-foam);
+    }
+
+    code {
+      font-family: "Cascadia Mono", "Consolas", "SFMono-Regular", ui-monospace, monospace;
+      font-size: 0.88em;
+      background: var(--bg-code);
+      color: var(--wave-soft);
+      padding: 0.15em 0.46em;
+      border-radius: 6px;
+      border: 1px solid rgba(56, 189, 248, 0.24);
+      word-break: break-word;
+    }
+
+    .container {
+      width: 100%;
+      max-width: var(--max-w);
+      margin: 0 auto;
+      padding: 0 20px;
+    }
+
+    /* Sticky Topbar */
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 100;
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      background: rgba(7, 19, 36, 0.84);
+      border-bottom: 1px solid var(--border-subtle);
+    }
+
+    .topbar-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      min-height: 64px;
+      padding: 10px 0;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      color: var(--text-primary);
+      font-weight: 800;
+      font-size: 1.18rem;
+      letter-spacing: 0.01em;
+    }
+
+    .brand:hover {
+      color: var(--text-primary);
+    }
+
+    .brand-icon {
+      width: 34px;
+      height: 34px;
+      flex-shrink: 0;
+      border-radius: 9px;
+      object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.36);
+      box-shadow: 0 4px 16px rgba(56, 189, 248, 0.24);
+      background: #082447;
+    }
+
+    .brand-tag {
+      font-size: 0.72rem;
+      font-weight: 700;
+      color: var(--wave-soft);
+      background: var(--wave-tint);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      padding: 2px 9px;
+      border-radius: var(--radius-pill);
+      letter-spacing: 0.02em;
+    }
+
+    .nav-links {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      font-size: 0.92rem;
+      font-weight: 500;
+    }
+
+    .nav-links a {
+      color: var(--text-secondary);
+    }
+
+    .nav-links a:hover {
+      color: var(--wave-cyan);
+    }
+
+    .lang-switcher {
+      display: inline-flex;
+      align-items: center;
+      background: var(--bg-surface);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .lang-btn {
+      appearance: none;
+      border: 0;
+      background: transparent;
+      color: var(--text-secondary);
+      font-family: inherit;
+      font-size: 0.8rem;
+      font-weight: 600;
+      padding: 5px 11px;
+      border-radius: var(--radius-pill);
+      cursor: pointer;
+      transition: background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+      line-height: 1.2;
+    }
+
+    .lang-btn:hover {
+      color: var(--text-primary);
+    }
+
+    .lang-btn[aria-pressed="true"] {
+      background: linear-gradient(135deg, var(--shrimp-start), var(--shrimp-end));
+      color: #ffffff;
+      box-shadow: 0 2px 12px rgba(255, 90, 38, 0.44);
+    }
+
+    .lang-btn:focus-visible,
+    .btn:focus-visible,
+    .feedback-card:focus-visible,
+    .sheet-btn:focus-visible {
+      outline: 2px solid var(--wave-cyan);
+      outline-offset: 2px;
+    }
+
+    /* Hero Section */
+    .hero {
+      padding: 54px 0 34px;
+      text-align: center;
+    }
+
+    .hero-emblem-wrap {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 20px;
+    }
+
+    .hero-app-icon {
+      width: 54px;
+      height: 54px;
+      border-radius: 14px;
+      object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      box-shadow:
+        0 8px 28px rgba(56, 189, 248, 0.24),
+        0 0 20px rgba(255, 90, 38, 0.18);
+      background: #082447;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: var(--wave-tint);
+      border: 1px solid rgba(56, 189, 248, 0.32);
+      color: var(--wave-soft);
+      padding: 7px 16px;
+      border-radius: var(--radius-pill);
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .hero h1 {
+      margin: 0 auto 18px;
+      max-width: 880px;
+      font-size: clamp(2rem, 4.6vw, 3.35rem);
+      line-height: 1.22;
+      font-weight: 800;
+      letter-spacing: -0.015em;
+    }
+
+    .hero h1 .accent {
+      background: linear-gradient(120deg, #ffd0b5 0%, #ff7a3d 48%, #ff5a26 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+
+    .hero-subtitle {
+      margin: 0 auto 30px;
+      max-width: 780px;
+      font-size: clamp(1.02rem, 1.9vw, 1.18rem);
+      color: var(--text-secondary);
+      line-height: 1.72;
+    }
+
+    .hero-subtitle strong {
+      color: var(--wave-foam);
+      font-weight: 600;
+    }
+
+    .cta-group {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 15px 28px;
+      border-radius: 14px;
+      font-size: 1.05rem;
+      font-weight: 700;
+      text-decoration: none;
+      transition: transform 0.16s ease, box-shadow 0.16s ease, background 0.16s ease, border-color 0.16s ease;
+      cursor: pointer;
+    }
+
+    .btn svg {
+      width: 20px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+
+    .btn-primary {
+      background: linear-gradient(135deg, #ff5a26 0%, #ff7a3d 100%);
+      color: #ffffff;
+      box-shadow: var(--shadow-cta);
+      border: 1px solid rgba(255, 224, 206, 0.34);
+    }
+
+    .btn-primary:hover {
+      color: #ffffff;
+      transform: translateY(-2px);
+      box-shadow: 0 14px 38px rgba(255, 98, 42, 0.56);
+      background: linear-gradient(135deg, #ff6c3d 0%, #ff8d54 100%);
+    }
+
+    .btn-secondary {
+      background: rgba(13, 31, 56, 0.84);
+      color: var(--text-primary);
+      border: 1px solid var(--border-subtle);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .btn-secondary:hover {
+      color: #ffffff;
+      background: var(--bg-card-hover);
+      border-color: var(--border-strong);
+      transform: translateY(-1px);
+    }
+
+    .download-hint {
+      margin: 0 auto 24px;
+      max-width: 680px;
+      font-size: 0.87rem;
+      color: var(--text-muted);
+    }
+
+    .download-hint strong {
+      color: var(--wave-soft);
+      font-weight: 600;
+    }
+
+    .meta-badges {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-wrap: wrap;
+      gap: 10px 18px;
+      padding: 10px 20px;
+      background: rgba(13, 31, 56, 0.72);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-pill);
+      font-size: 0.86rem;
+      color: var(--text-secondary);
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .meta-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+    }
+
+    .meta-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--wave-cyan);
+      display: inline-block;
+    }
+
+    .meta-dot.orange {
+      background: var(--shrimp-end);
+    }
+
+    .meta-dot.green {
+      background: var(--safe-green);
+    }
+
+    /* 5-Tab Studio Strip */
+    .workflow-strip {
+      margin: 34px auto 0;
+      max-width: 960px;
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      gap: 10px;
+    }
+
+    .wf-pill {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-md);
+      padding: 11px 10px;
+      font-size: 0.84rem;
+      font-weight: 600;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 7px;
+      text-align: center;
+      transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+    }
+
+    .wf-pill:hover {
+      border-color: var(--border-strong);
+      background: rgba(56, 189, 248, 0.11);
+      color: var(--wave-foam);
+    }
+
+    .wf-num {
+      font-size: 0.72rem;
+      color: var(--wave-bright);
+      background: var(--wave-tint);
+      padding: 1px 6px;
+      border-radius: 6px;
+      font-weight: 700;
+    }
+
+    /* Subtle Ocean Wave Transition */
+    .wave-divider {
+      width: 100%;
+      height: 54px;
+      overflow: hidden;
+      line-height: 0;
+      margin: 6px 0 -8px;
+      pointer-events: none;
+    }
+
+    .wave-divider svg {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Section Commons */
+    section {
+      padding: 46px 0;
+    }
+
+    .section-head {
+      text-align: center;
+      margin-bottom: 32px;
+    }
+
+    .section-head h2 {
+      margin: 0 0 10px;
+      font-size: clamp(1.5rem, 2.8vw, 2.05rem);
+      font-weight: 800;
+      letter-spacing: -0.01em;
+    }
+
+    .section-head p {
+      margin: 0 auto;
+      max-width: 660px;
+      color: var(--text-secondary);
+      font-size: 0.98rem;
+    }
+
+    /* 3-Step Quick Start */
+    .steps-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .step-card {
+      position: relative;
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 24px 22px;
+      box-shadow: var(--shadow-lg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .step-badge {
+      display: inline-flex;
+      align-items: center;
+      align-self: flex-start;
+      gap: 6px;
+      background: linear-gradient(135deg, rgba(56, 189, 248, 0.2), rgba(34, 211, 238, 0.14));
+      border: 1px solid rgba(56, 189, 248, 0.36);
+      color: var(--wave-soft);
+      font-size: 0.76rem;
+      font-weight: 800;
+      letter-spacing: 0.06em;
+      padding: 4px 11px;
+      border-radius: var(--radius-pill);
+    }
+
+    .step-card h3 {
+      margin: 2px 0 0;
+      font-size: 1.14rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .step-card p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 0.94rem;
+    }
+
+    .step-note {
+      margin-top: auto;
+      padding: 10px 12px;
+      background: rgba(255, 122, 61, 0.10);
+      border: 1px solid rgba(255, 122, 61, 0.28);
+      border-radius: 10px;
+      font-size: 0.83rem;
+      color: #ffd6be;
+      line-height: 1.55;
+    }
+
+    /* Core Features Grid */
+    .features-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .feature-card {
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 26px 24px;
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      transition: border-color 0.18s ease, background 0.18s ease;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .feature-card:hover {
+      border-color: var(--border-strong);
+      background: var(--bg-card-hover);
+    }
+
+    .feature-icon {
+      width: 42px;
+      height: 42px;
+      border-radius: 11px;
+      background: var(--wave-tint);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 1.25rem;
+    }
+
+    .feature-card h3 {
+      margin: 0;
+      font-size: 1.16rem;
+      font-weight: 700;
+      color: var(--text-primary);
+    }
+
+    .feature-card p {
+      margin: 0;
+      color: var(--text-secondary);
+      font-size: 0.94rem;
+    }
+
+    .tag-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 7px;
+      margin-top: auto;
+      padding-top: 4px;
+    }
+
+    .chip {
+      font-size: 0.77rem;
+      font-weight: 600;
+      color: var(--wave-soft);
+      background: rgba(56, 189, 248, 0.08);
+      border: 1px solid rgba(56, 189, 248, 0.22);
+      padding: 3px 10px;
+      border-radius: var(--radius-pill);
+    }
+
+    .sheet-actions {
+      margin-top: auto;
+      padding-top: 6px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .sheet-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.42);
+      color: var(--wave-foam);
+      font-size: 0.86rem;
+      font-weight: 700;
+      padding: 8px 14px;
+      border-radius: 10px;
+      transition: background 0.16s ease, transform 0.16s ease, border-color 0.16s ease;
+    }
+
+    .sheet-btn:hover {
+      background: rgba(56, 189, 248, 0.26);
+      border-color: var(--wave-bright);
+      color: #ffffff;
+      transform: translateY(-1px);
+    }
+
+    /* Safe Update Banner */
+    .update-box {
+      background: linear-gradient(135deg, rgba(13, 31, 56, 0.92), rgba(10, 42, 54, 0.84));
+      border: 1px solid var(--safe-border);
+      border-radius: var(--radius-lg);
+      padding: 28px 28px;
+      box-shadow: var(--shadow-lg);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+    }
+
+    .update-header {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+
+    .safe-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: var(--safe-bg);
+      border: 1px solid var(--safe-border);
+      color: var(--safe-green);
+      font-size: 0.78rem;
+      font-weight: 700;
+      padding: 4px 11px;
+      border-radius: var(--radius-pill);
+    }
+
+    .update-header h2 {
+      margin: 0;
+      font-size: 1.32rem;
+      font-weight: 800;
+    }
+
+    .update-box p {
+      margin: 0 0 16px;
+      color: var(--text-secondary);
+      font-size: 0.95rem;
+    }
+
+    .protected-list {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 9px;
+    }
+
+    .protected-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      background: rgba(7, 19, 36, 0.72);
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      padding: 6px 12px;
+      border-radius: 10px;
+      font-size: 0.85rem;
+      color: var(--text-primary);
+    }
+
+    .protected-item code {
+      background: transparent;
+      border: 0;
+      padding: 0;
+      color: #6ee7b7;
+      font-weight: 600;
+    }
+
+    /* 3-Track Feedback Section */
+    .feedback-grid {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 18px;
+    }
+
+    .feedback-card {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: var(--radius-lg);
+      padding: 24px 22px;
+      color: var(--text-primary);
+      backdrop-filter: blur(12px);
+      -webkit-backdrop-filter: blur(12px);
+      transition: transform 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+    }
+
+    .feedback-card:hover {
+      transform: translateY(-3px);
+      background: var(--bg-card-hover);
+      border-color: var(--border-strong);
+      color: var(--text-primary);
+    }
+
+    .feedback-card.featured {
+      border-color: rgba(52, 211, 153, 0.44);
+      background: linear-gradient(180deg, rgba(52, 211, 153, 0.09) 0%, rgba(13, 31, 56, 0.84) 50%);
+    }
+
+    .feedback-card.featured:hover {
+      border-color: var(--safe-green);
+    }
+
+    .access-tag {
+      align-self: flex-start;
+      font-size: 0.76rem;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: var(--radius-pill);
+    }
+
+    .access-tag.no-account {
+      background: var(--safe-bg);
+      color: var(--safe-green);
+      border: 1px solid var(--safe-border);
+    }
+
+    .access-tag.public-view {
+      background: var(--info-bg);
+      color: var(--wave-soft);
+      border: 1px solid rgba(56, 189, 248, 0.30);
+    }
+
+    .access-tag.login-req {
+      background: var(--warn-bg);
+      color: var(--warn-amber);
+      border: 1px solid rgba(251, 191, 36, 0.30);
+    }
+
+    .feedback-card h3 {
+      margin: 0;
+      font-size: 1.1rem;
+      font-weight: 700;
+      line-height: 1.42;
+    }
+
+    .feedback-card p {
+      margin: 0;
+      font-size: 0.91rem;
+      color: var(--text-secondary);
+      flex-grow: 1;
+    }
+
+    .feedback-cta {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.9rem;
+      font-weight: 700;
+      color: var(--wave-cyan);
+      margin-top: 4px;
+    }
+
+    .feedback-card.featured .feedback-cta {
+      color: var(--safe-green);
+    }
+
+    /* Footer */
+    .footer {
+      margin-top: 32px;
+      border-top: 1px solid var(--border-subtle);
+      padding: 28px 0 40px;
+      color: var(--text-muted);
+      font-size: 0.86rem;
+    }
+
+    .footer-inner {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 14px;
+    }
+
+    .footer-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .footer-icon {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+      object-fit: cover;
+      border: 1px solid rgba(56, 189, 248, 0.30);
+      flex-shrink: 0;
+    }
+
+    .footer-links {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 16px;
+    }
+
+    .footer-links a {
+      color: var(--text-secondary);
+    }
+
+    .footer-links a:hover {
+      color: var(--wave-cyan);
+    }
+
+    /* Responsive Breakpoints */
+    @media (max-width: 920px) {
+      .nav-links {
+        display: none;
+      }
+      .workflow-strip {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+      }
+      .steps-grid,
+      .feedback-grid {
+        grid-template-columns: 1fr;
+      }
+      .features-grid {
+        grid-template-columns: 1fr;
+      }
+    }
+
+    @media (max-width: 560px) {
+      .container {
+        padding: 0 15px;
+      }
+      .hero {
+        padding: 36px 0 24px;
+      }
+      .topbar-inner {
+        justify-content: space-between;
+        gap: 8px;
+      }
+      .brand {
+        font-size: 1.06rem;
+        gap: 8px;
+      }
+      .brand-icon {
+        width: 30px;
+        height: 30px;
+      }
+      .brand-tag {
+        display: none;
+      }
+      .lang-btn {
+        font-size: 0.75rem;
+        padding: 5px 8px;
+      }
+      .hero-app-icon {
+        width: 46px;
+        height: 46px;
+      }
+      .cta-group {
+        flex-direction: column;
+        align-items: stretch;
+      }
+      .btn {
+        width: 100%;
+      }
+      .meta-badges {
+        border-radius: var(--radius-md);
+        padding: 12px 14px;
+      }
+      .workflow-strip {
+        grid-template-columns: 1fr;
+      }
+      .wave-divider {
+        height: 36px;
+      }
+      .update-box {
+        padding: 22px 18px;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="VTPulse Home">
+        <img class="brand-icon" src="./icon.png" alt="VTPulse" width="34" height="34">
+        <span>VTPulse</span>
+        <span class="brand-tag">Local-First</span>
+      </a>
+
+      <nav class="nav-links" aria-label="Primary Navigation">
+        <a href="#quickstart" data-i18n="nav_steps">3 步啟動</a>
+        <a href="#features" data-i18n="nav_features">核心功能</a>
+        <a href="#safe-update" data-i18n="nav_update">安心更新</a>
+        <a href="#feedback" data-i18n="nav_feedback">回饋與支援</a>
+      </nav>
+
+      <div class="lang-switcher" role="group" aria-label="Language Switcher">
+        <button type="button" class="lang-btn" data-lang="zh-TW" aria-pressed="true">繁中</button>
+        <button type="button" class="lang-btn" data-lang="en" aria-pressed="false">EN</button>
+        <button type="button" class="lang-btn" data-lang="ja" aria-pressed="false">日本語</button>
+        <button type="button" class="lang-btn" data-lang="ko" aria-pressed="false">한국어</button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- Hero -->
+    <section class="hero">
+      <div class="container">
+        <div class="hero-emblem-wrap">
+          <img class="hero-app-icon" src="./icon.png" alt="VTPulse" width="54" height="54">
+          <div class="eyebrow" data-i18n="hero_eyebrow">🌊 專為 VTuber 烤肉剪輯師打造的本機一條龍工作台</div>
+        </div>
+        <h1 data-i18n-html="hero_title">把數小時找點與上字幕，<br>濃縮成 <span class="accent">一鍵開剪的創作節奏</span></h1>
+        <p class="hero-subtitle" data-i18n-html="hero_subtitle"><strong>VTuber 直播精華自動剪輯</strong>、<strong>多路抗損毀側錄</strong>、<strong>BS-RoFormer 人聲分離</strong>、<strong>本機 GPU 字幕</strong>與 <strong>FCPXML／EDL 時間軸匯出</strong>一條龍——免敲終端機指令，解壓雙擊即刻開工。</p>
+
+        <div class="cta-group">
+          <a class="btn btn-primary" href="https://github.com/5412km-blip/VTPulse/releases/latest" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span data-i18n="cta_download">下載最新版（Windows ZIP）</span>
+          </a>
+          <a class="btn btn-secondary" href="https://github.com/5412km-blip/VTPulse" target="_blank" rel="noopener noreferrer">
+            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.09 3.29 9.4 7.86 10.93.58.1.79-.25.79-.56v-2c-3.2.7-3.88-1.37-3.88-1.37-.52-1.33-1.28-1.68-1.28-1.68-1.05-.71.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.76 2.7 1.25 3.36.96.1-.75.4-1.25.73-1.54-2.55-.29-5.24-1.28-5.24-5.68 0-1.26.45-2.28 1.18-3.09-.12-.29-.51-1.46.11-3.05 0 0 .97-.31 3.17 1.18a10.9 10.9 0 0 1 5.78 0c2.2-1.49 3.16-1.18 3.16-1.18.63 1.59.24 2.76.12 3.05.74.81 1.18 1.83 1.18 3.09 0 4.41-2.69 5.38-5.26 5.67.42.36.78 1.06.78 2.14v3.17c0 .31.21.67.8.56A11.5 11.5 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"/>
+            </svg>
+            <span data-i18n="cta_github">GitHub 原始碼</span>
+          </a>
+        </div>
+
+        <p class="download-hint" data-i18n-html="download_hint">💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。</p>
+
+        <div class="meta-badges" aria-label="Platform and License Highlights">
+          <span class="meta-item"><span class="meta-dot green"></span><span data-i18n="badge_mit">MIT 開源免費</span></span>
+          <span class="meta-item"><span class="meta-dot orange"></span><span data-i18n="badge_win">Windows 10/11 完整驗證</span></span>
+          <span class="meta-item"><span class="meta-dot"></span><span data-i18n="badge_i18n">繁中 / EN / 日本語 / 한국어</span></span>
+        </div>
+
+        <div class="workflow-strip" aria-label="Five Main Tabs">
+          <div class="wf-pill"><span class="wf-num">01</span><span data-i18n="tab_1">🎬 直播精華剪輯</span></div>
+          <div class="wf-pill"><span class="wf-num">02</span><span data-i18n="tab_2">🎙️ 人聲 / 背景分離</span></div>
+          <div class="wf-pill"><span class="wf-num">03</span><span data-i18n="tab_3">📝 影片轉 SRT 字幕</span></div>
+          <div class="wf-pill"><span class="wf-num">04</span><span data-i18n="tab_4">📥 全平台純下載</span></div>
+          <div class="wf-pill"><span class="wf-num">05</span><span data-i18n="tab_5">🖼️ 圖片 / GIF 下載</span></div>
+        </div>
+      </div>
+    </section>
+
+    <div class="wave-divider" aria-hidden="true">
+      <svg viewBox="0 0 1440 60" preserveAspectRatio="none">
+        <path d="M0,38 C280,8 560,54 880,26 C1120,6 1300,24 1440,36 L1440,60 L0,60 Z" fill="rgba(56, 189, 248, 0.06)"/>
+        <path d="M0,40 C300,12 580,52 900,26 C1140,8 1310,25 1440,37" fill="none" stroke="rgba(224, 242, 254, 0.22)" stroke-width="1.4"/>
+      </svg>
+    </div>
+
+    <!-- 3-Step Quick Start -->
+    <section id="quickstart">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="steps_heading">🚀 3 步懶人啟動</h2>
+          <p data-i18n="steps_sub">無須手動敲指令配環境，從解壓縮到開始剪輯只要三步。</p>
+        </div>
+
+        <div class="steps-grid">
+          <article class="step-card">
+            <span class="step-badge">STEP 01</span>
+            <h3 data-i18n="step1_title">下載並解壓至純英文路徑</h3>
+            <p data-i18n-html="step1_desc">前往 Releases 下載 <code>VTPulse-x.x.x.zip</code>，並解壓縮至純英文資料夾路徑（例如 <code>C:\VTPulse</code>，避免桌面深層中文或雲端同步目錄）。</p>
+          </article>
+
+          <article class="step-card">
+            <span class="step-badge">STEP 02</span>
+            <h3 data-i18n="step2_title">雙擊啟動器自動建立環境</h3>
+            <p data-i18n-html="step2_desc">打開資料夾，雙擊最頂端的 <code>00_Windows Launch Tool.bat</code>，即可自動建立獨立 <code>.venv</code> 環境與桌面捷徑並啟動程式。</p>
+            <div class="step-note" data-i18n="step2_note">💡 若系統目前已安裝 Python 3.13+，可放心並存安裝 Python 3.11 供 VTPulse 獨立使用，完全不影響或覆蓋原有 Python 環境。</div>
+          </article>
+
+          <article class="step-card">
+            <span class="step-badge">STEP 03</span>
+            <h3 data-i18n="step3_title">環境健檢精靈補齊即刻開剪</h3>
+            <p data-i18n-html="step3_desc">首次啟動透過內建「<strong>環境健檢精靈</strong>」（右上角可即時切換四語）按需一鍵補齊 FFmpeg、<code>yt-dlp</code> 與語音模型，即可直接開剪！</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Core Features -->
+    <section id="features">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="feat_heading">✨ 核心功能亮點</h2>
+          <p data-i18n="feat_sub">針對長場直播烤肉、歌回拆歌、多視角連動與字幕校對量身打造。</p>
+        </div>
+
+        <div class="features-grid">
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">🎬</div>
+            <h3 data-i18n="feat1_title">免載原片找精華、歌回拆歌與時間軸匯出</h3>
+            <p data-i18n-html="feat1_desc">結合<strong>彈幕密度＋YouTube 熱力圖＋AI 語意分析</strong>（未設金鑰亦可走「<strong>免 AI 純熱點</strong>」選段），不必先下載整場數小時原片。內建<strong>歌回拆歌模式</strong>、<strong>連動多視角同步校準</strong>，並支援匯出 <strong>FCPXML／EDL</strong> 無縫銜接 Premiere、Resolve 與 Final Cut Pro。</p>
+            <div class="tag-row">
+              <span class="chip" data-i18n="feat1_t1">免載原片</span>
+              <span class="chip" data-i18n="feat1_t2">歌回拆歌</span>
+              <span class="chip" data-i18n="feat1_t3">連動多視角</span>
+              <span class="chip">FCPXML / EDL</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">🧩</div>
+            <h3 data-i18n="feat2_title">瀏覽器插件看台標記與多場抗損毀側錄</h3>
+            <p data-i18n-html="feat2_desc">隨附 Chrome／Edge 擴充插件，支援<strong>邊看直播邊打點標記</strong>、空降置頂微調與<strong>網頁拖曳直接存高畫質原圖／封面</strong>；桌面端支援多場平行預約與接力側錄，全程採用<strong>抗損毀 <code>.mkv</code> 容器</strong>（含 Twitch 去廣告章節標記），停電或中斷也不怕整檔報銷。</p>
+            <div class="tag-row">
+              <span class="chip" data-i18n="feat2_t1">邊看邊標記</span>
+              <span class="chip" data-i18n="feat2_t2">拖曳存原圖</span>
+              <span class="chip" data-i18n="feat2_t3">平行 .mkv 側錄</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">🎙️</div>
+            <h3 data-i18n="feat3_title">BS-RoFormer 人聲分離 → 本機多引擎 GPU 字幕</h3>
+            <p data-i18n-html="feat3_desc">先以隔離環境 <strong>BS-RoFormer／HTDemucs</strong> 乾淨剝離遊戲音效與 BGM，再交由<strong>本機多引擎 GPU 加速 ASR</strong>（NVIDIA CUDA／AMD・Intel DirectCompute／Cohere 隔離後端）轉出高準度 SRT 字幕，並整合<strong>主播聲紋庫</strong>語者辨識、<strong>專名詞庫</strong>校對與多語 AI 字幕翻譯。</p>
+            <div class="tag-row">
+              <span class="chip">BS-RoFormer</span>
+              <span class="chip" data-i18n="feat3_t1">跨廠牌 GPU 字幕</span>
+              <span class="chip" data-i18n="feat3_t2">主播聲紋庫</span>
+              <span class="chip" data-i18n="feat3_t3">專名詞庫</span>
+            </div>
+          </article>
+
+          <article class="feature-card">
+            <div class="feature-icon" aria-hidden="true">📊</div>
+            <h3 data-i18n="feat4_title">官方國際通用試算表範本與本機隱私模式</h3>
+            <p data-i18n-html="feat4_desc">提供內建四語 Apps Script 的官方 Google 試算表範本（免申請 Sheets API，支援自動追播補檔與雙向回寫時間軸，不覆蓋自訂欄位）；注重離線隱私時可一鍵開啟「<strong>🔒 僅本機隱私模式</strong>」阻斷外網連線，並匯出同結構離線 <code>.xlsx</code> 範本。</p>
+            <div class="sheet-actions">
+              <a class="sheet-btn" href="https://docs.google.com/spreadsheets/d/1FiD4LWdRxlclDhR69bvoRrtjI4aFYJPGQ0ulguu6hkw/copy" target="_blank" rel="noopener noreferrer">
+                <span>📋</span>
+                <span data-i18n="feat4_copy_btn">複製官方 Google 試算表範本（/copy）</span>
+              </a>
+              <span class="chip" data-i18n="feat4_t1">🔒 僅本機離線 .xlsx</span>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- Safe Update Guarantee -->
+    <section id="safe-update">
+      <div class="container">
+        <div class="update-box">
+          <div class="update-header">
+            <span class="safe-pill" data-i18n="upd_pill">🛡️ 資料零遺失保護</span>
+            <h2 data-i18n="upd_title">安心更新：一鍵升級與解壓覆蓋皆完整保留個人資料</h2>
+          </div>
+          <p data-i18n-html="upd_desc">無論使用程式內建的「<strong>⚡ 一鍵自動更新</strong>」（含 SHA-256 校驗與失敗自動回滾），或手動下載新版 ZIP 直接解壓縮覆蓋原資料夾，皆會自動跳過並完整保留以下個人設定、聲紋、獨立環境與影音素材，絕不洗掉您的心血：</p>
+          <div class="protected-list" aria-label="Protected User Files and Folders">
+            <span class="protected-item"><code>config.json</code> <span data-i18n="upd_f1">個人設定</span></span>
+            <span class="protected-item"><code>speaker_voiceprints.json</code> <span data-i18n="upd_f2">主播聲紋庫</span></span>
+            <span class="protected-item"><code>downloads/</code> <span data-i18n="upd_f3">直播原片與側錄</span></span>
+            <span class="protected-item"><code>clips/</code> <span data-i18n="upd_f4">精華切片成品</span></span>
+            <span class="protected-item"><code>.venv/</code> <span data-i18n="upd_f5">Python 獨立環境</span></span>
+            <span class="protected-item"><code>bin/</code> <span data-i18n="upd_f6">FFmpeg 與模型工具</span></span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Three-Track Feedback & Support -->
+    <section id="feedback">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="fb_heading">💬 回饋與支援（三軌直達入口）</h2>
+          <p data-i18n="fb_sub">沒有 GitHub 帳號也能直接回報！請依需求任選下方最順手的管道：</p>
+        </div>
+
+        <div class="feedback-grid">
+          <a class="feedback-card featured" href="https://forms.gle/W8M8junZjNhEzd7w7" target="_blank" rel="noopener noreferrer">
+            <span class="access-tag no-account" data-i18n="fb1_tag">免 GitHub 帳號・免登入</span>
+            <h3 data-i18n="fb1_title">📝 免 GitHub 帳號：體驗回饋與問題回報（Google 表單）</h3>
+            <p data-i18n="fb1_desc">無須註冊或登入 GitHub，點開即可直接填寫遇到的問題、使用心得或改進建議，最適合一般剪輯師快速回報。</p>
+            <span class="feedback-cta" data-i18n="fb1_cta">開啟 Google 表單 →</span>
+          </a>
+
+          <a class="feedback-card" href="https://github.com/5412km-blip/VTPulse/discussions" target="_blank" rel="noopener noreferrer">
+            <span class="access-tag public-view" data-i18n="fb2_tag">免登入可瀏覽・社群交流</span>
+            <h3 data-i18n="fb2_title">💡 功能許願與使用討論（GitHub Discussions）</h3>
+            <p data-i18n="fb2_desc">免登入即可公開瀏覽使用技巧與功能討論；登入後可提出新功能許願、參與投票或與其他使用者交流工作流。</p>
+            <span class="feedback-cta" data-i18n="fb2_cta">前往 Discussions 討論區 →</span>
+          </a>
+
+          <a class="feedback-card" href="https://github.com/5412km-blip/VTPulse/issues/new/choose" target="_blank" rel="noopener noreferrer">
+            <span class="access-tag login-req" data-i18n="fb3_tag">需登入 GitHub 帳號</span>
+            <h3 data-i18n="fb3_title">🐛 回報 Bug（GitHub Issue 表單，需登入 GitHub）</h3>
+            <p data-i18n="fb3_desc">適合已擁有 GitHub 帳號的使用者，透過結構化表單填寫作業系統、模組與重現步驟，方便公開追蹤修復進度。</p>
+            <span class="feedback-cta" data-i18n="fb3_cta">填寫 GitHub Issue 表單 →</span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img class="footer-icon" src="./icon.png" alt="" width="24" height="24">
+        <span data-i18n="footer_copy">VTPulse — 採用 MIT License 開源釋出・專為 VTuber 精華剪輯與在地創作者打造</span>
+      </div>
+      <div class="footer-links">
+        <a href="https://github.com/5412km-blip/VTPulse/releases/latest" target="_blank" rel="noopener noreferrer" data-i18n="footer_releases">下載 Releases</a>
+        <a href="https://github.com/5412km-blip/VTPulse#readme" target="_blank" rel="noopener noreferrer" data-i18n="footer_docs">使用說明 README</a>
+        <a href="https://github.com/5412km-blip/VTPulse/blob/main/THIRD_PARTY_LICENSES.md" target="_blank" rel="noopener noreferrer" data-i18n="footer_licenses">第三方開源致謝</a>
+        <a href="https://forms.gle/W8M8junZjNhEzd7w7" target="_blank" rel="noopener noreferrer" data-i18n="footer_form">免帳號回饋表單</a>
+      </div>
+    </div>
+  </footer>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var HTML_LANG_MAP = {
+        "zh-TW": "zh-Hant",
+        "en": "en",
+        "ja": "ja",
+        "ko": "ko"
+      };
+
+      var I18N = Object.freeze({
+        "zh-TW": Object.freeze({
+          page_title: "VTPulse — VTuber 直播精華自動剪輯與媒體工具",
+          page_desc: "VTPulse：VTuber 直播精華自動剪輯、多路抗損毀側錄、BS-RoFormer 人聲分離、本機 GPU 字幕與 FCPXML/EDL 時間軸匯出一條龍桌面工具。",
+          nav_steps: "3 步啟動",
+          nav_features: "核心功能",
+          nav_update: "安心更新",
+          nav_feedback: "回饋與支援",
+          hero_eyebrow: "🌊 專為 VTuber 烤肉剪輯師打造的本機一條龍工作台",
+          hero_title: "把數小時找點與上字幕，<br>濃縮成 <span class=\"accent\">一鍵開剪的創作節奏</span>",
+          hero_subtitle: "<strong>VTuber 直播精華自動剪輯</strong>、<strong>多路抗損毀側錄</strong>、<strong>BS-RoFormer 人聲分離</strong>、<strong>本機 GPU 字幕</strong>與 <strong>FCPXML／EDL 時間軸匯出</strong>一條龍——免敲終端機指令，解壓雙擊即刻開工。",
+          cta_download: "下載最新版（Windows ZIP）",
+          cta_github: "GitHub 原始碼",
+          download_hint: "💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。",
+          badge_mit: "MIT 開源免費",
+          badge_win: "Windows 10/11 完整驗證",
+          badge_i18n: "繁中 / EN / 日本語 / 한국어",
+          tab_1: "🎬 直播精華剪輯",
+          tab_2: "🎙️ 人聲 / 背景分離",
+          tab_3: "📝 影片轉 SRT 字幕",
+          tab_4: "📥 全平台純下載",
+          tab_5: "🖼️ 圖片 / GIF 下載",
+          steps_heading: "🚀 3 步懶人啟動",
+          steps_sub: "無須手動敲指令配環境，從解壓縮到開始剪輯只要三步。",
+          step1_title: "下載並解壓至純英文路徑",
+          step1_desc: "前往 Releases 下載 <code>VTPulse-x.x.x.zip</code>，並解壓縮至純英文資料夾路徑（例如 <code>C:\\VTPulse</code>，避免桌面深層中文或雲端同步目錄）。",
+          step2_title: "雙擊啟動器自動建立環境",
+          step2_desc: "打開資料夾，雙擊最頂端的 <code>00_Windows Launch Tool.bat</code>，即可自動建立獨立 <code>.venv</code> 環境與桌面捷徑並啟動程式。",
+          step2_note: "💡 若系統目前已安裝 Python 3.13+，可放心並存安裝 Python 3.11 供 VTPulse 獨立使用，完全不影響或覆蓋原有 Python 環境。",
+          step3_title: "環境健檢精靈補齊即刻開剪",
+          step3_desc: "首次啟動透過內建「<strong>環境健檢精靈</strong>」（右上角可即時切換四語）按需一鍵補齊 FFmpeg、<code>yt-dlp</code> 與語音模型，即可直接開剪！",
+          feat_heading: "✨ 核心功能亮點",
+          feat_sub: "針對長場直播烤肉、歌回拆歌、多視角連動與字幕校對量身打造。",
+          feat1_title: "免載原片找精華、歌回拆歌與時間軸匯出",
+          feat1_desc: "結合<strong>彈幕密度＋YouTube 熱力圖＋AI 語意分析</strong>（未設金鑰亦可走「<strong>免 AI 純熱點</strong>」選段），不必先下載整場數小時原片。內建<strong>歌回拆歌模式</strong>、<strong>連動多視角同步校準</strong>，並支援匯出 <strong>FCPXML／EDL</strong> 無縫銜接 Premiere、Resolve 與 Final Cut Pro。",
+          feat1_t1: "免載原片",
+          feat1_t2: "歌回拆歌",
+          feat1_t3: "連動多視角",
+          feat2_title: "瀏覽器插件看台標記與多場抗損毀側錄",
+          feat2_desc: "隨附 Chrome／Edge 擴充插件，支援<strong>邊看直播邊打點標記</strong>、空降置頂微調與<strong>網頁拖曳直接存高畫質原圖／封面</strong>；桌面端支援多場平行預約與接力側錄，全程採用<strong>抗損毀 <code>.mkv</code> 容器</strong>（含 Twitch 去廣告章節標記），停電或中斷也不怕整檔報銷。",
+          feat2_t1: "邊看邊標記",
+          feat2_t2: "拖曳存原圖",
+          feat2_t3: "平行 .mkv 側錄",
+          feat3_title: "BS-RoFormer 人聲分離 → 本機多引擎 GPU 字幕",
+          feat3_desc: "先以隔離環境 <strong>BS-RoFormer／HTDemucs</strong> 乾淨剝離遊戲音效與 BGM，再交由<strong>本機多引擎 GPU 加速 ASR</strong>（NVIDIA CUDA／AMD・Intel DirectCompute／Cohere 隔離後端）轉出高準度 SRT 字幕，並整合<strong>主播聲紋庫</strong>語者辨識、<strong>專名詞庫</strong>校對與多語 AI 字幕翻譯。",
+          feat3_t1: "跨廠牌 GPU 字幕",
+          feat3_t2: "主播聲紋庫",
+          feat3_t3: "專名詞庫",
+          feat4_title: "官方國際通用試算表範本與本機隱私模式",
+          feat4_desc: "提供內建四語 Apps Script 的官方 Google 試算表範本（免申請 Sheets API，支援自動追播補檔與雙向回寫時間軸，不覆蓋自訂欄位）；注重離線隱私時可一鍵開啟「<strong>🔒 僅本機隱私模式</strong>」阻斷外網連線，並匯出同結構離線 <code>.xlsx</code> 範本。",
+          feat4_copy_btn: "複製官方 Google 試算表範本（/copy）",
+          feat4_t1: "🔒 僅本機離線 .xlsx",
+          upd_pill: "🛡️ 資料零遺失保護",
+          upd_title: "安心更新：一鍵升級與解壓覆蓋皆完整保留個人資料",
+          upd_desc: "無論使用程式內建的「<strong>⚡ 一鍵自動更新</strong>」（含 SHA-256 校驗與失敗自動回滾），或手動下載新版 ZIP 直接解壓縮覆蓋原資料夾，皆會自動跳過並完整保留以下個人設定、聲紋、獨立環境與影音素材，絕不洗掉您的心血：",
+          upd_f1: "個人設定",
+          upd_f2: "主播聲紋庫",
+          upd_f3: "直播原片與側錄",
+          upd_f4: "精華切片成品",
+          upd_f5: "Python 獨立環境",
+          upd_f6: "FFmpeg 與模型工具",
+          fb_heading: "💬 回饋與支援（三軌直達入口）",
+          fb_sub: "沒有 GitHub 帳號也能直接回報！請依需求任選下方最順手的管道：",
+          fb1_tag: "免 GitHub 帳號・免登入",
+          fb1_title: "📝 免 GitHub 帳號：體驗回饋與問題回報（Google 表單）",
+          fb1_desc: "無須註冊或登入 GitHub，點開即可直接填寫遇到的問題、使用心得或改進建議，最適合一般剪輯師快速回報。",
+          fb1_cta: "開啟 Google 表單 →",
+          fb2_tag: "免登入可瀏覽・社群交流",
+          fb2_title: "💡 功能許願與使用討論（GitHub Discussions）",
+          fb2_desc: "免登入即可公開瀏覽使用技巧與功能討論；登入後可提出新功能許願、參與投票或與其他使用者交流工作流。",
+          fb2_cta: "前往 Discussions 討論區 →",
+          fb3_tag: "需登入 GitHub 帳號",
+          fb3_title: "🐛 回報 Bug（GitHub Issue 表單，需登入 GitHub）",
+          fb3_desc: "適合已擁有 GitHub 帳號的使用者，透過結構化表單填寫作業系統、模組與重現步驟，方便公開追蹤修復進度。",
+          fb3_cta: "填寫 GitHub Issue 表單 →",
+          footer_copy: "VTPulse — 採用 MIT License 開源釋出・專為 VTuber 精華剪輯與在地創作者打造",
+          footer_releases: "下載 Releases",
+          footer_docs: "使用說明 README",
+          footer_licenses: "第三方開源致謝",
+          footer_form: "免帳號回饋表單"
+        }),
+        "en": Object.freeze({
+          page_title: "VTPulse — Automated VTuber Stream Highlight Clipper & Media Studio",
+          page_desc: "All-in-one desktop studio for VTuber highlight clipping, crash-safe multi-stream .mkv recording, BS-RoFormer vocal separation, local GPU SRT subtitles & FCPXML/EDL export.",
+          nav_steps: "3-Step Start",
+          nav_features: "Core Features",
+          nav_update: "Safe Updates",
+          nav_feedback: "Feedback & Support",
+          hero_eyebrow: "🌊 All-in-One Local Studio Built for VTuber Clippers & Editors",
+          hero_title: "Turn Hours of VOD Scrubbing &amp; Subtitling<br>into a <span class=\"accent\">One-Click Editing Flow</span>",
+          hero_subtitle: "<strong>Automated VTuber highlight clipping</strong>, <strong>multi-stream crash-safe recording</strong>, <strong>BS-RoFormer vocal separation</strong>, <strong>local GPU SRT subtitles</strong>, and <strong>FCPXML / EDL timeline export</strong> in one desktop app — zero terminal commands required.",
+          cta_download: "Download Latest (Windows ZIP)",
+          cta_github: "GitHub Source",
+          download_hint: "💡 <strong>New to GitHub?</strong> Click the orange button above, scroll down to <strong>Assets</strong>, and click <code>VTPulse-x.x.x.zip</code> to download directly (no account required).",
+          badge_mit: "MIT Free & Open Source",
+          badge_win: "Verified on Windows 10/11",
+          badge_i18n: "繁中 / EN / 日本語 / 한국어",
+          tab_1: "🎬 Highlight Clipper",
+          tab_2: "🎙️ Vocal / BGM Sep",
+          tab_3: "📝 Video to SRT",
+          tab_4: "📥 Video Downloader",
+          tab_5: "🖼️ Image / GIF Grabber",
+          steps_heading: "🚀 3-Step Quick Start",
+          steps_sub: "No command-line setup needed — go from ZIP download to editing in three steps.",
+          step1_title: "Download & Extract to an ASCII Path",
+          step1_desc: "Download <code>VTPulse-x.x.x.zip</code> from Releases and extract it to a clean English/ASCII folder path (for example <code>C:\\VTPulse</code>; avoid cloud-synced folders).",
+          step2_title: "Double-Click Launcher to Auto-Setup",
+          step2_desc: "Open the folder and double-click <code>00_Windows Launch Tool.bat</code> to automatically build an isolated <code>.venv</code>, create a desktop shortcut, and launch VTPulse.",
+          step2_note: "💡 Running Python 3.13+ on your PC? You can safely install Python 3.11 side-by-side for VTPulse without affecting or overwriting your existing Python setup.",
+          step3_title: "Complete Health Wizard & Start Clipping",
+          step3_desc: "Use the built-in <strong>Environment Check Wizard</strong> (language switchable at top-right) to grab FFmpeg, <code>yt-dlp</code>, or ASR models on demand — then start clipping!",
+          feat_heading: "✨ Core Highlights",
+          feat_sub: "Purpose-built for long VOD highlights, singing streams, multi-POV collabs, and accurate subtitling.",
+          feat1_title: "Cloud-Only Highlight Detection, Song Split & NLE Export",
+          feat1_desc: "Combine <strong>live chat density + YouTube heatmaps + AI analysis</strong> (plus an <strong>AI-free pure hotspot mode</strong>) without downloading multi-hour VODs first. Includes <strong>singing-stream song splitting</strong>, <strong>multi-POV collab sync</strong>, and <strong>FCPXML / EDL export</strong> for Premiere Pro, DaVinci Resolve, and Final Cut Pro.",
+          feat1_t1: "No Full VOD Needed",
+          feat1_t2: "Song Splitter",
+          feat1_t3: "Multi-POV Collab Sync",
+          feat2_title: "Browser Extension Live Markers & Crash-Safe .mkv Recording",
+          feat2_desc: "Mark timestamps while watching live via the Chrome / Edge extension, fine-tune clips in an always-on-top preview, and <strong>drag &amp; drop to save original-quality images/thumbnails</strong>. Record multiple scheduled or relay streams in parallel into <strong>crash-resistant <code>.mkv</code> files</strong> (with Twitch ad-break chapters).",
+          feat2_t1: "Watch & Mark Live",
+          feat2_t2: "Drag-to-Save Originals",
+          feat2_t3: "Parallel .mkv Recording",
+          feat3_title: "BS-RoFormer Vocal Separation → Multi-Engine Local GPU Subtitles",
+          feat3_desc: "Strip game audio and BGM cleanly via isolated <strong>BS-RoFormer / HTDemucs</strong> models, then generate accurate SRT subtitles using <strong>local GPU-accelerated ASR</strong> (NVIDIA CUDA, AMD / Intel DirectCompute, or isolated Cohere) with a <strong>Speaker Voiceprint Library</strong>, <strong>Custom Glossary</strong>, and multilingual AI translation.",
+          feat3_t1: "Cross-Vendor GPU ASR",
+          feat3_t2: "Speaker Voiceprints",
+          feat3_t3: "Custom Glossary",
+          feat4_title: "Official 4-Language Google Sheets Template & Local-Only Privacy Mode",
+          feat4_desc: "Use the official 2-in-1 Google Sheets template with built-in 4-language Apps Script (no Sheets API setup, auto stream fetch + two-way timestamp writeback without overwriting custom columns) — or enable <strong>🔒 Local-Only Privacy Mode</strong> to block external connections and export matching offline <code>.xlsx</code> sheets.",
+          feat4_copy_btn: "Copy Official Google Sheet Template (/copy)",
+          feat4_t1: "🔒 Offline .xlsx Mode",
+          upd_pill: "🛡️ Zero Data-Loss Protection",
+          upd_title: "Worry-Free Updates: Your Settings, Voiceprints & Clips Stay Intact",
+          upd_desc: "Whether you use the built-in <strong>⚡ One-Click Auto Update</strong> (with SHA-256 verification and automatic rollback) or manually extract a new ZIP over your folder, VTPulse strictly preserves your personal configs, voiceprints, environments, and media folders:",
+          upd_f1: "User Settings",
+          upd_f2: "Voiceprint Library",
+          upd_f3: "VODs & Recordings",
+          upd_f4: "Exported Clips",
+          upd_f5: "Python Virtual Env",
+          upd_f6: "FFmpeg & Binaries",
+          fb_heading: "💬 Feedback & Support (3 Direct Channels)",
+          fb_sub: "No GitHub account? No problem — choose whichever channel works best for you:",
+          fb1_tag: "No GitHub Account Needed",
+          fb1_title: "📝 No GitHub Account: Feedback & Issue Report (Google Form)",
+          fb1_desc: "Submit questions, bug reports, or user feedback right away without registering or signing in to GitHub.",
+          fb1_cta: "Open Google Form →",
+          fb2_tag: "Browse Without Login · Community",
+          fb2_title: "💡 Feature Requests & Discussions (GitHub Discussions)",
+          fb2_desc: "Browse tips and Q&A without logging in, or sign in to propose new ideas, vote on features, and share editing workflows.",
+          fb2_cta: "Visit GitHub Discussions →",
+          fb3_tag: "GitHub Sign-In Required",
+          fb3_title: "🐛 Report a Bug (GitHub Issue Form, Login Required)",
+          fb3_desc: "For users with a GitHub account — fill out a structured bug report with OS, module, and repro steps to track fixes.",
+          fb3_cta: "Open GitHub Issue Form →",
+          footer_copy: "VTPulse — Released under the MIT License · Built for VTuber clippers & creators",
+          footer_releases: "Releases",
+          footer_docs: "README Docs",
+          footer_licenses: "Third-Party Licenses",
+          footer_form: "No-Account Feedback Form"
+        }),
+        "ja": Object.freeze({
+          page_title: "VTPulse — VTuber 配信切り抜き自動抽出・オールインワン編集ツール",
+          page_desc: "VTuber 配信の見どころ自動切り抜き、複数枠 .mkv 録画、BS-RoFormer ボーカル分離、ローカル GPU 字幕生成、FCPXML/EDL 出力まで対応する無料オープンソースツール。",
+          nav_steps: "3ステップ導入",
+          nav_features: "主な機能",
+          nav_update: "安心アップデート",
+          nav_feedback: "フィードバック",
+          hero_eyebrow: "🌊 VTuber 切り抜き師のために作られたローカル完結スタジオ",
+          hero_title: "何時間もの見どころ探しと字幕作成を、<br><span class=\"accent\">ワンクリックの快適ワークフロー</span>へ",
+          hero_subtitle: "<strong>VTuber 配信の見どころ自動切り抜き</strong>、<strong>複数枠の破損耐性リアルタイム録画</strong>、<strong>BS-RoFormer ボーカル分離</strong>、<strong>ローカル GPU 字幕生成</strong>、<strong>FCPXML／EDL タイムライン出力</strong>まで一気通貫。コマンド入力不要ですぐに使えます。",
+          cta_download: "最新版をダウンロード（Windows ZIP）",
+          cta_github: "GitHub ソースコード",
+          download_hint: "💡 <strong>GitHub が初めての方へ：</strong>上のオレンジのボタンを開き、ページ下部の <strong>Assets</strong> にある <code>VTPulse-x.x.x.zip</code> をクリックするだけで直接ダウンロードできます（登録・ログイン不要）。",
+          badge_mit: "MIT 無料オープンソース",
+          badge_win: "Windows 10/11 実機検証済み",
+          badge_i18n: "繁中 / EN / 日本語 / 한국어",
+          tab_1: "🎬 配信切り抜き編集",
+          tab_2: "🎙️ ボーカル / BGM 分離",
+          tab_3: "📝 動画 → SRT 字幕",
+          tab_4: "📥 全サイト動画保存",
+          tab_5: "🖼️ 画像 / GIF 一括保存",
+          steps_heading: "🚀 かんたん 3 ステップ導入",
+          steps_sub: "黒いコマンド画面での手作業は不要。解凍してダブルクリックするだけで始められます。",
+          step1_title: "ダウンロードして半角英数字パスへ解凍",
+          step1_desc: "Releases から <code>VTPulse-x.x.x.zip</code> をダウンロードし、半角英数字のみのフォルダ（例：<code>C:\\VTPulse</code>）へ解凍します。",
+          step2_title: "起動ツールをダブルクリックして自動構築",
+          step2_desc: "フォルダ内の <code>00_Windows Launch Tool.bat</code> をダブルクリックすると、独立した <code>.venv</code> 環境とデスクトップショートカットを自動作成して起動します。",
+          step2_note: "💡 すでに Python 3.13 以降をお使いの場合も、既存の Python 環境に影響を与えずに Python 3.11 を共存インストールして利用できます。",
+          step3_title: "環境チェックウィザードで準備完了",
+          step3_desc: "初回起動時は内蔵の「<strong>環境チェックウィザード</strong>」（右上から即座に日本語へ切替可能）で FFmpeg や音声モデルをワンクリック導入すれば、すぐ切り抜き開始！",
+          feat_heading: "✨ 主な機能ハイライト",
+          feat_sub: "長時間配信の見どころ抽出、歌枠の曲分割、コラボ複数視点同期、高精度字幕まで網羅。",
+          feat1_title: "元動画DL不要の見どころ抽出・歌枠分割・NLE出力",
+          feat1_desc: "<strong>コメント盛り上がり＋YouTube ヒートマップ＋AI 分析</strong>（API キー不要の「<strong>AI なし純粋ホットスポット抽出</strong>」にも対応）で長時間アーカイブを丸ごと落とさず素早く抽出。<strong>歌枠の自動曲分割</strong>、<strong>コラボ複数視点の同期補正</strong>、Premiere / Resolve / Final Cut 用 <strong>FCPXML／EDL 出力</strong>に対応。",
+          feat1_t1: "元動画DL不要",
+          feat1_t2: "歌枠の曲分割",
+          feat1_t3: "コラボ多視点同期",
+          feat2_title: "ブラウザ拡張の視聴中マーカー＆破損耐性 .mkv 並列録画",
+          feat2_desc: "Chrome／Edge 拡張機能で<strong>配信を見ながらリアルタイム打刻</strong>、最前面プレビュー微調整、<strong>ドラッグ操作での高画質原寸画像／サムネ保存</strong>が可能。予約・リレー配信の複数枠並列録画は<strong>破損に強い <code>.mkv</code> 形式</strong>（Twitch 広告チャプター対応）で万一の停止時も素材を守ります。",
+          feat2_t1: "視聴中リアルタイム打刻",
+          feat2_t2: "ドラッグ原寸画像保存",
+          feat2_t3: "並列 .mkv 録画",
+          feat3_title: "BS-RoFormer ボーカル分離 → ローカル GPU 高精度字幕",
+          feat3_desc: "隔離環境の <strong>BS-RoFormer／HTDemucs</strong> で BGM やゲーム音を綺麗に除去してから、<strong>ローカル複数エンジン GPU 音声認識</strong>（NVIDIA CUDA／AMD・Intel DirectCompute／Cohere）で SRT 字幕を生成。<strong>配信者声紋ライブラリ</strong>、<strong>用語集校正</strong>、多言語 AI 翻訳も統合。",
+          feat3_t1: "各社 GPU 字幕生成",
+          feat3_t2: "配信者声紋ライブラリ",
+          feat3_t3: "用語集校正",
+          feat4_title: "公式 4 言語対応 Google スプレッドシート＆ローカル限定モード",
+          feat4_desc: "Google Sheets API 申請不要の 4 か国語 Apps Script 内蔵テンプレート（配信自動取得＋タイムスタンプ双方向同期、独自列も保護）を用意。外部通信を遮断する「<strong>🔒 ローカル限定プライバシーモード</strong>」と同一構成のオフライン <code>.xlsx</code> 出力にも完全対応。",
+          feat4_copy_btn: "公式 Google スプレッドシートをコピー（/copy）",
+          feat4_t1: "🔒 オフライン .xlsx 対応",
+          upd_pill: "🛡️ 個人データ 100% 保護",
+          upd_title: "安心アップデート：自動更新でも上書き解凍でもデータは消えません",
+          upd_desc: "アプリ内蔵の「<strong>⚡ ワンクリック自動更新</strong>」（SHA-256 検証・失敗時ロールバック付き）でも、新しい ZIP の手動上書き解凍でも、以下の設定・声紋・仮想環境・動画フォルダは自動的に保護されそのまま引き継がれます：",
+          upd_f1: "個人設定",
+          upd_f2: "配信者声紋データ",
+          upd_f3: "配信素材・録画データ",
+          upd_f4: "切り抜き完成品",
+          upd_f5: "Python 独立環境",
+          upd_f6: "FFmpeg・各種ツール",
+          fb_heading: "💬 フィードバック・サポート（選べる 3 つの窓口）",
+          fb_sub: "GitHub アカウントをお持ちでなくても送信できます。使いやすい窓口をお選びください：",
+          fb1_tag: "GitHub アカウント不要・ログイン不要",
+          fb1_title: "📝 アカウント不要：ご感想・不具合報告（Google フォーム）",
+          fb1_desc: "GitHub への登録やログインなしで、不具合の報告や使い心地・ご要望をそのまま気軽に送信できます。",
+          fb1_cta: "Google フォームを開く →",
+          fb2_tag: "ログイン不要で閲覧可能・コミュニティ",
+          fb2_title: "💡 機能リクエスト・使い方相談（GitHub Discussions）",
+          fb2_desc: "ログインなしで Q&A や活用術を閲覧可能。ログインすれば新機能の提案・投票やユーザー同士の交流に参加できます。",
+          fb2_cta: "Discussions を見る →",
+          fb3_tag: "GitHub ログインが必要",
+          fb3_title: "🐛 バグ報告（GitHub Issue フォーム・要ログイン）",
+          fb3_desc: "GitHub アカウントをお持ちの方向け。OS や再現手順をフォームに沿って記入し、修正状況を追跡できます。",
+          fb3_cta: "GitHub Issue フォームへ →",
+          footer_copy: "VTPulse — MIT License オープンソース・VTuber 切り抜き師とクリエイターのために",
+          footer_releases: "最新版ダウンロード",
+          footer_docs: "README ドキュメント",
+          footer_licenses: "サードパーティ謝辞",
+          footer_form: "アカウント不要フォーム"
+        }),
+        "ko": Object.freeze({
+          page_title: "VTPulse — VTuber 방송 하이라이트 자동 편집 및 미디어 스튜디오",
+          page_desc: "VTuber 방송 하이라이트 자동 컷 편집, 다중 방송 손상 방지 .mkv 녹화, BS-RoFormer 보컬 분리, 로컬 GPU SRT 자막 및 FCPXML/EDL 내보내기 올인원 무료 오픈소스 도구.",
+          nav_steps: "3단계 시작",
+          nav_features: "핵심 기능",
+          nav_update: "안심 업데이트",
+          nav_feedback: "피드백 및 지원",
+          hero_eyebrow: "🌊 VTuber 클리퍼·편집자를 위해 설계된 로컬 올인원 스튜디오",
+          hero_title: "수시간 걸리던 하이라이트 탐색과 자막 작업을<br><span class=\"accent\">원클릭 편집 워크플로</span>로 단축하세요",
+          hero_subtitle: "<strong>VTuber 방송 하이라이트 자동 컷 편집</strong>, <strong>다중 방송 손상 방지 녹화</strong>, <strong>BS-RoFormer 보컬 분리</strong>, <strong>로컬 GPU 자막 생성</strong>, <strong>FCPXML / EDL 타임라인 내보내기</strong>까지 — 명령어 입력 없이 압축만 풀고 바로 시작하세요.",
+          cta_download: "최신 버전 다운로드 (Windows ZIP)",
+          cta_github: "GitHub 소스 코드",
+          download_hint: "💡 <strong>GitHub가 처음이어도 괜찮아요:</strong> 위 주황색 버튼을 누른 뒤 페이지 맨 아래 <strong>Assets</strong>에서 <code>VTPulse-x.x.x.zip</code>만 클릭하면 로그인 없이 바로 다운로드됩니다.",
+          badge_mit: "MIT 무료 오픈소스",
+          badge_win: "Windows 10/11 실기 검증 완료",
+          badge_i18n: "繁中 / EN / 日本語 / 한국어",
+          tab_1: "🎬 방송 하이라이트 편집",
+          tab_2: "🎙️ 보컬 / 배경음 분리",
+          tab_3: "📝 영상 → SRT 자막",
+          tab_4: "📥 전 플랫폼 영상 저장",
+          tab_5: "🖼️ 이미지 / GIF 다운로드",
+          steps_heading: "🚀 초보자 3단계 간편 시작",
+          steps_sub: "복잡한 터미널 명령어 없이 압축 해제부터 편집 시작까지 딱 3단계면 충분합니다.",
+          step1_title: "다운로드 후 영문 경로에 압축 해제",
+          step1_desc: "Releases에서 <code>VTPulse-x.x.x.zip</code>을 다운로드한 뒤 순수 영문 폴더 경로(예: <code>C:\\VTPulse</code>)에 압축을 풉니다.",
+          step2_title: "실행 파일 더블클릭으로 독립 환경 자동 구축",
+          step2_desc: "폴더 안의 <code>00_Windows Launch Tool.bat</code>을 더블클릭하면 독립된 <code>.venv</code> 환경과 바탕화면 바로가기를 자동으로 만들고 실행합니다.",
+          step2_note: "💡 시스템에 Python 3.13+가 설치되어 있어도 기존 환경을 건드리지 않고 Python 3.11을 안전하게 병행 설치하여 사용할 수 있습니다.",
+          step3_title: "환경 점검 마법사로 필수 도구 설치 후 편집 시작",
+          step3_desc: "첫 실행 시 내장된 '<strong>환경 점검 마법사</strong>'(우측 상단에서 한국어 즉시 전환 가능)로 FFmpeg와 음성 모델을 원클릭 설치하면 바로 편집할 수 있습니다!",
+          feat_heading: "✨ 핵심 기능 하이라이트",
+          feat_sub: "장시간 방송 하이라이트 추출, 노래 방송 곡 분할, 합방 다중 시점 동기화, 정밀 자막까지 한 번에 지원합니다.",
+          feat1_title: "원본 다운로드 생략 추출 · 노래 방송 곡 분할 · NLE 내보내기",
+          feat1_desc: "<strong>채팅 밀도 + YouTube 히트맵 + AI 분석</strong>(API 키 없이 쓰는 '<strong>무 AI 순수 핫스팟 모드</strong>' 지원)으로 수시간짜리 원본을 통째로 받지 않고도 하이라이트를 찾습니다. <strong>노래 방송 곡 자동 분할</strong>, <strong>합방 다중 시점 동기화</strong>, Premiere / Resolve / Final Cut용 <strong>FCPXML / EDL 내보내기</strong>를 지원합니다.",
+          feat1_t1: "원본 전체 DL 불필요",
+          feat1_t2: "노래 방송 곡 분할",
+          feat1_t3: "합방 다중 시점 동기화",
+          feat2_title: "브라우저 확장 실시간 마커 & 손상 방지 .mkv 다중 녹화",
+          feat2_desc: "Chrome / Edge 확장 프로그램으로 <strong>방송을 보며 실시간 타임스탬프 마킹</strong>, 항상 위 미리보기 미세 조정, <strong>드래그 앤 드롭 원본 화질 이미지·썸네일 저장</strong>을 지원합니다. 예약·릴레이 다중 녹화는 <strong>손상에 강한 <code>.mkv</code> 컨테이너</strong>(Twitch 광고 챕터 표시 지원)로 중단 시에도 파일을 안전하게 보호합니다.",
+          feat2_t1: "시청 중 실시간 마킹",
+          feat2_t2: "드래그 원본 이미지 저장",
+          feat2_t3: "다중 .mkv 실시간 녹화",
+          feat3_title: "BS-RoFormer 보컬 분리 → 로컬 멀티 엔진 GPU 자막",
+          feat3_desc: "격리된 <strong>BS-RoFormer / HTDemucs</strong>로 게임음과 BGM을 깔끔하게 제거한 뒤 <strong>로컬 멀티 엔진 GPU 가속 ASR</strong>(NVIDIA CUDA / AMD·Intel DirectCompute / Cohere)로 정확한 SRT 자막을 생성하며, <strong>스트리머 성문 라이브러리</strong> 화자 구분, <strong>고유명사 사전</strong> 교정 및 다국어 AI 번역을 제공합니다.",
+          feat3_t1: "전 제조사 GPU 자막",
+          feat3_t2: "스트리머 성문 라이브러리",
+          feat3_t3: "고유명사 사전",
+          feat4_title: "공식 4개 국어 Google 스프레드시트 템플릿 & 로컬 전용 모드",
+          feat4_desc: "Google Sheets API 신청이 필요 없는 4개 국어 Apps Script 내장 공식 템플릿(방송 자동 수집 + 양방향 타임스탬프 기록, 사용자 지정 열 보존)을 제공하며, 외부 통신을 차단하는 '<strong>🔒 로컬 전용 개인정보 보호 모드</strong>'와 동일 구조의 오프라인 <code>.xlsx</code> 내보내기를 완벽 지원합니다.",
+          feat4_copy_btn: "공식 Google 스프레드시트 템플릿 복사 (/copy)",
+          feat4_t1: "🔒 오프라인 .xlsx 지원",
+          upd_pill: "🛡️ 개인 데이터 100% 보존",
+          upd_title: "안심 업데이트: 원클릭 자동 업데이트와 덮어쓰기 모두 데이터 완벽 보존",
+          upd_desc: "앱 내장 '<strong>⚡ 원클릭 자동 업데이트</strong>'(SHA-256 검증 및 실패 시 자동 롤백 포함)를 쓰든 새 ZIP을 기존 폴더에 덮어쓰든, 아래 개인 설정·성문·독립 환경·영상 폴더는 절대 삭제되지 않고 안전하게 그대로 유지됩니다:",
+          upd_f1: "개인 설정",
+          upd_f2: "스트리머 성문 데이터",
+          upd_f3: "원본 및 녹화 영상",
+          upd_f4: "하이라이트 클립 완성본",
+          upd_f5: "Python 독립 환경",
+          upd_f6: "FFmpeg 및 모델 도구",
+          fb_heading: "💬 피드백 및 지원 (3가지 직통 채널)",
+          fb_sub: "GitHub 계정이 없어도 바로 의견을 보낼 수 있습니다! 편한 채널을 선택해 주세요:",
+          fb1_tag: "GitHub 계정 불필요 · 로그인 불필요",
+          fb1_title: "📝 GitHub 계정 불필요: 사용 후기 및 문제 제보 (Google 설문지)",
+          fb1_desc: "GitHub 가입이나 로그인 없이 겪으신 문제, 사용 후기, 개선 건의를 누구나 바로 작성해 보내실 수 있습니다.",
+          fb1_cta: "Google 설문지 열기 →",
+          fb2_tag: "비로그인 열람 가능 · 커뮤니티",
+          fb2_title: "💡 기능 건의 및 사용 토론 (GitHub Discussions)",
+          fb2_desc: "로그인 없이도 사용 팁과 토론을 자유롭게 열람할 수 있으며, 로그인 후 새 기능 제안·투표 및 워크플로 공유에 참여할 수 있습니다.",
+          fb2_cta: "Discussions 바로가기 →",
+          fb3_tag: "GitHub 로그인 필요",
+          fb3_title: "🐛 버그 제보 (GitHub Issue 양식, 로그인 필요)",
+          fb3_desc: "GitHub 계정이 있는 사용자를 위한 구조화된 양식으로, OS·모듈·재현 단계를 입력해 수정 진행 상황을 추적할 수 있습니다.",
+          fb3_cta: "GitHub Issue 양식 작성 →",
+          footer_copy: "VTPulse — MIT License 오픈소스 · VTuber 클리퍼와 크리에이터를 위해 제작됨",
+          footer_releases: "Releases 다운로드",
+          footer_docs: "README 사용 설명서",
+          footer_licenses: "오픈소스 라이선스 감사",
+          footer_form: "무계정 피드백 설문지"
+        })
+      });
+
+      var STORAGE_KEY = "vtpulse_docs_lang";
+      var SUPPORTED = ["zh-TW", "en", "ja", "ko"];
+
+      function normalizeLocale(raw) {
+        if (!raw || typeof raw !== "string") {
+          return "";
+        }
+        var lower = raw.trim().toLowerCase();
+        if (!lower) {
+          return "";
+        }
+        if (lower.indexOf("zh") === 0) {
+          return "zh-TW";
+        }
+        if (lower.indexOf("ja") === 0) {
+          return "ja";
+        }
+        if (lower.indexOf("ko") === 0) {
+          return "ko";
+        }
+        if (lower.indexOf("en") === 0) {
+          return "en";
+        }
+        return "";
+      }
+
+      function detectInitialLang() {
+        try {
+          var params = new URLSearchParams(window.location.search || "");
+          var fromQuery = normalizeLocale(params.get("lang"));
+          if (fromQuery && SUPPORTED.indexOf(fromQuery) !== -1) {
+            return fromQuery;
+          }
+        } catch (_e) {}
+
+        try {
+          var saved = window.localStorage.getItem(STORAGE_KEY);
+          if (saved && SUPPORTED.indexOf(saved) !== -1) {
+            return saved;
+          }
+        } catch (_e) {}
+
+        var candidates = [];
+        if (navigator.languages && navigator.languages.length) {
+          for (var i = 0; i < navigator.languages.length; i++) {
+            if (navigator.languages[i]) {
+              candidates.push(navigator.languages[i]);
+              break;
+            }
+          }
+        }
+        if (!candidates.length && navigator.language) {
+          candidates.push(navigator.language);
+        }
+
+        var primary = candidates.length ? String(candidates[0]).trim().toLowerCase() : "";
+        if (primary.indexOf("zh") === 0) {
+          return "zh-TW";
+        }
+        if (primary.indexOf("ja") === 0) {
+          return "ja";
+        }
+        if (primary.indexOf("ko") === 0) {
+          return "ko";
+        }
+        return "en";
+      }
+
+      function applyLang(lang, persist) {
+        var target = SUPPORTED.indexOf(lang) !== -1 ? lang : "en";
+        var dict = I18N[target];
+        document.documentElement.setAttribute("lang", HTML_LANG_MAP[target] || "en");
+        document.title = dict.page_title;
+
+        var metaDesc = document.querySelector("meta[name=\"description\"]");
+        if (metaDesc && dict.page_desc) {
+          metaDesc.setAttribute("content", dict.page_desc);
+        }
+
+        var textNodes = document.querySelectorAll("[data-i18n]");
+        for (var i = 0; i < textNodes.length; i++) {
+          var key = textNodes[i].getAttribute("data-i18n");
+          if (key && Object.prototype.hasOwnProperty.call(dict, key)) {
+            textNodes[i].textContent = dict[key];
+          }
+        }
+
+        var htmlNodes = document.querySelectorAll("[data-i18n-html]");
+        for (var j = 0; j < htmlNodes.length; j++) {
+          var hKey = htmlNodes[j].getAttribute("data-i18n-html");
+          if (hKey && Object.prototype.hasOwnProperty.call(dict, hKey)) {
+            htmlNodes[j].innerHTML = dict[hKey];
+          }
+        }
+
+        var buttons = document.querySelectorAll(".lang-btn[data-lang]");
+        for (var k = 0; k < buttons.length; k++) {
+          var isMatch = buttons[k].getAttribute("data-lang") === target;
+          buttons[k].setAttribute("aria-pressed", isMatch ? "true" : "false");
+        }
+
+        if (persist) {
+          try {
+            window.localStorage.setItem(STORAGE_KEY, target);
+          } catch (_e) {}
+        }
+      }
+
+      var switchBtns = document.querySelectorAll(".lang-btn[data-lang]");
+      for (var b = 0; b < switchBtns.length; b++) {
+        switchBtns[b].addEventListener("click", function () {
+          var chosen = this.getAttribute("data-lang");
+          applyLang(chosen, true);
+        });
+      }
+
+      applyLang(detectInitialLang(), false);
+    })();
+  </script>
+</body>
+</html>

@@ -4,6 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+🏠 **Official Website & Quick Download**: [https://5412km-blip.github.io/VTPulse/](https://5412km-blip.github.io/VTPulse/) | 📦 **Latest Release (Windows ZIP)**: [GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest)
+
 **VTPulse** (backward-compatible with the legacy `vtuber_clipper` directory structure) combines **Rust (high-speed chat/heatmap pre-filtering with seamless pure-Python fallback) + Whisper (local speech-to-text) + Gemini / OpenAI-compatible / local Ollama (semantic highlight detection) + FFmpeg (speech-aligned lossless or frame-accurate clipping)**. It features a 4-language UI (Traditional Chinese / English / Japanese / Korean) and turns YouTube, Twitch, or Bilibili stream URLs into ready-to-edit highlight clips with timestamps and catchy titles.
 
 ---
@@ -35,7 +37,7 @@
 
 ## 🚀 3-Step Quick Start (Recommended for Windows)
 
-1. **Download & Extract**: Click the green **`Code` → `Download ZIP`** button on GitHub and extract it to any folder.
+1. **Download & Extract**: Visit the [Official Website](https://5412km-blip.github.io/VTPulse/) or [GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest) to download the latest `VTPulse-x.x.x.zip` (or click the green **`Code` → `Download ZIP`** button on GitHub) and extract it to a clean ASCII folder path (e.g., `C:\VTPulse`).
 2. **Double-Click to Launch**: Open the folder and double-click **`00_Windows Launch Tool.bat`** at the top (it automatically sets up `.venv`, installs dependencies, and creates a `VTPulse` desktop shortcut; on macOS run `00_macOS Launch Tool.command`, on Linux run `00_Linux Launch Tool.sh`).
 3. **One-Click Environment Check & AI Setup**:
    - On first launch, if any required tools are missing, follow the **Environment Check Wizard** (you can switch UI language directly at the top right of the wizard).
@@ -106,3 +108,13 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (Traditional Chinese). Built with gratitude on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggerganov/whisper.cpp), [Const-me/Whisper](https://github.com/Const-me/Whisper), [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator), [BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training), [HTDemucs](https://github.com/facebookresearch/demucs), [Cohere Transcribe](https://huggingface.co/CohereLabs), and [PySide6](https://doc.qt.io/qtforpython-6/).
 
 - **Community Material & Voice Acknowledgments**: Special thanks to X user **彼得與狼 (@tn604000)** for building the [DaDa Voice Museum (dada-vtuber-button.vercel.app)](https://dada-vtuber-button.vercel.app) as a clip reference, and to the voice talent **灰妲 ([@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa))**. Related audio clips are included solely as a local fun Easter egg tribute and do not imply official endorsement; if any rights holder requests adjustment or removal, please let us know via GitHub Issues or contact channels.
+
+---
+
+## 💬 Feedback & Support
+
+Choose any of the three direct channels below (**no GitHub account required** for the Google Form):
+
+- 📝 **No GitHub Account: Experience Feedback & Issue Report (Google Form)** — [**Open Google Form**](https://forms.gle/W8M8junZjNhEzd7w7) (**No GitHub account or login required** — submit bug reports, questions, or suggestions right away)
+- 💡 **Feature Requests & Community Q&A (GitHub Discussions)** — [**Visit GitHub Discussions**](https://github.com/5412km-blip/VTPulse/discussions) (**Browse publicly without logging in**; sign in to propose ideas, vote on features, or share workflows)
+- 🐛 **Report a Bug (GitHub Issue Form)** — [**Open GitHub Issue Form**](https://github.com/5412km-blip/VTPulse/issues/new/choose) (**GitHub sign-in required** — structured bug report with OS, module, and reproduction steps for fix tracking)

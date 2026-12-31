@@ -4,6 +4,8 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
+🏠 **官方介紹與快速下載頁**：[https://5412km-blip.github.io/VTPulse/](https://5412km-blip.github.io/VTPulse/) ｜ 📦 **最新版下載（Releases）**：[GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest)
+
 **VTPulse**（向後相容既有目錄結構 `vtuber_clipper`）結合 **Rust（彈幕極速預篩，可優雅降級為純 Python）＋ Whisper（本機語音轉錄）＋ Gemini／OpenAI 相容／本機 Ollama（語意精華判斷）＋ FFmpeg（氣口對齊無損切片）**，支援四國語言介面（繁體中文／English／日本語／한국어），可從 YouTube、Twitch、Bilibili 等平台直播網址自動產出帶時間碼與吸睛標題的精華毛片。
 
 ---
@@ -35,7 +37,7 @@
 
 ## 🚀 新手 3 步懶人安裝（Windows 推薦）
 
-1. **下載與解壓縮**：在 GitHub 頁面點擊右上角綠色 **`Code` → `Download ZIP`** 下載並解壓縮到任意資料夾。
+1. **下載與解壓縮**：前往 [官方介紹頁](https://5412km-blip.github.io/VTPulse/) 或 [GitHub Releases](https://github.com/5412km-blip/VTPulse/releases/latest) 下載最新版 `VTPulse-x.x.x.zip`（亦可在 GitHub 頁面點擊右上角綠色 **`Code` → `Download ZIP`**），並解壓縮到純英文路徑資料夾（例如 `C:\VTPulse`）。
 2. **雙擊啟動**：打開資料夾，雙擊最頂端的 **`00_Windows Launch Tool.bat`**（會自動完成安裝並在桌面建立 `VTPulse` 捷徑，之後直接點桌面圖示即可開啟；macOS 請雙擊 `00_macOS Launch Tool.command`，Linux 請於終端機執行 `00_Linux Launch Tool.sh`）。
 3. **一鍵補齊與設定 AI**：
    - 首次啟動若缺少必要工具，依跳出的「**環境健檢精靈**」提示按一鍵安裝即可。
@@ -182,8 +184,8 @@ VTPulse 的誕生仰賴眾多優秀開源專案與社群貢獻者，特此致謝
 
 ## 💬 問題回報與意見回饋（Feedback & Support）
 
-歡迎透過 [**VTPulse 回饋總機入口**](https://github.com/5412km-blip/VTPulse/issues/new/choose) 聯絡我們，頁面提供三種分流管道：
+請依您的使用習慣直接選擇下方任一管道聯絡我們（**無 GitHub 帳號亦可直接回報**）：
 
-- **🐛 Bug 回報（GitHub Issue Forms）**：依引導填寫作業系統、模組與重現步驟，快速追蹤修復。
-- **💡 功能許願與討論投票（GitHub Discussions）**：提出新功能建議、參與投票或交流使用技巧。
-- **📝 免帳號回饋表單（Google Forms）**：無須註冊 GitHub 帳號即可直接回報問題或提供建議。
+- 📝 **免 GitHub 帳號：體驗回饋與問題回報（Google 表單）** — [**點此開啟 Google 表單**](https://forms.gle/W8M8junZjNhEzd7w7)（**免註冊／免登入 GitHub**，即可直接回報問題或分享使用建議）
+- 💡 **功能許願與使用討論（GitHub Discussions）** — [**前往 GitHub Discussions**](https://github.com/5412km-blip/VTPulse/discussions)（**免登入即可公開瀏覽**問答與技巧；登入後可發起許願、投票與交流）
+- 🐛 **回報 Bug（GitHub Issue 表單）** — [**填寫 GitHub Issue 表單**](https://github.com/5412km-blip/VTPulse/issues/new/choose)（**需登入 GitHub 帳號**，依引導填寫作業系統、模組與重現步驟以追蹤修復進度）
