@@ -35,17 +35,23 @@ from models import (
 from nle_export import build_clip_comment
 from pathlib import Path
 from sheet_sync import (
+    OFFICIAL_SHEET_TEMPLATE_COPY_URL,
     SAMPLE_APPS_SCRIPT_WEBHOOK,
     SheetTaskRow,
+    build_timestamp_jump_url,
     classify_sheet_timeline,
     create_sample_sheet_csv,
+    create_sample_sheet_xlsx,
+    export_official_template_xlsx,
     export_rows_to_csv,
+    extract_first_start_sec,
     is_apps_script_webhook_url,
     is_review_skipped,
     load_rows_from_file,
     load_rows_from_google_sheet,
     load_sheet_profiles,
     load_sheet_state,
+    open_official_sheet_template_copy,
     parse_sheet_timeline_to_clips,
     push_rows_to_webhook,
     save_sheet_profiles,
@@ -170,6 +176,11 @@ def compute_sheet_batch_progress(batch_done: int, batch_total: int, row_sub_pct:
     return min(100.0, max(0.0, ((done + sub / 100.0) / float(total)) * 100.0))
 
 
+_CORE_TREE_COLS: tuple[str, ...] = ("idx", "status", "stream", "range", "group", "mode")
+_RESULT_TREE_COLS: tuple[str, ...] = ("review", "preview", "summary", "output")
+_ALL_TREE_COLS: tuple[str, ...] = _CORE_TREE_COLS + _RESULT_TREE_COLS
+
+
 class SheetBatchWindow(tk.Toplevel):
     """本機 Excel/CSV 與 Google 試算表批次下載＋自動登記時間軸視窗"""
 
@@ -184,7 +195,7 @@ class SheetBatchWindow(tk.Toplevel):
         dx = max(10, (sw - dw) // 2)
         dy = max(10, (sh - dh) // 2)
         self.geometry(f"{dw}x{dh}+{dx}+{dy}")
-        self.minsize(880, 560)
+        self.minsize(760, 520)
         # 不設 transient(app)，讓表格視窗可獨立最小化或在背景執行，完全不擋主畫面分析修正
 
         self._rows: List[SheetTaskRow] = []
@@ -217,6 +228,7 @@ class SheetBatchWindow(tk.Toplevel):
         self.bg_download_only_var = tk.BooleanVar(value=False)
         self.ai_cloud_cut_var = tk.BooleanVar(value=bool(app.cloud_cut_mode_var.get()))
         self.ai_timeline_only_var = tk.BooleanVar(value=False)
+        self.show_result_cols_var = tk.BooleanVar(value=False)
         self.output_mode_var = tk.StringVar(value="")
         self._sync_output_mode_var_from_flags()
         self._song_split_unlocked: bool = False
@@ -262,6 +274,21 @@ class SheetBatchWindow(tk.Toplevel):
         except Exception:
             pass
         try:
+            self._refresh_tree_headings()
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "show_result_cols_chk"):
+                self.show_result_cols_chk.configure(text=t("sheet.toggle_result_cols"))
+        except Exception:
+            pass
+        try:
+            if hasattr(self, "template_menu_btn"):
+                self.template_menu_btn.configure(text=t("sheet.template_tools_btn"))
+                self._rebuild_template_menu()
+        except Exception:
+            pass
+        try:
             self._refresh_tree()
         except Exception:
             pass
@@ -283,7 +310,15 @@ class SheetBatchWindow(tk.Toplevel):
         r1 = ttk.Frame(src_frame)
         r1.pack(fill="x", padx=8, pady=(0, 4))
         ttk.Button(r1, text="📂 匯入本機表格 (.csv / .xlsx)", command=self._import_local_file).pack(side="left", padx=(0, 6))
-        ttk.Button(r1, text="📄 建立範例表格", command=self._create_sample_file).pack(side="left", padx=(0, 12))
+        self.template_menu_btn = ttk.Menubutton(
+            r1,
+            text=t("sheet.template_tools_btn"),
+            direction="below",
+        )
+        self.template_menu = tk.Menu(self.template_menu_btn, tearoff=0)
+        self.template_menu_btn.configure(menu=self.template_menu)
+        self._rebuild_template_menu()
+        self.template_menu_btn.pack(side="left", padx=(0, 8))
         ttk.Label(r1, text="Google 試算表網址：").pack(side="left")
         ttk.Entry(r1, textvariable=self.gsheet_url_var).pack(side="left", fill="x", expand=True, padx=(4, 6))
         ttk.Button(r1, text="🌐 讀取線上表格", command=self._import_google_sheet).pack(side="left")
@@ -359,12 +394,41 @@ class SheetBatchWindow(tk.Toplevel):
         self.busy_bar.pack(side="left", padx=(0, 8))
         ttk.Label(status_bar, textvariable=self.status_var, foreground="#1a5fb4").pack(side="left", fill="x", expand=True)
 
+        # 4. 底部動作列（優先以 side="bottom" 釘選於視窗底部，確保 800x600 低解析度永不被裁切）
+        act = ttk.Frame(self)
+        act.pack(side="bottom", fill="x", padx=10, pady=(4, 8))
+        self.start_sel_btn = ttk.Button(act, text="★ 執行選中項目 (0)", command=lambda: self._start_batch(selected_only=True))
+        self.start_sel_btn.pack(side="left", padx=(0, 5))
+        self.start_all_btn = ttk.Button(act, text="▶ 執行全部", command=lambda: self._start_batch(selected_only=False))
+        self.start_all_btn.pack(side="left", padx=(0, 5))
+        self.stop_btn = ttk.Button(act, text="⏸ 暫停", command=self._stop_batch, state="disabled")
+        self.stop_btn.pack(side="left", padx=(0, 6))
+        ttk.Button(act, text="🧹 清除剩餘進度", command=self._clear_remaining_progress).pack(side="left", padx=(0, 6))
+        ttk.Button(act, text="移除選取", command=self._remove_selected_rows).pack(side="left")
+        ttk.Button(act, text="💾 匯出 CSV", command=self._export_csv_dialog).pack(side="right", padx=(5, 0))
+        self.push_wh_btn = ttk.Button(act, text="☁️ 回寫線上試算表", command=self._push_webhook_now)
+        self.push_wh_btn.pack(side="right", padx=(5, 0))
+
+        # 3.5 即時執行日誌（釘選於底部動作列上方，讓使用者一眼確認目前進度，不用猜是否卡住）
+        live_box = ttk.LabelFrame(self, text="即時執行進度日誌（顯示下載 / 掃描 / Whisper / AI / 切片即時訊息）")
+        live_box.pack(side="bottom", fill="x", padx=10, pady=(0, 4))
+        self.live_log_text = scrolledtext.ScrolledText(
+            live_box,
+            height=3,
+            font=("Consolas", 8),
+            bg="#111827",
+            fg="#e5e7eb",
+            state="disabled",
+            wrap="word",
+        )
+        self.live_log_text.pack(fill="x", padx=6, pady=4)
+
         # 3. 任務與時間軸登記預覽表格
         list_frame = ttk.LabelFrame(
             self,
             text="2. 批次任務與時間軸登記清單（雙擊處理好的列直接進主畫面；右鍵可編輯詳情；Ctrl/Shift 多選）",
         )
-        list_frame.pack(fill="both", expand=True, padx=10, pady=4)
+        list_frame.pack(side="top", fill="both", expand=True, padx=10, pady=4)
 
         # 狀態顏色圖例列
         legend = ttk.Frame(list_frame)
@@ -391,35 +455,42 @@ class SheetBatchWindow(tk.Toplevel):
             )
             setattr(swatch, "_vtp_keep_colors", True)
             swatch.pack(side="left", padx=3)
+
+        tree_ctrl = ttk.Frame(list_frame)
+        tree_ctrl.pack(fill="x", padx=6, pady=(3, 0))
+        self.show_result_cols_chk = ttk.Checkbutton(
+            tree_ctrl,
+            text=t("sheet.toggle_result_cols"),
+            variable=self.show_result_cols_var,
+            command=self._apply_tree_columns,
+        )
+        self.show_result_cols_chk.pack(side="left")
         ttk.Button(
-            legend,
+            tree_ctrl,
             text="🔄 重新比對檔案庫",
             command=lambda: self.resync_library_status(manual=True),
         ).pack(side="right")
 
         tree_wrap = ttk.Frame(list_frame)
         tree_wrap.pack(fill="both", expand=True, padx=6, pady=6)
+        tree_wrap.columnconfigure(0, weight=1)
+        tree_wrap.rowconfigure(0, weight=1)
 
-        cols = ("idx", "status", "mode", "group", "url", "range", "title", "result")
-        self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="extended")
+        self.tree = ttk.Treeview(tree_wrap, columns=_ALL_TREE_COLS, show="headings", selectmode="extended")
         enable_drag_multi_select(self.tree)
-        self.tree.heading("idx", text="#")
-        self.tree.heading("status", text="狀態")
-        self.tree.heading("mode", text="模式")
-        self.tree.heading("group", text="分類")
-        self.tree.heading("url", text="來源網址")
-        self.tree.heading("range", text="時間軸")
-        self.tree.heading("title", text="標題 / 檔名")
-        self.tree.heading("result", text="摘要 / 輸出檔案")
+        self._refresh_tree_headings()
 
         self.tree.column("idx", width=36, anchor="center", stretch=False)
-        self.tree.column("status", width=116, anchor="center", stretch=False)
-        self.tree.column("mode", width=92, anchor="center", stretch=False)
-        self.tree.column("group", width=68, anchor="center", stretch=False)
-        self.tree.column("url", width=200, anchor="w")
-        self.tree.column("range", width=130, anchor="center", stretch=False)
-        self.tree.column("title", width=180, anchor="w")
-        self.tree.column("result", width=220, anchor="w")
+        self.tree.column("status", width=112, anchor="center", stretch=False)
+        self.tree.column("stream", width=210, anchor="w")
+        self.tree.column("range", width=172, anchor="center", stretch=False)
+        self.tree.column("group", width=142, anchor="center", stretch=False)
+        self.tree.column("mode", width=96, anchor="center", stretch=False)
+        self.tree.column("review", width=116, anchor="center", stretch=False)
+        self.tree.column("preview", width=180, anchor="w")
+        self.tree.column("summary", width=210, anchor="w")
+        self.tree.column("output", width=190, anchor="w")
+        self._apply_tree_columns()
 
         self.tree.tag_configure("st_done", background="#d1fae5", foreground="#065f46")
         self.tree.tag_configure("st_dirty", background="#ffedd5", foreground="#9a3412")
@@ -431,9 +502,11 @@ class SheetBatchWindow(tk.Toplevel):
         self.tree.tag_configure("st_skip", background="#f3f4f6", foreground="#4b5563")
 
         sb = ttk.Scrollbar(tree_wrap, orient="vertical", command=self.tree.yview)
-        self.tree.configure(yscrollcommand=sb.set)
-        self.tree.pack(side="left", fill="both", expand=True)
-        sb.pack(side="right", fill="y")
+        xsb = ttk.Scrollbar(tree_wrap, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=sb.set, xscrollcommand=xsb.set)
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        sb.grid(row=0, column=1, sticky="ns")
+        xsb.grid(row=1, column=0, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", lambda _e: self._update_selection_btn_label())
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         self.tree.bind("<Button-3>", self._on_tree_right_click)
@@ -441,35 +514,6 @@ class SheetBatchWindow(tk.Toplevel):
         self.tree.bind("<Control-A>", lambda _e: (self.tree.selection_set(self.tree.get_children()), self._update_selection_btn_label(), "break")[2])
         self.tree.bind("<Delete>", lambda _e: self._remove_selected_rows())
         self.tree.bind("<BackSpace>", lambda _e: self._remove_selected_rows())
-
-        # 3.5 即時執行日誌（讓使用者一眼確認目前進度，不用猜是否卡住）
-        live_box = ttk.LabelFrame(self, text="即時執行進度日誌（顯示下載 / 掃描 / Whisper / AI / 切片即時訊息）")
-        live_box.pack(fill="x", padx=10, pady=(0, 4))
-        self.live_log_text = scrolledtext.ScrolledText(
-            live_box,
-            height=4,
-            font=("Consolas", 8),
-            bg="#111827",
-            fg="#e5e7eb",
-            state="disabled",
-            wrap="word",
-        )
-        self.live_log_text.pack(fill="x", padx=6, pady=4)
-
-        # 4. 底部動作列（支援只執行單選／多選、回寫線上試算表；雙擊處理好的列直接進主畫面）
-        act = ttk.Frame(self)
-        act.pack(fill="x", padx=10, pady=(4, 10))
-        self.start_sel_btn = ttk.Button(act, text="★ 執行選中項目 (0)", command=lambda: self._start_batch(selected_only=True))
-        self.start_sel_btn.pack(side="left", padx=(0, 5))
-        self.start_all_btn = ttk.Button(act, text="▶ 執行全部", command=lambda: self._start_batch(selected_only=False))
-        self.start_all_btn.pack(side="left", padx=(0, 5))
-        self.stop_btn = ttk.Button(act, text="⏸ 暫停", command=self._stop_batch, state="disabled")
-        self.stop_btn.pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="🧹 清除剩餘進度", command=self._clear_remaining_progress).pack(side="left", padx=(0, 6))
-        ttk.Button(act, text="移除選取", command=self._remove_selected_rows).pack(side="left")
-        ttk.Button(act, text="💾 匯出 CSV", command=self._export_csv_dialog).pack(side="right", padx=(5, 0))
-        self.push_wh_btn = ttk.Button(act, text="☁️ 回寫線上試算表", command=self._push_webhook_now)
-        self.push_wh_btn.pack(side="right", padx=(5, 0))
 
     def _sync_output_mode_var_from_flags(self) -> None:
         cloud = bool(self.ai_cloud_cut_var.get())
@@ -1203,9 +1247,10 @@ class SheetBatchWindow(tk.Toplevel):
 
         info_top = ttk.Frame(dlg)
         info_top.pack(fill="x", padx=12, pady=(10, 4))
+        date_part = f"　｜　{t('sheet.col_stream_date')}：{r.stream_date}" if (r.stream_date or "").strip() else ""
         ttk.Label(
             info_top,
-            text=f"{t('sheet.col_status')}：{translate_sheet_status(r.status)}　｜　{t('sheet.col_mode')}：{translate_sheet_mode(r.mode or r.effective_mode())}　｜　{t('sheet.col_group')}：{r.group or '-'}",
+            text=f"{t('sheet.col_status')}：{translate_sheet_status(r.status)}　｜　{t('sheet.col_mode')}：{translate_sheet_mode(r.mode or r.effective_mode())}　｜　{t('sheet.col_group')}：{r.group or '-'}{date_part}",
             foreground="#1a5fb4",
         ).pack(anchor="w")
         ttk.Label(info_top, text=f"網址：{r.url}", foreground="#444", wraplength=580).pack(anchor="w", pady=(2, 0))
@@ -1451,6 +1496,28 @@ class SheetBatchWindow(tk.Toplevel):
         self.auto_sync_from_main(silent=True)
         self.resync_library_status(manual=False)
 
+    def _refresh_tree_headings(self) -> None:
+        if not hasattr(self, "tree"):
+            return
+        self.tree.heading("idx", text="#")
+        self.tree.heading("status", text=t("sheet.col_status"))
+        self.tree.heading("stream", text=t("sheet.col_stream"))
+        self.tree.heading("range", text=t("sheet.col_range_opt"))
+        self.tree.heading("group", text=t("sheet.col_group_opt"))
+        self.tree.heading("mode", text=t("sheet.col_mode"))
+        self.tree.heading("review", text=t("sheet.col_review"))
+        self.tree.heading("preview", text=t("sheet.col_preview"))
+        self.tree.heading("summary", text=t("sheet.col_summary"))
+        self.tree.heading("output", text=t("sheet.col_output"))
+
+    def _apply_tree_columns(self) -> None:
+        if not hasattr(self, "tree"):
+            return
+        if bool(self.show_result_cols_var.get()):
+            self.tree.configure(displaycolumns=_ALL_TREE_COLS)
+        else:
+            self.tree.configure(displaycolumns=_CORE_TREE_COLS)
+
     def _refresh_tree(self) -> None:
         if not self.winfo_exists():
             return
@@ -1459,34 +1526,96 @@ class SheetBatchWindow(tk.Toplevel):
         with self._rows_lock:
             rows_snap = list(self._rows)
         for idx, r in enumerate(rows_snap):
-            res_txt = r.output_file or r.summary
             disp_range = r.time_range.replace("\n", " | ")
             disp_status = translate_sheet_status(r.status) if r.status else ""
             raw_mode = r.mode or r.effective_mode()
             disp_mode = translate_sheet_mode(raw_mode) if raw_mode else ""
-            disp_res = tr_log(res_txt) if (res_txt and not r.output_file) else res_txt
+            clean_title = (r.title or "").strip()
+            clean_url = (r.url or "").strip()
+            if clean_title and clean_url and clean_title != clean_url:
+                disp_stream = f"🔗 {clean_title}"
+            else:
+                disp_stream = clean_title or clean_url
+            disp_rev = tr_text(r.review_status) if (r.review_status or "").strip() else ""
+            start_s = extract_first_start_sec(r.time_range)
+            disp_preview = (
+                build_timestamp_jump_url(clean_url, start_s)
+                if (clean_url and start_s is not None)
+                else clean_url
+            )
+            disp_summary = tr_log(r.summary) if (r.summary or "").strip() else ""
+            disp_output = (r.output_file or "").strip()
             self.tree.insert(
                 "",
                 "end",
                 iid=str(idx),
-                values=(f"{idx + 1:02d}", disp_status, disp_mode, r.group, r.url, disp_range, r.title, disp_res),
+                values=(
+                    f"{idx + 1:02d}",
+                    disp_status,
+                    disp_stream,
+                    disp_range,
+                    r.group,
+                    disp_mode,
+                    disp_rev,
+                    disp_preview,
+                    disp_summary,
+                    disp_output,
+                ),
                 tags=self._status_tag_for_row(r),
             )
         self._update_selection_btn_label()
 
+    def _rebuild_template_menu(self) -> None:
+        if not hasattr(self, "template_menu"):
+            return
+        self.template_menu.delete(0, "end")
+        self.template_menu.add_command(
+            label=t("sheet.template_copy_google"),
+            command=self._open_official_google_template,
+        )
+        self.template_menu.add_command(
+            label=t("sheet.template_export_xlsx"),
+            command=self._create_sample_file,
+        )
+        self.template_menu.add_separator()
+        self.template_menu.add_command(
+            label=t("sheet.template_copy_script"),
+            command=self._copy_apps_script,
+        )
+
+    def _open_official_google_template(self) -> None:
+        local_only_now = bool(self.app.local_only_privacy_var.get())
+        ok, msg = open_official_sheet_template_copy(local_only=local_only_now)
+        self.status_var.set(msg)
+        if not ok:
+            messagebox.showwarning(
+                t("sheet.template_copy_local_only_title"),
+                msg,
+                parent=self,
+            )
+            return
+        self.app.log(f"[{t('toolbar.sheet_batch_plain')}] {msg}")
+
     def _create_sample_file(self) -> None:
         save_path = filedialog.asksaveasfilename(
             parent=self,
-            title="儲存範例表格 (.csv)",
+            title=t("sheet.save_sample_title"),
             initialdir=str(Path(__file__).resolve().parent),
-            initialfile="範例_批次下載與時間軸登記表.csv",
-            defaultextension=".csv",
-            filetypes=[("CSV 表格 (*.csv)", "*.csv")],
+            initialfile="For_VTPulse_use_template.xlsx",
+            defaultextension=".xlsx",
+            filetypes=[
+                ("Excel 試算表 (*.xlsx)", "*.xlsx"),
+                ("CSV 表格 (*.csv)", "*.csv"),
+            ],
         )
         if not save_path:
             return
-        out = create_sample_sheet_csv(Path(save_path))
-        self.status_var.set(tr_log(f"已建立範例表格：{out}"))
+        p = Path(save_path)
+        if p.suffix.lower() == ".csv":
+            out = create_sample_sheet_csv(p)
+        else:
+            out = export_official_template_xlsx(p)
+        self.status_var.set(t("sheet.template_export_done", path=str(out)))
         self.app._open_local_file(out)
 
     def _copy_apps_script(self) -> None:
@@ -1494,13 +1623,8 @@ class SheetBatchWindow(tk.Toplevel):
         self.clipboard_append(SAMPLE_APPS_SCRIPT_WEBHOOK)
         self.update_idletasks()
         messagebox.showinfo(
-            tr_log("已複製 Apps Script 雙向同步腳本"),
-            tr_log("已將 Google 試算表雙向同步腳本（含 doGet 私人讀取與 doPost 回寫）複製到剪貼簿！\n\n"
-            "步驟：\n"
-            "1. 在您的 Google 試算表點「擴充功能 → Apps Script」貼上腳本。\n"
-            "2. 強烈建議在頂部 var WEBHOOK_SECRET = \"...\"; 填入自訂密鑰（須與本視窗「密鑰」欄一致）。\n"
-            "3. 點「部署 → 新增部署作業 → 網頁應用程式」（誰可以存取選【所有人】）。\n"
-            "4. 將產生的 /exec 網址同時貼到「來源網址」（免公開試算表即可讀取）與「線上回寫 Webhook」即可！"),
+            t("sheet.copy_script_title"),
+            t("sheet.copy_script_guide"),
             parent=self,
         )
 
@@ -1513,6 +1637,7 @@ class SheetBatchWindow(tk.Toplevel):
         w_url = self.webhook_url_var.get().strip()
         sec = self.webhook_secret_var.get().strip()
         local_only_now = bool(self.app.local_only_privacy_var.get())
+        req_lang = get_language()
         self.test_conn_btn.configure(state="disabled", text=t("sheet.test_connection_running"))
         self.status_var.set(t("sheet.test_connection_running"))
 
@@ -1523,6 +1648,7 @@ class SheetBatchWindow(tk.Toplevel):
                 webhook_secret=sec,
                 local_only=local_only_now,
                 timeout_sec=12.0,
+                lang=req_lang,
             )
 
             def _done() -> None:
@@ -1600,6 +1726,8 @@ class SheetBatchWindow(tk.Toplevel):
             except Exception:
                 pass
 
+        req_lang = get_language()
+
         def _worker() -> None:
             try:
                 rows = load_rows_from_google_sheet(
@@ -1607,6 +1735,7 @@ class SheetBatchWindow(tk.Toplevel):
                     webhook_secret=wh_secret,
                     webhook_url=wh_url,
                     log=_bg_log,
+                    lang=req_lang,
                 )
                 c_hit, v_hit = self._annotate_rows_from_library(rows)
                 def _ok() -> None:
@@ -1804,8 +1933,16 @@ class SheetBatchWindow(tk.Toplevel):
         self._save_urls_to_config()
         self.status_var.set(tr_log(f"正在回寫{scope_txt}至線上 Google 試算表..."))
 
+        req_lang = get_language()
+
         def _worker() -> None:
-            ok, msg = push_rows_to_webhook(wh, target_rows, clear_and_write=clear_all, webhook_secret=wh_secret)
+            ok, msg = push_rows_to_webhook(
+                wh,
+                target_rows,
+                clear_and_write=clear_all,
+                webhook_secret=wh_secret,
+                lang=req_lang,
+            )
             def _done() -> None:
                 if not self.winfo_exists():
                     return

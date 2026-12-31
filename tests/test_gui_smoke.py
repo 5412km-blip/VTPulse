@@ -1782,6 +1782,78 @@ def run_gui_smoke() -> int:
                     len(vp_fails) == 0,
                     "; ".join(vp_fails[:8]),
                 )
+
+                # 驗證 SheetBatchWindow 預設收合結果欄、點擊可展開切換，且 800x600 四語切換零裁切、既有控制項完整無損
+                sheet_ui_fails: List[str] = []
+                try:
+                    _close_extra_toplevels()
+                    app.open_sheet_batch_window()
+                    app.update()
+                    sb = next((w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and hasattr(w, "show_result_cols_var")), None)
+                    if sb is None:
+                        sheet_ui_fails.append("SheetBatchWindow 未開啟或缺少 show_result_cols_var")
+                    else:
+                        sb.geometry("800x600")
+                        sb.update()
+                        sb.update_idletasks()
+                        if sb.show_result_cols_var.get():
+                            sheet_ui_fails.append("預設結果欄應收合（False）")
+                        disp_default = tuple(sb.tree.cget("displaycolumns"))
+                        for hidden_col in ("review", "preview", "summary", "output"):
+                            if hidden_col in disp_default:
+                                sheet_ui_fails.append(f"預設收合時不應顯示 {hidden_col}")
+                        sb.show_result_cols_var.set(True)
+                        sb._apply_tree_columns()
+                        sb.update_idletasks()
+                        disp_expanded = tuple(sb.tree.cget("displaycolumns"))
+                        for exp_col in ("review", "preview", "summary", "output"):
+                            if exp_col not in disp_expanded:
+                                sheet_ui_fails.append(f"展開後缺少結果欄 {exp_col}")
+                        sb.show_result_cols_var.set(False)
+                        sb._apply_tree_columns()
+                        sb.update_idletasks()
+
+                        for lang_c in ("zh-TW", "en", "ja", "ko"):
+                            app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[lang_c])
+                            app._apply_ui_language(save=False, force=True)
+                            sb.geometry("800x600")
+                            sb.update()
+                            sb.update_idletasks()
+                            win_right = sb.winfo_rootx() + sb.winfo_width()
+                            for attr in ("profile_combo", "template_menu_btn", "test_conn_btn", "show_result_cols_chk", "start_sel_btn", "start_all_btn", "push_wh_btn"):
+                                w = getattr(sb, attr, None)
+                                if w is None or not w.winfo_exists():
+                                    sheet_ui_fails.append(f"{lang_c} 缺少元件 {attr}")
+                                    continue
+                                if not w.winfo_ismapped():
+                                    sheet_ui_fails.append(f"{lang_c} 元件未顯示 {attr}")
+                                    continue
+                                w_right = w.winfo_rootx() + w.winfo_width()
+                                if w_right > win_right + 4:
+                                    sheet_ui_fails.append(f"{lang_c} 800x600 元件 {attr} 右緣裁切 ({w_right}>{win_right})")
+                            if hasattr(sb, "template_menu_btn"):
+                                got_tpl_txt = str(sb.template_menu_btn.cget("text"))
+                                exp_tpl_txt = _i18n_mod.t("sheet.template_tools_btn")
+                                if got_tpl_txt != exp_tpl_txt:
+                                    sheet_ui_fails.append(f"{lang_c} 範本工具按鈕文案不符 ({got_tpl_txt!r} != {exp_tpl_txt!r})")
+                                if getattr(sb, "template_menu", None) is None or sb.template_menu.index("end") is None or int(sb.template_menu.index("end")) < 3:
+                                    sheet_ui_fails.append(f"{lang_c} 範本工具下拉選單項目不完整")
+                        # 驗證僅本機模式下點擊官方範本 /copy 被嚴格攔截不開外連
+                        app.local_only_privacy_var.set(True)
+                        with mock.patch("sheet_sync.webbrowser.open", side_effect=AssertionError("僅本機模式不得開啟外連")):
+                            sb._open_official_google_template()
+                        app.local_only_privacy_var.set(False)
+                        sb.destroy()
+                        app.update()
+                finally:
+                    app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[orig_lang_t3])
+                    app._apply_ui_language(save=False, force=True)
+                    _close_extra_toplevels()
+                _check(
+                    "SheetBatchWindow 預設收合結果欄／展開切換與 800x600 四語零裁切",
+                    len(sheet_ui_fails) == 0,
+                    "; ".join(sheet_ui_fails[:8]),
+                )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
             app.after(50, finish_smoke)

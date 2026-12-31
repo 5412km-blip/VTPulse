@@ -3356,7 +3356,7 @@ class TestI18nMultiLanguage(unittest.TestCase):
                     time_range="00:10:00-00:12:00",
                 )
                 exported = row.to_export_row(for_google_sheets=True)
-                self.assertEqual(exported[0], i18n.t("sheet.review_pending"))
+                self.assertEqual(exported[4], i18n.t("sheet.review_pending"))
         finally:
             i18n.set_language("zh-TW")
 
@@ -5900,13 +5900,13 @@ class TestI18nMultiLanguage(unittest.TestCase):
         self.assertTrue(all("MY_SECRET_123" not in ln for ln in logs))
         self.assertIn("secret=***", str(ctx.exception))
 
-        # to_export_row(for_google_sheets=True) 保留 preview_cell 的 =HYPERLINK(...)，其餘文字欄強制公式跳脫
+        # to_export_row(for_google_sheets=True) 保留 stream / preview_cell 的 =HYPERLINK(...)，其餘文字欄強制公式跳脫
         exported = row.to_export_row(for_google_sheets=True)
-        # 欄序: [0]rev, [1]status, [2]mode, [3]group, [4]url, [5]time_range, [6]title, [7]preview_cell, [8]summary, [9]output_file
+        # 欄序: [0]status, [1]stream, [2]time_range, [3]group, [4]rev, [5]preview_cell, [6]summary, [7]output_file
+        self.assertIn("'=CMD", exported[1])
         self.assertTrue(exported[3].startswith("'@"))
-        self.assertTrue(exported[6].startswith("'=CMD"))
-        self.assertTrue(exported[7].startswith("=HYPERLINK("))
-        self.assertTrue(exported[8].startswith("'+SUM"))
+        self.assertTrue(exported[5].startswith("=HYPERLINK("))
+        self.assertTrue(exported[6].startswith("'+SUM"))
 
     def test_issue50_sheet_batch_rows_idempotency_and_lock(self) -> None:
         """#50: 重跑同一來源列先以 URL 清除既有已登記精華子列再寫入，確保冪等且持鎖"""
@@ -30645,6 +30645,511 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
             self.assertNotIn("VShojo / 熙歌精華", fake_app.image_folder_colors)
             self.assertNotIn("VShojo / 熙歌精華 / 歌回", fake_app.image_folder_colors)
             self.assertEqual(fake_app.video_folder_colors, {"精華": "#10B981"})
+
+    def test_sheet_simplified_4col_template_hyperlinks_and_safe_writeback(self) -> None:
+        """驗證精簡核心 4 欄範本、無模式欄自動判定、舊表相容、超連結解析與安全過濾、XLSX 隱藏結果欄與原位動態回寫保護。"""
+        import tempfile
+        import xml.etree.ElementTree as ET
+        import zipfile
+        import sheet_sync
+
+        # 1. 核心 4 欄新範本無「模式」欄，結果欄在後方
+        self.assertEqual(
+            sheet_sync.CORE_EXPORT_HEADERS,
+            ["狀態", "直播名稱或網址", "時間軸（選填）", "分類（選填）"],
+        )
+        self.assertEqual(
+            sheet_sync.RESULT_EXPORT_HEADERS,
+            ["審核狀態", "空降預覽連結", "摘要", "輸出檔案"],
+        )
+        self.assertEqual(
+            sheet_sync.STANDARD_EXPORT_HEADERS,
+            sheet_sync.CORE_EXPORT_HEADERS + sheet_sync.RESULT_EXPORT_HEADERS,
+        )
+        self.assertNotIn("模式", sheet_sync.STANDARD_EXPORT_HEADERS)
+
+        # 新 4 欄 CSV：時間軸有填 → 指定時間軸；留空 → AI找精華
+        csv_4col = (
+            "狀態,直播名稱或網址,時間軸（選填）,分類（選填）\n"
+            "待處理,2026/12/30 雜談 https://www.youtube.com/watch?v=AAA11111111,00:30-01:15,雜談\n"
+            "待處理,https://www.youtube.com/watch?v=BBB22222222,,歌回\n"
+        ).encode("utf-8-sig")
+        rows_new = sheet_sync.load_rows_from_csv_bytes(csv_4col)
+        self.assertEqual(len(rows_new), 2)
+        self.assertEqual(rows_new[0].title, "2026/12/30 雜談")
+        self.assertEqual(rows_new[0].url, "https://www.youtube.com/watch?v=AAA11111111")
+        self.assertEqual(rows_new[0].mode, "指定時間軸")
+        self.assertEqual(rows_new[1].url, "https://www.youtube.com/watch?v=BBB22222222")
+        self.assertEqual(rows_new[1].mode, "AI找精華")
+
+        # 2. 舊表含獨立「網址」、「直播標題」、「時間區間」、「模式」（含「拆歌」）仍 100% 向下相容
+        legacy_grid = [
+            ["狀態", "模式", "網址", "直播標題", "時間區間", "分類"],
+            ["待處理", "拆歌", "https://www.youtube.com/watch?v=CCC33333333", "跨年歌回", "", "歌回"],
+            ["待處理", "", "", "沒填網址但標題掛連結", "01:00-02:00", "雜談"],
+        ]
+        legacy_links = [
+            ["", "", "", "", "", ""],
+            ["", "", "", "https://www.youtube.com/watch?v=IGNORED_TITLE_LINK", "", ""],
+            ["", "", "", "https://www.youtube.com/watch?v=DDD44444444", "", ""],
+        ]
+        rows_legacy = sheet_sync._parse_grid_to_rows(legacy_grid, link_grid=legacy_links)
+        self.assertEqual(len(rows_legacy), 2)
+        self.assertEqual(rows_legacy[0].url, "https://www.youtube.com/watch?v=CCC33333333")
+        self.assertEqual(rows_legacy[0].mode, "拆歌")
+        self.assertEqual(rows_legacy[0].effective_mode(), "拆歌")
+        # 第二列獨立網址留空，自動退回取標題欄超連結，且模式留空時由時間區間推導為「指定時間軸」
+        self.assertEqual(rows_legacy[1].url, "https://www.youtube.com/watch?v=DDD44444444")
+        self.assertEqual(rows_legacy[1].title, "沒填網址但標題掛連結")
+        self.assertEqual(rows_legacy[1].mode, "指定時間軸")
+
+        # 3. Apps Script JSON 超連結（內嵌連結、逗號/分號 =HYPERLINK、rowMeta、拒絕危險協定）
+        apps_payload = json.dumps({
+            "ok": True,
+            "gid": "101",
+            "rows": [
+                ["狀態", "直播名稱或網址", "時間軸（選填）", "分類（選填）"],
+                ["待處理", "2026/12/30 歌回直播", "", "歌回"],
+                ["待處理", "逗號公式標題", "00:10-00:30", "雜談"],
+                ["待處理", "分號公式標題", "", "雜談"],
+                ["待處理", "危險連結1", "", "測試"],
+                ["待處理", "危險連結2", "", "測試"],
+                ["待處理", "危險連結3", "", "測試"],
+            ],
+            "links": [
+                ["", "", "", ""],
+                ["", "https://www.youtube.com/watch?v=EEE55555555&t=90s", "", ""],
+                ["", "", "", ""],
+                ["", "", "", ""],
+                ["", "javascript:alert(1)", "", ""],
+                ["", "file:///C:/Windows/win.ini", "", ""],
+                ["", "data:text/html,<script>alert(1)</script>", "", ""],
+            ],
+            "formulas": [
+                ["", "", "", ""],
+                ["", "", "", ""],
+                ["", '=HYPERLINK("https://www.twitch.tv/videos/123456789?t=0h1m0s", "逗號公式標題")', "", ""],
+                ["", '=HYPERLINK("https://www.youtube.com/watch?v=FFF66666666"; "分號公式標題")', "", ""],
+                ["", '=HYPERLINK("javascript:alert(1)", "危險連結1")', "", ""],
+                ["", '=HYPERLINK("file:///etc/passwd", "危險連結2")', "", ""],
+                ["", "", "", ""],
+            ],
+        })
+        rows_as = sheet_sync.parse_apps_script_rows_json(apps_payload)
+        self.assertEqual(len(rows_as), 3)
+        self.assertEqual(rows_as[0].title, "2026/12/30 歌回直播")
+        self.assertEqual(rows_as[0].url, "https://www.youtube.com/watch?v=EEE55555555")
+        self.assertEqual(rows_as[0].mode, "AI找精華")
+        self.assertEqual(rows_as[1].title, "逗號公式標題")
+        self.assertEqual(rows_as[1].url, "https://www.twitch.tv/videos/123456789")
+        self.assertEqual(rows_as[1].mode, "指定時間軸")
+        self.assertEqual(rows_as[2].title, "分號公式標題")
+        self.assertEqual(rows_as[2].url, "https://www.youtube.com/watch?v=FFF66666666")
+        self.assertEqual(rows_as[2].mode, "AI找精華")
+
+        # 4. 匯出 XLSX 範本：檢查結果欄預設 hidden="1" & outlineLevel="1"、超連結讀回完整且防 Zip Slip
+        with tempfile.TemporaryDirectory() as td:
+            xlsx_path = Path(td) / "sample_template.xlsx"
+            sheet_sync.create_sample_sheet_xlsx(xlsx_path)
+            with zipfile.ZipFile(xlsx_path, "r") as zf:
+                sh_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                self.assertIn('min="5" max="8"', sh_xml)
+                self.assertIn('hidden="1"', sh_xml)
+                self.assertIn('outlineLevel="1"', sh_xml)
+                self.assertIn("<hyperlinks>", sh_xml)
+                self.assertIn("xl/worksheets/_rels/sheet1.xml.rels", zf.namelist())
+            reloaded_xlsx = sheet_sync.load_rows_from_file(xlsx_path)
+            self.assertEqual(len(reloaded_xlsx), 2)
+            self.assertEqual(reloaded_xlsx[0].url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+            self.assertEqual(reloaded_xlsx[0].mode, "指定時間軸")
+            self.assertEqual(reloaded_xlsx[1].url, "https://www.youtube.com/watch?v=jNQXAC9IVRw")
+            self.assertEqual(reloaded_xlsx[1].mode, "AI找精華")
+
+            # Zip Slip 防護測試
+            evil_xlsx = Path(td) / "evil_slip.xlsx"
+            with zipfile.ZipFile(evil_xlsx, "w") as zf:
+                zf.writestr("../../outside.txt", "pwn")
+            with self.assertRaises(ValueError):
+                sheet_sync.load_rows_from_file(evil_xlsx)
+
+        # 5. 回寫 payload 與 Apps Script 範本檢查：動態表頭、不覆蓋「直播名稱或網址」、含 initVTPulseSheet 與隱藏欄設定
+        row_wb = sheet_sync.SheetTaskRow(
+            row_index=2,
+            status="已完成",
+            url="https://www.youtube.com/watch?v=GGG77777777",
+            title="原本帶超連結的直播名稱",
+            time_range="00:20:34-00:25:10",
+            summary="AI 摘要完成",
+            output_file="clips/out.mp4",
+            review_status="待審核",
+            timeline_col_idx=3,
+            sheet_gid="101",
+        )
+        payload, _desc = sheet_sync.build_webhook_update_payload([row_wb])
+        self.assertEqual(payload["mode"], "update_cells")
+        headers_updated = [u["header"] for u in payload["updates"]]
+        self.assertNotIn("直播名稱或網址", headers_updated)
+        self.assertNotIn("網址", headers_updated)
+        self.assertNotIn("標題", headers_updated)
+        self.assertIn("狀態", headers_updated)
+        self.assertIn("時間軸（選填）", headers_updated)
+        self.assertIn("空降預覽連結", headers_updated)
+        self.assertIn("摘要", headers_updated)
+        self.assertIn("輸出檔案", headers_updated)
+        preview_upd = next(u for u in payload["updates"] if u["header"] == "空降預覽連結")
+        self.assertTrue(str(preview_upd["value"]).startswith('=HYPERLINK("https://www.youtube.com/watch?v=GGG77777777&t=1234s"'))
+
+        # Apps Script 範本關鍵契約驗證
+        script_src = sheet_sync.SAMPLE_APPS_SCRIPT_WEBHOOK
+        for token in (
+            "function initVTPulseSheet()",
+            "getFormulas()",
+            "getRichTextValues()",
+            "shiftColumnGroupDepth(1)",
+            "hideColumns(",
+            "_isProtectedSourceHeader",
+            "_findHeaderColIndex",
+            "rowMeta",
+        ):
+            self.assertIn(token, script_src, f"Apps Script 範本缺少 {token}")
+
+    def test_official_for_vtpulse_use_template_integration_and_2in1_apps_script(self) -> None:
+        """
+        完整離線隔離驗證官方國際範本《For VTPulse use》深度整合：
+        1. OFFICIAL_SHEET_TEMPLATE_COPY_URL 指向 /copy 且受 local_only 攔截
+        2. A1 留空＋B1:D1 雙語斜線表頭、四語單語、換序與穿插自訂欄彈性自動對應＋系統分頁自動略過
+        3. 一場一列＋D 欄多行換行（\\n）雙向讀寫與防重複優先序（URL/video_id/stream_key -> 標題+日期 -> 新增），不覆蓋 A/B/自訂欄
+        4. 本機 .xlsx 官方範本匯出結構（A1 空白、B1:D1 雙語、D 欄 wrapText、凍結第 1 列、隱藏結果欄）與無損回讀／原位更新閉環
+        5. 內建國際四語二合一 Apps Script 關鍵契約與零真實金鑰檢查
+        6. 舊版 4 欄表單格式與 Google Workspace /a/<domain>/macros/s/... 網址遮罩向下相容
+        """
+        import tempfile
+        import zipfile
+        import sheet_sync
+
+        # 1. 官方 /copy 常數與 local_only 攔截
+        self.assertEqual(
+            sheet_sync.OFFICIAL_SHEET_TEMPLATE_COPY_URL,
+            "https://docs.google.com/spreadsheets/d/1FiD4LWdRxlclDhR69bvoRrtjI4aFYJPGQ0ulguu6hkw/copy",
+        )
+        self.assertTrue(sheet_sync.OFFICIAL_SHEET_TEMPLATE_COPY_URL.endswith("/copy"))
+
+        opened_urls: list[str] = []
+        ok_blk, msg_blk = sheet_sync.open_official_sheet_template_copy(
+            local_only=True,
+            opener=lambda u: opened_urls.append(u),
+        )
+        self.assertFalse(ok_blk)
+        self.assertEqual(opened_urls, [])
+        self.assertTrue(msg_blk.strip())
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}):
+            ok_env_blk, _ = sheet_sync.open_official_sheet_template_copy(
+                local_only=False,
+                opener=lambda u: opened_urls.append(u),
+            )
+            self.assertFalse(ok_env_blk)
+            self.assertEqual(opened_urls, [])
+
+        with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "0"}):
+            ok_open, _ = sheet_sync.open_official_sheet_template_copy(
+                local_only=False,
+                opener=lambda u: opened_urls.append(u),
+            )
+            self.assertTrue(ok_open)
+            self.assertEqual(opened_urls, [sheet_sync.OFFICIAL_SHEET_TEMPLATE_COPY_URL])
+
+        # 系統分頁名稱相容判斷
+        for sys_tab in (
+            "⚙️ Channels",
+            "⚙️ 頻道清單",
+            "Template",
+            "範本",
+            "Highlight Review",
+            "精華審核清單",
+            "ハイライト確認リスト",
+            "하이라이트 검토 목록",
+        ):
+            self.assertTrue(sheet_sync.is_system_sheet_name(sys_tab), f"應略過系統分頁：{sys_tab}")
+        self.assertFalse(sheet_sync.is_system_sheet_name("Pekora"))
+        self.assertFalse(sheet_sync.is_system_sheet_name("熙歌"))
+
+        # 2. A1 留空＋B1:D1 雙語表頭，以及繁／英／日／韓單語＋換序＋穿插自訂欄彈性對應
+        official_grid = [
+            ["", "直播名稱/Stream Title", "直播日期/Stream Date", "時間軸/Timestamps"],
+            ["待剪", "跨年歌回", "2026/12/31", "00:10:00-00:12:30 開場\n00:45:00-00:48:10 爆笑"],
+            ["完成", "雜談台", "46386", ""],
+        ]
+        official_links = [
+            ["", "", "", ""],
+            ["", "https://www.youtube.com/watch?v=OFF11111111", "", ""],
+            ["", "https://www.youtube.com/watch?v=OFF22222222", "", ""],
+        ]
+        rows_off = sheet_sync._parse_grid_to_rows(official_grid, link_grid=official_links)
+        self.assertEqual(len(rows_off), 2)
+        self.assertEqual(rows_off[0].status, "待剪")
+        self.assertEqual(rows_off[0].title, "跨年歌回")
+        self.assertEqual(rows_off[0].url, "https://www.youtube.com/watch?v=OFF11111111")
+        self.assertEqual(rows_off[0].stream_date, "2026-12-31")
+        self.assertEqual(rows_off[0].time_range, "00:10:00-00:12:30 開場\n00:45:00-00:48:10 爆笑")
+        self.assertEqual(rows_off[0].timeline_col_idx, 4)
+        self.assertEqual(rows_off[0].mode, "指定時間軸")
+        self.assertEqual(rows_off[1].stream_date, "2026-12-30")
+        self.assertEqual(rows_off[1].mode, "AI找精華")
+
+        # 四語改寫＋任意換序＋中間穿插自訂欄位（剪輯師、備註）
+        custom_variants = [
+            (["", "剪輯師", "Stream Title", "備註", "Timestamps", "Stream Date"], "en"),
+            (["ステータス", "タイムスタンプ", "剪輯師", "配信タイトル", "配信日"], "ja"),
+            (["상태", "방송 날짜", "剪輯師", "방송 제목", "타임스탬프"], "ko"),
+            (["", "直播名稱", "備註", "時間軸", "開播日期"], "zh-TW"),
+        ]
+        for hdrs, lang_tag in custom_variants:
+            r_vals = []
+            r_links = []
+            for h in hdrs:
+                norm = sheet_sync._normalize_header_name(h)
+                if norm in ("stream_source", "title"):
+                    r_vals.append(f"Live_{lang_tag}")
+                    r_links.append(f"https://www.youtube.com/watch?v=VID{lang_tag[:2].upper()}123456")
+                elif norm == "stream_date":
+                    r_vals.append("2026-12-29")
+                    r_links.append("")
+                elif norm == "time_range":
+                    r_vals.append("00:05:00-00:06:30 Part1\n00:12:00-00:14:00 Part2")
+                    r_links.append("")
+                elif norm == "status" or not h:
+                    r_vals.append("進行中")
+                    r_links.append("")
+                else:
+                    r_vals.append("自訂值")
+                    r_links.append("")
+            parsed = sheet_sync._parse_grid_to_rows([hdrs, r_vals], link_grid=[ [""] * len(hdrs), r_links ])
+            self.assertEqual(len(parsed), 1, f"{lang_tag} 解析列數不符")
+            self.assertEqual(parsed[0].title, f"Live_{lang_tag}")
+            self.assertEqual(parsed[0].stream_date, "2026-12-29")
+            self.assertIn("\n", parsed[0].time_range)
+            self.assertEqual(parsed[0].status, "進行中")
+
+        # doGet JSON 回傳 sheets（濾除系統分頁）與 detectedColumns 相容
+        doget_resp = json.dumps({
+            "ok": True,
+            "gid": "202",
+            "sheet": "Pekora",
+            "sheets": [
+                {"name": "⚙️ Channels", "gid": "1"},
+                {"name": "Template", "gid": "2"},
+                {"name": "Pekora", "gid": "202"},
+                {"name": "Highlight Review", "gid": "3"},
+            ],
+            "detectedColumns": {"status": 1, "title": 2, "stream_date": 3, "time_range": 4},
+            "rows": official_grid,
+            "links": official_links,
+        }, ensure_ascii=False)
+        parsed_resp = sheet_sync.parse_apps_script_response_json(doget_resp)
+        self.assertEqual(len(parsed_resp["rows"]), 2)
+        self.assertEqual([s["name"] for s in parsed_resp["sheets"]], ["Pekora"])
+        self.assertEqual(parsed_resp["detected_columns"]["time_range"], 4)
+
+        # 3. 同場防重複比對優先序（① URL / video_id / stream_key -> ② 標題＋日期 -> ③ 新增）與 upsert_stream payload
+        idx_by_vid = sheet_sync.find_matching_stream_row_index(
+            rows_off,
+            url="https://youtu.be/OFF11111111?t=120",
+            title="不同標題",
+            stream_date="2099-01-01",
+        )
+        self.assertEqual(idx_by_vid, 0)
+        idx_by_title_date = sheet_sync.find_matching_stream_row_index(
+            rows_off,
+            url="",
+            title="雜談台",
+            stream_date="2026/12/30",
+        )
+        self.assertEqual(idx_by_title_date, 1)
+        idx_none = sheet_sync.find_matching_stream_row_index(
+            rows_off,
+            url="https://www.youtube.com/watch?v=NEW99999999",
+            title="全新場次",
+            stream_date="2026-12-31",
+        )
+        self.assertIsNone(idx_none)
+
+        upsert_payload, _ = sheet_sync.build_webhook_upsert_payload(
+            [
+                {
+                    "url": "https://www.youtube.com/watch?v=OFF11111111",
+                    "title": "跨年歌回",
+                    "stream_date": "2026/12/31",
+                    "timestamps": ["00:10:00-00:12:30 開場", "00:45:00-00:48:10 爆笑"],
+                }
+            ],
+            sheet_name="Pekora",
+            gid="202",
+            secret="TopSecretUpsert99",
+            lang="ja",
+            insert_position="top",
+        )
+        self.assertEqual(upsert_payload["mode"], "upsert_stream")
+        self.assertEqual(upsert_payload["sheet"], "Pekora")
+        self.assertEqual(upsert_payload["gid"], "202")
+        self.assertEqual(upsert_payload["secret"], "TopSecretUpsert99")
+        self.assertEqual(upsert_payload["lang"], "ja")
+        self.assertEqual(upsert_payload["insert_position"], "top")
+        self.assertEqual(
+            upsert_payload["streams"][0]["timestamps"],
+            "00:10:00-00:12:30 開場\n00:45:00-00:48:10 爆笑",
+        )
+
+        # Workspace /a/<domain>/macros/s/... 網址驗證與遮罩
+        ws_url = "https://script.google.com/a/example.org/macros/s/AKfycbSecretDeployXYZ/exec?secret=MySecret99"
+        self.assertTrue(sheet_sync.is_apps_script_webhook_url(ws_url))
+        masked_ws = sheet_sync._mask_sheet_secret(ws_url, "MySecret99")
+        self.assertNotIn("AKfycbSecretDeployXYZ", masked_ws)
+        self.assertNotIn("MySecret99", masked_ws)
+
+        # 4. 本機 .xlsx 官方範本匯出結構驗證與無損回讀／原位更新閉環（含保留自訂欄與 A/B 欄）
+        with tempfile.TemporaryDirectory() as td:
+            tpl_xlsx = Path(td) / "For_VTPulse_use.xlsx"
+            sheet_sync.export_official_template_xlsx(tpl_xlsx)
+            with zipfile.ZipFile(tpl_xlsx, "r") as zf:
+                sh_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+                styles_xml = zf.read("xl/styles.xml").decode("utf-8")
+                self.assertIn('wrapText="1"', styles_xml)
+                self.assertIn('state="frozen"', sh_xml)
+                self.assertIn('ySplit="1"', sh_xml)
+                self.assertIn('min="5" max="8"', sh_xml)
+                self.assertIn('hidden="1"', sh_xml)
+                self.assertIn('outlineLevel="1"', sh_xml)
+                self.assertIn("直播名稱/Stream Title", sh_xml)
+                self.assertIn("直播日期/Stream Date", sh_xml)
+                self.assertIn("時間軸/Timestamps", sh_xml)
+
+            raw_grid, raw_links = sheet_sync._read_xlsx_with_links(tpl_xlsx)
+            self.assertEqual(raw_grid[0][0], "")  # A1 刻意留空
+            self.assertEqual(raw_grid[0][1], "直播名稱/Stream Title")
+            self.assertEqual(raw_grid[0][2], "直播日期/Stream Date")
+            self.assertEqual(raw_grid[0][3], "時間軸/Timestamps")
+            reloaded = sheet_sync.load_rows_from_file(tpl_xlsx)
+            self.assertEqual(len(reloaded), 2)
+            self.assertEqual(reloaded[0].stream_date, "2026-12-30")
+            self.assertIn("\n", reloaded[0].time_range)
+
+            # 建立含自訂欄（剪輯師、備註）與既有 A 欄狀態、B 欄超連結的本機 .xlsx，驗證原位 upsert 無損保護
+            custom_xlsx = Path(td) / "custom_user_copy.xlsx"
+            sheet_sync._write_xlsx_grid_atomic(
+                custom_xlsx,
+                [
+                    ["", "直播名稱/Stream Title", "剪輯師", "直播日期/Stream Date", "時間軸/Timestamps", "備註"],
+                    ["進行中", "原始標題A", "小明", "2026-12-20", "00:01:00-00:02:00 舊段", "保留個人備註A"],
+                    ["待審", "原始標題B", "小華", "2026-12-21", "", "保留個人備註B"],
+                ],
+                cell_links={
+                    (1, 1): "https://www.youtube.com/watch?v=AAA11111111",
+                    (2, 1): "https://www.youtube.com/watch?v=BBB22222222",
+                },
+                wrap_cols=(4,),
+            )
+            res_up = sheet_sync.upsert_streams_to_local_xlsx(
+                custom_xlsx,
+                [
+                    # 依 video_id 命中第 1 場（標題故意不同，確認絕不覆蓋 B 欄與 A 欄與自訂欄）
+                    {
+                        "url": "https://youtu.be/AAA11111111?t=30",
+                        "title": "不該覆蓋的標題",
+                        "stream_date": "2099-01-01",
+                        "timestamps": ["00:03:00-00:04:30 新精華1", "00:15:00-00:18:00 新精華2"],
+                    },
+                    # 依標題＋日期命中第 2 場
+                    {
+                        "url": "",
+                        "title": "原始標題B",
+                        "stream_date": "2026/12/21",
+                        "timestamps": "00:20:00-00:22:00 標題日期命中",
+                    },
+                    # 找不到既有一列 -> 新增第 3 場
+                    {
+                        "url": "https://www.youtube.com/watch?v=CCC33333333",
+                        "title": "全新第三場",
+                        "stream_date": "2026-12-25",
+                        "timestamps": "00:05:00-00:07:00 新場精華",
+                    },
+                ],
+            )
+            self.assertEqual(res_up["updated"], 2)
+            self.assertEqual(res_up["inserted"], 1)
+
+            after_grid, after_links = sheet_sync._read_xlsx_with_links(custom_xlsx)
+            self.assertEqual(len(after_grid), 4)
+            # 第 1 場：A 欄狀態、B 欄標題與超連結、剪輯師、備註 100% 保留；時間軸更新為多行
+            self.assertEqual(after_grid[1][0], "進行中")
+            self.assertEqual(after_grid[1][1], "原始標題A")
+            self.assertEqual(after_links[1][1], "https://www.youtube.com/watch?v=AAA11111111")
+            self.assertEqual(after_grid[1][2], "小明")
+            self.assertEqual(after_grid[1][4], "00:03:00-00:04:30 新精華1\n00:15:00-00:18:00 新精華2")
+            self.assertEqual(after_grid[1][5], "保留個人備註A")
+            # 第 2 場：依標題＋日期更新，保留原本自訂欄與超連結
+            self.assertEqual(after_grid[2][0], "待審")
+            self.assertEqual(after_grid[2][2], "小華")
+            self.assertEqual(after_links[2][1], "https://www.youtube.com/watch?v=BBB22222222")
+            self.assertEqual(after_grid[2][4], "00:20:00-00:22:00 標題日期命中")
+            self.assertEqual(after_grid[2][5], "保留個人備註B")
+            # 第 3 場：新增一列
+            self.assertEqual(after_grid[3][1], "全新第三場")
+            self.assertEqual(after_links[3][1], "https://www.youtube.com/watch?v=CCC33333333")
+            self.assertEqual(after_grid[3][3], "2026-12-25")
+            self.assertEqual(after_grid[3][4], "00:05:00-00:07:00 新場精華")
+
+        # 5. 內建國際四語二合一 Apps Script 關鍵契約與安全性檢查
+        src = sheet_sync.SAMPLE_APPS_SCRIPT_WEBHOOK
+        self.assertEqual(src.count("function onOpen()"), 1, "僅能有單一 onOpen()")
+        for req_tok in (
+            "var VTP_I18N =",
+            '"zh-TW":',
+            '"en":',
+            '"ja":',
+            '"ko":',
+            "VTP_UI_LANG",
+            "function setLangZhTW()",
+            "function setLangEn()",
+            "function setLangJa()",
+            "function setLangKo()",
+            "Session.getActiveUserLocale()",
+            "ss.getSpreadsheetLocale()",
+            "ss.getSpreadsheetTimeZone()",
+            "PropertiesService",
+            "YT_API_KEY",
+            "VTP_WEBHOOK_SECRET",
+            "function updateCurrentSheet()",
+            "function runUpdateAll()",
+            "function toggleAutoFetchTrigger()",
+            "function addStreamerSheet()",
+            "function showDeployGuide()",
+            "function initVTPulseSheet()",
+            "⚙️ Channels",
+            "⚙️ 頻道清單",
+            "Template",
+            "範本",
+            "Highlight Review",
+            "精華審核清單",
+            "ハイライト確認リスト",
+            "하이라이트 검토 목록",
+            "function doGet(e)",
+            "function doPost(e)",
+            'payload.mode === "upsert_stream"',
+            'payload.mode === "update_cells"',
+            "LockService.getScriptLock()",
+            ".setWrap(true)",
+            "function _sanitizeCellValue(",
+            "function _isSafeHttpUrl(",
+            "function _isProtectedSourceHeader(",
+            "params.secret",
+            "payload.secret",
+        ):
+            self.assertIn(req_tok, src, f"二合一 Apps Script 缺少必要契約：{req_tok}")
+        # 嚴格禁止寫死真實 API Key 或官方試算表 ID
+        self.assertIsNone(re.search(r"AIzaSy[0-9A-Za-z_-]{20,}", src))
+        self.assertIsNone(re.search(r"\bsk-[A-Za-z0-9_-]{20,}\b", src))
+        self.assertNotIn("1FiD4LWdRxlclDhR69bvoRrtjI4aFYJPGQ0ulguu6hkw", src)
 
 
 if __name__ == "__main__":
