@@ -18,6 +18,21 @@
 
 ---
 
+## 📊 Sheet Batch & Official Google Sheets Template (For VTPulse use)
+
+- **📋 One-Click Official Template Copy**: [Copy the Official "For VTPulse use" Google Sheet Template](https://docs.google.com/spreadsheets/d/1FiD4LWdRxlclDhR69bvoRrtjI4aFYJPGQ0ulguu6hkw/copy)
+  - Clicking the link creates a personal copy directly in **your own Google Drive** for customization (the master template is view-only, so users never overwrite one another).
+- **✨ Key Highlights**:
+  - **Personalization-Friendly Layout**: Core headers leave `A1` blank (reserved for the `🔄 Update` button and status dropdown pills), with `B1` `直播名稱/Stream Title`, `C1` `直播日期/Stream Date`, and `D1` `時間軸/Timestamps` (one stream per row, multiline wrapped). You can freely rename headers, reorder columns, or insert custom columns in your copy—in-place updates never overwrite your existing `A`-column statuses or `B`-column hyperlinks.
+  - **Built-In 4-Language 2-in-1 Apps Script (No Google Sheets API Required)**: Integrates **Live Auto-Fetch (YouTube Data API v3)** and **VTPulse Bidirectional Sync (Web App)** with automatic Traditional Chinese / English / Japanese / Korean detection (also manually switchable from the top sheet menu). Stream dates follow the spreadsheet's timezone (adjust anytime via `File → Settings`).
+- **⚡ 3-Step Quick Setup**:
+  1. Click the `/copy` link above to create your personal copy (or open it from VTPulse **Sheet Batch → 📑 Templates**).
+  2. In your copy, go to **Extensions → Apps Script → Deploy → New deployment → Web app** (**Execute as: Me**; **Who has access: Anyone**) to get the `.../exec` URL (we recommend setting a connection secret from the top sheet menu so your spreadsheet itself can remain private).
+  3. Paste the `.../exec` URL (and secret) into the Webhook field in VTPulse Sheet Batch, then click **🔌 Test Connection** to start two-way reading and writeback.
+- **💾 100% Offline Alternative (Local-Only Friendly)**: Prefer not to use a Google account, or running with **🔒 Local-Only Mode (`local_only`)** enabled? Export a local `.xlsx` template with the exact same structure in one click via VTPulse **Sheet Batch → 📑 Templates**.
+
+---
+
 ## 🚀 3-Step Quick Start (Recommended for Windows)
 
 1. **Download & Extract**: Click the green **`Code` → `Download ZIP`** button on GitHub and extract it to any folder.
