@@ -548,6 +548,114 @@
       line-height: 1.55;
     }
 
+    /* OS Tabs */
+    .os-tabs {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: stretch;
+      justify-content: center;
+      gap: 10px;
+      margin: 0 auto 22px;
+    }
+
+    .os-tab {
+      appearance: none;
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      font-family: inherit;
+      font-size: 0.95rem;
+      font-weight: 700;
+      color: var(--text-secondary);
+      background: var(--bg-card);
+      border: 1px solid var(--border-subtle);
+      border-radius: 12px;
+      padding: 10px 16px;
+      cursor: pointer;
+      backdrop-filter: blur(10px);
+      -webkit-backdrop-filter: blur(10px);
+      transition: border-color 0.16s ease, background 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
+    }
+
+    .os-tab:hover {
+      border-color: var(--border-strong);
+      color: var(--wave-foam);
+      background: rgba(56, 189, 248, 0.11);
+    }
+
+    .os-tab[aria-selected="true"] {
+      color: #ffffff;
+      border-color: rgba(255, 154, 98, 0.62);
+      background: linear-gradient(135deg, rgba(255, 90, 38, 0.30), rgba(255, 122, 61, 0.16));
+      box-shadow: 0 4px 18px rgba(255, 90, 38, 0.26);
+    }
+
+    .os-tab:focus-visible {
+      outline: 2px solid var(--wave-cyan);
+      outline-offset: 2px;
+    }
+
+    .os-badge {
+      font-size: 0.7rem;
+      font-weight: 700;
+      padding: 2px 8px;
+      border-radius: var(--radius-pill);
+      white-space: nowrap;
+    }
+
+    .os-badge.ok {
+      color: var(--safe-green);
+      background: var(--safe-bg);
+      border: 1px solid var(--safe-border);
+    }
+
+    .os-badge.exp {
+      color: var(--warn-amber);
+      background: var(--warn-bg);
+      border: 1px solid rgba(251, 191, 36, 0.30);
+    }
+
+    .os-panel[hidden] {
+      display: none;
+    }
+
+    .os-note {
+      margin: 16px auto 0;
+      max-width: 820px;
+      text-align: center;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+      line-height: 1.6;
+    }
+
+    .cmd {
+      margin-top: auto;
+      padding: 10px 12px;
+      background: rgba(4, 12, 24, 0.72);
+      border: 1px solid rgba(56, 189, 248, 0.26);
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+
+    .cmd code {
+      display: block;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      color: var(--wave-bright);
+      font-size: 0.84rem;
+      white-space: pre;
+      word-break: normal;
+      user-select: all;
+      -webkit-user-select: all;
+    }
+
+    .upd-note {
+      margin: 16px 0 0 !important;
+      font-size: 0.88rem !important;
+      color: var(--text-muted) !important;
+    }
+
     /* Core Features Grid */
     .features-grid {
       display: grid;
@@ -922,6 +1030,10 @@
       .wave-divider {
         height: 36px;
       }
+      .os-tab {
+        flex: 1 1 100%;
+        justify-content: space-between;
+      }
       .update-box {
         padding: 22px 18px;
       }
@@ -971,7 +1083,7 @@
               <polyline points="7 10 12 15 17 10"/>
               <line x1="12" y1="15" x2="12" y2="3"/>
             </svg>
-            <span data-i18n="cta_download">下載最新版（Windows ZIP）</span>
+            <span data-i18n="cta_download">下載最新版（ZIP）</span>
           </a>
           <a class="btn btn-secondary" href="https://github.com/5412km-blip/VTPulse" target="_blank" rel="noopener noreferrer">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -981,11 +1093,11 @@
           </a>
         </div>
 
-        <p class="download-hint" data-i18n-html="download_hint">💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。</p>
+        <p class="download-hint" data-i18n-html="download_hint">💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。所有系統皆下載同一個 ZIP，請勿選擇 <code>Source code</code>。</p>
 
         <div class="meta-badges" aria-label="Platform and License Highlights">
           <span class="meta-item"><span class="meta-dot green"></span><span data-i18n="badge_mit">MIT 開源免費</span></span>
-          <span class="meta-item"><span class="meta-dot orange"></span><span data-i18n="badge_win">Windows 10/11 完整驗證</span></span>
+          <span class="meta-item"><span class="meta-dot orange"></span><span data-i18n="badge_win">Windows 10/11 完整驗證 · macOS / Linux 實驗性</span></span>
           <span class="meta-item"><span class="meta-dot"></span><span data-i18n="badge_i18n">繁中 / EN / 日本語 / 한국어</span></span>
         </div>
 
@@ -1014,6 +1126,13 @@
           <p data-i18n="steps_sub">無須手動敲指令配環境，從解壓縮到開始剪輯只要三步。</p>
         </div>
 
+        <div class="os-tabs" role="tablist" aria-label="Operating System">
+          <button type="button" class="os-tab" role="tab" id="os-tab-win" data-os="win" aria-selected="true" aria-controls="os-panel-win" tabindex="0"><span>🪟 Windows 10/11</span><span class="os-badge ok" data-i18n="os_badge_ok">已驗證</span></button>
+          <button type="button" class="os-tab" role="tab" id="os-tab-mac" data-os="mac" aria-selected="false" aria-controls="os-panel-mac" tabindex="-1"><span>🍎 macOS</span><span class="os-badge exp" data-i18n="os_badge_exp">實驗性</span></button>
+          <button type="button" class="os-tab" role="tab" id="os-tab-linux" data-os="linux" aria-selected="false" aria-controls="os-panel-linux" tabindex="-1"><span>🐧 Linux</span><span class="os-badge exp" data-i18n="os_badge_exp">實驗性</span></button>
+        </div>
+
+        <div class="os-panel" id="os-panel-win" role="tabpanel" aria-labelledby="os-tab-win" data-os-panel="win">
         <div class="steps-grid">
           <article class="step-card">
             <span class="step-badge">STEP 01</span>
@@ -1033,6 +1152,51 @@
             <h3 data-i18n="step3_title">環境健檢精靈補齊即刻開剪</h3>
             <p data-i18n-html="step3_desc">首次啟動透過內建「<strong>環境健檢精靈</strong>」（右上角可即時切換四語）按需一鍵補齊 FFmpeg、<code>yt-dlp</code> 與語音模型，即可直接開剪！</p>
           </article>
+        </div>
+        </div>
+
+        <div class="os-panel" id="os-panel-mac" role="tabpanel" aria-labelledby="os-tab-mac" data-os-panel="mac" hidden>
+          <div class="steps-grid">
+            <article class="step-card">
+              <span class="step-badge">STEP 01</span>
+              <h3 data-i18n="unix_s1_title">下載並解壓至本機路徑</h3>
+              <p data-i18n-html="unix_s1_desc">前往 Releases 下載<strong>同一個</strong> <code>VTPulse-x.x.x.zip</code>（勿選 <code>Source code</code>），解壓縮至無特殊字元的路徑（例如 <code>~/VTPulse</code>）。</p>
+            </article>
+            <article class="step-card">
+              <span class="step-badge">STEP 02</span>
+              <h3 data-i18n="mac_s2_title">終端機授權後雙擊啟動</h3>
+              <p data-i18n-html="mac_s2_desc">首次先於終端機執行下方指令賦予執行權限，之後雙擊 <code>00_macOS Launch Tool.command</code> 即可建立 <code>.venv</code> 並啟動（相容 Python 3.9–3.13，建議 3.11）。</p>
+              <div class="cmd"><code>chmod +x "00_macOS Launch Tool.command"</code></div>
+            </article>
+            <article class="step-card">
+              <span class="step-badge">STEP 03</span>
+              <h3 data-i18n="mac_s3_title">安裝 ffmpeg 與 yt-dlp</h3>
+              <p data-i18n-html="mac_s3_desc">建議透過 Homebrew 或官方來源安裝 <code>ffmpeg</code> 與獨立版 <code>yt-dlp</code>，進入程式後可依需求補齊選配模型。</p>
+            </article>
+          </div>
+          <p class="os-note" data-i18n="mac_note">🧪 macOS 啟動腳本屬實驗性（尚未實機測試），Windows 專屬元件將自動降級；歡迎透過下方回饋入口回報實測狀況或協助 PR。</p>
+        </div>
+
+        <div class="os-panel" id="os-panel-linux" role="tabpanel" aria-labelledby="os-tab-linux" data-os-panel="linux" hidden>
+          <div class="steps-grid">
+            <article class="step-card">
+              <span class="step-badge">STEP 01</span>
+              <h3 data-i18n="unix_s1_title">下載並解壓至本機路徑</h3>
+              <p data-i18n-html="unix_s1_desc">前往 Releases 下載<strong>同一個</strong> <code>VTPulse-x.x.x.zip</code>（勿選 <code>Source code</code>），解壓縮至無特殊字元的路徑（例如 <code>~/VTPulse</code>）。</p>
+            </article>
+            <article class="step-card">
+              <span class="step-badge">STEP 02</span>
+              <h3 data-i18n="lin_s2_title">確認相依後執行啟動腳本</h3>
+              <p data-i18n-html="lin_s2_desc">確認系統具備 Python 3.9–3.13（建議 3.11）與 <code>python3-tk</code>，再於終端機執行下方指令啟動。</p>
+              <div class="cmd"><code>chmod +x "00_Linux Launch Tool.sh" &amp;&amp; "./00_Linux Launch Tool.sh"</code></div>
+            </article>
+            <article class="step-card">
+              <span class="step-badge">STEP 03</span>
+              <h3 data-i18n="lin_s3_title">安裝 ffmpeg 與 yt-dlp</h3>
+              <p data-i18n-html="lin_s3_desc">透過套件管理器或官方來源安裝 <code>ffmpeg</code> 與獨立版 <code>yt-dlp</code>，進入程式後可依需求補齊選配模型。</p>
+            </article>
+          </div>
+          <p class="os-note" data-i18n="lin_note">🧪 Linux 啟動腳本屬實驗性（尚未實機測試），Windows 專屬元件將自動降級；歡迎協助回報實測狀況或 PR。</p>
         </div>
       </div>
     </section>
@@ -1114,6 +1278,7 @@
             <span class="protected-item"><code>.venv/</code> <span data-i18n="upd_f5">Python 獨立環境</span></span>
             <span class="protected-item"><code>bin/</code> <span data-i18n="upd_f6">FFmpeg 與模型工具</span></span>
           </div>
+          <p class="upd-note" data-i18n-html="upd_note">若新版同步更新了相依套件，重新執行對應系統的啟動腳本（<code>00_Windows Launch Tool.bat</code>／<code>00_macOS Launch Tool.command</code>／<code>00_Linux Launch Tool.sh</code>）即可自動同步，個人資料不受影響。</p>
         </div>
       </div>
     </section>
@@ -1189,11 +1354,11 @@
           hero_eyebrow: "🌊 專為 VTuber 烤肉剪輯師打造的本機一條龍工作台",
           hero_title: "把數小時找點與上字幕，<br>濃縮成<span class=\"accent\">一鍵剪輯創作節奏</span>",
           hero_subtitle: "<strong>VTuber 直播精華自動剪輯</strong>、<strong>多路抗損毀側錄</strong>、<strong>BS-RoFormer 人聲分離</strong>、<strong>本機 GPU 字幕</strong>與 <strong>FCPXML／EDL 時間軸匯出</strong>一條龍——免敲終端機指令，解壓雙擊即刻開工。",
-          cta_download: "下載最新版（Windows ZIP）",
+          cta_download: "下載最新版（ZIP）",
           cta_github: "GitHub 原始碼",
-          download_hint: "💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。",
+          download_hint: "💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。所有系統皆下載同一個 ZIP，請勿選擇 <code>Source code</code>。",
           badge_mit: "MIT 開源免費",
-          badge_win: "Windows 10/11 完整驗證",
+          badge_win: "Windows 10/11 完整驗證 · macOS / Linux 實驗性",
           badge_i18n: "繁中 / EN / 日本語 / 한국어",
           tab_1: "🎬 直播精華剪輯",
           tab_2: "🎙️ 人聲 / 背景分離",
@@ -1239,6 +1404,21 @@
           upd_f4: "精華切片成品",
           upd_f5: "Python 獨立環境",
           upd_f6: "FFmpeg 與模型工具",
+          upd_note: "若新版同步更新了相依套件，重新執行對應系統的啟動腳本（<code>00_Windows Launch Tool.bat</code>／<code>00_macOS Launch Tool.command</code>／<code>00_Linux Launch Tool.sh</code>）即可自動同步，個人資料不受影響。",
+          os_badge_ok: "已驗證",
+          os_badge_exp: "實驗性",
+          unix_s1_title: "下載並解壓至本機路徑",
+          unix_s1_desc: "前往 Releases 下載<strong>同一個</strong> <code>VTPulse-x.x.x.zip</code>（勿選 <code>Source code</code>），解壓縮至無特殊字元的路徑（例如 <code>~/VTPulse</code>）。",
+          mac_s2_title: "終端機授權後雙擊啟動",
+          mac_s2_desc: "首次先於終端機執行下方指令賦予執行權限，之後雙擊 <code>00_macOS Launch Tool.command</code> 即可建立 <code>.venv</code> 並啟動（相容 Python 3.9–3.13，建議 3.11）。",
+          mac_s3_title: "安裝 ffmpeg 與 yt-dlp",
+          mac_s3_desc: "建議透過 Homebrew 或官方來源安裝 <code>ffmpeg</code> 與獨立版 <code>yt-dlp</code>，進入程式後可依需求補齊選配模型。",
+          mac_note: "🧪 macOS 啟動腳本屬實驗性（尚未實機測試），Windows 專屬元件將自動降級；歡迎透過下方回饋入口回報實測狀況或協助 PR。",
+          lin_s2_title: "確認相依後執行啟動腳本",
+          lin_s2_desc: "確認系統具備 Python 3.9–3.13（建議 3.11）與 <code>python3-tk</code>，再於終端機執行下方指令啟動。",
+          lin_s3_title: "安裝 ffmpeg 與 yt-dlp",
+          lin_s3_desc: "透過套件管理器或官方來源安裝 <code>ffmpeg</code> 與獨立版 <code>yt-dlp</code>，進入程式後可依需求補齊選配模型。",
+          lin_note: "🧪 Linux 啟動腳本屬實驗性（尚未實機測試），Windows 專屬元件將自動降級；歡迎協助回報實測狀況或 PR。",
           fb_heading: "💬 回饋與支援（三軌直達入口）",
           fb_sub: "沒有 GitHub 帳號也能直接回報！請依需求任選下方最順手的管道：",
           fb1_tag: "免 GitHub 帳號・免登入",
@@ -1269,11 +1449,11 @@
           hero_eyebrow: "🌊 All-in-One Local Studio Built for VTuber Clippers & Editors",
           hero_title: "Turn Hours of VOD Scrubbing &amp; Subtitling<br>into a <span class=\"accent\">One-Click Editing Flow</span>",
           hero_subtitle: "<strong>Automated VTuber highlight clipping</strong>, <strong>multi-stream crash-safe recording</strong>, <strong>BS-RoFormer vocal separation</strong>, <strong>local GPU SRT subtitles</strong>, and <strong>FCPXML / EDL timeline export</strong> in one desktop app — zero terminal commands required.",
-          cta_download: "Download Latest (Windows ZIP)",
+          cta_download: "Download Latest (ZIP)",
           cta_github: "GitHub Source",
-          download_hint: "💡 <strong>New to GitHub?</strong> Click the orange button above, scroll down to <strong>Assets</strong>, and click <code>VTPulse-x.x.x.zip</code> to download directly (no account required).",
+          download_hint: "💡 <strong>New to GitHub?</strong> Click the orange button above, scroll down to <strong>Assets</strong>, and click <code>VTPulse-x.x.x.zip</code> to download directly (no account required). Every OS uses the same ZIP — do not pick <code>Source code</code>.",
           badge_mit: "MIT Free & Open Source",
-          badge_win: "Verified on Windows 10/11",
+          badge_win: "Verified on Windows 10/11 · macOS / Linux experimental",
           badge_i18n: "繁中 / EN / 日本語 / 한국어",
           tab_1: "🎬 Highlight Clipper",
           tab_2: "🎙️ Vocal / BGM Sep",
@@ -1319,6 +1499,21 @@
           upd_f4: "Exported Clips",
           upd_f5: "Python Virtual Env",
           upd_f6: "FFmpeg & Binaries",
+          upd_note: "If a release updates dependencies, just re-run the launcher for your OS (<code>00_Windows Launch Tool.bat</code> / <code>00_macOS Launch Tool.command</code> / <code>00_Linux Launch Tool.sh</code>) to sync them — your personal data stays untouched.",
+          os_badge_ok: "Verified",
+          os_badge_exp: "Experimental",
+          unix_s1_title: "Download & Extract to a Local Path",
+          unix_s1_desc: "Download the <strong>same</strong> <code>VTPulse-x.x.x.zip</code> from Releases (do not pick <code>Source code</code>) and extract it to a path without special characters (for example <code>~/VTPulse</code>).",
+          mac_s2_title: "Grant Permission in Terminal, Then Double-Click",
+          mac_s2_desc: "The first time, run the command below in Terminal to make the launcher executable. After that, double-click <code>00_macOS Launch Tool.command</code> to build <code>.venv</code> and launch (Python 3.9–3.13, 3.11 recommended).",
+          mac_s3_title: "Install ffmpeg & yt-dlp",
+          mac_s3_desc: "Install <code>ffmpeg</code> and the standalone <code>yt-dlp</code> via Homebrew or official sources, then add optional models inside the app as needed.",
+          mac_note: "🧪 The macOS launcher is experimental (not yet tested on real hardware) and Windows-only components degrade gracefully. Feedback on your results or PRs are very welcome via the channels below.",
+          lin_s2_title: "Check Dependencies & Run the Launcher",
+          lin_s2_desc: "Make sure Python 3.9–3.13 (3.11 recommended) and <code>python3-tk</code> are installed, then run the command below in a terminal.",
+          lin_s3_title: "Install ffmpeg & yt-dlp",
+          lin_s3_desc: "Install <code>ffmpeg</code> and the standalone <code>yt-dlp</code> via your package manager or official sources, then add optional models inside the app as needed.",
+          lin_note: "🧪 The Linux launcher is experimental (not yet tested on real hardware) and Windows-only components degrade gracefully. Feedback on your results or PRs are very welcome.",
           fb_heading: "💬 Feedback & Support (3 Direct Channels)",
           fb_sub: "No GitHub account? No problem — choose whichever channel works best for you:",
           fb1_tag: "No GitHub Account Needed",
@@ -1349,11 +1544,11 @@
           hero_eyebrow: "🌊 VTuber 切り抜き師のために作られたローカル完結スタジオ",
           hero_title: "何時間もの見どころ探しと字幕作成を、<br><span class=\"accent\">ワンクリックの快適ワークフロー</span>へ",
           hero_subtitle: "<strong>VTuber 配信の見どころ自動切り抜き</strong>、<strong>複数枠の破損耐性リアルタイム録画</strong>、<strong>BS-RoFormer ボーカル分離</strong>、<strong>ローカル GPU 字幕生成</strong>、<strong>FCPXML／EDL タイムライン出力</strong>まで一気通貫。コマンド入力不要ですぐに使えます。",
-          cta_download: "最新版をダウンロード（Windows ZIP）",
+          cta_download: "最新版をダウンロード（ZIP）",
           cta_github: "GitHub ソースコード",
-          download_hint: "💡 <strong>GitHub が初めての方へ：</strong>上のオレンジのボタンを開き、ページ下部の <strong>Assets</strong> にある <code>VTPulse-x.x.x.zip</code> をクリックするだけで直接ダウンロードできます（登録・ログイン不要）。",
+          download_hint: "💡 <strong>GitHub が初めての方へ：</strong>上のオレンジのボタンを開き、ページ下部の <strong>Assets</strong> にある <code>VTPulse-x.x.x.zip</code> をクリックするだけで直接ダウンロードできます（登録・ログイン不要）。OS を問わず同じ ZIP です（<code>Source code</code> は選ばないでください）。",
           badge_mit: "MIT 無料オープンソース",
-          badge_win: "Windows 10/11 実機検証済み",
+          badge_win: "Windows 10/11 実機検証済み · macOS / Linux は実験的",
           badge_i18n: "繁中 / EN / 日本語 / 한국어",
           tab_1: "🎬 配信切り抜き編集",
           tab_2: "🎙️ ボーカル / BGM 分離",
@@ -1399,6 +1594,21 @@
           upd_f4: "切り抜き完成品",
           upd_f5: "Python 独立環境",
           upd_f6: "FFmpeg・各種ツール",
+          upd_note: "新版で依存パッケージが更新された場合は、お使いの OS の起動スクリプト（<code>00_Windows Launch Tool.bat</code>／<code>00_macOS Launch Tool.command</code>／<code>00_Linux Launch Tool.sh</code>）を再実行するだけで同期され、個人データに影響はありません。",
+          os_badge_ok: "検証済み",
+          os_badge_exp: "実験的",
+          unix_s1_title: "ダウンロードしてローカルパスへ解凍",
+          unix_s1_desc: "Releases から<strong>同じ</strong> <code>VTPulse-x.x.x.zip</code> をダウンロードし（<code>Source code</code> は選ばないでください）、特殊文字を含まないパス（例：<code>~/VTPulse</code>）へ解凍します。",
+          mac_s2_title: "ターミナルで権限付与後にダブルクリック",
+          mac_s2_desc: "初回はターミナルで下のコマンドを実行して実行権限を付与し、以降は <code>00_macOS Launch Tool.command</code> をダブルクリックすると <code>.venv</code> を作成して起動します（Python 3.9–3.13 対応、推奨 3.11）。",
+          mac_s3_title: "ffmpeg と yt-dlp を導入",
+          mac_s3_desc: "Homebrew または公式サイトから <code>ffmpeg</code> と単体版 <code>yt-dlp</code> を導入し、アプリ内で必要に応じてオプションモデルを追加してください。",
+          mac_note: "🧪 macOS 用起動スクリプトは実験的です（実機未検証）。Windows 専用コンポーネントは自動で縮退動作します。動作報告や PR は下のフィードバック窓口から歓迎します。",
+          lin_s2_title: "依存環境を確認して起動スクリプトを実行",
+          lin_s2_desc: "Python 3.9–3.13（推奨 3.11）と <code>python3-tk</code> が導入されていることを確認し、ターミナルで下のコマンドを実行してください。",
+          lin_s3_title: "ffmpeg と yt-dlp を導入",
+          lin_s3_desc: "パッケージマネージャーまたは公式サイトから <code>ffmpeg</code> と単体版 <code>yt-dlp</code> を導入し、アプリ内で必要に応じてオプションモデルを追加してください。",
+          lin_note: "🧪 Linux 用起動スクリプトは実験的です（実機未検証）。Windows 専用コンポーネントは自動で縮退動作します。動作報告や PR をお待ちしています。",
           fb_heading: "💬 フィードバック・サポート（選べる 3 つの窓口）",
           fb_sub: "GitHub アカウントをお持ちでなくても送信できます。使いやすい窓口をお選びください：",
           fb1_tag: "GitHub アカウント不要・ログイン不要",
@@ -1429,11 +1639,11 @@
           hero_eyebrow: "🌊 VTuber 클리퍼·편집자를 위해 설계된 로컬 올인원 스튜디오",
           hero_title: "수시간 걸리던 하이라이트 탐색과 자막 작업을<br><span class=\"accent\">원클릭 편집 워크플로</span>로 단축하세요",
           hero_subtitle: "<strong>VTuber 방송 하이라이트 자동 컷 편집</strong>, <strong>다중 방송 손상 방지 녹화</strong>, <strong>BS-RoFormer 보컬 분리</strong>, <strong>로컬 GPU 자막 생성</strong>, <strong>FCPXML / EDL 타임라인 내보내기</strong>까지 — 명령어 입력 없이 압축만 풀고 바로 시작하세요.",
-          cta_download: "최신 버전 다운로드 (Windows ZIP)",
+          cta_download: "최신 버전 다운로드 (ZIP)",
           cta_github: "GitHub 소스 코드",
-          download_hint: "💡 <strong>GitHub가 처음이어도 괜찮아요:</strong> 위 주황색 버튼을 누른 뒤 페이지 맨 아래 <strong>Assets</strong>에서 <code>VTPulse-x.x.x.zip</code>만 클릭하면 로그인 없이 바로 다운로드됩니다.",
+          download_hint: "💡 <strong>GitHub가 처음이어도 괜찮아요:</strong> 위 주황색 버튼을 누른 뒤 페이지 맨 아래 <strong>Assets</strong>에서 <code>VTPulse-x.x.x.zip</code>만 클릭하면 로그인 없이 바로 다운로드됩니다. 모든 OS가 동일한 ZIP을 사용하며 <code>Source code</code>는 선택하지 마세요.",
           badge_mit: "MIT 무료 오픈소스",
-          badge_win: "Windows 10/11 실기 검증 완료",
+          badge_win: "Windows 10/11 실기 검증 완료 · macOS / Linux 실험적",
           badge_i18n: "繁中 / EN / 日本語 / 한국어",
           tab_1: "🎬 방송 하이라이트 편집",
           tab_2: "🎙️ 보컬 / 배경음 분리",
@@ -1479,6 +1689,21 @@
           upd_f4: "하이라이트 클립 완성본",
           upd_f5: "Python 독립 환경",
           upd_f6: "FFmpeg 및 모델 도구",
+          upd_note: "새 버전에서 의존 패키지가 바뀔 경우, 사용 중인 OS의 실행 스크립트(<code>00_Windows Launch Tool.bat</code> / <code>00_macOS Launch Tool.command</code> / <code>00_Linux Launch Tool.sh</code>)를 다시 실행하면 동기화되며 개인 데이터는 그대로 유지됩니다.",
+          os_badge_ok: "검증 완료",
+          os_badge_exp: "실험적",
+          unix_s1_title: "다운로드 후 로컬 경로에 압축 해제",
+          unix_s1_desc: "Releases에서 <strong>동일한</strong> <code>VTPulse-x.x.x.zip</code>을 다운로드하고(<code>Source code</code>는 선택하지 마세요) 특수 문자가 없는 경로(예: <code>~/VTPulse</code>)에 압축을 푸세요.",
+          mac_s2_title: "터미널에서 권한 부여 후 더블클릭",
+          mac_s2_desc: "처음에는 터미널에서 아래 명령으로 실행 권한을 부여한 뒤, 이후에는 <code>00_macOS Launch Tool.command</code>를 더블클릭하면 <code>.venv</code>를 만들고 실행합니다(Python 3.9–3.13 호환, 3.11 권장).",
+          mac_s3_title: "ffmpeg 및 yt-dlp 설치",
+          mac_s3_desc: "Homebrew 또는 공식 출처에서 <code>ffmpeg</code>와 독립 실행형 <code>yt-dlp</code>를 설치한 뒤, 앱 안에서 필요한 선택 모델을 추가하세요.",
+          mac_note: "🧪 macOS 실행 스크립트는 실험적이며(실기 미검증) Windows 전용 구성 요소는 자동으로 다운그레이드됩니다. 아래 피드백 채널로 실측 결과를 제보하거나 PR로 도와주시면 큰 힘이 됩니다.",
+          lin_s2_title: "의존 패키지 확인 후 실행 스크립트 실행",
+          lin_s2_desc: "Python 3.9–3.13(3.11 권장)과 <code>python3-tk</code>가 설치되어 있는지 확인한 뒤, 터미널에서 아래 명령을 실행하세요.",
+          lin_s3_title: "ffmpeg 및 yt-dlp 설치",
+          lin_s3_desc: "패키지 관리자 또는 공식 출처에서 <code>ffmpeg</code>와 독립 실행형 <code>yt-dlp</code>를 설치한 뒤, 앱 안에서 필요한 선택 모델을 추가하세요.",
+          lin_note: "🧪 Linux 실행 스크립트는 실험적이며(실기 미검증) Windows 전용 구성 요소는 자동으로 다운그레이드됩니다. 실측 결과 제보나 PR을 환영합니다.",
           fb_heading: "💬 피드백 및 지원 (3가지 직통 채널)",
           fb_sub: "GitHub 계정이 없어도 바로 의견을 보낼 수 있습니다! 편한 채널을 선택해 주세요:",
           fb1_tag: "GitHub 계정 불필요 · 로그인 불필요",
@@ -1617,6 +1842,61 @@
         });
       }
 
+      var osTabs = document.querySelectorAll(".os-tab[data-os]");
+      var osPanels = document.querySelectorAll(".os-panel[data-os-panel]");
+      var OS_ORDER = ["win", "mac", "linux"];
+
+      function selectOs(os, moveFocus) {
+        for (var t = 0; t < osTabs.length; t++) {
+          var on = osTabs[t].getAttribute("data-os") === os;
+          osTabs[t].setAttribute("aria-selected", on ? "true" : "false");
+          osTabs[t].setAttribute("tabindex", on ? "0" : "-1");
+          if (on && moveFocus) {
+            osTabs[t].focus();
+          }
+        }
+        for (var p = 0; p < osPanels.length; p++) {
+          if (osPanels[p].getAttribute("data-os-panel") === os) {
+            osPanels[p].removeAttribute("hidden");
+          } else {
+            osPanels[p].setAttribute("hidden", "");
+          }
+        }
+      }
+
+      function detectOs() {
+        var plat = "";
+        try {
+          plat = (navigator.userAgentData && navigator.userAgentData.platform) || "";
+        } catch (_e) {}
+        var s = (plat + " " + (navigator.platform || "") + " " + (navigator.userAgent || "")).toLowerCase();
+        if (/android|iphone|ipad|ipod/.test(s)) {
+          return "win";
+        }
+        if (/mac/.test(s)) {
+          return "mac";
+        }
+        if (/linux|x11|cros/.test(s)) {
+          return "linux";
+        }
+        return "win";
+      }
+
+      for (var o = 0; o < osTabs.length; o++) {
+        osTabs[o].addEventListener("click", function () {
+          selectOs(this.getAttribute("data-os"), false);
+        });
+        osTabs[o].addEventListener("keydown", function (ev) {
+          var idx = OS_ORDER.indexOf(this.getAttribute("data-os"));
+          if (ev.key === "ArrowRight" || ev.key === "ArrowLeft") {
+            var step = ev.key === "ArrowRight" ? 1 : OS_ORDER.length - 1;
+            selectOs(OS_ORDER[(idx + step) % OS_ORDER.length], true);
+            ev.preventDefault();
+          }
+        });
+      }
+
+      selectOs(detectOs(), false);
       applyLang(detectInitialLang(), false);
     })();
   </script>
