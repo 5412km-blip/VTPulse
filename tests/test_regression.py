@@ -31805,5 +31805,340 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
                     app.destroy()
 
 
+class TestProjectMapGenerator(unittest.TestCase):
+    """scripts/gen_project_map.py 與 scripts/pre_release_check.py 專案地圖同步離線回歸測試。"""
+
+    @staticmethod
+    def _load_script_modules():
+        from scripts import gen_project_map, pre_release_check
+        return gen_project_map, pre_release_check
+
+    @staticmethod
+    def _write_lf(path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.replace("\r\n", "\n").encode("utf-8"))
+
+    @classmethod
+    def _build_minimal_fake_repo(cls, root: Path, *, with_release_required: bool = False) -> None:
+        cls._write_lf(
+            root / "version.py",
+            '"""版號定義。"""\nAPP_VERSION = "2.3.4"\n',
+        )
+        cls._write_lf(
+            root / "core_app.py",
+            '"""核心啟動器與主流程協調。"""\n\nclass MainRunner:\n    pass\n\ndef launch_app() -> None:\n    pass\n\ndef _internal() -> None:\n    pass\n',
+        )
+        locales_dir = root / "locales"
+        locales_dir.mkdir(parents=True, exist_ok=True)
+        for loc in ("zh-TW", "en", "ja", "ko"):
+            cls._write_lf(
+                locales_dir / f"{loc}.json",
+                json.dumps({"k1": "v1", "k2": "v2"}, ensure_ascii=False) + "\n",
+            )
+        if with_release_required:
+            cls._write_lf(root / "LICENSE", "MIT\n")
+            cls._write_lf(root / "README.md", "# Fake\n")
+            cls._write_lf(root / "THIRD_PARTY_LICENSES.md", "# Third Party\n")
+            cls._write_lf(root / ".gitignore", ".venv/\n")
+            cls._write_lf(root / "requirements.txt", "numpy\n")
+            ext_dir = root / "browser_extension"
+            cls._write_lf(ext_dir / "manifest.json", '{"manifest_version": 3}\n')
+            cls._write_lf(
+                ext_dir / "bridge_config.example.json",
+                '{"token": "replace_with_local_bridge_token"}\n',
+            )
+            for loc in ("zh_TW", "en", "ja", "ko"):
+                cls._write_lf(
+                    ext_dir / "_locales" / loc / "messages.json",
+                    '{"extName": {"message": "Fake"}}\n',
+                )
+
+    def test_exclusions_sensitive_files_and_fallback_rules(self) -> None:
+        """排除規則與敏感檔隔離：敏感設定、暫存檔、.venv/、bin/ 不會出現在地圖中，且無絕對路徑。"""
+        gen_project_map, _ = self._load_script_modules()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._build_minimal_fake_repo(root)
+
+            # 刻意塞入各類敏感檔與應排除目錄
+            (root / "config.json").write_text('{"api_key": "secret"}\n', encoding="utf-8")
+            (root / "speaker_voiceprints.json").write_text("{}\n", encoding="utf-8")
+            (root / "sheet_profiles.json").write_text("{}\n", encoding="utf-8")
+            (root / "sheet_batch_state.json").write_text("{}\n", encoding="utf-8")
+            (root / "streamer_memory.json").write_text("{}\n", encoding="utf-8")
+            (root / ".env.local").write_text("TOKEN=abc\n", encoding="utf-8")
+            (root / "test.py").write_text("print('scratch')\n", encoding="utf-8")
+            (root / ".venv").mkdir()
+            (root / ".venv" / "site_pkg.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "bin").mkdir()
+            (root / "bin" / "hidden_tool.py").write_text("def danger(): pass\n", encoding="utf-8")
+            (root / "bin" / "README.md").write_text("# bin\n", encoding="utf-8")
+            (root / "browser_extension").mkdir(exist_ok=True)
+            (root / "browser_extension" / "bridge_config.json").write_text('{"token": "live"}\n', encoding="utf-8")
+            (root / "cache").mkdir()
+            (root / "cache" / "cached_script.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "downloads").mkdir()
+            (root / "downloads" / "dl.py").write_text("x = 1\n", encoding="utf-8")
+            (root / "rust_core" / "target").mkdir(parents=True)
+            (root / "rust_core" / "target" / "gen.py").write_text("x = 1\n", encoding="utf-8")
+
+            out_path, line_count, mod_count = gen_project_map.write_project_map(root)
+            self.assertEqual(out_path, root / "PROJECT_MAP.md")
+            self.assertLessEqual(line_count, 200)
+            self.assertEqual(mod_count, 2)  # 僅 core_app.py 與 version.py
+
+            text = out_path.read_text(encoding="utf-8")
+            for forbidden in (
+                "config.json",
+                "speaker_voiceprints.json",
+                "sheet_profiles.json",
+                "sheet_batch_state.json",
+                "streamer_memory.json",
+                ".env.local",
+                "test.py",
+                ".venv/",
+                "site_pkg.py",
+                "bin/",
+                "hidden_tool.py",
+                "bridge_config.json",
+                "cached_script.py",
+                str(root),
+                str(root.resolve()),
+            ):
+                self.assertNotIn(forbidden, text, f"不應出現敏感或排除項目：{forbidden}")
+
+            # 驗證 pre_release_check 無法匯入時，內建大小寫不敏感備援仍正常隔離
+            with mock.patch.object(gen_project_map, "_load_pre_release_check", return_value=None):
+                self.assertTrue(gen_project_map.is_excluded_from_map("CONFIG.JSON"))
+                self.assertTrue(gen_project_map.is_excluded_from_map("Speaker_Voiceprints.json"))
+                self.assertTrue(gen_project_map.is_excluded_from_map(".ENV.LOCAL"))
+                self.assertTrue(gen_project_map.is_excluded_from_map("TEST.PY"))
+                self.assertTrue(gen_project_map.is_excluded_from_map(".VENV/lib.py"))
+                self.assertTrue(gen_project_map.is_excluded_from_map("BIN/tool.exe"))
+                self.assertFalse(gen_project_map.is_excluded_from_map("core_app.py"))
+
+    def test_ast_extraction_new_module_and_multi_asset_coverage(self) -> None:
+        """AST 公開入口與 docstring 首行抽取，並自動收錄未列於對照表之新模組與跨語言資源。"""
+        gen_project_map, _ = self._load_script_modules()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._build_minimal_fake_repo(root)
+
+            self._write_lf(
+                root / "brand_new_feature.py",
+                '"""brand_new_feature.py - 自動偵測新模組之精彩摘要\n\n次要詳述。"""\n\n'
+                "class AlphaEngine:\n    pass\n\n"
+                "def _secret_helper() -> None:\n    pass\n\n"
+                "def run_job() -> int:\n    return 1\n",
+            )
+            self._write_lf(
+                root / "no_doc_mod.py",
+                "def fallback_entry() -> None:\n    pass\n",
+            )
+            self._write_lf(
+                root / "rust_core" / "src" / "lib.rs",
+                "#[pyfunction]\npub fn fast_scan() -> usize { 1 }\n",
+            )
+            (root / "browser_extension").mkdir(exist_ok=True)
+            (root / "browser_extension" / "background.js").write_text("console.log('ok');\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "index.html").write_text("<html></html>\n", encoding="utf-8")
+            (root / "00_Windows Launch Tool.bat").write_text("@echo off\n", encoding="utf-8")
+            (root / "tests").mkdir()
+            (root / "tests" / "test_demo.py").write_text("assert True\n", encoding="utf-8")
+
+            out_path, _lines, mod_count = gen_project_map.write_project_map(root)
+            self.assertEqual(mod_count, 4)
+            text = out_path.read_text(encoding="utf-8")
+            self.assertIn("`v2.3.4`", text)
+            self.assertIn("zh-TW: `2`", text)
+            self.assertIn("`brand_new_feature.py`", text)
+            self.assertIn("AlphaEngine, run_job()", text)
+            self.assertNotIn("_secret_helper", text)
+            self.assertIn("自動偵測新模組之精彩摘要", text)
+            self.assertIn("`no_doc_mod.py`", text)
+            self.assertIn("提供 fallback_entry() 等介面", text)
+            self.assertIn("`rust_core/src/lib.rs`", text)
+            self.assertIn("fast_scan()", text)
+            self.assertIn("`browser_extension/*.js`", text)
+            self.assertIn("`docs/`", text)
+            self.assertIn("`00_* Launch Tool.*`", text)
+            self.assertIn("`tests/`（彙整）", text)
+
+    def test_dual_markers_preserve_manual_check_cli_symlink_and_encoding(self) -> None:
+        """雙區標記保留手動區、--check 退出碼、拒絕 Symlink、機密攔截與純 UTF-8 無 BOM＋LF。"""
+        import codecs
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+
+        gen_project_map, _ = self._load_script_modules()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._build_minimal_fake_repo(root)
+
+            # 1. 初次產生並驗證純 UTF-8 無 BOM＋LF
+            rc_init = gen_project_map.main(["--root", str(root)])
+            self.assertEqual(rc_init, 0)
+            map_path = root / "PROJECT_MAP.md"
+            raw_bytes = map_path.read_bytes()
+            self.assertFalse(raw_bytes.startswith(codecs.BOM_UTF8))
+            self.assertNotIn(b"\r", raw_bytes)
+
+            # 2. 同步時 --check 回傳 0
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                self.assertEqual(gen_project_map.main(["--root", str(root), "--check"]), 0)
+
+            # 3. 寫入手動前置與手動尾端內容
+            original = map_path.read_text(encoding="utf-8")
+            manual_head = "<!-- MANUAL-HEAD -->\n自訂頂部備註：100% 保留。\n\n"
+            manual_tail = "\n## 自訂團隊筆記\n- 手動維護條目不可被覆寫。\n"
+            customized = manual_head + original + manual_tail
+            map_path.write_bytes(customized.encode("utf-8"))
+
+            # 手動區修改後仍屬同步（因自動區未漂移）
+            self.assertEqual(gen_project_map.main(["--root", str(root), "--check"]), 0)
+
+            # 4. 新增模組導致漂移：--check 回傳 1 且不改動檔案
+            (root / "newly_added.py").write_text('"""新增測試模組。"""\ndef ping(): pass\n', encoding="utf-8")
+            before_bytes = map_path.read_bytes()
+            buf_drift = io.StringIO()
+            with redirect_stdout(buf_drift):
+                self.assertEqual(gen_project_map.main(["--root", str(root), "--check"]), 1)
+            self.assertEqual(map_path.read_bytes(), before_bytes)
+
+            # 5. 重跑更新：新模組加入自動區，手動區 100% 原樣保留，且維持純 UTF-8 無 BOM＋LF
+            self.assertEqual(gen_project_map.main(["--root", str(root)]), 0)
+            updated_bytes = map_path.read_bytes()
+            self.assertFalse(updated_bytes.startswith(codecs.BOM_UTF8))
+            self.assertNotIn(b"\r", updated_bytes)
+            updated_text = updated_bytes.decode("utf-8")
+            self.assertTrue(updated_text.startswith(manual_head))
+            self.assertTrue(updated_text.endswith(manual_tail))
+            self.assertIn("`newly_added.py`", updated_text)
+            self.assertEqual(gen_project_map.main(["--root", str(root), "--check"]), 0)
+
+            # 6. 拒絕寫入 Symlink（真實 symlink 若權限允許則實測，並以 mock 穩定覆蓋）
+            real_target = root / "real_target.md"
+            real_target.write_text("do not overwrite\n", encoding="utf-8")
+            sym_path = root / "sym_map.md"
+            try:
+                os.symlink(str(real_target), str(sym_path))
+                with self.assertRaises(ValueError):
+                    gen_project_map.write_project_map(root, sym_path)
+                self.assertEqual(real_target.read_text(encoding="utf-8"), "do not overwrite\n")
+            except (OSError, NotImplementedError):
+                pass
+
+            with mock.patch.object(
+                gen_project_map,
+                "_is_symlink_or_reparse_point",
+                side_effect=lambda p: Path(p) == map_path,
+            ):
+                with self.assertRaises(ValueError):
+                    gen_project_map.write_project_map(root, map_path)
+                synced_sym, msg_sym = gen_project_map.check_project_map_sync(root, map_path)
+                self.assertFalse(synced_sym)
+                self.assertIn("Symlink", msg_sym)
+                buf_err = io.StringIO()
+                with redirect_stderr(buf_err):
+                    self.assertEqual(gen_project_map.main(["--root", str(root)]), 1)
+
+            # 7. 寫檔前機密自檢拒絕含金鑰內容
+            fake_secret = "AIzaSy" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7"
+            map_path.write_bytes((updated_text + f"\n{fake_secret}\n").encode("utf-8"))
+            with self.assertRaises(ValueError):
+                gen_project_map.write_project_map(root, map_path)
+
+    def test_pre_release_check_freshness_non_blocking_and_no_circular_import(self) -> None:
+        """pre_release_check.check_project_map_freshness() 唯讀非阻斷與雙向匯入零循環依賴。"""
+        import io
+        import subprocess
+        from contextlib import redirect_stdout
+
+        gen_project_map, pre_release_check = self._load_script_modules()
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._build_minimal_fake_repo(root, with_release_required=True)
+
+            # 1. 缺檔時回傳 [WARN] 與更新指令，且不建立檔案
+            synced, warn = pre_release_check.check_project_map_freshness(root)
+            self.assertFalse(synced)
+            self.assertIsNotNone(warn)
+            self.assertIn("[WARN]", warn or "")
+            self.assertIn(r".\.venv\Scripts\python.exe scripts\gen_project_map.py", warn or "")
+            self.assertFalse((root / "PROJECT_MAP.md").exists())
+
+            # 2. 產生後呈現同步無警告
+            gen_project_map.write_project_map(root)
+            synced_ok, warn_ok = pre_release_check.check_project_map_freshness(root)
+            self.assertTrue(synced_ok)
+            self.assertIsNone(warn_ok)
+
+            # 3. 新增 .py 漂移時回傳 [WARN]、不修改原檔，且 pre_release_check.main() 仍回傳 0
+            before_bytes = (root / "PROJECT_MAP.md").read_bytes()
+            (root / "extra_module.py").write_text('"""額外模組。"""\ndef run(): pass\n', encoding="utf-8")
+            synced_drift, warn_drift = pre_release_check.check_project_map_freshness(root)
+            self.assertFalse(synced_drift)
+            self.assertIsNotNone(warn_drift)
+            self.assertIn("[WARN]", warn_drift or "")
+            self.assertIn(r".\.venv\Scripts\python.exe scripts\gen_project_map.py", warn_drift or "")
+            self.assertEqual((root / "PROJECT_MAP.md").read_bytes(), before_bytes)
+
+            buf = io.StringIO()
+            with mock.patch.object(pre_release_check, "PROJECT_ROOT", root), redirect_stdout(buf):
+                rc = pre_release_check.main([])
+            self.assertEqual(rc, 0)
+            self.assertIn("[WARN]", buf.getvalue())
+            self.assertIn(r".\.venv\Scripts\python.exe scripts\gen_project_map.py", buf.getvalue())
+            self.assertEqual((root / "PROJECT_MAP.md").read_bytes(), before_bytes)
+
+        # 4. 雙向匯入零循環依賴（乾淨子行程驗證）
+        no_win = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)} if os.name == "nt" else {}
+        for cwd, code in (
+            (PROJECT_ROOT, "import scripts.pre_release_check, scripts.gen_project_map"),
+            (PROJECT_ROOT, "import scripts.gen_project_map, scripts.pre_release_check"),
+            (PROJECT_ROOT / "scripts", "import pre_release_check, gen_project_map"),
+            (PROJECT_ROOT / "scripts", "import gen_project_map, pre_release_check"),
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-c", code],
+                cwd=str(cwd),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                **no_win,
+            )
+            self.assertEqual(proc.returncode, 0, f"匯入失敗 ({cwd}): {proc.stderr}")
+
+    def test_real_project_map_is_synced_and_within_line_limit(self) -> None:
+        """真實專案 PROJECT_MAP.md 同步通過 --check、行數 <= 200 且與釋出檢查一致。"""
+        import codecs
+        import io
+        from contextlib import redirect_stdout
+
+        gen_project_map, pre_release_check = self._load_script_modules()
+        map_path = PROJECT_ROOT / "PROJECT_MAP.md"
+        self.assertTrue(map_path.is_file(), "專案根目錄必須存在 PROJECT_MAP.md")
+
+        raw_bytes = map_path.read_bytes()
+        self.assertFalse(raw_bytes.startswith(codecs.BOM_UTF8))
+        self.assertNotIn(b"\r", raw_bytes)
+        lines = raw_bytes.decode("utf-8").splitlines()
+        self.assertLessEqual(len(lines), 200, f"PROJECT_MAP.md 超過 200 行上限：{len(lines)}")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = gen_project_map.main(["--check"])
+        self.assertEqual(rc, 0, f"PROJECT_MAP.md 與專案現況不同步：{buf.getvalue()}")
+
+        included, _ = pre_release_check.collect_release_files(PROJECT_ROOT)
+        rel_set = {p.relative_to(PROJECT_ROOT).as_posix() for p in included}
+        self.assertIn("AI_CONTEXT.md", rel_set)
+        self.assertIn("PROJECT_MAP.md", rel_set)
+        py_set = {p.relative_to(PROJECT_ROOT).as_posix() for p in pre_release_check.collect_python_source_files(PROJECT_ROOT)}
+        self.assertIn("scripts/gen_project_map.py", py_set)
+
+
 if __name__ == "__main__":
     unittest.main()

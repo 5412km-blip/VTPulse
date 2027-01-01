@@ -5,6 +5,7 @@
 > **品牌名稱**：**VTPulse**（向後相容既有 `downloads/`、`clips/`、`cache/`、`config.json` 路徑與結構）
 > **目標平台**：Windows 10 / 11（已實機驗證；`macOS`／`Linux` 啟動腳本屬未實機測試之參考檔）
 > **主虛擬環境**：`.venv\Scripts\python.exe`／`pythonw.exe`（本機目前為 Python 3.9.9；專案執行期已相容 3.9–3.13，建議新環境安裝 3.11）
+> **專案地圖索引**：[PROJECT_MAP.md](PROJECT_MAP.md)（由 `scripts/gen_project_map.py` 自動生成，快速檢索目錄樹與模組職責）
 > **歷史變更與驗證流水帳**：已獨立移至 [CHANGELOG.md](CHANGELOG.md)。
 
 ---

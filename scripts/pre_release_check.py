@@ -956,6 +956,47 @@ def export_clean_zip(files: List[Path], output_zip: Path, root: Path = PROJECT_R
         raise
 
 
+def check_project_map_freshness(root: Path = PROJECT_ROOT) -> Tuple[bool, Optional[str]]:
+    """唯讀檢查 PROJECT_MAP.md 是否與專案現況同步（非阻斷、延遲匯入、絕不寫檔）。"""
+    update_cmd = r".\.venv\Scripts\python.exe scripts\gen_project_map.py"
+    gen_mod = None
+    scripts_dir = str(Path(__file__).resolve().parent)
+    added_sys_path = False
+    try:
+        for mod_name in ("scripts.gen_project_map", "gen_project_map"):
+            cached = sys.modules.get(mod_name)
+            if cached is not None and hasattr(cached, "check_project_map_sync"):
+                gen_mod = cached
+                break
+        if gen_mod is None:
+            try:
+                from scripts import gen_project_map as gen_mod  # type: ignore[import-not-found]
+            except ImportError:
+                if scripts_dir not in sys.path:
+                    sys.path.insert(0, scripts_dir)
+                    added_sys_path = True
+                import gen_project_map as gen_mod  # type: ignore[import-not-found]
+        synced, detail = gen_mod.check_project_map_sync(root)
+    except Exception as exc:
+        return (
+            False,
+            f"[WARN] 無法檢查 PROJECT_MAP.md 同步狀態（{exc}）；可執行 {update_cmd} 重新產生",
+        )
+    finally:
+        if added_sys_path and scripts_dir in sys.path:
+            try:
+                sys.path.remove(scripts_dir)
+            except ValueError:
+                pass
+
+    if synced:
+        return True, None
+    return (
+        False,
+        f"[WARN] {detail}；請執行更新指令：{update_cmd}",
+    )
+
+
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="VTPulse 開源釋出前自檢與乾淨打包工具")
     parser.add_argument(
@@ -973,10 +1014,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     secret_hits = scan_text_for_secrets(included, PROJECT_ROOT)
     python_sources = collect_python_source_files(PROJECT_ROOT)
     undefined_names = validate_undefined_names(python_sources, PROJECT_ROOT)
+    map_synced, map_warn = check_project_map_freshness(PROJECT_ROOT)
 
     print(f"可釋出乾淨檔案數：{len(included)}")
     print(f"已自動隔離排除的本機敏感／二進位項目數：{len(excluded_present)}")
     print(f"Python 未定義名稱檢查檔案數：{len(python_sources)}（已略過虛擬環境、建置輸出、Rust target 與快取）")
+    if map_synced:
+        print("專案地圖同步狀態（PROJECT_MAP.md）：PASS（已同步）")
+    elif map_warn:
+        print(map_warn)
 
     ok = True
     if unsafe_links:
