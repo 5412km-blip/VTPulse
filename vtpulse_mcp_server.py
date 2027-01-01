@@ -23,6 +23,7 @@ import json
 import math
 import os
 import re
+import subprocess
 import sys
 import time
 import urllib.error
@@ -39,6 +40,11 @@ BRIDGE_HOST = "127.0.0.1"
 BRIDGE_TIMEOUT_SEC = 10.0
 MIN_BRIDGE_TIMEOUT_SEC = 1.0
 MAX_BRIDGE_TIMEOUT_SEC = 300.0
+MIN_LAUNCH_WAIT_SEC = 1.0
+MAX_LAUNCH_WAIT_SEC = 20.0
+DEFAULT_LAUNCH_WAIT_SEC = 10.0
+LAUNCH_POLL_INTERVAL_SEC = 0.5
+_DISALLOWED_LAUNCH_SUFFIXES = frozenset({".bat", ".cmd", ".ps1", ".vbs", ".js", ".wsf"})
 MAX_BRIDGE_CONFIG_BYTES = 64 * 1024
 MAX_BRIDGE_RESPONSE_BYTES = 2 * 1024 * 1024
 MAX_JSONRPC_LINE_CHARS = 1024 * 1024
@@ -1008,13 +1014,117 @@ def _sanitize_highlights_payload(data: Any) -> Dict[str, Any]:
                     "selected": bool(it.get("selected", True)),
                 }
             )
+    title_clean = _sanitize_no_sensitive_or_path(src.get("title"), MAX_TITLE_LEN, replace_path_with="")
+    hl_title_raw = src.get("highlights_title")
+    hl_title_clean = _sanitize_no_sensitive_or_path(
+        hl_title_raw if hl_title_raw is not None else title_clean,
+        MAX_TITLE_LEN,
+        replace_path_with="",
+    )
+    hl_stream_key = _clean_text_strict(src.get("highlights_stream_key"), MAX_STREAM_KEY_LEN)
+    active_task_key = _clean_text_strict(src.get("active_task_stream_key"), MAX_STREAM_KEY_LEN)
+    if "highlights_match_active_task" in src and isinstance(src.get("highlights_match_active_task"), bool):
+        match_active = bool(src["highlights_match_active_task"])
+    else:
+        match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
     return {
         "ok": bool(src.get("ok", True)),
-        "title": _sanitize_no_sensitive_or_path(src.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+        "title": title_clean,
         "url": _sanitize_no_sensitive_or_path(src.get("url"), 2048, replace_path_with=""),
+        "highlights_stream_key": hl_stream_key,
+        "highlights_title": hl_title_clean,
+        "active_task_stream_key": active_task_key,
+        "highlights_match_active_task": match_active,
         "highlights": items,
         "count": len(items),
     }
+
+
+def _sanitize_status_payload(data: Any, token: str = "") -> Dict[str, Any]:
+    """清洗 /api/status 回傳，並保證場次對照白名單欄位型別與去敏感化一致。"""
+    cleaned = _sanitize_recursive_payload(data, token)
+    if not isinstance(cleaned, dict):
+        cleaned = {"ok": True}
+    src = data if isinstance(data, dict) else {}
+    hl_stream_key = _clean_text_strict(src.get("highlights_stream_key"), MAX_STREAM_KEY_LEN)
+    hl_title = _sanitize_no_sensitive_or_path(src.get("highlights_title"), MAX_TITLE_LEN, replace_path_with="")
+    active_task_key = _clean_text_strict(src.get("active_task_stream_key"), MAX_STREAM_KEY_LEN)
+    if "highlights_match_active_task" in src and isinstance(src.get("highlights_match_active_task"), bool):
+        match_active = bool(src["highlights_match_active_task"])
+    else:
+        match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
+    cleaned["highlights_stream_key"] = hl_stream_key
+    cleaned["highlights_title"] = hl_title
+    cleaned["active_task_stream_key"] = active_task_key
+    cleaned["highlights_match_active_task"] = match_active
+    return cleaned
+
+
+def _resolve_launch_command(project_root: Optional[Path] = None) -> Optional[List[str]]:
+    """嚴格白名單解析本機 VTPulse 啟動指令（禁止 .bat、禁止 symlink、不接受任何外部參數）。"""
+    root = Path(project_root).resolve() if project_root is not None else Path(__file__).resolve().parent
+    exe_candidate = root / "VTPulse.exe"
+    try:
+        if exe_candidate.is_file() and not exe_candidate.is_symlink():
+            if exe_candidate.suffix.lower() not in _DISALLOWED_LAUNCH_SUFFIXES:
+                return [str(exe_candidate)]
+    except OSError:
+        pass
+
+    converter_py = root / "converter.py"
+    try:
+        if not converter_py.is_file() or converter_py.is_symlink():
+            return None
+    except OSError:
+        return None
+
+    py_candidates: List[Path] = [
+        root / ".venv" / "Scripts" / "pythonw.exe",
+    ]
+    if sys.executable:
+        try:
+            sys_py = Path(sys.executable).resolve()
+            py_candidates.append(sys_py.parent / "pythonw.exe")
+            py_candidates.append(sys_py)
+        except OSError:
+            pass
+
+    for py_bin in py_candidates:
+        try:
+            if not py_bin.is_file() or py_bin.is_symlink():
+                continue
+            if py_bin.suffix.lower() in _DISALLOWED_LAUNCH_SUFFIXES:
+                continue
+            return [str(py_bin), str(converter_py)]
+        except OSError:
+            continue
+    return None
+
+
+def _spawn_vtpulse_app(cmd: List[str], cwd: Path) -> None:
+    """以背景獨立行程安全啟動 VTPulse（強制 shell=False、全 DEVNULL 避免繼承 MCP stdio 管線卡死）。"""
+    if not cmd:
+        raise RuntimeError("No whitelisted VTPulse launch target was found.")
+    first_suffix = Path(cmd[0]).suffix.lower()
+    if first_suffix in _DISALLOWED_LAUNCH_SUFFIXES:
+        raise RuntimeError("Refusing to launch batch or script target.")
+    popen_kwargs: Dict[str, Any] = {
+        "cwd": str(cwd),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+        "shell": False,
+    }
+    if os.name == "nt":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0x00000008)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200)
+            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **popen_kwargs)
 
 
 def _sanitize_channels_payload(data: Any) -> Dict[str, Any]:
@@ -1074,6 +1184,25 @@ def _sanitize_probe_channel_payload(data: Any) -> Dict[str, Any]:
                     "url": _sanitize_no_sensitive_or_path(it.get("url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
                 }
             )
+    def _clean_video_list(raw: Any, cap: int) -> List[Dict[str, Any]]:
+        out: List[Dict[str, Any]] = []
+        if isinstance(raw, list):
+            for v in raw[:cap]:
+                if not isinstance(v, dict):
+                    continue
+                out.append(
+                    {
+                        "video_id": _clean_text_strict(v.get("video_id"), 40),
+                        "stream_key": _sanitize_no_sensitive_or_path(v.get("stream_key"), MAX_STREAM_KEY_LEN, replace_path_with=""),
+                        "title": _sanitize_no_sensitive_or_path(v.get("title"), MAX_TITLE_LEN, replace_path_with=""),
+                        "url": _sanitize_no_sensitive_or_path(v.get("url"), MAX_CHANNEL_URL_LEN, replace_path_with=""),
+                        "duration_text": _clean_text_strict(v.get("duration_text"), 20),
+                        "published_text": _clean_text_strict(v.get("published_text"), 60),
+                        "status": _clean_text_strict(v.get("status"), 30),
+                    }
+                )
+        return out
+
     return {
         "ok": bool(src.get("ok", True)),
         "channel_name": _sanitize_no_sensitive_or_path(src.get("channel_name"), MAX_CHANNEL_NAME_LEN, replace_path_with=""),
@@ -1081,6 +1210,8 @@ def _sanitize_probe_channel_payload(data: Any) -> Dict[str, Any]:
         "resolved_from": _clean_text_strict(src.get("resolved_from"), 30),
         "count": len(items_clean),
         "items": items_clean,
+        "recent_vods": _clean_video_list(src.get("recent_vods"), 50),
+        "matched_videos": _clean_video_list(src.get("matched_videos"), 30),
     }
 
 
@@ -1464,8 +1595,25 @@ class VTPulseMCPServer:
     def get_tool_definitions(self) -> List[Dict[str, Any]]:
         tools: List[Dict[str, Any]] = [
             {
+                "name": "vtpulse_launch_app",
+                "description": "安全喚醒本機 VTPulse 主程式（無須 --allow-pipeline）。會先檢查本機橋接是否已在運行（不重複開啟）；若尚未開啟則從本機白名單位置背景啟動並輪詢等待就緒。不接受任何路徑或外部命令參數，僅可選填 wait_sec（1~20 秒，預設 10 秒）。",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "wait_sec": {
+                            "type": "number",
+                            "minimum": 1,
+                            "maximum": 20,
+                            "default": 10.0,
+                            "description": "啟動後等待本機橋接就緒的最長秒數（1.0 至 20.0，預設 10.0）。",
+                        },
+                    },
+                    "additionalProperties": False,
+                },
+            },
+            {
                 "name": "vtpulse_status",
-                "description": "查詢 VTPulse 主程式連線狀態、介面語系、進行中直播側錄、Step 1 分析狀態與下載／分析排隊摘要（唯讀）。",
+                "description": "查詢 VTPulse 主程式連線狀態、介面語系、進行中直播側錄、Step 1 分析狀態與下載／分析排隊摘要（唯讀）。另含 highlights_stream_key、highlights_title、active_task_stream_key 與 highlights_match_active_task：當 highlights_match_active_task 為 false 時，代表分頁 1 目前候選清單仍屬於先前場次、剛排入的新場尚未產出結果。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -1474,7 +1622,7 @@ class VTPulseMCPServer:
             },
             {
                 "name": "vtpulse_get_highlights",
-                "description": "唯讀查詢 VTPulse 目前分頁 1 已分析出的候選精華時間軸清單（含起訖時間、標題與摘要，不含金鑰或本機敏感路徑）。",
+                "description": "唯讀查詢 VTPulse 目前分頁 1 已分析出的候選精華時間軸清單（含起訖時間、標題與摘要，不含金鑰或本機敏感路徑）。另回傳 highlights_stream_key、highlights_title、active_task_stream_key 與 highlights_match_active_task：當 highlights_match_active_task 為 false 時，代表目前清單屬於先前場次、新場尚未產出結果，切勿誤將舊場片段當成新場結果。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {},
@@ -1666,10 +1814,25 @@ class VTPulseMCPServer:
             },
             {
                 "name": "vtpulse_probe_channel",
-                "description": "探測指定頻道目前「直播中」與「即將開播的待機室」清單（可直接輸入主播名稱／綽號或公開頻道網址，上限 20 筆）。",
+                "description": "探測指定頻道的「直播中」、「即將開播的待機室」與「最新已結束直播存檔」（可直接輸入主播名稱／綽號或公開頻道網址）。不傳 query 時，一次回傳 items（直播中／待機室，上限 20 筆）與 recent_vods（最新已結束直播，預設 5 筆）；要往回找較早場次可調高 vod_limit（最多 50）。若使用者指定要找過往某個主題／遊戲／企劃的直播（例如「聖誕」「歌回」「Minecraft」），請直接傳入 query 搜尋該頻道歷史影片，從 matched_videos 挑出正確網址後，再與 vtpulse_list_library 比對或呼叫 vtpulse_send_url。唯讀工具，輸出已去敏感化，不含本機路徑或 Token。",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
+                        "include_vods": {
+                            "type": "boolean",
+                            "description": "是否附上最新已結束直播（recent_vods），預設 true。",
+                        },
+                        "vod_limit": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "maximum": 50,
+                            "description": "回傳筆數上限：無 query 預設 5（最多 50）；有 query 預設 10（最多 30）。",
+                        },
+                        "query": {
+                            "type": "string",
+                            "maxLength": 100,
+                            "description": "選填關鍵字：在該頻道內搜尋過往直播／影片，結果在 matched_videos（僅 YouTube 頻道）。",
+                        },
                         "target": {
                             "type": "string",
                             "minLength": 1,
@@ -2242,7 +2405,80 @@ class VTPulseMCPServer:
             "isError": True,
         }
 
+    def _ping_bridge_once(self, *, force_reload: bool = False, timeout_sec: float = 1.5) -> bool:
+        """對 127.0.0.1 發送 GET /api/ping 檢查 VTPulse 是否已連線就緒。"""
+        if force_reload:
+            self.bridge._cached_sig = None
+        try:
+            status, data = self.bridge.request_json("GET", "/api/ping", timeout_sec=timeout_sec)
+        except RuntimeError:
+            return False
+        return bool(200 <= status < 300 and isinstance(data, dict) and data.get("ok") is True)
+
     def _call_tool(self, name: str, arguments: Dict[str, Any]) -> Dict[str, Any]:
+        if name == "vtpulse_launch_app":
+            unknown_keys = [k for k in arguments.keys() if k != "wait_sec"]
+            if unknown_keys:
+                return self._tool_err("vtpulse_launch_app 不接受任何路徑、命令或未知參數（僅允許選填 wait_sec）。")
+            raw_wait = arguments.get("wait_sec")
+            if raw_wait is None:
+                wait_sec = DEFAULT_LAUNCH_WAIT_SEC
+            else:
+                if isinstance(raw_wait, bool):
+                    return self._tool_err("wait_sec 必須為有效有限數值（1.0 至 20.0）。")
+                try:
+                    w_num = float(raw_wait)
+                except (TypeError, ValueError, OverflowError):
+                    return self._tool_err("wait_sec 必須為有效有限數值（1.0 至 20.0）。")
+                if not math.isfinite(w_num):
+                    return self._tool_err("wait_sec 必須為有效有限數值（1.0 至 20.0）。")
+                wait_sec = max(MIN_LAUNCH_WAIT_SEC, min(MAX_LAUNCH_WAIT_SEC, w_num))
+
+            if self._ping_bridge_once(force_reload=True, timeout_sec=1.5):
+                return self._tool_ok(
+                    {
+                        "ok": True,
+                        "already_running": True,
+                        "launched": False,
+                        "ready": True,
+                    }
+                )
+
+            project_root = Path(__file__).resolve().parent
+            cmd = _resolve_launch_command(project_root)
+            if not cmd:
+                return self._tool_err("找不到本機白名單可啟動目標（VTPulse.exe 或 converter.py）。")
+            try:
+                _spawn_vtpulse_app(cmd, cwd=project_root)
+            except Exception as exc:
+                return self._tool_err(f"啟動 VTPulse 失敗：{exc}")
+
+            deadline = time.monotonic() + wait_sec
+            ready = False
+            while time.monotonic() < deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(LAUNCH_POLL_INTERVAL_SEC, remaining))
+                if self._ping_bridge_once(force_reload=True, timeout_sec=1.5):
+                    ready = True
+                    break
+
+            msg = (
+                "VTPulse 已啟動並連線就緒。"
+                if ready
+                else "已送出 VTPulse 啟動指令，但尚未在等待時間內完成初始化，請稍候再呼叫 vtpulse_status 確認。"
+            )
+            return self._tool_ok(
+                {
+                    "ok": True,
+                    "already_running": False,
+                    "launched": True,
+                    "ready": ready,
+                    "message": _sanitize_no_sensitive_or_path(msg, 300),
+                }
+            )
+
         if name == "vtpulse_status":
             try:
                 status, data = self.bridge.request_json("GET", "/api/status")
@@ -2250,7 +2486,7 @@ class VTPulseMCPServer:
                 return self._tool_err(str(exc))
             if status >= 400 or data.get("ok") is False:
                 return self._tool_err(str(data.get("error") or f"查詢狀態失敗（HTTP {status}）。"))
-            return self._tool_ok(_sanitize_recursive_payload(data, self.bridge._cached_token))
+            return self._tool_ok(_sanitize_status_payload(data, self.bridge._cached_token))
 
         if name == "vtpulse_get_highlights":
             try:
@@ -2502,11 +2738,25 @@ class VTPulseMCPServer:
                 target_str = _clean_text_strict(target_str, MAX_CHANNEL_NAME_LEN)
                 if not target_str:
                     return self._tool_err("target 不可為空或僅包含控制字元。")
+            probe_body: Dict[str, Any] = {"target": target_str}
+            if "include_vods" in arguments and arguments.get("include_vods") is not None:
+                if not isinstance(arguments["include_vods"], bool):
+                    return self._tool_err("include_vods 必須為布林值。")
+                probe_body["include_vods"] = arguments["include_vods"]
+            if arguments.get("vod_limit") is not None:
+                vl = arguments["vod_limit"]
+                if isinstance(vl, bool) or not isinstance(vl, int):
+                    return self._tool_err("vod_limit 必須為整數。")
+                probe_body["vod_limit"] = max(1, min(50, vl))
+            if arguments.get("query") is not None:
+                if not isinstance(arguments["query"], str):
+                    return self._tool_err("query 必須為字串。")
+                probe_body["query"] = _clean_text_strict(arguments["query"], 100)
             try:
                 status, data = self.bridge.request_json(
                     "POST",
                     "/api/probe_channel",
-                    {"target": target_str},
+                    probe_body,
                     timeout_sec=max(self.bridge.timeout_sec, 20.0),
                 )
             except RuntimeError as exc:

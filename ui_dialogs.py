@@ -3790,7 +3790,21 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._overview_vars: Dict[str, tk.StringVar] = {
             tid: tk.StringVar(value="") for tid in _MCP_ALL_TARGETS
         }
-        self.allow_stop_var = tk.BooleanVar(value=False)
+        _app_allow_stop = getattr(app, "mcp_allow_stop_var", None)
+        _allow_stop_configured = bool(getattr(app, "_mcp_allow_stop_configured", False))
+        if _allow_stop_configured and _app_allow_stop is not None:
+            _init_allow_stop = bool(_app_allow_stop.get())
+        elif _app_allow_stop is not None and bool(_app_allow_stop.get()):
+            _init_allow_stop = True
+        else:
+            try:
+                _init_allow_stop = any(
+                    bool(d.get("registered")) and bool(d.get("allow_stop"))
+                    for d in detect_all_mcp_clients()
+                )
+            except Exception:
+                _init_allow_stop = False
+        self.allow_stop_var = tk.BooleanVar(value=_init_allow_stop)
         _app_allow_pipeline = getattr(app, "mcp_allow_pipeline_var", None)
         self.allow_pipeline_var = tk.BooleanVar(
             value=bool(_app_allow_pipeline.get()) if _app_allow_pipeline is not None else False
@@ -4154,6 +4168,7 @@ class AdvancedMcpDialog(tk.Toplevel):
             allow_stop=bool(self.allow_stop_var.get()),
             allow_pipeline=bool(self.allow_pipeline_var.get()),
         )
+        self._persist_allow_stop_setting()
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if res["ok"]:
@@ -4201,6 +4216,7 @@ class AdvancedMcpDialog(tk.Toplevel):
             allow_stop=bool(self.allow_stop_var.get()),
             allow_pipeline=bool(self.allow_pipeline_var.get()),
         )
+        self._persist_allow_stop_setting()
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if ok:
@@ -4236,7 +4252,16 @@ class AdvancedMcpDialog(tk.Toplevel):
             return build_codex_mcp_toml_block(allow_stop=allow_stop, allow_pipeline=allow_pipeline)
         return build_claude_desktop_mcp_config(allow_stop=allow_stop, allow_pipeline=allow_pipeline)
 
+    def _persist_allow_stop_setting(self) -> None:
+        val = bool(self.allow_stop_var.get())
+        if hasattr(self.app, "mcp_allow_stop_var") and self.app.mcp_allow_stop_var is not None:
+            self.app.mcp_allow_stop_var.set(val)
+        setattr(self.app, "_mcp_allow_stop_configured", True)
+        if hasattr(self.app, "_save_config"):
+            self.app._save_config()
+
     def _on_allow_stop_toggled(self) -> None:
+        self._persist_allow_stop_setting()
         self._refresh_config_preview()
         if hasattr(self, "allow_stop_notice_var"):
             has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
@@ -4368,6 +4393,9 @@ class AdvancedMcpDialog(tk.Toplevel):
             self.client_save_status_var.set("")
 
     def _save_client_settings(self) -> None:
+        if hasattr(self.app, "mcp_allow_stop_var") and self.app.mcp_allow_stop_var is not None:
+            self.app.mcp_allow_stop_var.set(bool(self.allow_stop_var.get()))
+        setattr(self.app, "_mcp_allow_stop_configured", True)
         if hasattr(self.app, "mcp_allow_pipeline_var") and self.app.mcp_allow_pipeline_var is not None:
             self.app.mcp_allow_pipeline_var.set(bool(self.allow_pipeline_var.get()))
         self.app.mcp_enabled_var.set(bool(self.mcp_enabled_var.get()))

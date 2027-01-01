@@ -2371,6 +2371,237 @@ def parse_youtube_channel_streams_html(
     return items[:MAX_PROBE_CHANNEL_ITEMS]
 
 
+MAX_PROBE_QUERY_LEN = 100
+PROBE_VOD_LIMIT_DEFAULT = 5
+PROBE_VOD_LIMIT_MAX = 50
+PROBE_SEARCH_LIMIT_DEFAULT = 10
+PROBE_SEARCH_LIMIT_MAX = 30
+PROBE_VOD_FIRST_PAGE_CAP = 30
+_YT_VIDEO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+_MEMBERS_ONLY_HINTS = ("members only", "members-only", "member only", "會員專屬", "會員專享", "會員限定", "メンバー限定", "멤버십", "membership")
+
+
+def clamp_probe_query(query: Any) -> str:
+    """清洗頻道內搜尋關鍵字：移除控制字元並截斷至 100 字。"""
+    return _clean_strict_text(query, MAX_PROBE_QUERY_LEN)
+
+
+def clamp_probe_vod_limit(limit: Any, *, has_query: bool = False) -> int:
+    """夾限 vod_limit：無 query 預設 5、範圍 1..50；有 query 預設 10、範圍 1..30。"""
+    default = PROBE_SEARCH_LIMIT_DEFAULT if has_query else PROBE_VOD_LIMIT_DEFAULT
+    upper = PROBE_SEARCH_LIMIT_MAX if has_query else PROBE_VOD_LIMIT_MAX
+    if limit is None or isinstance(limit, bool):
+        return default
+    try:
+        n = int(limit)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(upper, n))
+
+
+def _to_youtube_channel_base_url(url: str) -> Optional[str]:
+    """僅接受合法 YouTube 頻道路徑（@handle／channel／c／user），回傳頻道基底網址；其餘回傳 None。"""
+    streams_url = _to_youtube_streams_url(url)
+    if not streams_url or not streams_url.endswith("/streams"):
+        return None
+    return streams_url[: -len("/streams")]
+
+
+def _format_duration_seconds(value: Any) -> str:
+    try:
+        sec = int(float(value))
+    except (TypeError, ValueError):
+        return ""
+    if sec <= 0:
+        return ""
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _classify_yt_renderer(vr: Dict[str, Any]) -> Tuple[str, bool]:
+    """回傳 (status, members_only)；status 為 live／upcoming／vod／""（無法判定）。"""
+    upcoming = vr.get("upcomingEventData") if isinstance(vr.get("upcomingEventData"), dict) else {}
+    is_live = False
+    is_upcoming = bool(upcoming)
+    members_only = False
+    for b in vr.get("badges") or ():
+        mbr = b.get("metadataBadgeRenderer") if isinstance(b, dict) else None
+        if not isinstance(mbr, dict):
+            continue
+        style = str(mbr.get("style") or "").upper()
+        label = str(mbr.get("label") or "")
+        if "LIVE_NOW" in style or label.upper() == "LIVE":
+            is_live = True
+        if "MEMBERS_ONLY" in style or any(h in label.casefold() for h in _MEMBERS_ONLY_HINTS):
+            members_only = True
+    for ov in vr.get("thumbnailOverlays") or ():
+        tsr = ov.get("thumbnailOverlayTimeStatusRenderer") if isinstance(ov, dict) else None
+        if isinstance(tsr, dict):
+            style = str(tsr.get("style") or "").upper()
+            if style == "LIVE":
+                is_live = True
+            elif style == "UPCOMING":
+                is_upcoming = True
+    if is_live:
+        return "live", members_only
+    if is_upcoming:
+        return "upcoming", members_only
+    if _extract_yt_text(vr.get("lengthText")) or _extract_yt_text(vr.get("publishedTimeText")):
+        return "vod", members_only
+    return "", members_only
+
+
+def _parse_youtube_video_list_html(
+    html_text: str,
+    *,
+    limit: int,
+    allowed_status: Sequence[str],
+) -> List[Dict[str, Any]]:
+    data = _extract_yt_initial_data(str(html_text or ""))
+    if not isinstance(data, dict):
+        return []
+    renderers: List[Dict[str, Any]] = []
+    _iter_yt_video_renderers(data, renderers)
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for vr in renderers:
+        if len(out) >= limit:
+            break
+        vid = _clean_strict_text(vr.get("videoId"), 32)
+        if not vid or vid in seen or not _YT_VIDEO_ID_RE.match(vid):
+            continue
+        status, members_only = _classify_yt_renderer(vr)
+        if members_only or status not in allowed_status:
+            continue
+        seen.add(vid)
+        out.append(
+            {
+                "video_id": vid,
+                "stream_key": f"yt:{vid}",
+                "title": _clean_strict_text(_extract_yt_text(vr.get("title")), MAX_PROBE_TITLE_LEN),
+                "url": f"https://www.youtube.com/watch?v={vid}",
+                "duration_text": _clean_strict_text(_extract_yt_text(vr.get("lengthText")), 20),
+                "published_text": _clean_strict_text(_extract_yt_text(vr.get("publishedTimeText")), 60),
+                "status": status,
+            }
+        )
+    return out
+
+
+def parse_youtube_channel_vods_html(html_text: str, *, limit: int = PROBE_VOD_LIMIT_DEFAULT) -> List[Dict[str, Any]]:
+    """純函式解析頻道 /streams 頁：僅回傳已結束且公開可播的存檔直播（排除直播中、待機室與會員限定）。"""
+    return _parse_youtube_video_list_html(
+        html_text, limit=clamp_probe_vod_limit(limit), allowed_status=("vod",)
+    )
+
+
+def parse_youtube_channel_search_html(html_text: str, *, limit: int = PROBE_SEARCH_LIMIT_DEFAULT) -> List[Dict[str, Any]]:
+    """純函式解析頻道內 /search 結果頁的 videoRenderer（live／upcoming／vod，排除會員限定與非法 ID）。"""
+    return _parse_youtube_video_list_html(
+        html_text,
+        limit=clamp_probe_vod_limit(limit, has_query=True),
+        allowed_status=("live", "upcoming", "vod"),
+    )
+
+
+def _fetch_public_html(url: str, timeout: float) -> str:
+    from local_bridge import open_public_url
+
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _YOUTUBE_DESKTOP_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
+        },
+        method="GET",
+    )
+    with open_public_url(req, timeout=max(3.0, min(float(timeout), 15.0))) as resp:
+        raw_bytes = resp.read(_YOUTUBE_HTML_MAX_BYTES)
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
+def _ytdlp_flat_recent_vods(list_url: str, limit: int, timeout: float) -> List[Dict[str, Any]]:
+    """非僅本機模式限定的唯讀備援：yt-dlp --flat-playlist 列出最近存檔（失敗時回傳空清單）。"""
+    try:
+        from bot import _get_js_runtime_args, _get_yt_dlp_bin
+
+        cmd = [
+            _get_yt_dlp_bin(),
+            *_get_js_runtime_args(),
+            "--encoding", "utf-8",
+            "--flat-playlist",
+            "--playlist-end", str(int(limit)),
+            "--dump-single-json",
+            "--no-warnings",
+            "--socket-timeout", "12",
+            "--", list_url,
+        ]
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(10.0, min(float(timeout) * 3.0, 60.0)),
+            env=env,
+            **_win_no_window_kwargs(),
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return []
+        info = json.loads(proc.stdout)
+    except Exception:
+        return []
+    entries = info.get("entries") if isinstance(info, dict) else None
+    out: List[Dict[str, Any]] = []
+    seen: Set[str] = set()
+    for e in entries or ():
+        if len(out) >= limit:
+            break
+        if not isinstance(e, dict):
+            continue
+        if str(e.get("live_status") or "").lower() in ("is_live", "is_upcoming", "post_live"):
+            continue
+        if str(e.get("availability") or "").lower() in ("subscriber_only", "needs_auth", "premium_only", "private"):
+            continue
+        vid = _clean_strict_text(e.get("id"), 40)
+        raw_url = str(e.get("url") or e.get("webpage_url") or "")
+        try:
+            host = (urllib.parse.urlsplit(raw_url).hostname or "").lower()
+        except ValueError:
+            continue
+        is_yt = host == "youtube.com" or host.endswith(".youtube.com") or (not raw_url and bool(vid))
+        if is_yt:
+            if not _YT_VIDEO_ID_RE.match(vid) or vid in seen:
+                continue
+            url = f"https://www.youtube.com/watch?v={vid}"
+            skey = f"yt:{vid}"
+        elif (host == "twitch.tv" or host.endswith(".twitch.tv")) and raw_url.lower().startswith("https://") and vid:
+            if vid in seen:
+                continue
+            url = _clean_strict_text(raw_url, MAX_CHANNEL_URL_LEN)
+            skey = ""
+        else:
+            continue
+        seen.add(vid)
+        out.append(
+            {
+                "video_id": vid,
+                "stream_key": skey,
+                "title": _clean_strict_text(e.get("title"), MAX_PROBE_TITLE_LEN),
+                "url": url,
+                "duration_text": _format_duration_seconds(e.get("duration")),
+                "published_text": _clean_strict_text(e.get("upload_date"), 20),
+                "status": "vod",
+            }
+        )
+    return out
+
+
 def probe_channel_streams(
     target: str,
     *,
@@ -2380,8 +2611,16 @@ def probe_channel_streams(
     schedule_items: Optional[Sequence[ScheduledLiveItem]] = None,
     vod_downloads_dir: Optional[Path] = None,
     channels: Optional[Sequence[Mapping[str, Any]]] = None,
+    include_vods: bool = False,
+    vod_limit: int = PROBE_VOD_LIMIT_DEFAULT,
+    query: str = "",
 ) -> Dict[str, Any]:
-    """探測頻道目前的「直播中」與「即將開播待機室」清單（防 SSRF、遵守僅本機模式、嚴格清洗輸出）。"""
+    """探測頻道目前的「直播中」與「即將開播待機室」清單，可選附最新已結束直播（recent_vods）與頻道內關鍵字搜尋（matched_videos）。
+
+    防 SSRF、遵守僅本機模式、嚴格清洗輸出；include_vods／query 預設關閉，排程輪詢行為不變。
+    """
+    clean_query = clamp_probe_query(query)
+    eff_limit = clamp_probe_vod_limit(vod_limit, has_query=bool(clean_query))
     resolved_url, matched_name, resolved_from = resolve_channel_target(
         target,
         channels=channels,
@@ -2408,19 +2647,8 @@ def probe_channel_streams(
 
     yt_streams_url = _to_youtube_streams_url(resolved_url)
     if yt_streams_url:
-        req = urllib.request.Request(
-            yt_streams_url,
-            headers={
-                "User-Agent": _YOUTUBE_DESKTOP_UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "zh-TW,zh;q=0.9,en;q=0.8",
-            },
-            method="GET",
-        )
         try:
-            with open_public_url(req, timeout=max(3.0, min(float(timeout), 15.0))) as resp:
-                raw_bytes = resp.read(_YOUTUBE_HTML_MAX_BYTES)
-            html_text = raw_bytes.decode("utf-8", errors="replace")
+            html_text = _fetch_public_html(yt_streams_url, timeout)
         except Exception as exc:
             return {
                 "ok": False,
@@ -2433,6 +2661,24 @@ def probe_channel_streams(
                 "items": [],
             }
         items = parse_youtube_channel_streams_html(html_text)
+        recent_vods: List[Dict[str, Any]] = []
+        matched_videos: List[Dict[str, Any]] = []
+        if clean_query:
+            base_url = _to_youtube_channel_base_url(resolved_url)
+            if base_url:
+                search_url = f"{base_url}/search?query={urllib.parse.quote(clean_query, safe='')}"
+                try:
+                    matched_videos = parse_youtube_channel_search_html(
+                        _fetch_public_html(search_url, timeout), limit=eff_limit
+                    )
+                except Exception:
+                    matched_videos = []
+        elif include_vods:
+            recent_vods = parse_youtube_channel_vods_html(html_text, limit=eff_limit)
+            if len(recent_vods) < eff_limit and eff_limit > PROBE_VOD_FIRST_PAGE_CAP:
+                fallback = _ytdlp_flat_recent_vods(yt_streams_url, eff_limit, timeout)
+                if len(fallback) > len(recent_vods):
+                    recent_vods = fallback[:eff_limit]
         return {
             "ok": True,
             "local_only": False,
@@ -2441,6 +2687,8 @@ def probe_channel_streams(
             "resolved_from": resolved_from,
             "count": len(items),
             "items": items[:MAX_PROBE_CHANNEL_ITEMS],
+            "recent_vods": recent_vods,
+            "matched_videos": matched_videos,
         }
 
     # 單場網址或非 YouTube 頻道：復用 probe_live_schedule_url（YouTube 直讀走 open_public_url，其他走 CREATE_NO_WINDOW yt-dlp）
@@ -2473,6 +2721,17 @@ def probe_channel_streams(
             }
         )
     uploader_name = matched_name or _clean_strict_text(res.get("uploader"), MAX_CHANNEL_NAME_LEN)
+    non_yt_vods: List[Dict[str, Any]] = []
+    if include_vods and not clean_query:
+        try:
+            _h = (urllib.parse.urlsplit(resolved_url).hostname or "").lower()
+            _p = [x for x in urllib.parse.urlsplit(resolved_url).path.split("/") if x]
+        except ValueError:
+            _h, _p = "", []
+        if (_h == "twitch.tv" or _h.endswith(".twitch.tv")) and len(_p) == 1:
+            non_yt_vods = _ytdlp_flat_recent_vods(
+                f"https://www.twitch.tv/{_p[0]}/videos", eff_limit, timeout
+            )
     return {
         "ok": True,
         "local_only": False,
@@ -2481,4 +2740,6 @@ def probe_channel_streams(
         "resolved_from": resolved_from,
         "count": len(items_out),
         "items": items_out[:MAX_PROBE_CHANNEL_ITEMS],
+        "recent_vods": non_yt_vods,
+        "matched_videos": [],
     }

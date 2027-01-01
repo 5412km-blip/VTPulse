@@ -1527,7 +1527,11 @@ class ClipperApp(tk.Tk):
         self._manual_update_checking: bool = False
         self._update_dialog_window: Optional[Any] = None
         self.mcp_enabled_var = tk.BooleanVar(value=False)
+        self.mcp_allow_stop_var = tk.BooleanVar(value=False)
+        self._mcp_allow_stop_configured: bool = False
         self.mcp_allow_pipeline_var = tk.BooleanVar(value=False)
+        self._highlights_session_rev: int = 0
+        self._step1_committing_clips: bool = False
         self.mcp_transport_var = tk.StringVar(value="http")
         self.mcp_endpoint_var = tk.StringVar(value="http://127.0.0.1:8000/mcp")
         self.ai_chunk_size_var = tk.IntVar(value=5)
@@ -10251,6 +10255,9 @@ class ClipperApp(tk.Tk):
                 self.ui_language_var.set(UI_LANGUAGE_LABELS.get(_lang_c, UI_LANGUAGE_LABELS[DEFAULT_LANGUAGE]))
             if "mcp_enabled" in data:
                 self.mcp_enabled_var.set(bool(data["mcp_enabled"]))
+            if "mcp_allow_stop" in data:
+                self.mcp_allow_stop_var.set(bool(data["mcp_allow_stop"]))
+                self._mcp_allow_stop_configured = True
             if "mcp_allow_pipeline" in data:
                 self.mcp_allow_pipeline_var.set(bool(data["mcp_allow_pipeline"]))
             if "mcp_transport" in data and str(data["mcp_transport"]).strip() in ("http", "stdio"):
@@ -10528,6 +10535,11 @@ class ClipperApp(tk.Tk):
                 "ui_theme": resolve_theme_name(to_canonical_zh(self.ui_theme_var.get())),
                 "ui_language": getattr(self, "_pending_ui_language", None) or get_language(),
                 "mcp_enabled": bool(self.mcp_enabled_var.get()),
+                "mcp_allow_stop": (
+                    bool(self.mcp_allow_stop_var.get())
+                    if getattr(self, "mcp_allow_stop_var", None) is not None
+                    else False
+                ),
                 "mcp_allow_pipeline": (
                     bool(self.mcp_allow_pipeline_var.get())
                     if getattr(self, "mcp_allow_pipeline_var", None) is not None
@@ -11559,6 +11571,7 @@ class ClipperApp(tk.Tk):
         if getattr(self, "_shutdown_started", False):
             return
         gen = int(getattr(self, "_draft_restore_generation", 0))
+        session_rev = int(getattr(self, "_highlights_session_rev", 0))
         cur_lang = get_language()
 
         def _bg() -> None:
@@ -11644,6 +11657,8 @@ class ClipperApp(tk.Tk):
                 # 防競態保護：若使用者已清空素材、切換場次或已有新影片／候選，捨棄舊還原結果
                 if int(getattr(self, "_draft_restore_generation", 0)) != gen:
                     return
+                if int(getattr(self, "_highlights_session_rev", 0)) != session_rev:
+                    return
                 if self.clips or self.video_var.get().strip() or self._current_vod_url.strip():
                     return
                 self._restoring_draft = True
@@ -11662,6 +11677,7 @@ class ClipperApp(tk.Tk):
                         self._current_vod_url = pl["vod_url"]
                         self.url_var.set(pl["vod_url"])
                     self.clips = pl["restored"]
+                    self._bump_highlights_session_rev()
                     self._selected_clip_idx = 0
                     self._refresh_clip_tree(sync_sheet=False)
                     if self.clip_tree.exists("0"):
@@ -11895,6 +11911,22 @@ class ClipperApp(tk.Tk):
                 self._on_clip_select()
         self.open_trim_dialog()
 
+    def _bump_highlights_session_rev(self) -> int:
+        """遞增分頁 1 候選清單工作階段版本號，防止背景回呼或舊草稿倒蓋使用者編輯。"""
+        raw = getattr(self, "_highlights_session_rev", 0)
+        cur = int(raw) if isinstance(raw, int) and not isinstance(raw, bool) else 0
+        rev = cur + 1
+        self._highlights_session_rev = rev
+        return rev
+
+    def _is_highlights_mutation_locked(self) -> bool:
+        """僅在 Step 2 正在依目前清單輸出切片，或 Step 1 正在分析／寫入新候選時才攔截清單改動；背景下載／側錄／批次期間完全放行。"""
+        return (
+            getattr(self, "_step2_running", False) is True
+            or getattr(self, "_step1_committing_clips", False) is True
+            or getattr(self, "_step1_running", False) is True
+        )
+
     def _push_clip_undo(self) -> None:
         self._clip_undo_stack.append(copy.deepcopy(self.clips))
         if len(self._clip_undo_stack) > 30:
@@ -11936,10 +11968,13 @@ class ClipperApp(tk.Tk):
             return "break"
 
         # 分頁 1：復原候選精華清單
+        if ClipperApp._is_highlights_mutation_locked(self):
+            return None
         if not self._clip_undo_stack:
             return None
         self._clip_redo_stack.append(copy.deepcopy(self.clips))
         self.clips = self._clip_undo_stack.pop()
+        ClipperApp._bump_highlights_session_rev(self)
         self._selected_clip_idx = 0 if self.clips else None
         self._refresh_clip_tree()
         self._redraw_overview_timeline()
@@ -11950,10 +11985,13 @@ class ClipperApp(tk.Tk):
         focused = self.focus_get()
         if focused is not None and focused.winfo_class() in ("Entry", "TEntry", "Text", "TCombobox"):
             return None
+        if ClipperApp._is_highlights_mutation_locked(self):
+            return None
         if not self._clip_redo_stack:
             return None
         self._clip_undo_stack.append(copy.deepcopy(self.clips))
         self.clips = self._clip_redo_stack.pop()
+        ClipperApp._bump_highlights_session_rev(self)
         self._selected_clip_idx = 0 if self.clips else None
         self._refresh_clip_tree()
         self._redraw_overview_timeline()
@@ -11966,6 +12004,8 @@ class ClipperApp(tk.Tk):
 
     def _remove_selected_clips_from_list(self) -> None:
         """從候選精華清單中取消載入／移除所選項目（不會刪除硬碟上的實體檔案）"""
+        if ClipperApp._is_highlights_mutation_locked(self):
+            return
         indices = self._get_selected_clip_indices()
         if not indices:
             return
@@ -11973,6 +12013,7 @@ class ClipperApp(tk.Tk):
         for idx in sorted(set(indices), reverse=True):
             removed_c = self.clips.pop(idx)
             self._learn_from_clip_rejected(removed_c)
+        ClipperApp._bump_highlights_session_rev(self)
         self._selected_clip_idx = None
         self._refresh_clip_tree()
         self._redraw_overview_timeline()
@@ -11980,11 +12021,14 @@ class ClipperApp(tk.Tk):
 
     def _clear_candidate_clips(self) -> None:
         """清空目前候選清單但保留硬碟檔案，並提供 Ctrl+Z 復原。"""
+        if ClipperApp._is_highlights_mutation_locked(self):
+            return
         if not self.clips:
             return
         removed = len(self.clips)
         self._push_clip_undo()
         self.clips = []
+        ClipperApp._bump_highlights_session_rev(self)
         self._selected_clip_idx = None
         self._refresh_clip_tree()
         self._redraw_overview_timeline()
@@ -11993,12 +12037,13 @@ class ClipperApp(tk.Tk):
         self.log(t("log.clips_cleared", count=removed))
 
     def _clear_loaded_media(self) -> bool:
-        """卸載分頁 1 素材與候選畫面；不寫入舊素材草稿、不刪除任何檔案。"""
-        if self._step1_running or self._step2_running or self._batch_running or self._vod_cancel_token is not None:
+        """卸載分頁 1 素材與候選畫面；不寫入舊素材草稿、不刪除任何檔案，也不中斷進行中的下載／側錄。"""
+        if ClipperApp._is_highlights_mutation_locked(self):
             messagebox.showwarning(tr_log("提示"), t("ui.clear_loaded_media_busy"))
             return False
         # 解除目前草稿綁定後才清空畫面，避免把空清單存回舊影片的草稿。
         self._draft_restore_generation = int(getattr(self, "_draft_restore_generation", 0)) + 1
+        ClipperApp._bump_highlights_session_rev(self)
         self._current_vod_url = ""
         self._current_vod_folder = ""
         self._current_vod_mmdd = ""
@@ -12026,8 +12071,6 @@ class ClipperApp(tk.Tk):
         self._selected_clip_idx = None
         # 清空只是卸載畫面；保留 drafts 內每場候選內容，只解除自動還原指標。
         self._clear_last_clips_draft_pointer()
-        # config.json 目前不保存分頁 1 素材路徑；仍立即寫回一般設定，避免舊版欄位殘留。
-        self._save_config()
         self._refresh_clip_tree(sync_sheet=False, save_draft=False)
         self._redraw_overview_timeline()
         self._reset_overview_info()
@@ -12298,6 +12341,8 @@ class ClipperApp(tk.Tk):
 
     def _set_selected_clips_type(self, target_type: str) -> None:
         """將選中的候選片段切換為歌回歌曲（song）或一般精華（talk）"""
+        if ClipperApp._is_highlights_mutation_locked(self):
+            return
         indices = self._get_selected_clip_indices()
         if not indices:
             return
@@ -12307,6 +12352,7 @@ class ClipperApp(tk.Tk):
             c.clip_type = eff_type
             if eff_type == "talk" and c.title.startswith("[歌曲]"):
                 c.title = c.title[len("[歌曲]"):].strip() or c.title
+        ClipperApp._bump_highlights_session_rev(self)
         self._refresh_clip_tree()
         try:
             self.clip_tree.selection_set([str(i) for i in indices if 0 <= i < len(self.clips)])
@@ -12579,6 +12625,7 @@ class ClipperApp(tk.Tk):
         payload: Dict[str, Any],
         pending_clip: Optional[HighlightClip] = None,
         on_apply: Optional[Callable[[HighlightClip], None]] = None,
+        expected_session_rev: Optional[int] = None,
     ) -> None:
         """將 PySide6 60fps 剪裁視窗回傳的結果套用至清單，必要時立即無損輸出單支 Clip"""
         cfg_changed = False
@@ -12606,8 +12653,11 @@ class ClipperApp(tk.Tk):
         action = str(payload.get("action") or "cancel")
         if action not in ("apply", "apply_and_export"):
             return
-        if pending_clip is None and not (0 <= clip_idx < len(self.clips)):
-            return
+        if pending_clip is None:
+            if expected_session_rev is not None and int(getattr(self, "_highlights_session_rev", 0)) != expected_session_rev:
+                return
+            if not (0 <= clip_idx < len(self.clips)):
+                return
 
         if pending_clip is None:
             self._push_clip_undo()
@@ -12621,6 +12671,8 @@ class ClipperApp(tk.Tk):
             clip.title = new_title
         clip.selected = True
         clip.manual_trimmed = True
+        if pending_clip is None:
+            self._bump_highlights_session_rev()
 
         if on_apply is not None:
             on_apply(clip)
@@ -13112,6 +13164,8 @@ class ClipperApp(tk.Tk):
 
         self.log(tr_log("[60fps 剪裁] 已啟動 PySide6 硬體加速搜尋預覽。" if pending_preview else
                          f"[60fps 剪裁] 已啟動 PySide6 硬體加速剪裁視窗（第 {clip_idx + 1:02d} 支精華）。"))
+        _raw_rev = getattr(self, "_highlights_session_rev", 0)
+        launch_session_rev = int(_raw_rev) if isinstance(_raw_rev, int) and not isinstance(_raw_rev, bool) else 0
 
         def _wait_worker() -> None:
             try:
@@ -13147,10 +13201,18 @@ class ClipperApp(tk.Tk):
                         _unlock_busy_safe()
 
                 if payload is not None:
-                    def _apply_and_cleanup(p=payload, c=clip_override, cb=on_apply) -> None:
+                    def _apply_and_cleanup(
+                        p=payload, c=clip_override, cb=on_apply, rev=launch_session_rev
+                    ) -> None:
                         _cleanup_on_ui()
                         self._apply_qt_trim_result(
-                            clip_idx, video_path, video_dur, p, pending_clip=c, on_apply=cb
+                            clip_idx,
+                            video_path,
+                            video_dur,
+                            p,
+                            pending_clip=c,
+                            on_apply=cb,
+                            expected_session_rev=rev,
                         )
                     self.after(0, _apply_and_cleanup)
                 elif rc != 0 and not was_replaced:
@@ -13912,6 +13974,68 @@ class ClipperApp(tk.Tk):
                     pass
         return ClipperApp._bridge_is_local_only(self)
 
+    @staticmethod
+    def _clean_bridge_title(raw_title: Any, max_len: int = 200) -> str:
+        """清洗橋接場次標題：移除控制字元、截斷長度，並去除磁碟路徑避免外洩。"""
+        txt = "".join(ch for ch in str(raw_title or "") if ord(ch) >= 32 and ord(ch) != 127).strip()
+        if not txt:
+            return ""
+        # 移除 Windows 絕對路徑（如 C:\... 或 D:/...）與 UNC 路徑
+        txt = re.sub(r"(?:[A-Za-z]:[\\/]|\\\\)[^\s\"'<>|]+", "", txt).strip()
+        return txt[:max_len]
+
+    def _compute_highlights_stream_key(self, url_override: Optional[str] = None) -> str:
+        """取得目前分頁 1 候選清單所屬的邏輯 stream_key（執行緒安全，不碰 Tkinter 元件）。"""
+        raw_url = str(url_override if url_override is not None else getattr(self, "_current_vod_url", "") or "").strip()
+        if raw_url:
+            sk = compute_stream_key(raw_url)
+            if sk:
+                return sk
+        folder = str(getattr(self, "_current_vod_folder", "") or "").strip()
+        ext_recs = getattr(self, "external_vod_records", None)
+        if folder and isinstance(ext_recs, dict):
+            rec = ext_recs.get(folder)
+            if isinstance(rec, dict):
+                s_url = str(rec.get("source_url") or "").strip()
+                if s_url:
+                    sk = compute_stream_key(s_url)
+                    if sk:
+                        return sk
+        return ""
+
+    def _compute_active_task_stream_key(
+        self,
+        *,
+        active_vod: Optional[dict[str, Any]] = None,
+        active_analysis: Optional[dict[str, Any]] = None,
+        active_lives: Optional[List[dict[str, Any]]] = None,
+    ) -> str:
+        """取得目前活躍下載／分析任務的邏輯 stream_key（無活躍任務則回傳空字串）。"""
+        if isinstance(active_vod, dict):
+            v_url = str(active_vod.get("url") or "").strip()
+            if v_url:
+                sk = compute_stream_key(v_url)
+                if sk:
+                    return sk
+        if isinstance(active_analysis, dict) and active_analysis.get("running"):
+            a_url = str(active_analysis.get("url") or "").strip()
+            if a_url:
+                sk = compute_stream_key(a_url)
+                if sk:
+                    return sk
+        if isinstance(active_lives, list) and active_lives:
+            first_live = active_lives[0]
+            if isinstance(first_live, dict):
+                sk = str(first_live.get("stream_key") or "").strip()
+                if sk:
+                    return sk
+                l_url = str(first_live.get("url") or "").strip()
+                if l_url:
+                    sk = compute_stream_key(l_url)
+                    if sk:
+                        return sk
+        return ""
+
     def _refresh_bridge_snapshot(self, schedule_next: bool = True) -> None:
         """只在 Tk 主執行緒讀取 UI 狀態，供橋接伺服器的背景請求安全查詢。"""
         ClipperApp._sync_sheet_window_running_state(self)
@@ -13930,11 +14054,39 @@ class ClipperApp(tk.Tk):
         )
         from version import APP_VERSION
 
+        hl_title = self._clean_bridge_title(self.vod_title_var.get().strip() if hasattr(self, "vod_title_var") else "")
+        hl_stream_key = self._compute_highlights_stream_key(current_url)
+        # 取得當前活躍任務 stream_key（快速快照，供 _bridge_snapshot 一併對外提供）
+        active_task_key = ""
+        analysis_url = str(getattr(self, "_active_analysis_url", "") or "").strip()
+        vod_url = str(getattr(self, "_active_vod_task_url", "") or "").strip()
+        with self._bridge_stream_lock:
+            stream_cur_url = str(getattr(self, "_bridge_stream_current_url", "") or "").strip()
+        with self._generic_queue_lock:
+            running_dl = next((t for t in self._generic_tasks if getattr(t, "status", "") == "下載中"), None)
+        if running_dl is not None and str(getattr(running_dl, "url", "") or "").strip():
+            active_task_key = compute_stream_key(str(running_dl.url))
+        elif self._vod_cancel_token is not None and (vod_url or stream_cur_url):
+            active_task_key = compute_stream_key(vod_url or stream_cur_url)
+        elif (self._step1_running or self._bridge_stream_running) and (analysis_url or stream_cur_url or current_url):
+            active_task_key = compute_stream_key(analysis_url or stream_cur_url or current_url)
+        elif has_live:
+            live_list = self._active_live_records_snapshot()
+            if live_list:
+                active_task_key = str(live_list[0].get("stream_key") or "").strip() or compute_stream_key(
+                    str(live_list[0].get("url") or "")
+                )
+        hl_match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
+
         self._bridge_snapshot = {
             "connected": bool(self._bridge_server and self._bridge_server.running),
             "version": APP_VERSION,
-            "title": self.vod_title_var.get().strip(),
+            "title": hl_title,
             "url": current_url,
+            "highlights_stream_key": hl_stream_key,
+            "highlights_title": hl_title,
+            "active_task_stream_key": active_task_key,
+            "highlights_match_active_task": hl_match_active,
             "busy": busy,
             "tasks": {
                 "analysis": bool(self._step1_running),
@@ -14095,6 +14247,15 @@ class ClipperApp(tk.Tk):
 
         busy = bool(active_lives or active_vod or self._bridge_snapshot.get("busy"))
         lang_locked = bool(self._has_any_active_background_task())
+        hl_stream_key = ClipperApp._compute_highlights_stream_key(self)
+        hl_title = ClipperApp._clean_bridge_title(self._bridge_snapshot.get("highlights_title") or self._bridge_snapshot.get("title") or "")
+        active_task_key = ClipperApp._compute_active_task_stream_key(
+            self,
+            active_vod=active_vod,
+            active_analysis=active_analysis,
+            active_lives=active_lives,
+        )
+        hl_match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
         return {
             "connected": bool(self._bridge_server and self._bridge_server.running),
             "busy": busy,
@@ -14104,6 +14265,10 @@ class ClipperApp(tk.Tk):
             "queued_count": queued_count,
             "queued_urls": queued_urls[:10],
             "active_analysis": active_analysis,
+            "highlights_stream_key": hl_stream_key,
+            "highlights_title": hl_title,
+            "active_task_stream_key": active_task_key,
+            "highlights_match_active_task": hl_match_active,
             "ui_language": get_language(),
         }
 
@@ -14129,9 +14294,30 @@ class ClipperApp(tk.Tk):
                     "selected": bool(getattr(clip, "selected", True)),
                 }
             )
+        snap_dict = getattr(self, "_bridge_snapshot", None)
+        if not isinstance(snap_dict, dict):
+            snap_dict = {}
+        hl_stream_key = ClipperApp._compute_highlights_stream_key(self)
+        hl_title = ClipperApp._clean_bridge_title(snap_dict.get("highlights_title") or snap_dict.get("title") or "")
+        active_task_key = str(snap_dict.get("active_task_stream_key") or "").strip()
+        if isinstance(self.__dict__.get("_generic_queue_lock"), type(threading.Lock())) and isinstance(
+            self.__dict__.get("_bridge_stream_lock"), type(threading.Lock())
+        ):
+            try:
+                detailed = ClipperApp._get_bridge_detailed_status(self)
+                hl_stream_key = str(detailed.get("highlights_stream_key") or hl_stream_key)
+                hl_title = ClipperApp._clean_bridge_title(detailed.get("highlights_title") or hl_title)
+                active_task_key = str(detailed.get("active_task_stream_key") or "")
+            except Exception:
+                pass
+        hl_match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
         return {
-            "url": str(self._current_vod_url or ""),
-            "title": str(self._bridge_snapshot.get("title") or ""),
+            "url": str(getattr(self, "_current_vod_url", "") or ""),
+            "title": hl_title,
+            "highlights_stream_key": hl_stream_key,
+            "highlights_title": hl_title,
+            "active_task_stream_key": active_task_key,
+            "highlights_match_active_task": hl_match_active,
             "highlights": highlights,
         }
 
@@ -14316,8 +14502,11 @@ class ClipperApp(tk.Tk):
 
         def _do_edit() -> None:
             try:
-                if getattr(self, "_shutdown_started", False):
+                if getattr(self, "_shutdown_started", False) is True:
                     result_box["res"] = {"ok": False, "error": t("mcp_pipeline.err_app_closing")}
+                    return
+                if ClipperApp._is_highlights_mutation_locked(self):
+                    result_box["res"] = {"ok": False, "http_status": 409, "error": t("ui.clear_loaded_media_busy")}
                     return
                 if not isinstance(getattr(self, "clips", None), list):
                     self.clips = []
@@ -14401,6 +14590,7 @@ class ClipperApp(tk.Tk):
                     if getattr(self, "_selected_clip_idx", None) is not None and self._selected_clip_idx >= len(self.clips):
                         self._selected_clip_idx = (len(self.clips) - 1) if self.clips else None
 
+                ClipperApp._bump_highlights_session_rev(self)
                 if hasattr(self, "_refresh_clip_tree"):
                     self._refresh_clip_tree(sync_sheet=False)
                 if hasattr(self, "_sync_ui_button_states"):
@@ -15951,6 +16141,9 @@ class ClipperApp(tk.Tk):
             target,
             local_only=is_local,
             schedule_items=sched_items,
+            include_vods=payload.get("include_vods") is True,
+            vod_limit=payload.get("vod_limit") if isinstance(payload.get("vod_limit"), int) else 5,
+            query=str(payload.get("query") or ""),
         )
 
     def _bridge_schedule_live(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -23218,8 +23411,17 @@ class ClipperApp(tk.Tk):
             # 合併歌曲與雜談精華並依時間軸排序，所見即所得（不要的片段可直接按 Delete/BackSpace 移掉）
             combined_clips = list(song_clips) + list(kept_clips)
             combined_clips.sort(key=lambda c: (c.start_time, c.end_time))
-            self.clips = combined_clips
-            self.after(0, lambda: self._refresh_clip_tree(sync_sheet=False))
+
+            def _commit_step1_clips(new_clips: List[HighlightClip] = combined_clips) -> None:
+                self._step1_committing_clips = True
+                try:
+                    self.clips = list(new_clips)
+                    self._bump_highlights_session_rev()
+                    self._refresh_clip_tree(sync_sheet=False)
+                finally:
+                    self._step1_committing_clips = False
+
+            self.after(0, _commit_step1_clips)
             tag_label = "保底候選" if used_fallback else "精華"
             if song_clips:
                 summary_lbl = f"{len(song_clips)} 首歌曲 ＋ {len(kept_clips)} 支雜談{tag_label}"

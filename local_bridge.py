@@ -3534,6 +3534,22 @@ class LocalBridgeServer:
                     active_analysis = detail.get("active_analysis")
                     if active_analysis is not None and not isinstance(active_analysis, dict):
                         active_analysis = None
+                    hl_stream_key = "".join(
+                        ch for ch in str(detail.get("highlights_stream_key") or "")
+                        if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:200]
+                    hl_title = "".join(
+                        ch for ch in str(detail.get("highlights_title") or "")
+                        if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:200]
+                    active_task_key = "".join(
+                        ch for ch in str(detail.get("active_task_stream_key") or "")
+                        if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:200]
+                    if isinstance(detail.get("highlights_match_active_task"), bool):
+                        hl_match_active = bool(detail["highlights_match_active_task"])
+                    else:
+                        hl_match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
                     self._send_json(
                         200,
                         _sanitize_bridge_response_obj(
@@ -3547,6 +3563,10 @@ class LocalBridgeServer:
                                 "queued_count": queued_count,
                                 "queued_urls": queued_urls[:10],
                                 "active_analysis": active_analysis,
+                                "highlights_stream_key": hl_stream_key,
+                                "highlights_title": hl_title,
+                                "active_task_stream_key": active_task_key,
+                                "highlights_match_active_task": hl_match_active,
                                 "ui_language": cur_ui_lang,
                             },
                             token=bridge.token,
@@ -3558,7 +3578,20 @@ class LocalBridgeServer:
                     if not self._authorized():
                         return
                     if bridge.get_highlights is None:
-                        self._send_json(200, {"ok": True, "url": "", "title": "", "count": 0, "highlights": []})
+                        self._send_json(
+                            200,
+                            {
+                                "ok": True,
+                                "url": "",
+                                "title": "",
+                                "highlights_stream_key": "",
+                                "highlights_title": "",
+                                "active_task_stream_key": "",
+                                "highlights_match_active_task": True,
+                                "count": 0,
+                                "highlights": [],
+                            },
+                        )
                         return
                     try:
                         snap = dict(bridge.get_highlights())
@@ -3569,6 +3602,22 @@ class LocalBridgeServer:
                     items = snap.get("highlights")
                     if not isinstance(items, list):
                         items = []
+                    hl_stream_key = "".join(
+                        ch for ch in str(snap.get("highlights_stream_key") or "")
+                        if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:200]
+                    hl_title = "".join(
+                        ch for ch in str(snap.get("highlights_title") if snap.get("highlights_title") is not None else (snap.get("title") or ""))
+                        if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:200]
+                    active_task_key = "".join(
+                        ch for ch in str(snap.get("active_task_stream_key") or "")
+                        if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:200]
+                    if isinstance(snap.get("highlights_match_active_task"), bool):
+                        hl_match_active = bool(snap["highlights_match_active_task"])
+                    else:
+                        hl_match_active = (not active_task_key) or (bool(hl_stream_key) and hl_stream_key == active_task_key)
                     self._send_json(
                         200,
                         _sanitize_bridge_response_obj(
@@ -3576,6 +3625,10 @@ class LocalBridgeServer:
                                 "ok": True,
                                 "url": str(snap.get("url") or ""),
                                 "title": str(snap.get("title") or ""),
+                                "highlights_stream_key": hl_stream_key,
+                                "highlights_title": hl_title,
+                                "active_task_stream_key": active_task_key,
+                                "highlights_match_active_task": hl_match_active,
                                 "count": len(items),
                                 "highlights": items,
                             },
@@ -4874,8 +4927,40 @@ class LocalBridgeServer:
                             self._send_json(400, {"ok": False, "error": _bt("target_required")})
                             return
                         clean_target = valid_target
+                    include_vods_val = body.get("include_vods", True)
+                    if include_vods_val is None:
+                        include_vods_val = True
+                    if not isinstance(include_vods_val, bool):
+                        self._send_json(400, {"ok": False, "error": _bt("probe_channel_failed")})
+                        return
+                    raw_query_val = body.get("query")
+                    if raw_query_val is None:
+                        raw_query_val = ""
+                    if not isinstance(raw_query_val, str):
+                        self._send_json(400, {"ok": False, "error": _bt("probe_channel_failed")})
+                        return
+                    clean_query_val = "".join(
+                        ch for ch in raw_query_val if ord(ch) >= 32 and ord(ch) != 127
+                    ).strip()[:100]
+                    raw_vod_limit = body.get("vod_limit")
+                    if raw_vod_limit is not None and (
+                        isinstance(raw_vod_limit, bool) or not isinstance(raw_vod_limit, int)
+                    ):
+                        self._send_json(400, {"ok": False, "error": _bt("probe_channel_failed")})
+                        return
+                    if clean_query_val:
+                        vod_limit_val = 10 if raw_vod_limit is None else max(1, min(30, raw_vod_limit))
+                    else:
+                        vod_limit_val = 5 if raw_vod_limit is None else max(1, min(50, raw_vod_limit))
                     try:
-                        raw_res = bridge.on_probe_channel({"target": clean_target})
+                        raw_res = bridge.on_probe_channel(
+                            {
+                                "target": clean_target,
+                                "include_vods": include_vods_val,
+                                "vod_limit": vod_limit_val,
+                                "query": clean_query_val,
+                            }
+                        )
                     except ValueError as exc:
                         _log_bridge_exception(path, exc, bridge.token)
                         self._send_json(

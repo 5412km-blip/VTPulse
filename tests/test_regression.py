@@ -31151,6 +31151,659 @@ class TestRelayPipelineAndMcpTools(unittest.TestCase):
         self.assertIsNone(re.search(r"\bsk-[A-Za-z0-9_-]{20,}\b", src))
         self.assertNotIn("1FiD4LWdRxlclDhR69bvoRrtjI4aFYJPGQ0ulguu6hkw", src)
 
+    def test_probe_channel_recent_vods_and_channel_search(self):
+        """離線驗證：頻道探測 recent_vods／matched_videos、參數夾限、會員限定排除、MCP 往返清洗與僅本機模式攔截"""
+        import io
+        import socket
+        import tempfile
+        import live_scheduler
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        def _vr(vid, title, *, live=False, upcoming=False, members=False, length="1:02:03", pub="3 天前"):
+            vr = {"videoId": vid, "title": {"simpleText": title}}
+            badges = []
+            if live:
+                badges.append({"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_LIVE_NOW", "label": "LIVE"}})
+            else:
+                if upcoming:
+                    vr["upcomingEventData"] = {"startTime": "1798732800"}
+                else:
+                    vr["lengthText"] = {"simpleText": length}
+                    vr["publishedTimeText"] = {"simpleText": pub}
+            if members:
+                badges.append({"metadataBadgeRenderer": {"style": "BADGE_STYLE_TYPE_MEMBERS_ONLY", "label": "Members only"}})
+            if badges:
+                vr["badges"] = badges
+            return {"richItemRenderer": {"content": {"videoRenderer": vr}}}
+
+        def _html(renderers):
+            data = {"contents": {"list": renderers}}
+            return "<html><script>var ytInitialData = " + json.dumps(data, ensure_ascii=False) + ";</script></html>"
+
+        streams_html = _html([
+            _vr("LiveVid1234", "直播中", live=True),
+            _vr("WaitVid5678", "待機室", upcoming=True),
+            _vr("VodAaaa0001", "最新存檔\x00\x1b\n" + "Z" * 300),
+            _vr("VodMember02", "會員限定存檔", members=True),
+            _vr("bad id!", "非法ID"),
+            _vr("VodBbbb0003", "較早存檔 C:\\Users\\secret\\leak.txt"),
+        ])
+        search_html = _html([
+            _vr("SrchXmas001", "聖誕歌回"),
+            _vr("SrchLive002", "聖誕直播中", live=True),
+            _vr("SrchWait003", "聖誕待機", upcoming=True),
+            _vr("SrchMember4", "聖誕會員", members=True),
+            _vr("x", "非法"),
+        ])
+        requested: list[str] = []
+
+        class _FakeResp(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.close()
+                return False
+
+        def _fake_open(req, timeout=10.0):
+            url = req.full_url
+            requested.append(url)
+            return _FakeResp((search_html if "/search?" in url else streams_html).encode("utf-8"))
+
+        _orig_gai = socket.getaddrinfo
+
+        def _dns(host, port_arg, *a, **k):
+            if str(host) in ("127.0.0.1", "localhost", "::1"):
+                return _orig_gai(host, port_arg, *a, **k)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("142.250.190.78", 0))]
+
+        with tempfile.TemporaryDirectory() as td:
+            aliases = Path(td) / "a.json"
+            kw = dict(local_only=False, aliases_path=aliases, schedule_items=[], vod_downloads_dir=Path(td) / "d")
+            url = "https://www.youtube.com/@TestCh"
+            with mock.patch("local_bridge.socket.getaddrinfo", side_effect=_dns), mock.patch(
+                "local_bridge.open_public_url", side_effect=_fake_open
+            ), mock.patch.object(live_scheduler, "_ytdlp_flat_recent_vods", return_value=[]) as m_dlp:
+                res = live_scheduler.probe_channel_streams(url, include_vods=True, vod_limit=5, **kw)
+                self.assertEqual(res["count"], 2)
+                self.assertEqual([v["video_id"] for v in res["recent_vods"]], ["VodAaaa0001", "VodBbbb0003"])
+                v0 = res["recent_vods"][0]
+                self.assertEqual(v0["status"], "vod")
+                self.assertEqual(v0["stream_key"], "yt:VodAaaa0001")
+                self.assertEqual(v0["url"], "https://www.youtube.com/watch?v=VodAaaa0001")
+                self.assertEqual(v0["duration_text"], "1:02:03")
+                self.assertLessEqual(len(v0["title"]), 200)
+                self.assertFalse(any(ord(c) < 32 for c in v0["title"]))
+                self.assertEqual(res["matched_videos"], [])
+                m_dlp.assert_not_called()
+
+                # include_vods=False（排程輪詢預設）：無 recent_vods、僅一次請求
+                requested.clear()
+                res_off = live_scheduler.probe_channel_streams(url, **kw)
+                self.assertEqual(res_off["recent_vods"], [])
+                self.assertEqual(len(requested), 1)
+
+                # vod_limit 夾限
+                res_1 = live_scheduler.probe_channel_streams(url, include_vods=True, vod_limit=0, **kw)
+                self.assertEqual(len(res_1["recent_vods"]), 1)
+                self.assertEqual(live_scheduler.clamp_probe_vod_limit(999), 50)
+                self.assertEqual(live_scheduler.clamp_probe_vod_limit(999, has_query=True), 30)
+                self.assertEqual(live_scheduler.clamp_probe_vod_limit(None, has_query=True), 10)
+                live_scheduler.probe_channel_streams(url, include_vods=True, vod_limit=999, **kw)
+                self.assertEqual(m_dlp.call_args[0][1], 50)
+
+                # 頻道內搜尋
+                requested.clear()
+                res_q = live_scheduler.probe_channel_streams(
+                    url, include_vods=True, query="聖誕\x00 歌回" + "Q" * 200, **kw
+                )
+                search_urls = [u for u in requested if "/search?query=" in u]
+                self.assertEqual(len(search_urls), 1)
+                self.assertTrue(search_urls[0].startswith("https://www.youtube.com/@TestCh/search?query="))
+                self.assertNotIn("\x00", search_urls[0])
+                self.assertEqual(res_q["recent_vods"], [])
+                self.assertEqual(
+                    [(v["video_id"], v["status"]) for v in res_q["matched_videos"]],
+                    [("SrchXmas001", "vod"), ("SrchLive002", "live"), ("SrchWait003", "upcoming")],
+                )
+
+            # 僅本機模式：零網路
+            with mock.patch("local_bridge.open_public_url", side_effect=AssertionError("no net")):
+                res_loc = live_scheduler.probe_channel_streams(
+                    url, include_vods=True, query="x", **{**kw, "local_only": True}
+                )
+                self.assertFalse(res_loc["ok"])
+                self.assertTrue(res_loc["local_only"])
+
+            # MCP 往返
+            s = socket.socket()
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            s.close()
+            tok = "vtp_probe_vod_tok_99887766"
+            seen_payloads: list[dict] = []
+
+            def _on_probe(payload: dict) -> dict:
+                seen_payloads.append(dict(payload))
+                return live_scheduler.probe_channel_streams(
+                    str(payload.get("target") or ""),
+                    include_vods=payload.get("include_vods") is True,
+                    vod_limit=payload.get("vod_limit"),
+                    query=str(payload.get("query") or ""),
+                    **kw,
+                )
+
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=tok,
+                get_status=lambda: {"connected": True, "version": "t", "busy": False},
+                on_send_url=lambda _p: "ok",
+                on_add_marker=lambda _p: None,
+                on_probe_channel=_on_probe,
+            )
+            self.assertTrue(bridge.start())
+            try:
+                cfg = Path(td) / "bridge_config.json"
+                cfg.write_text(json.dumps({"port": port, "token": tok, "ui_language": "zh-TW"}), encoding="utf-8")
+                srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=cfg, timeout_sec=5.0), allow_stop=False)
+                tools = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+                props = next(t for t in tools if t["name"] == "vtpulse_probe_channel")["inputSchema"]["properties"]
+                for k in ("include_vods", "vod_limit", "query"):
+                    self.assertIn(k, props)
+
+                def _call(i, args):
+                    return srv.handle_message({
+                        "jsonrpc": "2.0", "id": i, "method": "tools/call",
+                        "params": {"name": "vtpulse_probe_channel", "arguments": args},
+                    })["result"]
+
+                with mock.patch("local_bridge.socket.getaddrinfo", side_effect=_dns), mock.patch(
+                    "local_bridge.open_public_url", side_effect=_fake_open
+                ):
+                    r = _call(2, {"target": url})
+                    self.assertFalse(r["isError"], r)
+                    text = r["content"][0]["text"]
+                    self.assertNotIn("C:\\Users", text)
+                    self.assertNotIn(tok, text)
+                    data = json.loads(text)
+                    self.assertEqual(len(data["recent_vods"]), 2)
+                    self.assertEqual(data["matched_videos"], [])
+                    self.assertTrue(seen_payloads[-1]["include_vods"])
+                    self.assertEqual(seen_payloads[-1]["vod_limit"], 5)
+
+                    r_q = _call(3, {"target": url, "query": "聖誕", "vod_limit": 99})
+                    self.assertFalse(r_q["isError"], r_q)
+                    self.assertEqual(seen_payloads[-1]["vod_limit"], 30)
+                    self.assertEqual(seen_payloads[-1]["query"], "聖誕")
+                    self.assertEqual(len(json.loads(r_q["content"][0]["text"])["matched_videos"]), 3)
+
+                    self.assertTrue(_call(4, {"target": url, "include_vods": "yes"})["isError"])
+                    self.assertTrue(_call(5, {"target": url, "vod_limit": "5"})["isError"])
+
+                    # bridge 端嚴格布林：直接 POST 字串應 400
+                    import urllib.request as _ur
+
+                    def _post(body):
+                        rq = _ur.Request(
+                            f"http://127.0.0.1:{port}/api/probe_channel",
+                            data=json.dumps(body).encode("utf-8"),
+                            headers={"Content-Type": "application/json", "X-Clipper-Token": tok},
+                            method="POST",
+                        )
+                        try:
+                            with _ur.urlopen(rq, timeout=5) as resp:
+                                return resp.status
+                        except Exception as exc:  # HTTPError
+                            return getattr(exc, "code", 0)
+
+                    self.assertEqual(_post({"target": url, "include_vods": "false"}), 400)
+                    self.assertEqual(_post({"target": url, "vod_limit": True}), 400)
+
+                with mock.patch.dict(os.environ, {"VTCLIP_LOCAL_ONLY_PRIVACY": "1"}):
+                    self.assertTrue(_call(6, {"target": url})["isError"])
+            finally:
+                bridge.stop()
+
+    def test_mcp_launch_app_whitelist_singleton_and_sanitization(self) -> None:
+        """vtpulse_launch_app：預設開放、拒命令注入參數、單一實例檢查、白名單啟動（shell=False/DEVNULL/拒.bat）、就緒與逾時回報且零路徑洩漏"""
+        import socket
+        import subprocess
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            cfg = td_p / "bridge_config.json"
+            tok = "launch-secret-token-xyz"
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                port = int(_s.getsockname()[1])
+            cfg.write_text(json.dumps({"port": port, "token": tok, "ui_language": "zh-TW"}), encoding="utf-8")
+
+            # 1. 預設開放於 tools/list（無須 allow_pipeline）
+            srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=cfg, timeout_sec=3.0), allow_stop=False, allow_pipeline=False)
+            tools = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+            launch_tool = next((t for t in tools if t["name"] == "vtpulse_launch_app"), None)
+            self.assertIsNotNone(launch_tool)
+            self.assertEqual(list(launch_tool["inputSchema"]["properties"].keys()), ["wait_sec"])
+            self.assertFalse(launch_tool["inputSchema"].get("additionalProperties", True))
+
+            def _call(cid: int, args: dict[str, Any]) -> dict[str, Any]:
+                return srv.handle_message({
+                    "jsonrpc": "2.0",
+                    "id": cid,
+                    "method": "tools/call",
+                    "params": {"name": "vtpulse_launch_app", "arguments": args},
+                })["result"]
+
+            # 2. 零命令注入：拒絕未知參數與非法 wait_sec
+            self.assertTrue(_call(2, {"path": "C:\\Windows\\System32\\calc.exe"})["isError"])
+            self.assertTrue(_call(3, {"cmd": "start.bat"})["isError"])
+            self.assertTrue(_call(4, {"wait_sec": True})["isError"])
+            self.assertTrue(_call(5, {"wait_sec": float("inf")})["isError"])
+
+            # 3. 單一實例檢查：若本機橋接已運行，絕不重複啟動
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=tok,
+                get_status=lambda: {"connected": True, "version": "t", "busy": False},
+                on_send_url=lambda _p: "ok",
+                on_add_marker=lambda _p: None,
+            )
+            self.assertTrue(bridge.start())
+            try:
+                with mock.patch.object(mcp.subprocess, "Popen") as mock_popen:
+                    res_running = _call(6, {})
+                    self.assertFalse(res_running["isError"], res_running)
+                    payload_running = json.loads(res_running["content"][0]["text"])
+                    self.assertEqual(
+                        payload_running,
+                        {"ok": True, "already_running": True, "launched": False, "ready": True},
+                    )
+                    mock_popen.assert_not_called()
+            finally:
+                bridge.stop()
+
+            # 4. 白名單解析：優先 VTPulse.exe、其次 .venv\Scripts\pythonw.exe + converter.py、拒絕 .bat
+            fake_root = td_p / "proj_exe"
+            fake_root.mkdir()
+            (fake_root / "start.bat").write_text("@echo off\n", encoding="utf-8")
+            (fake_root / "VTPulse.exe").write_bytes(b"MZ")
+            cmd_exe = mcp._resolve_launch_command(fake_root)
+            self.assertEqual(cmd_exe, [str((fake_root / "VTPulse.exe").resolve())])
+
+            fake_root_py = td_p / "proj_py"
+            (fake_root_py / ".venv" / "Scripts").mkdir(parents=True)
+            (fake_root_py / ".venv" / "Scripts" / "pythonw.exe").write_bytes(b"MZ")
+            (fake_root_py / "converter.py").write_text("# app\n", encoding="utf-8")
+            cmd_py = mcp._resolve_launch_command(fake_root_py)
+            self.assertEqual(
+                cmd_py,
+                [
+                    str((fake_root_py / ".venv" / "Scripts" / "pythonw.exe").resolve()),
+                    str((fake_root_py / "converter.py").resolve()),
+                ],
+            )
+            with self.assertRaises(RuntimeError):
+                mcp._spawn_vtpulse_app([str(fake_root / "start.bat")], cwd=fake_root)
+
+            # 5. 未運行時背景啟動：驗證 shell=False、全 DEVNULL、close_fds=True、就緒回報與零路徑/Token 洩漏
+            popen_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+            def _fake_popen(cmd_arg: list[str], **kw: Any) -> Any:
+                popen_calls.append((list(cmd_arg), dict(kw)))
+                return mock.MagicMock()
+
+            ping_seq = iter([False, False, True])
+            with mock.patch.object(mcp.subprocess, "Popen", side_effect=_fake_popen), \
+                 mock.patch.object(srv, "_ping_bridge_once", side_effect=lambda **_kw: next(ping_seq, True)), \
+                 mock.patch.object(mcp.time, "sleep", return_value=None):
+                res_ready = _call(7, {"wait_sec": 3.0})
+            self.assertFalse(res_ready["isError"], res_ready)
+            self.assertEqual(len(popen_calls), 1)
+            spawned_cmd, spawned_kw = popen_calls[0]
+            self.assertFalse(spawned_cmd[0].lower().endswith(".bat"))
+            self.assertIs(spawned_kw.get("shell"), False)
+            self.assertEqual(spawned_kw.get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(spawned_kw.get("stdout"), subprocess.DEVNULL)
+            self.assertEqual(spawned_kw.get("stderr"), subprocess.DEVNULL)
+            self.assertIs(spawned_kw.get("close_fds"), True)
+            raw_txt = res_ready["content"][0]["text"]
+            self.assertNotIn(tok, raw_txt)
+            self.assertNotIn("D:\\", raw_txt)
+            self.assertNotIn(str(td_p), raw_txt)
+            data_ready = json.loads(raw_txt)
+            self.assertTrue(data_ready["ok"])
+            self.assertFalse(data_ready["already_running"])
+            self.assertTrue(data_ready["launched"])
+            self.assertTrue(data_ready["ready"])
+
+            # 6. 啟動逾時回報 launched=True, ready=False
+            now_box = [0.0]
+
+            def _fake_monotonic() -> float:
+                return now_box[0]
+
+            def _fake_sleep(dt: float) -> None:
+                now_box[0] += float(dt)
+
+            with mock.patch.object(mcp.subprocess, "Popen", return_value=mock.MagicMock()), \
+                 mock.patch.object(srv, "_ping_bridge_once", return_value=False), \
+                 mock.patch.object(mcp.time, "monotonic", side_effect=_fake_monotonic), \
+                 mock.patch.object(mcp.time, "sleep", side_effect=_fake_sleep):
+                res_timeout = _call(8, {"wait_sec": 1.0})
+            self.assertFalse(res_timeout["isError"], res_timeout)
+            data_to = json.loads(res_timeout["content"][0]["text"])
+            self.assertTrue(data_to["ok"])
+            self.assertTrue(data_to["launched"])
+            self.assertFalse(data_to["ready"])
+
+    def test_mcp_status_and_highlights_stream_key_matching(self) -> None:
+        """vtpulse_status 與 vtpulse_get_highlights：同場/異場時正確標記 highlights_stream_key、active_task_stream_key 與 highlights_match_active_task"""
+        import socket
+        import local_bridge
+        import vtpulse_mcp_server as mcp
+
+        with tempfile.TemporaryDirectory() as td:
+            tok = "status-match-token-999"
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _s:
+                _s.bind(("127.0.0.1", 0))
+                port = int(_s.getsockname()[1])
+            state: dict[str, Any] = {
+                "hl_key": "yt:oldStream01",
+                "hl_title": "舊場標題 C:\\Users\\secret\\old.mp4",
+                "active_key": "yt:newStream02",
+                "match": False,
+            }
+
+            def _get_detail() -> dict[str, Any]:
+                return {
+                    "connected": True,
+                    "busy": bool(state["active_key"]),
+                    "active_lives": [],
+                    "active_vod": (
+                        {"title": "新場下載中", "status": "下載中", "url": "https://www.youtube.com/watch?v=newStream02"}
+                        if state["active_key"]
+                        else None
+                    ),
+                    "queued_count": 0,
+                    "queued_urls": [],
+                    "active_analysis": {"running": False, "url": "", "status": "已有候選精華", "clips_count": 1},
+                    "highlights_stream_key": state["hl_key"],
+                    "highlights_title": state["hl_title"],
+                    "active_task_stream_key": state["active_key"],
+                    "highlights_match_active_task": state["match"],
+                    "ui_language": "zh-TW",
+                }
+
+            def _get_hl() -> dict[str, Any]:
+                return {
+                    "url": "https://www.youtube.com/watch?v=oldStream01",
+                    "title": state["hl_title"],
+                    "highlights_stream_key": state["hl_key"],
+                    "highlights_title": state["hl_title"],
+                    "active_task_stream_key": state["active_key"],
+                    "highlights_match_active_task": state["match"],
+                    "highlights": [
+                        {
+                            "index": 1,
+                            "start_sec": 10.0,
+                            "end_sec": 30.0,
+                            "start_time": "00:10",
+                            "end_time": "00:30",
+                            "title": "舊場精華",
+                            "reason": "爆笑瞬間",
+                            "selected": True,
+                        }
+                    ],
+                }
+
+            bridge = local_bridge.LocalBridgeServer(
+                port=port,
+                token=tok,
+                get_status=lambda: {"connected": True, "version": "t", "busy": False},
+                get_detailed_status=_get_detail,
+                get_highlights=_get_hl,
+                on_send_url=lambda _p: "ok",
+                on_add_marker=lambda _p: None,
+            )
+            self.assertTrue(bridge.start())
+            try:
+                cfg = Path(td) / "bridge_config.json"
+                cfg.write_text(json.dumps({"port": port, "token": tok, "ui_language": "zh-TW"}), encoding="utf-8")
+                srv = mcp.VTPulseMCPServer(mcp.BridgeClient(config_path=cfg, timeout_sec=5.0))
+
+                # 確認工具描述已明示 highlights_match_active_task 語意
+                tools = srv.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
+                t_status = next(t for t in tools if t["name"] == "vtpulse_status")
+                t_hl = next(t for t in tools if t["name"] == "vtpulse_get_highlights")
+                self.assertIn("highlights_match_active_task", t_status["description"])
+                self.assertIn("highlights_match_active_task", t_hl["description"])
+
+                def _call(cid: int, tool_name: str) -> dict[str, Any]:
+                    r = srv.handle_message({
+                        "jsonrpc": "2.0",
+                        "id": cid,
+                        "method": "tools/call",
+                        "params": {"name": tool_name, "arguments": {}},
+                    })["result"]
+                    self.assertFalse(r["isError"], r)
+                    raw_text = r["content"][0]["text"]
+                    self.assertNotIn("C:\\Users", raw_text)
+                    self.assertNotIn(tok, raw_text)
+                    return json.loads(raw_text)
+
+                # 情境 1：異場（活躍下載為 newStream02，清單仍為 oldStream01）-> False
+                st_diff = _call(2, "vtpulse_status")
+                self.assertEqual(st_diff["highlights_stream_key"], "yt:oldStream01")
+                self.assertEqual(st_diff["active_task_stream_key"], "yt:newStream02")
+                self.assertIs(st_diff["highlights_match_active_task"], False)
+
+                hl_diff = _call(3, "vtpulse_get_highlights")
+                self.assertEqual(hl_diff["highlights_stream_key"], "yt:oldStream01")
+                self.assertEqual(hl_diff["active_task_stream_key"], "yt:newStream02")
+                self.assertIs(hl_diff["highlights_match_active_task"], False)
+                self.assertEqual(hl_diff["count"], 1)
+
+                # 情境 2：同場（活躍任務與清單皆為 newStream02）-> True
+                state["hl_key"] = "yt:newStream02"
+                state["hl_title"] = "新場標題"
+                state["active_key"] = "yt:newStream02"
+                state["match"] = True
+
+                st_same = _call(4, "vtpulse_status")
+                self.assertEqual(st_same["highlights_stream_key"], "yt:newStream02")
+                self.assertEqual(st_same["active_task_stream_key"], "yt:newStream02")
+                self.assertIs(st_same["highlights_match_active_task"], True)
+
+                hl_same = _call(5, "vtpulse_get_highlights")
+                self.assertEqual(hl_same["highlights_stream_key"], "yt:newStream02")
+                self.assertIs(hl_same["highlights_match_active_task"], True)
+            finally:
+                bridge.stop()
+
+    def test_tab1_highlights_unlocked_during_download_and_guarded_in_step2(self) -> None:
+        """分頁 1 精華清單在背景下載／側錄／批次期間可自由編輯、刪除、復原與清空且不中斷下載，Step 2 切片時仍正確防護"""
+        import local_bridge
+        from models import HighlightClip
+        from bot import DownloadCancelToken
+
+        with tempfile.TemporaryDirectory() as td:
+            iso_cfg = Path(td) / "config.json"
+            with mock.patch.dict(os.environ, {"VTPULSE_TEST_MODE": "1"}), \
+                 mock.patch.object(converter, "CONFIG_PATH", iso_cfg), \
+                 mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True), \
+                 mock.patch.object(converter, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(local_bridge, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True):
+                app = converter.ClipperApp()
+                try:
+                    c1 = HighlightClip(is_highlight=True, start_time=10.0, end_time=25.0, title="爆笑1", reason="r1", peak_sec=15)
+                    c2 = HighlightClip(is_highlight=True, start_time=40.0, end_time=60.0, title="爆笑2", reason="r2", peak_sec=50)
+                    app.clips = [c1, c2]
+                    app._current_vod_url = "https://www.youtube.com/watch?v=oldStream01"
+                    app.vod_title_var.set("舊場直播")
+                    app._refresh_clip_tree(sync_sheet=False, save_draft=False)
+
+                    # 模擬背景下載、免載下載與批次排程進行中
+                    cancel_tok = DownloadCancelToken()
+                    app._generic_dl_running = True
+                    app._batch_running = True
+                    app._vod_cancel_token = cancel_tok
+                    app._step2_running = False
+                    app._step1_committing_clips = False
+
+                    self.assertFalse(app._is_highlights_mutation_locked())
+                    rev0 = app._highlights_session_rev
+
+                    # 1. 下載期間可移除單筆並復原
+                    app.clip_tree.selection_set("0")
+                    app._remove_selected_clips_from_list()
+                    self.assertEqual(len(app.clips), 1)
+                    self.assertGreater(app._highlights_session_rev, rev0)
+                    self.assertFalse(cancel_tok.is_cancelled())
+
+                    app._undo_clips()
+                    self.assertEqual(len(app.clips), 2)
+
+                    # 2. 下載期間可編輯類型（切換為歌回歌曲）
+                    app.clip_tree.selection_set("0")
+                    app._set_selected_clips_type("song")
+                    self.assertEqual(app.clips[0].clip_type, "song")
+
+                    # 3. 下載期間可清空候選清單，並可 Ctrl+Z 復原
+                    app._clear_candidate_clips()
+                    self.assertEqual(len(app.clips), 0)
+                    app._undo_clips()
+                    self.assertEqual(len(app.clips), 2)
+
+                    # 4. 下載期間點擊「清空影片與清單」成功卸載，且絕不中斷下載 token
+                    rev_before_clear = app._highlights_session_rev
+                    cleared_ok = app._clear_loaded_media()
+                    self.assertTrue(cleared_ok)
+                    self.assertEqual(len(app.clips), 0)
+                    self.assertEqual(app._current_vod_url, "")
+                    self.assertGreater(app._highlights_session_rev, rev_before_clear)
+                    self.assertIs(app._vod_cancel_token, cancel_tok)
+                    self.assertFalse(cancel_tok.is_cancelled())
+
+                    # 5. 舊工作階段的 Qt 剪裁回呼不得覆蓋或引發 IndexError
+                    app._apply_qt_trim_result(
+                        0,
+                        Path(td) / "dummy.mp4",
+                        100.0,
+                        {"action": "apply", "start_sec": 12.0, "end_sec": 22.0, "title": "stale"},
+                        expected_session_rev=rev0,
+                    )
+                    self.assertEqual(len(app.clips), 0)
+
+                    # 6. Step 2 切片進行中仍嚴格攔截清單修改與清空
+                    app.clips = [c1]
+                    app._refresh_clip_tree(sync_sheet=False, save_draft=False)
+                    app._step2_running = True
+                    self.assertTrue(app._is_highlights_mutation_locked())
+                    app._clear_candidate_clips()
+                    self.assertEqual(len(app.clips), 1)
+                    with mock.patch.object(converter.messagebox, "showwarning") as mock_warn:
+                        self.assertFalse(app._clear_loaded_media())
+                        mock_warn.assert_called_once()
+                    self.assertEqual(len(app.clips), 1)
+                finally:
+                    app._shutdown_started = True
+                    if getattr(app, "_bridge_server", None) is not None:
+                        try:
+                            app._bridge_server.stop()
+                        except Exception:
+                            pass
+                    app.destroy()
+
+    def test_advanced_mcp_allow_stop_persistence_and_reapply_hint(self) -> None:
+        """AdvancedMcpDialog：mcp_allow_stop 勾選持久化往返、重開正確還原、寫入設定檔帶入/移除 --allow-stop、切換顯示行內提醒"""
+        import local_bridge
+        import ui_dialogs as ud
+
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            iso_cfg = td_p / "config.json"
+            fake_claude_cfg = td_p / "claude_desktop_config.json"
+
+            # 1. 驗證寫入外部 AI 設定檔正確帶入／移除 --allow-stop
+            with mock.patch.object(ud, "get_mcp_client_config_path", return_value=fake_claude_cfg):
+                ok_on, _msg_on = ud.install_vtpulse_mcp_to_client(
+                    ud.MCP_TARGET_CLAUDE, allow_stop=True, allow_pipeline=False
+                )
+                self.assertTrue(ok_on)
+                written_on = json.loads(fake_claude_cfg.read_text(encoding="utf-8"))
+                self.assertIn("--allow-stop", written_on["mcpServers"]["vtpulse"]["args"])
+
+                ok_off, _msg_off = ud.install_vtpulse_mcp_to_client(
+                    ud.MCP_TARGET_CLAUDE, allow_stop=False, allow_pipeline=False
+                )
+                self.assertTrue(ok_off)
+                written_off = json.loads(fake_claude_cfg.read_text(encoding="utf-8"))
+                self.assertNotIn("--allow-stop", written_off["mcpServers"]["vtpulse"]["args"])
+
+            # 2. 驗證 AdvancedMcpDialog 勾選立即持久化至隔離 config.json、重開還原與行內提醒
+            fake_detected = [
+                {
+                    "target_id": ud.MCP_TARGET_CLAUDE,
+                    "label": "Claude Desktop",
+                    "path": fake_claude_cfg,
+                    "installed": True,
+                    "registered": True,
+                    "allow_stop": False,
+                    "allow_pipeline": False,
+                    "dir_exists": True,
+                    "file_exists": True,
+                    "config_exists": True,
+                    "invalid_json": False,
+                    "needs_update": False,
+                    "uses_pythonw": False,
+                    "error": "",
+                }
+            ]
+            with mock.patch.dict(os.environ, {"VTPULSE_TEST_MODE": "1"}), \
+                 mock.patch.object(converter, "CONFIG_PATH", iso_cfg), \
+                 mock.patch.object(converter, "register_vtpulse_url_protocol", return_value=True), \
+                 mock.patch.object(converter, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(local_bridge, "write_bridge_pairing_config", return_value=None), \
+                 mock.patch.object(converter.ClipperApp, "_write_bridge_pairing_config", return_value=True), \
+                 mock.patch.object(ud, "detect_all_mcp_clients", return_value=fake_detected):
+                app = converter.ClipperApp()
+                try:
+                    dlg1 = ud.AdvancedMcpDialog(app)
+                    app.update_idletasks()
+                    try:
+                        self.assertFalse(bool(dlg1.allow_stop_var.get()))
+                        dlg1.allow_stop_var.set(True)
+                        dlg1._on_allow_stop_toggled()
+                        self.assertTrue(bool(app.mcp_allow_stop_var.get()))
+                        self.assertTrue(bool(dlg1.allow_stop_notice_var.get().strip()))
+                        self.assertIn("--allow-stop", dlg1._build_current_target_preview_text())
+                    finally:
+                        dlg1.destroy()
+
+                    saved = json.loads(iso_cfg.read_text(encoding="utf-8"))
+                    self.assertIs(saved.get("mcp_allow_stop"), True)
+
+                    # 重開對話框應自動還原為勾選狀態
+                    dlg2 = ud.AdvancedMcpDialog(app)
+                    app.update_idletasks()
+                    try:
+                        self.assertTrue(bool(dlg2.allow_stop_var.get()))
+                        self.assertIn("--allow-stop", dlg2._build_current_target_preview_text())
+                    finally:
+                        dlg2.destroy()
+                finally:
+                    app._shutdown_started = True
+                    if getattr(app, "_bridge_server", None) is not None:
+                        try:
+                            app._bridge_server.stop()
+                        except Exception:
+                            pass
+                    app.destroy()
+
 
 if __name__ == "__main__":
     unittest.main()
