@@ -7,9 +7,18 @@ from __future__ import annotations
 
 
 import copy
-from i18n import tr_log
-
-from i18n import tr_text
+from i18n import (
+    canonicalize_builtin_glossary_terms,
+    canonicalize_builtin_name,
+    canonicalize_builtin_path,
+    localize_builtin_glossary_terms,
+    localize_builtin_name,
+    localize_builtin_path,
+    t,
+    to_canonical_zh,
+    tr_log,
+    tr_text,
+)
 import tkinter as tk
 from ui_theme import enable_drag_multi_select
 
@@ -131,9 +140,9 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         self.name_var = tk.StringVar()
 
-        self.parent_var = tk.StringVar(value=self._TOP_LEVEL_LABEL)
+        self.parent_var = tk.StringVar(value=t("glossary.top_level"))
 
-        self.scope_lbl_var = tk.StringVar(value=GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY])
+        self.scope_lbl_var = tk.StringVar(value=tr_text(GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY]))
 
         self.match_hint_var = tk.StringVar()
 
@@ -141,11 +150,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         self.color_var = tk.StringVar(value="")  # 預設透明顯色
 
-        self._default_drag_hint = (
-
-            "提示：拖曳資料夾可半透明預覽位置（放開正式插入）｜雙擊或空白鍵切換啟用｜右鍵可新增子資料夾／改名／改色。"
-
-        )
+        self._default_drag_hint = t("glossary.tree_hint")
 
         self.drag_hint_var = tk.StringVar(value=self._default_drag_hint)
 
@@ -588,7 +593,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             return
 
-        lang_tag = self._quick_lang_map.get(self.quick_lang_var.get(), "")
+        lang_tag = self._quick_lang_map.get(to_canonical_zh(self.quick_lang_var.get()), "")
 
         if dst:
 
@@ -660,7 +665,29 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
     def refresh_i18n(self) -> None:
         if self.winfo_exists():
+            self._default_drag_hint = t("glossary.tree_hint")
+            self.drag_hint_var.set(self._default_drag_hint)
             self._set_color(self.color_var.get())
+            self._refresh_list(select_idx=self._selected_idx)
+            if self._selected_idx is not None and 0 <= self._selected_idx < len(self.app.whisper_glossary_groups):
+                g = self.app.whisper_glossary_groups[self._selected_idx]
+                g_name = str(g.get("name", "")).strip()
+                g_parent = str(g.get("parent", "")).strip()
+                sc = resolve_glossary_scope(g, self.app.whisper_glossary_groups)
+                self._loading_form = True
+                try:
+                    self.name_var.set(localize_builtin_name("glossary_group", g_name))
+                    self.parent_var.set(
+                        localize_builtin_path("glossary_group", g_parent) if g_parent else t("glossary.top_level")
+                    )
+                    self.scope_lbl_var.set(
+                        tr_text(GLOSSARY_SCOPE_KEY_TO_LABEL.get(sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY]))
+                    )
+                    self.terms_text.delete("1.0", "end")
+                    self.terms_text.insert("1.0", localize_builtin_glossary_terms(str(g.get("terms", ""))))
+                finally:
+                    self._loading_form = False
+                self._reset_form_snapshot()
 
 
 
@@ -678,7 +705,10 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
     def _refresh_parent_choices(self, exclude_path: str = "") -> None:
 
-        opts = [self._TOP_LEVEL_LABEL]
+        top_lbl = t("glossary.top_level")
+        prev_canon = self._get_selected_parent_value()
+        opts = [top_lbl]
+        canon_keys: List[str] = []
 
         for g in self.app.whisper_glossary_groups:
 
@@ -692,15 +722,19 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
                 continue
 
-            if k not in opts:
+            if k not in canon_keys:
 
-                opts.append(k)
+                canon_keys.append(k)
+                opts.append(localize_builtin_path("glossary_group", k))
 
+        self.parent_cb._vtp_i18n_skip = True
         self.parent_cb.configure(values=opts)
 
-        if self.parent_var.get() not in opts:
+        if prev_canon and prev_canon in canon_keys:
+            self.parent_var.set(localize_builtin_path("glossary_group", prev_canon))
+        elif self.parent_var.get() not in opts:
 
-            self.parent_var.set(self._TOP_LEVEL_LABEL)
+            self.parent_var.set(top_lbl)
 
 
 
@@ -708,7 +742,9 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         raw = self.parent_var.get().strip()
 
-        return "" if (not raw or raw == self._TOP_LEVEL_LABEL) else raw
+        if not raw or raw in (self._TOP_LEVEL_LABEL, t("glossary.top_level")):
+            return ""
+        return canonicalize_builtin_path("glossary_group", raw)
 
 
 
@@ -758,7 +794,9 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             enabled = bool(g.get("enabled", True))
 
-            terms = self._split_terms(str(g.get("terms", "")))
+            raw_terms_str = str(g.get("terms", ""))
+            disp_terms_str = localize_builtin_glossary_terms(raw_terms_str)
+            terms = self._split_terms(disp_terms_str)
 
             if enabled:
 
@@ -786,7 +824,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             sc = resolve_glossary_scope(g, self.app.whisper_glossary_groups)
 
-            sc_short = GLOSSARY_SCOPE_SHORT_LABEL.get(sc, "🌐 日常")
+            sc_short = tr_text(GLOSSARY_SCOPE_SHORT_LABEL.get(sc, "🌐 日常"))
 
             iid = str(idx)
 
@@ -798,9 +836,9 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
                 iid=iid,
 
-                text=f"📁 {gname}",
+                text=f"📁 {localize_builtin_name('glossary_group', gname)}",
 
-                values=("☑" if enabled else "☐", sc_short, tr_log(f"{len(terms)} 詞"), preview or "（尚未填入詞彙）"),
+                values=("☑" if enabled else "☐", sc_short, t("glossary.term_count", count=len(terms)), preview or t("glossary.empty_preview")),
 
                 tags=tags,
 
@@ -856,7 +894,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         self._refresh_parent_choices()
 
-        self.prompt_preview_var.set(f"目前共啟用 {total_enabled_terms} 個自訂專有名詞（將自動與本場主播名合併餵給 Whisper）")
+        self.prompt_preview_var.set(tr_text(f"目前共啟用 {total_enabled_terms} 個自訂專有名詞（將自動與本場主播名合併餵給 Whisper）"))
 
         if select_idx is not None and 0 <= select_idx < len(self.app.whisper_glossary_groups):
 
@@ -973,13 +1011,15 @@ class WhisperGlossaryDialog(tk.Toplevel):
             try:
                 self._refresh_parent_choices(exclude_path=format_vod_group_key(g))
 
-                self.name_var.set(g_name)
+                self.name_var.set(localize_builtin_name("glossary_group", g_name))
 
-                self.parent_var.set(g_parent if g_parent else self._TOP_LEVEL_LABEL)
+                self.parent_var.set(
+                    localize_builtin_path("glossary_group", g_parent) if g_parent else t("glossary.top_level")
+                )
 
                 sc = resolve_glossary_scope(g, self.app.whisper_glossary_groups)
 
-                self.scope_lbl_var.set(GLOSSARY_SCOPE_KEY_TO_LABEL.get(sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY]))
+                self.scope_lbl_var.set(tr_text(GLOSSARY_SCOPE_KEY_TO_LABEL.get(sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY])))
 
                 self.match_hint_var.set(str(g.get("match_hint", "")).strip())
 
@@ -989,7 +1029,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
                 self.terms_text.delete("1.0", "end")
 
-                self.terms_text.insert("1.0", str(g.get("terms", "")))
+                self.terms_text.insert("1.0", localize_builtin_glossary_terms(str(g.get("terms", ""))))
             finally:
                 self._loading_form = False
             self._reset_form_snapshot()
@@ -1262,7 +1302,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
                 init_sc = resolve_glossary_scope(pg, self.app.whisper_glossary_groups)
 
-        scope_v = tk.StringVar(value=GLOSSARY_SCOPE_KEY_TO_LABEL.get(init_sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY]))
+        scope_v = tk.StringVar(value=tr_text(GLOSSARY_SCOPE_KEY_TO_LABEL.get(init_sc, GLOSSARY_SCOPE_KEY_TO_LABEL[GLOSSARY_SCOPE_DAILY])))
 
         en_v = tk.BooleanVar(value=True)
 
@@ -1306,7 +1346,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
         def _submit(_e: object = None) -> None:
 
-            nm = name_v.get().strip()
+            nm = canonicalize_builtin_name("glossary_group", name_v.get().strip())
 
             if not nm:
 
@@ -1328,13 +1368,13 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
                 "color": "",
 
-                "scope": GLOSSARY_SCOPE_LABEL_TO_KEY.get(scope_v.get(), GLOSSARY_SCOPE_DAILY),
+                "scope": GLOSSARY_SCOPE_LABEL_TO_KEY.get(to_canonical_zh(scope_v.get()), GLOSSARY_SCOPE_DAILY),
 
                 "match_hint": hint_v.get().strip(),
 
                 "enabled": bool(en_v.get()),
 
-                "terms": terms_v.get().strip(),
+                "terms": canonicalize_builtin_glossary_terms(terms_v.get().strip()),
 
             }
 
@@ -1666,7 +1706,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
     def _add_group(self) -> bool:
 
-        name = self.name_var.get().strip()
+        name = canonicalize_builtin_name("glossary_group", self.name_var.get().strip())
 
         parent = self._get_selected_parent_value()
 
@@ -1682,7 +1722,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             return False
 
-        terms = self.terms_text.get("1.0", "end-1c").strip()
+        terms = canonicalize_builtin_glossary_terms(self.terms_text.get("1.0", "end-1c").strip())
 
         new_entry: dict[str, Any] = {
 
@@ -1692,7 +1732,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             "color": self.color_var.get().strip(),
 
-            "scope": GLOSSARY_SCOPE_LABEL_TO_KEY.get(self.scope_lbl_var.get(), GLOSSARY_SCOPE_DAILY),
+            "scope": GLOSSARY_SCOPE_LABEL_TO_KEY.get(to_canonical_zh(self.scope_lbl_var.get()), GLOSSARY_SCOPE_DAILY),
 
             "match_hint": self.match_hint_var.get().strip(),
 
@@ -1758,7 +1798,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             return False
 
-        name = self.name_var.get().strip()
+        name = canonicalize_builtin_name("glossary_group", self.name_var.get().strip())
 
         new_parent = self._get_selected_parent_value()
 
@@ -1784,7 +1824,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             return False
 
-        terms = self.terms_text.get("1.0", "end-1c").strip()
+        terms = canonicalize_builtin_glossary_terms(self.terms_text.get("1.0", "end-1c").strip())
 
         updated: dict[str, Any] = {
 
@@ -1794,7 +1834,7 @@ class WhisperGlossaryDialog(tk.Toplevel):
 
             "color": self.color_var.get().strip(),
 
-            "scope": GLOSSARY_SCOPE_LABEL_TO_KEY.get(self.scope_lbl_var.get(), GLOSSARY_SCOPE_DAILY),
+            "scope": GLOSSARY_SCOPE_LABEL_TO_KEY.get(to_canonical_zh(self.scope_lbl_var.get()), GLOSSARY_SCOPE_DAILY),
 
             "match_hint": self.match_hint_var.get().strip(),
 

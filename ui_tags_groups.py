@@ -4,8 +4,15 @@ from __future__ import annotations
 
 import tkinter as tk
 from ui_theme import bind_tree_standard_shortcuts, create_scrollable_readonly_text, enable_drag_multi_select
-from i18n import tr_log, t
-from i18n import tr_text
+from i18n import (
+    canonicalize_builtin_name,
+    canonicalize_builtin_path,
+    localize_builtin_name,
+    localize_builtin_path,
+    t,
+    tr_log,
+    tr_text,
+)
 
 from models import (
     VOD_GROUP_PALETTE,
@@ -845,6 +852,20 @@ class VodGroupManagerDialog(tk.Toplevel):
     def refresh_i18n(self) -> None:
         if self.winfo_exists():
             self._set_color(self.color_var.get())
+            self._refresh_list(select_idx=self._selected_idx)
+            if self._selected_idx is not None and 0 <= self._selected_idx < len(self.app.vod_groups):
+                g = self.app.vod_groups[self._selected_idx]
+                g_name = str(g.get("name", "")).strip()
+                g_parent = str(g.get("parent", "")).strip()
+                self._loading_form = True
+                try:
+                    self.name_var.set(localize_builtin_name("vod_group", g_name))
+                    self.parent_var.set(
+                        localize_builtin_path("vod_group", g_parent) if g_parent else t("glossary.top_level")
+                    )
+                finally:
+                    self._loading_form = False
+                self._reset_form_snapshot()
 
     def _pick_custom_color(self) -> None:
         init_c = self.color_var.get().strip() or "#dbeafe"
@@ -858,22 +879,31 @@ class VodGroupManagerDialog(tk.Toplevel):
         return candidate_path == ancestor_path or candidate_path.startswith(ancestor_path + VOD_GROUP_SEP)
 
     def _refresh_parent_choices(self, exclude_path: str = "") -> None:
-        opts = [self._TOP_LEVEL_LABEL]
+        top_lbl = t("glossary.top_level")
+        prev_canon = self._get_selected_parent_value()
+        opts = [top_lbl]
+        canon_keys: List[str] = []
         for g in self.app.vod_groups:
             k = format_vod_group_key(g)
             if not k:
                 continue
             if exclude_path and self._is_descendant_or_self(k, exclude_path):
                 continue
-            if k not in opts:
-                opts.append(k)
+            if k not in canon_keys:
+                canon_keys.append(k)
+                opts.append(localize_builtin_path("vod_group", k))
+        self.parent_cb._vtp_i18n_skip = True
         self.parent_cb.configure(values=opts)
-        if self.parent_var.get() not in opts:
-            self.parent_var.set(self._TOP_LEVEL_LABEL)
+        if prev_canon and prev_canon in canon_keys:
+            self.parent_var.set(localize_builtin_path("vod_group", prev_canon))
+        elif self.parent_var.get() not in opts:
+            self.parent_var.set(top_lbl)
 
     def _get_selected_parent_value(self) -> str:
         raw = self.parent_var.get().strip()
-        return "" if (not raw or raw == self._TOP_LEVEL_LABEL) else raw
+        if not raw or raw in (self._TOP_LEVEL_LABEL, t("glossary.top_level")):
+            return ""
+        return canonicalize_builtin_path("vod_group", raw)
 
     def _all_folder_iids(self) -> List[str]:
         result: List[str] = []
@@ -927,13 +957,13 @@ class VodGroupManagerDialog(tk.Toplevel):
                 gkey = format_vod_group_key(g)
                 own_bg = str(g.get("color", "")).strip()
                 bg = own_bg or resolve_vod_group_color(gkey, self.app.vod_groups)
-                text_lbl = f"📁 {gname}"
+                text_lbl = f"📁 {localize_builtin_name('vod_group', gname)}"
                 tags: tuple[str, ...] = ()
                 if bg:
                     tag = f"g_{idx}"
                     self.tree.tag_configure(tag, background=bg, foreground=_pick_contrast_fg(bg))
                     tags = (tag,)
-                col_lbl = own_bg if own_bg else ("跟隨母色" if bg else "透明")
+                col_lbl = own_bg if own_bg else (tr_text("跟隨母色") if bg else t("dyn.transparent"))
                 self.tree.insert(
                     parent_iid,
                     "end",
@@ -961,8 +991,8 @@ class VodGroupManagerDialog(tk.Toplevel):
                         "",
                         "end",
                         iid=iid,
-                        text=f"📁 {gname}",
-                        values=(g.get("keywords", ""), tr_log(bg if bg else "透明")),
+                        text=f"📁 {localize_builtin_name('vod_group', gname)}",
+                        values=(g.get("keywords", ""), bg if bg else t("dyn.transparent")),
                         tags=tags,
                         open=True,
                     )
@@ -1099,8 +1129,10 @@ class VodGroupManagerDialog(tk.Toplevel):
             self._loading_form = True
             try:
                 self._refresh_parent_choices(exclude_path=g_key)
-                self.name_var.set(g_name)
-                self.parent_var.set(g_parent if g_parent else self._TOP_LEVEL_LABEL)
+                self.name_var.set(localize_builtin_name("vod_group", g_name))
+                self.parent_var.set(
+                    localize_builtin_path("vod_group", g_parent) if g_parent else t("glossary.top_level")
+                )
                 self.keywords_var.set(g.get("keywords", ""))
                 self._set_color(str(g.get("color", "")).strip())
             finally:
@@ -1462,7 +1494,7 @@ class VodGroupManagerDialog(tk.Toplevel):
         self.app.log(tr_log(f"[自動分類] {msg}"))
 
     def _add_group(self) -> bool:
-        name = self.name_var.get().strip()
+        name = canonicalize_builtin_name("vod_group", self.name_var.get().strip())
         parent = self._get_selected_parent_value()
         if not name:
             messagebox.showwarning(tr_log("提示"), tr_log("請輸入資料夾名稱（例如：主播、冰霧、快打旋風6、日語歌回）。"), parent=self)
@@ -1505,7 +1537,7 @@ class VodGroupManagerDialog(tk.Toplevel):
         if self._selected_idx is None or not (0 <= self._selected_idx < len(self.app.vod_groups)):
             messagebox.showinfo(tr_log("提示"), tr_log("請先在上方樹狀清單點選一個要修改的資料夾。"), parent=self)
             return False
-        new_name = self.name_var.get().strip()
+        new_name = canonicalize_builtin_name("vod_group", self.name_var.get().strip())
         new_parent = self._get_selected_parent_value()
         if not new_name:
             messagebox.showwarning(tr_log("提示"), tr_log("資料夾名稱不可空白。"), parent=self)
@@ -1705,7 +1737,8 @@ class VodTagsEditDialog(tk.Toplevel):
             for name in items:
                 v = tk.BooleanVar(value=(name in checked_set))
                 vars_map[name] = v
-                tv.insert("", "end", iid=name, values=("☑" if v.get() else "☐", name))
+                disp_name = localize_builtin_name("tag", name) if col_idx == 1 else name
+                tv.insert("", "end", iid=name, values=("☑" if v.get() else "☐", disp_name))
 
             drag_anchor: List[Optional[str]] = [None]
 
@@ -1778,6 +1811,8 @@ class VodTagsEditDialog(tk.Toplevel):
                 if new_n is None:
                     return
                 new_n = new_n.strip()
+                if col_idx == 1:
+                    new_n = canonicalize_builtin_name("tag", new_n)
                 if not new_n or new_n == old_n:
                     return
                 if new_n in vars_map:
@@ -1795,7 +1830,8 @@ class VodTagsEditDialog(tk.Toplevel):
                 var = vars_map.pop(old_n)
                 vars_map[new_n] = var
                 tv.delete(old_n)
-                tv.insert("", idx_pos, iid=new_n, values=("☑" if var.get() else "☐", new_n))
+                disp_new = localize_builtin_name("tag", new_n) if col_idx == 1 else new_n
+                tv.insert("", idx_pos, iid=new_n, values=("☑" if var.get() else "☐", disp_new))
                 tv.selection_set(new_n)
                 self._remap_initial_snapshot_label(col_idx, old_n, new_n)
                 self._update_dirty_state()
@@ -1836,7 +1872,7 @@ class VodTagsEditDialog(tk.Toplevel):
             def _quick_add(_ev: object = None) -> str:
                 added = False
                 for ex in self._split_extras(extra_var.get()):
-                    target_name = ex
+                    target_name = canonicalize_builtin_name("tag", ex) if col_idx == 1 else ex
                     if target_name not in vars_map:
                         sim = find_similar_tag(target_name, list(vars_map.keys()), threshold=0.8)
                         if sim is not None:
@@ -1849,7 +1885,8 @@ class VodTagsEditDialog(tk.Toplevel):
                     if target_name not in vars_map:
                         v = tk.BooleanVar(value=True)
                         vars_map[target_name] = v
-                        tv.insert("", "end", iid=target_name, values=("☑", target_name))
+                        disp_target = localize_builtin_name("tag", target_name) if col_idx == 1 else target_name
+                        tv.insert("", "end", iid=target_name, values=("☑", disp_target))
                         tv.see(target_name)
                         added = True
                     else:
@@ -1908,6 +1945,16 @@ class VodTagsEditDialog(tk.Toplevel):
         self.bind("<Escape>", self._request_close)
         if hasattr(self.app, "_fit_dialog_to_content"):
             self.app._fit_dialog_to_content(self, min_w=740, max_w=920, min_h=520, max_h=680)
+
+    def refresh_i18n(self) -> None:
+        """語系切換時即時更新內建類型標籤的顯示名稱（不變動底層 Canonical Key）。"""
+        if not self.winfo_exists():
+            return
+        tv = getattr(self, "_tag_tree", None)
+        if tv is not None:
+            for iid in tv.get_children():
+                chk = "☑" if bool(self.tag_vars.get(iid).get()) else "☐" if iid in self.tag_vars else "☐"
+                tv.item(iid, values=(chk, localize_builtin_name("tag", iid)))
 
     def _remap_initial_snapshot_label(self, col_idx: int, old_name: str, new_name: Optional[str]) -> None:
         if not hasattr(self, "_initial_snapshot"):

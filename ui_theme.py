@@ -789,7 +789,17 @@ def style_tk_widget_tree(root: tk.Misc, palette: Dict[str, Any]) -> None:
             cls = w.winfo_class()
         except Exception:
             return
-        next_inside_card = inside_card or (cls in ("TLabelframe", "Labelframe"))
+        cur_style = ""
+        if cls in ("TFrame", "TLabel", "TCheckbutton", "TRadiobutton"):
+            try:
+                cur_style = str(w.cget("style") or "")
+            except Exception:
+                cur_style = ""
+        next_inside_card = (
+            inside_card
+            or (cls in ("TLabelframe", "Labelframe"))
+            or (cls == "TFrame" and cur_style == "Card.TFrame")
+        )
         try:
             if cls in ("Tk", "Toplevel"):
                 w.configure(bg=bg)
@@ -798,6 +808,15 @@ def style_tk_widget_tree(root: tk.Misc, palette: Dict[str, Any]) -> None:
                 w.configure(bg=card if inside_card else bg)
             elif cls == "Labelframe":
                 w.configure(bg=card, fg=fg, highlightbackground=border, highlightthickness=1, bd=0)
+            elif cls == "TFrame":
+                if inside_card and cur_style in ("", "TFrame"):
+                    w.configure(style="CardInner.TFrame")
+            elif cls == "TCheckbutton":
+                if inside_card and cur_style in ("", "TCheckbutton"):
+                    w.configure(style="Card.TCheckbutton")
+            elif cls == "TRadiobutton":
+                if inside_card and cur_style in ("", "TRadiobutton"):
+                    w.configure(style="Card.TRadiobutton")
             elif cls == "Label":
                 # 保留明確標記的狀態範例色塊（如表格批次狀態圖例）不覆寫底色與字色
                 if getattr(w, "_vtp_keep_colors", False):
@@ -901,6 +920,15 @@ def style_tk_widget_tree(root: tk.Misc, palette: Dict[str, Any]) -> None:
                     selectcolor=input_bg,
                 )
             elif cls == "TLabel":
+                if inside_card:
+                    if cur_style in ("", "TLabel"):
+                        w.configure(style="Card.TLabel")
+                    elif cur_style == "Muted.TLabel":
+                        w.configure(style="CardMuted.TLabel")
+                    elif cur_style == "SectionTitle.TLabel":
+                        w.configure(style="CardSectionTitle.TLabel")
+                    elif cur_style == "Accent.TLabel":
+                        w.configure(style="CardAccent.TLabel")
                 cur_fg = str(w.cget("foreground") or "").lower()
                 if cur_fg in ("#555", "#555555", "#666", "#666666", "#777", "#777777", "#888", "gray", "grey"):
                     w.configure(foreground=muted, font=FONT_MUTED)
@@ -965,6 +993,7 @@ def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]
     # Frame 與卡片容器
     style.configure("TFrame", background=p["bg"])
     style.configure("Card.TFrame", background=p["card"], relief="flat", borderwidth=1)
+    style.configure("CardInner.TFrame", background=p["card"], relief="flat", borderwidth=0)
     style.configure(
         "TLabelframe",
         background=p["card"],
@@ -987,8 +1016,11 @@ def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]
     style.configure("TLabel", background=p["bg"], foreground=p["fg"], font=FONT_BODY)
     style.configure("Card.TLabel", background=p["card"], foreground=p["fg"], font=FONT_BODY)
     style.configure("SectionTitle.TLabel", background=p["bg"], foreground=p["fg"], font=FONT_TITLE)
+    style.configure("CardSectionTitle.TLabel", background=p["card"], foreground=p["fg"], font=FONT_TITLE)
     style.configure("Muted.TLabel", background=p["bg"], foreground=p["muted"], font=FONT_MUTED)
+    style.configure("CardMuted.TLabel", background=p["card"], foreground=p["muted"], font=FONT_MUTED)
     style.configure("Accent.TLabel", background=p["bg"], foreground=p["accent"], font=FONT_BODY_BOLD)
+    style.configure("CardAccent.TLabel", background=p["card"], foreground=p["accent"], font=FONT_BODY_BOLD)
 
     # Notebook 分頁頁籤
     style.configure(
@@ -1215,6 +1247,20 @@ def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]
         indicatorcolor=[("selected", p["accent"]), ("active", p["secondary_hover"])],
         foreground=[("disabled", p["muted"])],
     )
+    style.configure(
+        "Card.TCheckbutton",
+        background=p["card"],
+        foreground=p["fg"],
+        indicatorcolor=p["input_bg"],
+        indicatorrelief="solid",
+        font=FONT_BODY,
+        padding=(2, 2),
+    )
+    style.map(
+        "Card.TCheckbutton",
+        indicatorcolor=[("selected", p["accent"]), ("active", p["secondary_hover"])],
+        foreground=[("disabled", p["muted"])],
+    )
 
     style.configure(
         "TRadiobutton",
@@ -1226,6 +1272,18 @@ def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]
     )
     style.map(
         "TRadiobutton",
+        indicatorcolor=[("selected", p["accent"])],
+    )
+    style.configure(
+        "Card.TRadiobutton",
+        background=p["card"],
+        foreground=p["fg"],
+        indicatorcolor=p["input_bg"],
+        font=FONT_BODY,
+        padding=(2, 2),
+    )
+    style.map(
+        "Card.TRadiobutton",
         indicatorcolor=[("selected", p["accent"])],
     )
 
@@ -1442,11 +1500,11 @@ def create_scrollable_readonly_text(
 ) -> Tuple[ttk.Frame, tk.Text, ttk.Scrollbar]:
     """建立含垂直捲軸、自動換行與元件區域滑鼠滾輪支援的唯讀 Text 清單容器（不綁全域 bind_all，無事件洩漏）。"""
     outer = ttk.Frame(parent)
-    raw = str(text or "")
+    raw = str(text or "").rstrip("\r\n")
     est_lines = 0
     for ln in raw.splitlines() or [""]:
         est_lines += max(1, (len(ln) + max(1, width - 8) - 1) // max(1, width - 8))
-    visible_lines = max(min_lines, min(max_lines, est_lines + 1))
+    visible_lines = max(min_lines, min(max_lines, est_lines))
 
     txt = tk.Text(
         outer,

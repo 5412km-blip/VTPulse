@@ -15,10 +15,20 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 try:
-    from i18n import t as _i18n_t
+    from i18n import (
+        canonicalize_builtin_name as _i18n_canon_builtin,
+        localize_builtin_name as _i18n_loc_builtin,
+        t as _i18n_t,
+    )
 except Exception:
     def _i18n_t(key: str, **kwargs: Any) -> str:  # type: ignore[misc]
         return key.format(**kwargs) if kwargs else key
+
+    def _i18n_loc_builtin(_cat: str, raw: str, **_kw: Any) -> str:  # type: ignore[misc]
+        return raw
+
+    def _i18n_canon_builtin(_cat: str, raw: str) -> str:  # type: ignore[misc]
+        return raw
 
 from PySide6.QtCore import QEvent, QObject, QRectF, QSizeF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QWheelEvent
@@ -1132,9 +1142,9 @@ class QtTrimWindow(QMainWindow):
         aux_row = QHBoxLayout()
         aux_row.setSpacing(6)
         self.btn_undo = self._mk_btn("↶ 復原", self._undo)
-        self.btn_undo.setToolTip("復原上一個步驟（Ctrl+Z）")
+        self.btn_undo.setToolTip(_i18n_t("trim_qt.tip_undo"))
         self.btn_redo = self._mk_btn("↷ 重做", self._redo)
-        self.btn_redo.setToolTip("取消復原／重做（Ctrl+Y 或 Ctrl+Shift+Z）")
+        self.btn_redo.setToolTip(_i18n_t("trim_qt.tip_redo"))
         aux_row.addWidget(self.btn_undo)
         aux_row.addWidget(self.btn_redo)
         self._sync_undo_redo_buttons()
@@ -1152,7 +1162,7 @@ class QtTrimWindow(QMainWindow):
         aux_row.addWidget(self.btn_open_screenshots)
 
         aux_row.addSpacing(10)
-        aux_row.addWidget(QLabel("倍速："))
+        aux_row.addWidget(QLabel(_i18n_t("trim_qt.lbl_speed")))
         self.rate_combo = QComboBox()
         self.rate_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.rate_combo.setMinimumWidth(68)
@@ -1163,7 +1173,7 @@ class QtTrimWindow(QMainWindow):
         aux_row.addWidget(self.rate_combo)
 
         aux_row.addSpacing(8)
-        aux_row.addWidget(QLabel("音量："))
+        aux_row.addWidget(QLabel(_i18n_t("trim_qt.lbl_volume")))
         self.vol_slider = QSlider(Qt.Orientation.Horizontal)
         self.vol_slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.vol_slider.setRange(0, 100)
@@ -1173,20 +1183,20 @@ class QtTrimWindow(QMainWindow):
         aux_row.addWidget(self.vol_slider)
 
         aux_row.addStretch(1)
-        self.status_lbl = QLabel("就緒（Qt6 硬體加速 60fps）")
+        self.status_lbl = QLabel(_i18n_t("trim_qt.status_ready"))
         self.status_lbl.setStyleSheet("color: #facc15; font-size: 12px;")
         aux_row.addWidget(self.status_lbl)
         root.addLayout(aux_row)
 
         # 6. 快捷鍵方案與底部套用列
         bottom_row = QHBoxLayout()
-        bottom_row.addWidget(QLabel("快捷鍵方案："))
+        bottom_row.addWidget(QLabel(_i18n_t("trim_qt.lbl_preset")))
         self.preset_combo = QComboBox()
         self.preset_combo.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         for name in ALL_PRESET_NAMES:
-            self.preset_combo.addItem(name)
+            self.preset_combo.addItem(_i18n_loc_builtin("shortcut_preset", name), name)
         if self.shortcut_preset in ALL_PRESET_NAMES:
-            self.preset_combo.setCurrentText(self.shortcut_preset)
+            self.preset_combo.setCurrentText(_i18n_loc_builtin("shortcut_preset", self.shortcut_preset))
         self.preset_combo.currentTextChanged.connect(self._on_preset_changed)
         bottom_row.addWidget(self.preset_combo)
 
@@ -1454,7 +1464,7 @@ class QtTrimWindow(QMainWindow):
             self.preset_combo.blockSignals(True)
             try:
                 if PRESET_CUSTOM in ALL_PRESET_NAMES:
-                    self.preset_combo.setCurrentText(PRESET_CUSTOM)
+                    self.preset_combo.setCurrentText(_i18n_loc_builtin("shortcut_preset", PRESET_CUSTOM))
             finally:
                 self.preset_combo.blockSignals(False)
         self._sync_shortcut_ui()
@@ -1518,7 +1528,7 @@ class QtTrimWindow(QMainWindow):
             self._refresh_video_preview(cur_pos_ms, resume_playing=was_playing)
 
     def _on_preset_changed(self, preset_name: str) -> None:
-        self.shortcut_preset = preset_name
+        self.shortcut_preset = _i18n_canon_builtin("shortcut_preset", preset_name)
         self._shortcuts_modified = (
             self.shortcut_preset != self._initial_shortcut_preset
             or dict(self.custom_shortcuts) != self._initial_custom_shortcuts
@@ -1781,7 +1791,7 @@ class QtTrimWindow(QMainWindow):
         s = self.end_sec
         e = min(self.video_dur, self.end_sec + 5.0)
         if e <= s + 0.1:
-            self.status_lbl.setText("已達影片結尾，結束點後方沒有更多畫面。")
+            self.status_lbl.setText(_i18n_t("trim_qt.end_of_video"))
             return
         if e > self.view_end:
             self.view_end = min(self.video_dur, e + 5.0)
@@ -1806,7 +1816,7 @@ class QtTrimWindow(QMainWindow):
 
     def _undo(self) -> None:
         if not self._undo_stack:
-            self.status_lbl.setText("沒有可復原的步驟")
+            self.status_lbl.setText(_i18n_t("trim_qt.no_undo"))
             return
         prev_s, prev_e = self._undo_stack.pop()
         cur_snap = (round(self.start_sec, 4), round(self.end_sec, 4))
@@ -1823,7 +1833,7 @@ class QtTrimWindow(QMainWindow):
 
     def _redo(self) -> None:
         if not self._redo_stack:
-            self.status_lbl.setText("沒有可重做的步驟")
+            self.status_lbl.setText(_i18n_t("trim_qt.no_redo"))
             return
         next_s, next_e = self._redo_stack.pop()
         cur_snap = (round(self.start_sec, 4), round(self.end_sec, 4))

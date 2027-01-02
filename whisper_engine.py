@@ -2275,29 +2275,40 @@ def detect_whisper_capabilities(
     cli_path = find_default_ggml_cli(custom_cli)
     ggml_model = find_default_ggml_model(custom_ggml_model)
 
+    summary_key = ""
+    summary_kwargs: Dict[str, Any] = {}
     if device == "cpu" and has_fw:
-        summary = t("whisper.device_cpu_fw_summary")
+        summary_key = "whisper.device_cpu_fw_summary"
+        summary = t(summary_key)
         recommended = ENGINE_FASTER_WHISPER
     elif device == "cpu" and has_oai:
-        summary = t("whisper.device_cpu_oai_summary")
+        summary_key = "whisper.device_cpu_oai_summary"
+        summary = t(summary_key)
         recommended = ENGINE_OPENAI_WHISPER
     elif device == "cpu":
-        summary = t("whisper.device_cpu_missing_summary")
+        summary_key = "whisper.device_cpu_missing_summary"
+        summary = t(summary_key)
         recommended = ENGINE_AUTO
     elif has_fw and (has_cuda or device == "cuda"):
-        summary = "偵測到 NVIDIA CUDA + faster-whisper（自動使用 GPU float16 最高速加速）"
+        summary_key = "whisper.hw_cuda_fw_summary"
+        summary = t(summary_key)
         recommended = ENGINE_FASTER_WHISPER
     elif cli_path is not None and ggml_model is not None:
-        summary = f"偵測到本機 GGML 引擎 ({cli_path.name}) + {ggml_model.name}（支援 AMD / Intel / NVIDIA 跨顯卡加速）"
+        summary_key = "whisper.hw_ggml_summary"
+        summary_kwargs = {"cli": cli_path.name, "model": ggml_model.name}
+        summary = t(summary_key, **summary_kwargs)
         recommended = ENGINE_WHISPER_CPP
     elif has_fw:
-        summary = f"偵測到 faster-whisper（無 NVIDIA 獨顯，自動使用 CPU int8 多核心；若為 AMD/Intel 顯卡可填本機 GGML CLI）"
+        summary_key = "whisper.hw_cpu_fw_summary"
+        summary = t(summary_key)
         recommended = ENGINE_FASTER_WHISPER
     elif has_oai:
-        summary = "偵測到 openai-whisper（標準備援模式）"
+        summary_key = "whisper.hw_oai_summary"
+        summary = t(summary_key)
         recommended = ENGINE_OPENAI_WHISPER
     else:
-        summary = "尚未安裝 faster-whisper，也未設定本機 whisper-cli.exe（請安裝 requirements-whisper.txt 或指定本機 GGML 工具）"
+        summary_key = "whisper.hw_missing_summary"
+        summary = t(summary_key)
         recommended = ENGINE_AUTO
 
     return {
@@ -2309,6 +2320,8 @@ def detect_whisper_capabilities(
         "cohere": detect_cohere_capabilities(),
         "recommended": recommended,
         "summary": summary,
+        "summary_key": summary_key,
+        "summary_kwargs": summary_kwargs,
     }
 
 

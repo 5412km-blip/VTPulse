@@ -816,8 +816,12 @@ from i18n import (
     UI_LANGUAGE_LABELS,
     UI_LANGUAGE_LABEL_TO_CODE,
     apply_i18n_to_widget_tree,
+    canonicalize_builtin_name,
+    canonicalize_builtin_path,
     detect_default_ui_language,
     get_language,
+    localize_builtin_name,
+    localize_builtin_path,
     normalize_language_code,
     normalize_song_split_code,
     parse_startup_language_from_argv,
@@ -1711,7 +1715,7 @@ class ClipperApp(tk.Tk):
                             else:
                                 self.transcript_cache = loaded
                             cache_cnt = len(self.transcript_cache)
-                        self.log(tr_log(f"[快取] 已載入 {cache_cnt} 筆本機 Whisper 逐字稿快取。"))
+                        self.log(t("log.loaded_whisper_cache", count=cache_cnt))
                     _safe_after0(_apply_cache)
             except Exception as exc:
                 _safe_after0(lambda e=sanitize_cdp_log_text(exc): self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{e}")))
@@ -2114,7 +2118,7 @@ class ClipperApp(tk.Tk):
         self.sub_var.trace_add("write", lambda *_: self._sync_ui_button_states())
         self.out_dir_var = tk.StringVar(value=str((Path(__file__).resolve().parent / "clips").resolve()))
         self.vod_title_var = tk.StringVar()
-        self.asset_status_var = tk.StringVar(value="（選擇直播影片後將自動配對同資料夾彈幕與字幕；無彈幕時自動使用音軌突波）")
+        self.asset_status_var = tk.StringVar(value=t("tab1.asset_status_default"))
 
         ttk.Label(src_frame, text="直播影片 (.mp4)：").grid(row=0, column=0, sticky="e", padx=6, pady=4)
         ttk.Entry(src_frame, textvariable=self.video_var, width=72).grid(row=0, column=1, sticky="ew", padx=4, pady=4)
@@ -3563,7 +3567,7 @@ class ClipperApp(tk.Tk):
                 disp_name = f"[{fkey}] {p.name}"
             else:
                 disp_name = p.name if p and p.name else "-"
-            disp_status = t("tab4.status_moved_tab1") if status == TAB4_MOVED_TO_TAB1_STATUS else status
+            disp_status = t("tab4.status_moved_tab1") if status == TAB4_MOVED_TO_TAB1_STATUS else tr_text(status)
             tree.insert(
                 "",
                 "end",
@@ -4449,11 +4453,36 @@ class ClipperApp(tk.Tk):
         except Exception:
             pass
         try:
+            self._refresh_asset_status_i18n()
+        except Exception:
+            pass
+        try:
+            self._sync_srt_engine_ui_states()
+        except Exception:
+            pass
+        try:
+            self._refresh_srt_hw_info_i18n()
+        except Exception:
+            pass
+        try:
+            for _sv_name in ("bridge_video_quality_var", "tab1_asr_engine_lbl_var", "tab1_temp_asr_engine_lbl_var"):
+                _sv = getattr(self, _sv_name, None)
+                if _sv is not None:
+                    _cur = str(_sv.get() or "")
+                    if _cur:
+                        _new = tr_text(to_canonical_zh(_cur))
+                        if _new != _cur:
+                            _sv.set(_new)
+        except Exception:
+            pass
+        try:
             for scope, panel_attr in (("video", "generic_folder_panel"), ("image", "media_folder_panel")):
                 panel = getattr(self, panel_attr, None)
                 if panel is not None and hasattr(panel, "refresh_i18n"):
                     panel.refresh_i18n()
                 self._refresh_media_target_folder_combo(scope)
+            self._render_filtered_media_history_tree("generic")
+            self._render_filtered_media_history_tree("media")
         except Exception:
             pass
         try:
@@ -7302,7 +7331,7 @@ class ClipperApp(tk.Tk):
         ttk.Button(r1b, text="📖 專名詞庫（含翻譯對照）", command=self.open_whisper_glossary_dialog).pack(side="right")
 
         self.srt_engine_hint_var = tk.StringVar(
-            value="提示：Cohere Transcribe 2（2B / 450M Nano）為選配隔離引擎，已開放全語系直跑；未安裝或執行期例外時將自動退回 Whisper。"
+            value=t("asr.hint_cohere_init")
         )
         self.srt_engine_hint_lbl = ttk.Label(
             cfg_frame,
@@ -7473,15 +7502,8 @@ class ClipperApp(tk.Tk):
                 if not self.winfo_exists():
                     return
                 self._cuda_runtime_status = status
-                suffix = ""
-                if status:
-                    if status.get("has_nvidia") and status.get("runtime_ready"):
-                        suffix = " — " + t("cuda_runtime.status_ready")
-                    elif status.get("has_nvidia"):
-                        suffix = " — " + t("cuda_runtime.status_missing")
-                    else:
-                        suffix = " — " + t("cuda_runtime.status_no_gpu")
-                self.srt_hw_info_var.set(str(caps.get("summary", "")) + suffix)
+                self._last_whisper_caps = caps
+                self._refresh_srt_hw_info_i18n()
                 self._update_cuda_runtime_widgets(status)
                 if not self.srt_ggml_cli_var.get().strip() and caps.get("ggml_cli"):
                     self.srt_ggml_cli_var.set(str(caps["ggml_cli"]))
@@ -7491,6 +7513,29 @@ class ClipperApp(tk.Tk):
                 pass
 
         self._run_in_thread(_bg)
+
+    def _refresh_srt_hw_info_i18n(self) -> None:
+        if not hasattr(self, "srt_hw_info_var"):
+            return
+        caps = getattr(self, "_last_whisper_caps", None)
+        status = getattr(self, "_cuda_runtime_status", None)
+        if not isinstance(caps, dict):
+            return
+        skey = str(caps.get("summary_key") or "").strip()
+        if skey:
+            skw = caps.get("summary_kwargs") if isinstance(caps.get("summary_kwargs"), dict) else {}
+            base_summary = t(skey, **skw)
+        else:
+            base_summary = tr_log(str(caps.get("summary", "")))
+        suffix = ""
+        if status:
+            if status.get("has_nvidia") and status.get("runtime_ready"):
+                suffix = " — " + t("cuda_runtime.status_ready")
+            elif status.get("has_nvidia"):
+                suffix = " — " + t("cuda_runtime.status_missing")
+            else:
+                suffix = " — " + t("cuda_runtime.status_no_gpu")
+        self.srt_hw_info_var.set(base_summary + suffix)
 
     def _update_cuda_runtime_widgets(self, status: Optional[dict[str, Any]]) -> None:
         """Refresh both persistent one-click entry points on the Tk main thread."""
@@ -8266,11 +8311,22 @@ class ClipperApp(tk.Tk):
 
         status_var = tk.StringVar(value="")
         status_lbl = ttk.Label(box, textvariable=status_var, wraplength=440, justify="left")
-        status_lbl.pack(anchor="w", fill="x", pady=(0, 4))
 
         prog_var = tk.DoubleVar(value=0.0)
         prog_bar = ttk.Progressbar(box, variable=prog_var, maximum=100.0, mode="determinate")
         prog_bar.pack(fill="x", pady=(0, 4))
+
+        def _set_status(text: str) -> None:
+            clean = str(text or "").strip()
+            status_var.set(clean)
+            if not status_lbl.winfo_exists():
+                return
+            if clean:
+                if not status_lbl.winfo_manager():
+                    status_lbl.pack(anchor="w", fill="x", pady=(0, 4), before=prog_bar)
+            else:
+                if status_lbl.winfo_manager():
+                    status_lbl.pack_forget()
 
         cancel_evt = threading.Event()
         installing_flag = [False]
@@ -8285,14 +8341,14 @@ class ClipperApp(tk.Tk):
                 return
             installing_flag[0] = True
             install_btn.configure(state="disabled")
-            status_var.set(t("env_check.diar_installing"))
+            _set_status(t("env_check.diar_installing"))
 
             def _pcb(pct: float, msg: str) -> None:
                 def _ui() -> None:
                     if not dlg.winfo_exists():
                         return
                     if msg:
-                        status_var.set(msg)
+                        _set_status(msg)
                     if pct < 0.0:
                         prog_bar.configure(mode="indeterminate")
                         prog_bar.start(12)
@@ -8334,12 +8390,12 @@ class ClipperApp(tk.Tk):
                     prog_bar.configure(mode="determinate")
                     if ok:
                         prog_var.set(100.0)
-                        status_var.set(f"✓ {msg}")
+                        _set_status(f"✓ {msg}")
                         self._srt_log(t("diar.log_tag_msg", msg=msg))
                         self.after(600, lambda: dlg.destroy() if dlg.winfo_exists() else None)
                     else:
                         install_btn.configure(state="normal")
-                        status_var.set(msg)
+                        _set_status(msg)
 
                 try:
                     self.after(0, _done)
@@ -8428,26 +8484,18 @@ class ClipperApp(tk.Tk):
         if hasattr(self, "srt_engine_hint_var") and hasattr(self, "srt_engine_hint_lbl"):
             cur_mdl = self.srt_model_var.get().strip() if hasattr(self, "srt_model_var") else "large-v3-turbo"
             if is_cohere and lang_code == "yue":
-                self.srt_engine_hint_var.set(
-                    tr_log("⚠️ Cohere Transcribe 2 不支援「粵語 (yue)」辨識：執行時將自動退回 Whisper（輸出翻譯勾選「粵語」不受影響）。")
-                )
+                self.srt_engine_hint_var.set(t("asr.hint_cohere_no_yue"))
                 self.srt_engine_hint_lbl.configure(foreground="#b45309")
             elif eng_key == "cohere_transcribe_2b":
-                ready_s = "✅ 已就緒" if self._is_cohere_variant_ready(eng_key) else "尚未安裝"
-                self.srt_engine_hint_var.set(
-                    tr_log(f"🏆 極致字準（{ready_s}）：英文與快語速口語辨識最強、標點最自然；速度較慢，適合追求極少錯字的精華。")
-                )
+                ready_s = t("asr.status_ready") if self._is_cohere_variant_ready(eng_key) else t("asr.status_not_installed")
+                self.srt_engine_hint_var.set(t("asr.hint_cohere_2b", status=ready_s))
                 self.srt_engine_hint_lbl.configure(foreground="#1a5fb4")
             elif eng_key == "cohere_transcribe_nano":
-                ready_s = "✅ 已就緒" if self._is_cohere_variant_ready(eng_key) else "尚未安裝"
-                self.srt_engine_hint_var.set(
-                    tr_log(f"🪶 輕量版 Cohere（{ready_s}）：較省顯存；若顯卡 >= 8GB 建議直接選 2B（速度相近但字準更高）。")
-                )
+                ready_s = t("asr.status_ready") if self._is_cohere_variant_ready(eng_key) else t("asr.status_not_installed")
+                self.srt_engine_hint_var.set(t("asr.hint_cohere_nano", status=ready_s))
                 self.srt_engine_hint_lbl.configure(foreground="#1a5fb4")
             elif is_ggml:
-                self.srt_engine_hint_var.set(
-                    tr_log("🎮 全顯卡 GPU 模式：適合 AMD 顯卡／Intel 內顯，請於下方選取或一鍵下載 .bin 模型（上方 Whisper 模型已鎖定）。")
-                )
+                self.srt_engine_hint_var.set(t("asr.hint_ggml"))
                 self.srt_engine_hint_lbl.configure(foreground="#1a5fb4")
             elif str(eng_key).startswith("custom:"):
                 try:
@@ -8456,37 +8504,29 @@ class ClipperApp(tk.Tk):
                     cm = get_custom_asr_model(eng_key)
                     if cm is not None:
                         ok_s, st_txt = get_custom_model_install_status(cm)
-                        bk_s = BACKEND_KEY_TO_LABEL.get(cm.backend, cm.backend).split("（", 1)[0]
+                        bk_s = tr_text(BACKEND_KEY_TO_LABEL.get(cm.backend, cm.backend)).split("（", 1)[0].split("(", 1)[0].strip()
                         icon = "✅" if ok_s else "⚠️"
                         self.srt_engine_hint_var.set(
-                            tr_log(f"🧩 自訂模型「{cm.name}」：{bk_s}｜狀態：{icon} {st_txt}（上方 Whisper 模型已鎖定）")
+                            t("asr.hint_custom_ready", name=cm.name, backend=bk_s, icon=icon, status=tr_log(st_txt))
                         )
                         self.srt_engine_hint_lbl.configure(foreground="#1a5fb4" if ok_s else "#b45309")
                     else:
-                        self.srt_engine_hint_var.set(tr_log("⚠️ 找不到此自訂模型設定，請點「🧩 自訂模型」重新確認。"))
+                        self.srt_engine_hint_var.set(t("asr.hint_custom_missing"))
                         self.srt_engine_hint_lbl.configure(foreground="#b45309")
                 except Exception:
-                    self.srt_engine_hint_var.set(tr_log("🧩 自訂語音模型（上方 Whisper 模型已鎖定）。"))
+                    self.srt_engine_hint_var.set(t("asr.hint_custom_generic"))
                     self.srt_engine_hint_lbl.configure(foreground="#1a5fb4")
             elif cur_mdl == "large-v3-turbo":
-                self.srt_engine_hint_var.set(
-                    tr_log("⚡ 日常首選（large-v3-turbo）：約 18x 極速且中／日／英／粵準度均衡、時間軸精準，大多數直播直接用這個。")
-                )
+                self.srt_engine_hint_var.set(t("asr.hint_turbo"))
                 self.srt_engine_hint_lbl.configure(foreground="#15803d")
             elif cur_mdl == "large-v2":
-                self.srt_engine_hint_var.set(
-                    tr_log("🎯 字幕精修（large-v2）：抗幻覺最穩、能保留笑聲與細碎語氣詞，適合正式上字幕精修。")
-                )
+                self.srt_engine_hint_var.set(t("asr.hint_large_v2"))
                 self.srt_engine_hint_lbl.configure(foreground="#1a5fb4")
             elif cur_mdl in ("small", "base"):
-                self.srt_engine_hint_var.set(
-                    tr_log(f"🪶 輕量快速（{cur_mdl}）：記憶體需求低、適合老電腦／純 CPU 粗抓，但中英文同音字較容易聽錯。")
-                )
+                self.srt_engine_hint_var.set(t("asr.hint_light", model=cur_mdl))
                 self.srt_engine_hint_lbl.configure(foreground="#555")
             else:
-                self.srt_engine_hint_var.set(
-                    tr_log(f"ℹ️ 目前使用 {cur_mdl}（點引擎旁「❓ 怎麼選」可快速對照各種直播推薦搭配）。")
-                )
+                self.srt_engine_hint_var.set(t("asr.hint_other", model=cur_mdl))
                 self.srt_engine_hint_lbl.configure(foreground="#555")
 
     def _open_asr_model_guide_dialog(self) -> None:
@@ -10376,7 +10416,7 @@ class ClipperApp(tk.Tk):
 
         if bad_fields:
             self.log(tr_log(f"[警告] 設定檔部分欄位格式異常已略過（保留預設值）：{', '.join(bad_fields)}"))
-        self.log(tr_log(f"[設定] 已自動載入上次儲存的參數（{CONFIG_PATH.name}）。"))
+        self.log(t("log.autoloaded_config", name=CONFIG_PATH.name))
 
     def _schedule_save_config(self, delay_ms: int = 300) -> None:
         """防抖自動持久化：合併快速連續變動為單次寫入，並於關閉或啟動任務前立即 flush。"""
@@ -10622,7 +10662,7 @@ class ClipperApp(tk.Tk):
                 with ClipperApp._get_transcript_cache_lock(self):
                     self.transcript_cache = data
                     cnt = len(self.transcript_cache)
-                self.log(tr_log(f"[快取] 已載入 {cnt} 筆本機 Whisper 逐字稿快取。"))
+                self.log(t("log.loaded_whisper_cache", count=cnt))
         except Exception as exc:
             self.log(tr_log(f"[警告] 讀取逐字稿快取失敗：{sanitize_cdp_log_text(exc)}"))
 
@@ -16528,13 +16568,15 @@ class ClipperApp(tk.Tk):
 
         bg_run_var = tk.BooleanVar(value=bool(self.background_run_var.get()))
         stream_mode_var = tk.StringVar(
-            value=BRIDGE_STREAM_MODE_LABELS.get(
-                self.bridge_stream_mode_var.get(),
-                BRIDGE_STREAM_MODE_LABELS["full_analyze"],
+            value=tr_text(
+                BRIDGE_STREAM_MODE_LABELS.get(
+                    self.bridge_stream_mode_var.get(),
+                    BRIDGE_STREAM_MODE_LABELS["full_analyze"],
+                )
             )
         )
         video_quality_var = tk.StringVar(
-            value=self.bridge_video_quality_var.get().strip() or "最高畫質 MP4（預設）"
+            value=tr_text(to_canonical_zh(self.bridge_video_quality_var.get().strip()) or "最高畫質 MP4（預設）")
         )
         enabled_var = tk.BooleanVar(value=bool(self.bridge_enabled_var.get()))
         port_var = tk.StringVar(value=str(self.bridge_port_var.get() or DEFAULT_BRIDGE_PORT))
@@ -16788,10 +16830,10 @@ class ClipperApp(tk.Tk):
     def _bridge_status_text(self) -> str:
         server = self._bridge_server
         if server is not None and server.running:
-            return f"狀態：運作中，監聽 127.0.0.1:{server.port}。"
+            return t("bridge_dlg.status_running", addr=f"127.0.0.1:{server.port}")
         if server is not None and server.last_error:
-            return f"狀態：啟動失敗。{server.last_error}"
-        return "狀態：已停止。"
+            return tr_log(f"狀態：啟動失敗。{server.last_error}")
+        return tr_log("狀態：已停止。")
 
     def _copy_bridge_token(self, status_var: Optional[tk.StringVar] = None) -> None:
         try:
@@ -19290,7 +19332,7 @@ class ClipperApp(tk.Tk):
                         ins_idx = last_fam + 1
                 self.vod_groups.insert(ins_idx, item)
                 existing_keys.add(k)
-                self.log(tr_log(f"[自動分類] 已自動建立新主播子資料夾：「{k}」（透明顯色）。"))
+                self.log(t("log.auto_group_created_subfolder", path=localize_builtin_path("vod_group", k)))
         return matched
 
     def _auto_assign_vod_group(
@@ -19880,7 +19922,11 @@ class ClipperApp(tk.Tk):
         self._srt_glossary_keys = [""] + list(dict.fromkeys(keys))
         if self.srt_glossary_group_override not in self._srt_glossary_keys:
             self.srt_glossary_group_override = ""
-        cb.configure(values=[tr_text("自動識別（依檔名／AI）")] + self._srt_glossary_keys[1:],
+        disp_vals = [tr_text("自動識別（依檔名／AI）")] + [
+            localize_builtin_path("glossary_group", k) for k in self._srt_glossary_keys[1:]
+        ]
+        cb._vtp_i18n_skip = True
+        cb.configure(values=disp_vals,
                      state="readonly" if self.srt_use_glossary_var.get() else "disabled")
         cb.current(self._srt_glossary_keys.index(self.srt_glossary_group_override))
 
@@ -20004,9 +20050,28 @@ class ClipperApp(tk.Tk):
     def _update_asset_status_label(self) -> None:
         chat_str = self.chat_var.get().strip()
         sub_str = self.sub_var.get().strip()
-        chat_part = f"彈幕：{Path(chat_str).name}" if (chat_str and Path(chat_str).is_file()) else "彈幕：無（自動啟用音軌突波備援）"
-        sub_part = f"｜CC字幕：{Path(sub_str).name}" if (sub_str and Path(sub_str).is_file()) else ""
+        chat_part = (
+            t("tab1.asset_chat_paired", name=Path(chat_str).name)
+            if (chat_str and Path(chat_str).is_file())
+            else t("tab1.asset_chat_none")
+        )
+        sub_part = (
+            t("tab1.asset_sub_paired", name=Path(sub_str).name)
+            if (sub_str and Path(sub_str).is_file())
+            else ""
+        )
         self.asset_status_var.set(f"{chat_part}{sub_part}")
+
+    def _refresh_asset_status_i18n(self) -> None:
+        if not hasattr(self, "asset_status_var"):
+            return
+        vid_str = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+        chat_str = self.chat_var.get().strip() if hasattr(self, "chat_var") else ""
+        sub_str = self.sub_var.get().strip() if hasattr(self, "sub_var") else ""
+        if not vid_str and not chat_str and not sub_str:
+            self.asset_status_var.set(t("tab1.asset_status_default"))
+        else:
+            self._update_asset_status_label()
 
     def _pick_out_dir(self) -> None:
         p = filedialog.askdirectory()
@@ -20469,6 +20534,8 @@ class ClipperApp(tk.Tk):
             text="註：所有 API Key 皆安全存於 Windows 使用者環境變數，專案資料夾與 config.json 絕不留存明文金鑰。",
             foreground="#555",
             font=("Microsoft JhengHei UI", 8),
+            wraplength=620,
+            justify="left",
         )
         note_lbl.pack(anchor="w", padx=14, pady=(2, 4))
 

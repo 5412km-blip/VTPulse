@@ -15,7 +15,17 @@ import subprocess
 import sys
 import time
 import webbrowser
-from i18n import apply_i18n_to_widget_tree, t, to_canonical_zh, tr_log, tr_text
+from i18n import (
+    apply_i18n_to_widget_tree,
+    canonicalize_builtin_name,
+    canonicalize_builtin_path,
+    localize_builtin_name,
+    localize_builtin_path,
+    t,
+    to_canonical_zh,
+    tr_log,
+    tr_text,
+)
 import threading
 
 import tkinter as tk
@@ -867,9 +877,9 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         self.enabled_var = tk.BooleanVar(value=bool(app.streamer_memory_enabled_var.get()))
 
-        self.cal_info_var = tk.StringVar(value="請從左側選擇一位主播，或剪完幾支精華後將自動建立記憶。")
+        self.cal_info_var = tk.StringVar(value=t("memory.cal_init"))
 
-        self.meme_info_var = tk.StringVar(value="（尚無累積專屬梗詞）")
+        self.meme_info_var = tk.StringVar(value=t("memory.meme_init"))
 
 
 
@@ -1136,6 +1146,10 @@ class StreamerMemoryDialog(tk.Toplevel):
 
 
 
+    def refresh_i18n(self) -> None:
+        if self.winfo_exists():
+            self._render_profile(self._current_streamer)
+
     def _render_profile(self, name: str) -> None:
 
         self.pos_lb.delete(0, "end")
@@ -1150,9 +1164,9 @@ class StreamerMemoryDialog(tk.Toplevel):
 
         if prof is None:
 
-            self.cal_info_var.set(tr_log("目前尚無這位主播的學習紀錄（正常剪片、微調、刪掉不要的片段就會自動累積）。"))
+            self.cal_info_var.set(t("memory.no_record"))
 
-            self.meme_info_var.set(tr_log("專屬梗詞：（尚無）"))
+            self.meme_info_var.set(t("memory.meme_empty_short"))
             self._saved_notes_text = ""
             self.notes_text.edit_modified(False)
             self._update_notes_dirty_state()
@@ -1166,22 +1180,21 @@ class StreamerMemoryDialog(tk.Toplevel):
             ds, de, n = cal
 
             self.cal_info_var.set(
-
-                tr_log(f"主播「{prof.name}」｜已累積 {n} 次剪裁微調 → AI 新切片段自動校準：起點 {ds:+.1f}s、終點 {de:+.1f}s")
-
+                t("memory.cal_active", name=prof.name, count=n, ds=ds, de=de)
             )
 
         else:
 
             self.cal_info_var.set(
-
-                tr_log(f"主播「{prof.name}」｜已累積 {len(prof.trim_samples)}/3 次剪裁微調（滿 3 次即自動啟用起訖秒數校準）")
-
+                t("memory.cal_warming", name=prof.name, count=len(prof.trim_samples))
             )
 
         memes = self.app.streamer_memory.get_top_memes(name, limit=15, min_count=2)
 
-        self.meme_info_var.set(tr_log("專屬梗詞：" + ("、".join(memes) if memes else "（累積更多保留精華後自動萃取）")))
+        if memes:
+            self.meme_info_var.set(t("memory.meme_list", items="、".join(memes)))
+        else:
+            self.meme_info_var.set(t("memory.meme_pending"))
 
         self.notes_text.insert("1.0", prof.custom_notes)
         self._saved_notes_text = str(prof.custom_notes or "")
@@ -1568,7 +1581,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.auto_group_streamer_root_var = tk.StringVar(
 
-            value=app.auto_group_streamer_root_var.get().strip() or "主播"
+            value=localize_builtin_path("vod_group", app.auto_group_streamer_root_var.get().strip() or "主播")
 
         )
 
@@ -1989,17 +2002,20 @@ class AppSettingsDialog(tk.Toplevel):
 
             _root_candidates.insert(0, "主播")
 
+        _root_disp = [localize_builtin_path("vod_group", k) for k in _root_candidates]
+
         self.streamer_root_cb = ttk.Combobox(
 
             root_row,
 
             textvariable=self.auto_group_streamer_root_var,
 
-            values=_root_candidates,
+            values=_root_disp,
 
             width=44,
 
         )
+        self.streamer_root_cb._vtp_i18n_skip = True
 
         self.streamer_root_cb.pack(side="left", padx=(4, 8))
 
@@ -2212,7 +2228,7 @@ class AppSettingsDialog(tk.Toplevel):
         sc_row.pack(fill="x", padx=10, pady=6)
         cur_preset = str(getattr(self.app, "trim_shortcut_preset", "") or "")
         self.trim_shortcut_status_var = tk.StringVar(
-            value=t("settings.trim_shortcuts_current", preset=cur_preset)
+            value=t("settings.trim_shortcuts_current", preset=localize_builtin_name("shortcut_preset", cur_preset))
         )
         ttk.Label(sc_row, textvariable=self.trim_shortcut_status_var).pack(side="left")
         self.btn_trim_shortcuts = ttk.Button(
@@ -2245,7 +2261,7 @@ class AppSettingsDialog(tk.Toplevel):
                 self.app._save_config()
             if hasattr(self, "trim_shortcut_status_var"):
                 self.trim_shortcut_status_var.set(
-                    t("settings.trim_shortcuts_current", preset=PRESET_CUSTOM)
+                    t("settings.trim_shortcuts_current", preset=localize_builtin_name("shortcut_preset", PRESET_CUSTOM))
                 )
 
         return ShortcutConfigDialog(self, effective, _on_saved)
@@ -2456,7 +2472,9 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.app.auto_group_create_streamer_var.set(bool(self.auto_group_create_streamer_var.get()))
 
-        self.app.auto_group_streamer_root_var.set(self.auto_group_streamer_root_var.get().strip() or "主播")
+        self.app.auto_group_streamer_root_var.set(
+            canonicalize_builtin_path("vod_group", self.auto_group_streamer_root_var.get().strip()) or "主播"
+        )
 
         self.app.auto_group_priority_var.set(
 
@@ -2479,7 +2497,7 @@ class AppSettingsDialog(tk.Toplevel):
         total, matched = self.app.reclassify_all_vod_groups(
             auto_group_enabled_override=True,
             create_streamer_override=bool(self.auto_group_create_streamer_var.get()),
-            streamer_root_override=self.auto_group_streamer_root_var.get().strip() or "主播",
+            streamer_root_override=canonicalize_builtin_path("vod_group", self.auto_group_streamer_root_var.get().strip()) or "主播",
             priority_override=self._get_selected_auto_group_priority_key(),
         )
         msg = tr_log(f"✓ 已重新分類完成：共掃描 {total} 場本機直播，成功歸類 {matched} 場。")
@@ -2547,7 +2565,7 @@ class AppSettingsDialog(tk.Toplevel):
 
         self.app.auto_group_streamer_root_var.set(
 
-            to_canonical_zh(self.auto_group_streamer_root_var.get().strip()) or "主播"
+            canonicalize_builtin_path("vod_group", to_canonical_zh(self.auto_group_streamer_root_var.get().strip())) or "主播"
 
         )
 
@@ -3846,13 +3864,16 @@ class AdvancedMcpDialog(tk.Toplevel):
         # 頂部選用提醒橫幅
         banner = ttk.Frame(self)
         banner.pack(side="top", fill="x", padx=14, pady=(10, 4))
-        ttk.Label(
+        self._wrap_labels: List[Tuple[ttk.Label, int]] = []
+        banner_lbl = ttk.Label(
             banner,
             text=t("mcp_adv.optional_banner"),
-            wraplength=620,
+            wraplength=560,
             justify="left",
             font=("Microsoft JhengHei UI", 9, "bold"),
-        ).pack(anchor="w", fill="x")
+        )
+        banner_lbl.pack(anchor="w", fill="x")
+        self._wrap_labels.append((banner_lbl, 44))
 
         # 中段可捲動內容區（沿用 ui_theme.create_scrollable_frame）
         scroll_outer, content, _canvas, _scrollbar = create_scrollable_frame(self)
@@ -3861,6 +3882,7 @@ class AdvancedMcpDialog(tk.Toplevel):
 
         self._build_server_section(content)
         self._build_client_section(content)
+        content.bind("<Configure>", self._sync_wraplengths, add="+")
         for var in (self.allow_pipeline_var, self.mcp_enabled_var, self.mcp_transport_var, self.mcp_endpoint_var):
             tid = var.trace_add("write", self._update_dirty_state)
             self._dirty_trace_records.append((var, tid))
@@ -3881,50 +3903,57 @@ class AdvancedMcpDialog(tk.Toplevel):
         srv_tag = t("env_check.state_ready") if srv_ok else t("env_check.state_not_installed")
         bridge_tag = t("mcp_adv.bridge_running") if bridge_ok else t("mcp_adv.bridge_stopped")
 
-        ttk.Label(
+        srv_status_lbl = ttk.Label(
             sec_a,
             text=t("mcp_adv.server_status_line", server=srv_tag, bridge=bridge_tag),
-            wraplength=580,
+            wraplength=500,
             justify="left",
             font=("Microsoft JhengHei UI", 9, "bold"),
-        ).pack(anchor="w", padx=10, pady=(6, 4))
+        )
+        srv_status_lbl.pack(anchor="w", padx=10, pady=(6, 4))
+        self._wrap_labels.append((srv_status_lbl, 84))
 
         # 本機已偵測 AI 狀態總覽（3 大用戶端）
         overview_box = ttk.Frame(sec_a)
         overview_box.pack(fill="x", padx=10, pady=(2, 4))
-        ttk.Label(
+        ov_title_lbl = ttk.Label(
             overview_box,
             text=t("mcp_adv.detected_overview_title"),
-            wraplength=560,
+            wraplength=490,
             justify="left",
             font=("Microsoft JhengHei UI", 8, "bold"),
-        ).pack(anchor="w", pady=(0, 2))
+        )
+        ov_title_lbl.pack(anchor="w", pady=(0, 2))
+        self._wrap_labels.append((ov_title_lbl, 88))
         for tid in _MCP_ALL_TARGETS:
             lbl = ttk.Label(
                 overview_box,
                 textvariable=self._overview_vars[tid],
-                wraplength=560,
+                wraplength=480,
                 justify="left",
                 font=("Microsoft JhengHei UI", 8),
             )
             setattr(lbl, "_vtp_i18n_skip", True)
             lbl.pack(anchor="w", padx=(8, 0), pady=1)
+            self._wrap_labels.append((lbl, 96))
 
-        ttk.Checkbutton(
+        self.allow_stop_chk = ttk.Checkbutton(
             sec_a,
             text=t("mcp_adv.allow_stop_checkbox"),
             variable=self.allow_stop_var,
             command=self._on_allow_stop_toggled,
-        ).pack(anchor="w", padx=10, pady=(4, 2))
+        )
+        self.allow_stop_chk.pack(anchor="w", padx=10, pady=(4, 2))
         self.allow_stop_notice_var = tk.StringVar(value="")
-        ttk.Label(
+        self.allow_stop_notice_lbl = ttk.Label(
             sec_a,
             textvariable=self.allow_stop_notice_var,
             foreground="#b45309",
-            wraplength=560,
+            wraplength=500,
             justify="left",
             font=("Microsoft JhengHei UI", 8, "bold"),
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+        )
+        self._wrap_labels.append((self.allow_stop_notice_lbl, 84))
 
         self.allow_pipeline_chk = ttk.Checkbutton(
             sec_a,
@@ -3932,24 +3961,27 @@ class AdvancedMcpDialog(tk.Toplevel):
             variable=self.allow_pipeline_var,
             command=self._on_allow_pipeline_toggled,
         )
-        self.allow_pipeline_chk.pack(anchor="w", padx=10, pady=(2, 0))
-        ttk.Label(
+        self.allow_pipeline_chk.pack(anchor="w", padx=10, pady=(4, 0))
+        self.allow_pipeline_desc_lbl = ttk.Label(
             sec_a,
             text=t("mcp_adv.allow_pipeline_desc"),
-            wraplength=560,
+            wraplength=470,
             justify="left",
             style="Muted.TLabel",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=26, pady=(0, 2))
+        )
+        self.allow_pipeline_desc_lbl.pack(anchor="w", padx=26, pady=(0, 4))
+        self._wrap_labels.append((self.allow_pipeline_desc_lbl, 104))
         self.allow_pipeline_notice_var = tk.StringVar(value="")
-        ttk.Label(
+        self.allow_pipeline_notice_lbl = ttk.Label(
             sec_a,
             textvariable=self.allow_pipeline_notice_var,
             foreground="#b45309",
-            wraplength=560,
+            wraplength=500,
             justify="left",
             font=("Microsoft JhengHei UI", 8, "bold"),
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+        )
+        self._wrap_labels.append((self.allow_pipeline_notice_lbl, 84))
 
         # 主要操作列（獨立兩列避免英／日文在 800x600 下按鈕壓縮裁切）
         batch_install_row = ttk.Frame(sec_a)
@@ -3988,21 +4020,25 @@ class AdvancedMcpDialog(tk.Toplevel):
         self.target_client_cb.pack(side="left", padx=(6, 8))
         self.target_client_cb.bind("<<ComboboxSelected>>", lambda _e: self._on_target_client_selected())
 
-        ttk.Label(
+        target_status_lbl = ttk.Label(
             sec_a,
             textvariable=self.target_status_var,
-            wraplength=580,
+            wraplength=500,
             justify="left",
             font=("Microsoft JhengHei UI", 8, "bold"),
-        ).pack(anchor="w", padx=10, pady=(2, 0))
-        ttk.Label(
+        )
+        target_status_lbl.pack(anchor="w", padx=10, pady=(2, 0))
+        self._wrap_labels.append((target_status_lbl, 84))
+        target_path_lbl = ttk.Label(
             sec_a,
             textvariable=self.target_path_var,
-            wraplength=580,
+            wraplength=500,
             justify="left",
             style="Muted.TLabel",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=10, pady=(0, 4))
+        )
+        target_path_lbl.pack(anchor="w", padx=10, pady=(0, 4))
+        self._wrap_labels.append((target_path_lbl, 84))
 
         # 單一目標操作列（獨立一列）
         auto_row = ttk.Frame(sec_a)
@@ -4043,27 +4079,31 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._refresh_config_preview()
         self._refresh_target_registration()
 
-        ttk.Label(
+        privacy_lbl = ttk.Label(
             sec_a,
             text=t("mcp_adv.server_privacy_note"),
-            wraplength=580,
+            wraplength=500,
             justify="left",
             style="Muted.TLabel",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=10, pady=(2, 8))
+        )
+        privacy_lbl.pack(anchor="w", padx=10, pady=(2, 8))
+        self._wrap_labels.append((privacy_lbl, 84))
 
     def _build_client_section(self, parent: ttk.Frame) -> None:
         sec_b = ttk.LabelFrame(parent, text=t("mcp_adv.client_section"))
         sec_b.pack(fill="x", padx=6, pady=(0, 8))
 
-        ttk.Label(
+        client_exp_lbl = ttk.Label(
             sec_b,
             text=t("mcp_adv.client_experimental_note"),
-            wraplength=580,
+            wraplength=500,
             justify="left",
             style="Muted.TLabel",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=10, pady=(6, 4))
+        )
+        client_exp_lbl.pack(anchor="w", padx=10, pady=(6, 4))
+        self._wrap_labels.append((client_exp_lbl, 84))
 
         r_en = ttk.Frame(sec_b)
         r_en.pack(fill="x", padx=10, pady=(4, 4))
@@ -4085,14 +4125,16 @@ class AdvancedMcpDialog(tk.Toplevel):
         self.test_btn.pack(side="left")
 
         self.ep_hint_var = tk.StringVar()
-        ttk.Label(
+        ep_hint_lbl = ttk.Label(
             sec_b,
             textvariable=self.ep_hint_var,
-            wraplength=580,
+            wraplength=500,
             justify="left",
             style="Muted.TLabel",
             font=("Microsoft JhengHei UI", 8),
-        ).pack(anchor="w", padx=10, pady=(0, 6))
+        )
+        ep_hint_lbl.pack(anchor="w", padx=10, pady=(0, 6))
+        self._wrap_labels.append((ep_hint_lbl, 84))
 
         status_row = ttk.Frame(sec_b)
         status_row.pack(fill="x", padx=10, pady=(2, 4))
@@ -4172,10 +4214,18 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if res["ok"]:
-            if hasattr(self, "allow_stop_notice_var"):
-                self.allow_stop_notice_var.set("")
-            if hasattr(self, "allow_pipeline_notice_var"):
-                self.allow_pipeline_notice_var.set("")
+            self._set_notice_label(
+                getattr(self, "allow_stop_notice_lbl", None),
+                getattr(self, "allow_stop_notice_var", None),
+                "",
+                getattr(self, "allow_stop_chk", None),
+            )
+            self._set_notice_label(
+                getattr(self, "allow_pipeline_notice_lbl", None),
+                getattr(self, "allow_pipeline_notice_var", None),
+                "",
+                getattr(self, "allow_pipeline_desc_lbl", None),
+            )
             messagebox.showinfo(t("mcp_adv.install_ok_title"), res["message"], parent=self)
         else:
             messagebox.showwarning(t("mcp_adv.install_fail_title"), res["message"], parent=self)
@@ -4220,10 +4270,18 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._refresh_all_clients_overview()
         self._refresh_target_registration()
         if ok:
-            if hasattr(self, "allow_stop_notice_var"):
-                self.allow_stop_notice_var.set("")
-            if hasattr(self, "allow_pipeline_notice_var"):
-                self.allow_pipeline_notice_var.set("")
+            self._set_notice_label(
+                getattr(self, "allow_stop_notice_lbl", None),
+                getattr(self, "allow_stop_notice_var", None),
+                "",
+                getattr(self, "allow_stop_chk", None),
+            )
+            self._set_notice_label(
+                getattr(self, "allow_pipeline_notice_lbl", None),
+                getattr(self, "allow_pipeline_notice_var", None),
+                "",
+                getattr(self, "allow_pipeline_desc_lbl", None),
+            )
             messagebox.showinfo(t("mcp_adv.install_ok_title"), msg, parent=self)
         else:
             messagebox.showwarning(t("mcp_adv.install_fail_title"), msg, parent=self)
@@ -4260,28 +4318,71 @@ class AdvancedMcpDialog(tk.Toplevel):
         if hasattr(self.app, "_save_config"):
             self.app._save_config()
 
+    def _sync_wraplengths(self, event: Any = None) -> None:
+        try:
+            width = int(getattr(event, "width", 0) or 0)
+            if width <= 80 and hasattr(self, "_content") and self._content.winfo_exists():
+                width = int(self._content.winfo_width() or 0)
+            if width <= 80:
+                return
+            for lbl, margin in getattr(self, "_wrap_labels", ()):
+                if lbl is not None and lbl.winfo_exists():
+                    lbl.configure(wraplength=max(260, width - margin))
+        except Exception:
+            pass
+
+    def _set_notice_label(
+        self,
+        lbl: Optional[ttk.Label],
+        var: Optional[tk.StringVar],
+        text: str,
+        after_widget: Optional[tk.Misc],
+    ) -> None:
+        clean = str(text or "").strip()
+        if var is not None:
+            var.set(clean)
+        if lbl is None:
+            return
+        try:
+            if not lbl.winfo_exists():
+                return
+            if clean:
+                if not lbl.winfo_manager():
+                    pack_kw: Dict[str, Any] = {"anchor": "w", "padx": 10, "pady": (0, 4)}
+                    if after_widget is not None and after_widget.winfo_exists() and after_widget.winfo_manager():
+                        pack_kw["after"] = after_widget
+                    lbl.pack(**pack_kw)
+            else:
+                if lbl.winfo_manager():
+                    lbl.pack_forget()
+        except Exception:
+            pass
+
     def _on_allow_stop_toggled(self) -> None:
         self._persist_allow_stop_setting()
         self._refresh_config_preview()
-        if hasattr(self, "allow_stop_notice_var"):
-            has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
-            if has_registered:
-                self.allow_stop_notice_var.set(t("mcp_adv.allow_stop_reapply_hint"))
-            else:
-                self.allow_stop_notice_var.set("")
+        has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
+        self._set_notice_label(
+            getattr(self, "allow_stop_notice_lbl", None),
+            getattr(self, "allow_stop_notice_var", None),
+            t("mcp_adv.allow_stop_reapply_hint") if has_registered else "",
+            getattr(self, "allow_stop_chk", None),
+        )
 
     def _on_allow_pipeline_toggled(self) -> None:
         self._refresh_config_preview()
-        if hasattr(self, "allow_pipeline_notice_var"):
-            has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
-            if has_registered:
-                self.allow_pipeline_notice_var.set(t("mcp_adv.allow_pipeline_reapply_hint"))
-            else:
-                self.allow_pipeline_notice_var.set("")
+        has_registered = any(d.get("registered") for d in detect_all_mcp_clients())
+        self._set_notice_label(
+            getattr(self, "allow_pipeline_notice_lbl", None),
+            getattr(self, "allow_pipeline_notice_var", None),
+            t("mcp_adv.allow_pipeline_reapply_hint") if has_registered else "",
+            getattr(self, "allow_pipeline_desc_lbl", None),
+        )
 
     def _refresh_config_preview(self) -> None:
-        cfg_text = self._build_current_target_preview_text()
-        self.config_preview.configure(state="normal")
+        cfg_text = self._build_current_target_preview_text().rstrip("\r\n")
+        line_cnt = max(4, min(11, len(cfg_text.splitlines()) or 1))
+        self.config_preview.configure(state="normal", height=line_cnt)
         self.config_preview.delete("1.0", "end")
         self.config_preview.insert("1.0", cfg_text)
         self.config_preview.configure(state="disabled")
@@ -4321,7 +4422,7 @@ class AdvancedMcpDialog(tk.Toplevel):
         self._testing = True
         self.test_btn.configure(state="disabled", text=tr_text("測試中..."))
         self.mcp_badge_lbl.configure(text=tr_text("● 正在測試 MCP 連線..."), bg="#fef3c7", fg="#92400e")
-        self._set_tools_text(t("mcp_adv.client_testing_detail") + "\n")
+        self._set_tools_text(t("mcp_adv.client_testing_detail"))
 
         def _worker() -> None:
             try:

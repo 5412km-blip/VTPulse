@@ -618,14 +618,46 @@ class VocalSeparatorTab(ttk.Frame):
         if save:
             self._schedule_app_save()
 
+    def _render_env_status_from_cache(self) -> None:
+        cached = getattr(self, "_last_env_probe", None)
+        if not cached:
+            return
+        info, has_gpu, gpu_str = cached
+        cached_cnt = len(info.get("cached_models") or [])
+        if info.get("installed"):
+            if info.get("cuda_available"):
+                txt = t(
+                    "vsep.env_ready_cuda",
+                    gpu=info.get("gpu_name") or "NVIDIA",
+                    torch=info.get("torch_version") or "",
+                    count=cached_cnt,
+                )
+            else:
+                txt = t(
+                    "vsep.env_ready_cpu",
+                    torch=info.get("torch_version") or "",
+                    count=cached_cnt,
+                )
+            btn_txt = t("vsep.btn_reinstall")
+        else:
+            if has_gpu:
+                txt = t("vsep.env_missing_gpu", gpu=gpu_str)
+            else:
+                txt = t("vsep.env_missing_cpu")
+            btn_txt = t("vsep.btn_install")
+        self.env_status_var.set(txt)
+        if not self._installing and hasattr(self, "install_btn") and self.install_btn.winfo_exists():
+            self.install_btn.configure(text=btn_txt, state="normal")
+
     def refresh_i18n(self) -> None:
-        """語系切換時刷新下拉選單項目、即時白話說明與既有操作日誌。"""
+        """語系切換時刷新下拉選單項目、環境狀態、即時白話說明與既有操作日誌。"""
         from i18n import tr_log
 
         try:
             self.output_mode_combo.configure(values=[t(i18n_k) for _m, i18n_k in OUTPUT_MODE_SPECS])
             self._sync_output_mode_ui(apply_flags=False)
             self._on_preset_changed()
+            self._render_env_status_from_cache()
             buf = getattr(self, "_log_raw_lines", None)
             if buf and hasattr(self, "log_text") and self.log_text.winfo_exists():
                 rendered_text = "".join(tr_log(m) + "\n" for m in buf)
@@ -642,31 +674,13 @@ class VocalSeparatorTab(ttk.Frame):
 
         def _worker() -> None:
             info = probe_separator_env()
-            cached_cnt = len(info.get("cached_models") or [])
-            if info["installed"]:
-                if info.get("cuda_available"):
-                    txt = (
-                        f"✅ 分離引擎就緒（CUDA GPU：{info.get('gpu_name') or 'NVIDIA'}｜"
-                        f"PyTorch {info.get('torch_version')}｜已快取 {cached_cnt} 個模型）"
-                    )
-                else:
-                    txt = (
-                        f"✅ 分離引擎就緒（CPU 模式｜PyTorch {info.get('torch_version')}｜"
-                        f"已快取 {cached_cnt} 個模型）"
-                    )
-                btn_txt = "🔄 重新安裝 / 修復引擎"
-            else:
-                has_gpu, gpu_str = detect_nvidia_gpu()
-                gpu_hint = f"偵測到 {gpu_str}，安裝時將自動啟用 CUDA 加速" if has_gpu else "未偵測到 NVIDIA GPU，將安裝 CPU 版"
-                txt = f"⚠️ 尚未安裝人聲分離引擎（{gpu_hint}）"
-                btn_txt = "⬇️ 一鍵安裝分離引擎"
+            has_gpu, gpu_str = (False, "") if info.get("installed") else detect_nvidia_gpu()
 
             def _apply() -> None:
                 if not self.winfo_exists():
                     return
-                self.env_status_var.set(txt)
-                if not self._installing:
-                    self.install_btn.configure(text=btn_txt, state="normal")
+                self._last_env_probe = (info, has_gpu, gpu_str)
+                self._render_env_status_from_cache()
 
             try:
                 self.after(0, _apply)

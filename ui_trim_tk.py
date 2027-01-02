@@ -7,9 +7,13 @@ from __future__ import annotations
 
 
 import os
-from i18n import tr_log
-
-from i18n import tr_text, t
+from i18n import (
+    canonicalize_builtin_name,
+    localize_builtin_name,
+    t,
+    tr_log,
+    tr_text,
+)
 import queue
 
 import shutil
@@ -609,7 +613,9 @@ class ClipTrimDialog(tk.Toplevel):
 
         self._ime_guard = WinImeGuard()
 
-        self.shortcut_preset_var = tk.StringVar(value=self.app.trim_shortcut_preset)
+        self.shortcut_preset_var = tk.StringVar(
+            value=localize_builtin_name("shortcut_preset", self.app.trim_shortcut_preset)
+        )
 
         self._keymap: dict[str, str] = get_effective_keymap(
 
@@ -1029,7 +1035,7 @@ class ClipTrimDialog(tk.Toplevel):
 
             textvariable=self.shortcut_preset_var,
 
-            values=ALL_PRESET_NAMES,
+            values=[localize_builtin_name("shortcut_preset", p) for p in ALL_PRESET_NAMES],
 
             state="readonly",
 
@@ -1038,6 +1044,7 @@ class ClipTrimDialog(tk.Toplevel):
             takefocus=False,
 
         )
+        self.preset_cb._vtp_i18n_skip = True
 
         self.preset_cb.pack(side="left", padx=(2, 4))
 
@@ -1150,7 +1157,7 @@ class ClipTrimDialog(tk.Toplevel):
 
     def _on_shortcut_preset_changed(self, _event: object = None) -> None:
 
-        preset = self.shortcut_preset_var.get().strip() or PRESET_DAVINCI
+        preset = canonicalize_builtin_name("shortcut_preset", self.shortcut_preset_var.get().strip()) or PRESET_DAVINCI
 
         self.app.trim_shortcut_preset = preset
 
@@ -1180,7 +1187,7 @@ class ClipTrimDialog(tk.Toplevel):
 
             self.app.trim_shortcut_preset = PRESET_CUSTOM
 
-            self.shortcut_preset_var.set(PRESET_CUSTOM)
+            self.shortcut_preset_var.set(localize_builtin_name("shortcut_preset", PRESET_CUSTOM))
 
             self._keymap = get_effective_keymap(PRESET_CUSTOM, self.app.trim_custom_shortcuts)
 

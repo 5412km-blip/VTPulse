@@ -891,7 +891,10 @@ def _fmt_short_duration(sec: float) -> str:
 
 
 def format_vod_segment_label(idx: int, seg: Mapping[str, Any]) -> str:
-    """產生直觀的台灣繁體中文分段標籤（顯示實際錄製／抓取時分、片長與區間時間碼）。"""
+    """產生直觀的四語分段標籤（顯示實際錄製／抓取時分、片長與區間時間碼）。"""
+    from i18n import get_language
+
+    lang = get_language()
     kind = str(seg.get("kind") or "live_record").strip()
     rec_at = _safe_finite_float(seg.get("recorded_at"), 0.0) or 0.0
     if rec_at > 0:
@@ -902,6 +905,49 @@ def format_vod_segment_label(idx: int, seg: Mapping[str, Any]) -> str:
     else:
         hhmm = "--:--"
     dur = max(0.0, _safe_finite_float(seg.get("duration_sec"), 0.0) or 0.0)
+    if lang == "en":
+        dur_txt = f"dur {_fmt_short_duration(dur)}" if dur > 0 else "unknown duration"
+        s_sec = seg.get("start_sec")
+        e_sec = seg.get("end_sec")
+        if kind == "merged":
+            return f"🔗 Merged Lossless ({hhmm}, {dur_txt})"
+        if kind == "vod_download":
+            return f"📥 Full VOD ({hhmm}, {dur_txt})"
+        if kind == "range_clip" or (s_sec is not None and e_sec is not None):
+            if s_sec is not None and e_sec is not None:
+                rng_txt = f"{format_seconds(float(s_sec))} - {format_seconds(float(e_sec))}"
+                return f"Range {idx}: {rng_txt} ({hhmm}, {dur_txt})"
+            return f"Range {idx} ({hhmm}, {dur_txt})"
+        return f"Segment {idx} (started {hhmm}, {dur_txt})"
+    if lang == "ja":
+        dur_txt = f"長さ {_fmt_short_duration(dur)}" if dur > 0 else "長さ不明"
+        s_sec = seg.get("start_sec")
+        e_sec = seg.get("end_sec")
+        if kind == "merged":
+            return f"🔗 無劣化結合ファイル（{hhmm} 結合、{dur_txt}）"
+        if kind == "vod_download":
+            return f"📥 フル VOD 保存（{hhmm} 保存、{dur_txt}）"
+        if kind == "range_clip" or (s_sec is not None and e_sec is not None):
+            if s_sec is not None and e_sec is not None:
+                rng_txt = f"{format_seconds(float(s_sec))} - {format_seconds(float(e_sec))}"
+                return f"区間 {idx}：{rng_txt}（{hhmm} 取得、{dur_txt}）"
+            return f"区間 {idx}（{hhmm} 取得、{dur_txt}）"
+        return f"セグメント {idx}（{hhmm} 録画開始、{dur_txt}）"
+    if lang == "ko":
+        dur_txt = f"길이 {_fmt_short_duration(dur)}" if dur > 0 else "길이 알 수 없음"
+        s_sec = seg.get("start_sec")
+        e_sec = seg.get("end_sec")
+        if kind == "merged":
+            return f"🔗 무손실 병합 파일 ({hhmm} 병합, {dur_txt})"
+        if kind == "vod_download":
+            return f"📥 전체 VOD 다운로드 ({hhmm} 다운로드, {dur_txt})"
+        if kind == "range_clip" or (s_sec is not None and e_sec is not None):
+            if s_sec is not None and e_sec is not None:
+                rng_txt = f"{format_seconds(float(s_sec))} - {format_seconds(float(e_sec))}"
+                return f"구간 {idx}: {rng_txt} ({hhmm} 수집, {dur_txt})"
+            return f"구간 {idx} ({hhmm} 수집, {dur_txt})"
+        return f"세그먼트 {idx} ({hhmm} 녹화 시작, {dur_txt})"
+
     dur_txt = f"長 {_fmt_short_duration(dur)}" if dur > 0 else "片長未知"
     s_sec = seg.get("start_sec")
     e_sec = seg.get("end_sec")

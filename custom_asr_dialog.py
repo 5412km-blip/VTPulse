@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import threading
-from i18n import tr_text
-from i18n import tr_log
+from i18n import t, to_canonical_zh, tr_log, tr_text
 import tkinter as tk
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Callable, List, Optional
@@ -49,7 +48,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         self.transient(parent)
 
         self.name_var = tk.StringVar()
-        self.backend_lbl_var = tk.StringVar(value=BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS])
+        self.backend_lbl_var = tk.StringVar(value=tr_text(BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS]))
         self.source_var = tk.StringVar()
         self.token_var = tk.StringVar()
         self.extra_pip_var = tk.StringVar()
@@ -355,7 +354,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
         try:
             self._editing_id = target.model_id
             self.name_var.set(target.name)
-            self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL.get(target.backend, BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS]))
+            self.backend_lbl_var.set(tr_text(BACKEND_KEY_TO_LABEL.get(target.backend, BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS])))
             self.source_var.set(target.source)
             self.token_var.set(target.hf_token)
             self.extra_pip_var.set(target.extra_pip)
@@ -373,7 +372,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
             self._editing_id = None
             self.tree.selection_remove(self.tree.selection())
             self.name_var.set("")
-            self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS])
+            self.backend_lbl_var.set(tr_text(BACKEND_KEY_TO_LABEL[BACKEND_HF_TRANSFORMERS]))
             self.source_var.set("")
             self.token_var.set("")
             self.extra_pip_var.set("")
@@ -388,7 +387,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
     def _fill_example_nemo(self) -> None:
         self._clear_form()
         self.name_var.set("BlackBear-ASR")
-        self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL[BACKEND_NEMO])
+        self.backend_lbl_var.set(tr_text(BACKEND_KEY_TO_LABEL[BACKEND_NEMO]))
         self.source_var.set("OpenFormosa/blackbear-asr")
         self._sync_form_field_states()
         self._append_log(tr_log("[提示] 已帶入 NeMo 範例（BlackBear-ASR）。若為需授權模型，請先至 Hugging Face 頁面點選同意授權並填入 HF Token，再按「下載並安裝模型」。"))
@@ -403,12 +402,16 @@ class CustomAsrManagerDialog(tk.Toplevel):
     def _fill_example_ggml(self) -> None:
         self._clear_form()
         self.name_var.set("自訂 GGML 模型")
-        self.backend_lbl_var.set(BACKEND_KEY_TO_LABEL[BACKEND_GGML_BIN])
+        self.backend_lbl_var.set(tr_text(BACKEND_KEY_TO_LABEL[BACKEND_GGML_BIN]))
         self.source_var.set("")
         self._sync_form_field_states()
 
+    def refresh_i18n(self) -> None:
+        if self.winfo_exists():
+            self._sync_form_field_states()
+
     def _sync_form_field_states(self) -> None:
-        bk = BACKEND_LABEL_TO_KEY.get(self.backend_lbl_var.get(), BACKEND_HF_TRANSFORMERS)
+        bk = BACKEND_LABEL_TO_KEY.get(to_canonical_zh(self.backend_lbl_var.get()), BACKEND_HF_TRANSFORMERS)
         self.cmd_entry.configure(state="normal" if bk == BACKEND_EXTERNAL_CMD else "disabled")
         self.extra_pip_entry.configure(
             state="normal" if bk in (BACKEND_HF_TRANSFORMERS, BACKEND_NEMO) else "disabled"
@@ -417,11 +420,11 @@ class CustomAsrManagerDialog(tk.Toplevel):
             state="normal" if bk == BACKEND_HF_TRANSFORMERS else "disabled"
         )
         tips = {
-            BACKEND_HF_TRANSFORMERS: "【實驗性・不保證相容未來模型】填入 Hugging Face Repo ID 或本機資料夾，建獨立 Python 3.11 + CUDA 環境。預設不啟用 trust_remote_code。",
-            BACKEND_NEMO: "【實驗性・不保證相容未來模型】填入 NeMo Repo ID（如 OpenFormosa/blackbear-asr）或本機 .nemo 檔，建專屬隔離環境並安裝 nemo_toolkit[asr]。",
-            BACKEND_FASTER_WHISPER: "說明：填入 CTranslate2 格式的 HF Repo ID 或本機資料夾，直接由內建 faster-whisper 引擎加速推論（推薦・穩定）。",
-            BACKEND_GGML_BIN: "說明：選擇本機已下載的 .bin 模型檔，或貼上 .bin 直連下載網址，將以全顯卡 DirectCompute GPU 加速（推薦・穩定）。",
-            BACKEND_EXTERNAL_CMD: "說明：以參數陣列直接執行（不經系統 Shell，支援含空白路徑，不支援 | 或重導向）。可用 {audio}、{output}、{lang}；輸出 {\"segments\": [{\"start\": 0, \"end\": 3, \"text\": \"...\"}]}。",
+            BACKEND_HF_TRANSFORMERS: t("custom_asr.tip_hf"),
+            BACKEND_NEMO: t("custom_asr.tip_nemo"),
+            BACKEND_FASTER_WHISPER: t("custom_asr.tip_fw"),
+            BACKEND_GGML_BIN: t("custom_asr.tip_ggml"),
+            BACKEND_EXTERNAL_CMD: t("custom_asr.tip_cmd"),
         }
         self.backend_tip_var.set(tips.get(bk, ""))
 
@@ -441,7 +444,7 @@ class CustomAsrManagerDialog(tk.Toplevel):
 
     def _collect_model_from_form(self) -> Optional[CustomAsrModel]:
         name = self.name_var.get().strip()
-        bk = BACKEND_LABEL_TO_KEY.get(self.backend_lbl_var.get(), BACKEND_HF_TRANSFORMERS)
+        bk = BACKEND_LABEL_TO_KEY.get(to_canonical_zh(self.backend_lbl_var.get()), BACKEND_HF_TRANSFORMERS)
         src = self.source_var.get().strip()
         cmd = self.custom_cmd_var.get().strip()
         if not name:

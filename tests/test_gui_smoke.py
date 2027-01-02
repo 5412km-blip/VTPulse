@@ -1854,6 +1854,198 @@ def run_gui_smoke() -> int:
                     len(sheet_ui_fails) == 0,
                     "; ".join(sheet_ui_fails[:8]),
                 )
+
+                # 永久守門測試：實機四語零殘留中文稽核（主視窗全 5 分頁＋主要子視窗＋出廠預設四語化＋自訂內容保留）
+                zero_zh_fails: List[str] = []
+                import re as _re_zh
+                _cjk_re = _re_zh.compile(r"[\u4e00-\u9fff]")
+                _tw_only_ja_re = _i18n_mod._TW_ONLY_FOR_JA_RE
+                _preserve_vals = sorted(
+                    {
+                        val.replace("\r", " ").replace("\n", " ")
+                        for lc in _i18n_mod.SUPPORTED_LANGUAGES
+                        for k in _i18n_mod.VTUBER_PRESERVE_ORIGINAL_KEYS
+                        for val in (_i18n_mod._load_catalog(lc).get(k, ""),)
+                        if val
+                    }
+                    | set(_i18n_mod._VTUBER_PROTECT_WORDS),
+                    key=len,
+                    reverse=True,
+                )
+                _custom_marker_group = "自訂群組_CustomKeep"
+                _orig_vod_groups = list(app.vod_groups)
+                _orig_gl_groups = list(app.whisper_glossary_groups)
+                _orig_custom_tags = list(app.custom_game_tags)
+                _orig_video_v = app.video_var.get()
+                _orig_chat_v = app.chat_var.get()
+                _orig_sub_v = app.sub_var.get()
+                try:
+                    # 模擬乾淨初始狀態並刻意加入一個使用者自訂中文群組，驗證「出廠預設轉四語、自訂群組原樣保留」
+                    app.video_var.set("")
+                    app.chat_var.set("")
+                    app.sub_var.set("")
+                    app.vod_groups = [dict(g) for g in converter.DEFAULT_VOD_GROUPS] + [
+                        {"name": _custom_marker_group, "color": "", "keywords": ""}
+                    ]
+                    app.whisper_glossary_groups = [dict(g) for g in converter.DEFAULT_WHISPER_GLOSSARY_GROUPS]
+                    app.custom_game_tags = ["雜談", "歌回", "恐遊", "3D", "聯動", "企劃", "凸待", "會限", "快打旋風6", "工作台"]
+
+                    def _is_ui_leak(txt: str, lang_c: str) -> bool:
+                        s = str(txt or "").strip()
+                        if not s or s in ("繁體中文", "English", "日本語", "한국어") or _custom_marker_group in s:
+                            return False
+                        for pv in _preserve_vals:
+                            if pv and pv in s:
+                                s = s.replace(pv, "")
+                        if lang_c in ("en", "ko"):
+                            return bool(_cjk_re.search(s))
+                        if lang_c == "ja":
+                            return bool(_tw_only_ja_re.search(s))
+                        return False
+
+                    def _walk_zero_zh(root_w: tk.Misc, lang_c: str, scope: str) -> None:
+                        if hasattr(root_w, "title") and callable(root_w.title):
+                            try:
+                                ttl = str(root_w.title() or "")
+                                if _is_ui_leak(ttl, lang_c):
+                                    zero_zh_fails.append(f"[{lang_c}][{scope}] TITLE={ttl!r}")
+                            except Exception:
+                                pass
+                        def _w(node: tk.Misc) -> None:
+                            try:
+                                if not node.winfo_exists():
+                                    return
+                            except Exception:
+                                return
+                            cls = str(node.winfo_class() or "")
+                            if cls == "TNotebook":
+                                for tid in node.tabs():
+                                    tt = str(node.tab(tid, "text") or "")
+                                    if _is_ui_leak(tt, lang_c):
+                                        zero_zh_fails.append(f"[{lang_c}][{scope}] TAB={tt!r}")
+                            elif cls == "Treeview":
+                                for col in ("#0",) + tuple(node.cget("columns") or ()):
+                                    try:
+                                        hd = str(node.heading(col, "text") or "")
+                                        if _is_ui_leak(hd, lang_c):
+                                            zero_zh_fails.append(f"[{lang_c}][{scope}] TV_HEAD({col})={hd!r}")
+                                    except Exception:
+                                        pass
+                            elif cls == "TCombobox":
+                                cur_v = str(node.get() or "")
+                                if _is_ui_leak(cur_v, lang_c):
+                                    zero_zh_fails.append(f"[{lang_c}][{scope}] COMBO_CUR={cur_v!r}")
+                                for v in (node.cget("values") or ()):
+                                    sv = str(v or "")
+                                    # 排除本機磁碟實際存在的自訂子資料夾／試算表名稱
+                                    if scope == "MainWindow" and node in (
+                                        getattr(app, "video_target_folder_cb", None),
+                                        getattr(app, "image_target_folder_cb", None),
+                                    ):
+                                        continue
+                                    if scope == "SheetBatch" and node is getattr(root_w, "profile_combo", None):
+                                        continue
+                                    if _is_ui_leak(sv, lang_c):
+                                        zero_zh_fails.append(f"[{lang_c}][{scope}] COMBO_VAL={sv!r}")
+                            elif cls in ("Label", "TLabel", "Button", "TButton", "Checkbutton", "TCheckbutton", "Radiobutton", "TRadiobutton", "Labelframe", "TLabelframe"):
+                                try:
+                                    txt = str(node.cget("text") or "")
+                                    if _is_ui_leak(txt, lang_c):
+                                        zero_zh_fails.append(f"[{lang_c}][{scope}] {cls}={txt!r}")
+                                except Exception:
+                                    pass
+                                try:
+                                    tvn = str(node.cget("textvariable") or "").strip()
+                                    if tvn:
+                                        tvv = str(node.tk.globalgetvar(tvn) or "")
+                                        if _is_ui_leak(tvv, lang_c):
+                                            zero_zh_fails.append(f"[{lang_c}][{scope}] {cls}_TV={tvv!r}")
+                                except Exception:
+                                    pass
+                            for ch in node.winfo_children():
+                                _w(ch)
+                        _w(root_w)
+
+                    for lang_c in ("en", "ja", "ko"):
+                        _close_extra_toplevels()
+                        app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[lang_c])
+                        app._apply_ui_language(save=False, force=True)
+                        app.update()
+                        app.update_idletasks()
+
+                        # 特別驗證分頁 1 Auto-Pairing Status 與分頁 3 ASR 引擎提示無殘留中文
+                        ast_v = app.asset_status_var.get()
+                        if _is_ui_leak(ast_v, lang_c):
+                            zero_zh_fails.append(f"[{lang_c}][MainWindow] asset_status_var={ast_v!r}")
+                        hint_v = app.srt_engine_hint_var.get()
+                        if _is_ui_leak(hint_v, lang_c):
+                            zero_zh_fails.append(f"[{lang_c}][MainWindow] srt_engine_hint_var={hint_v!r}")
+
+                        for ti in range(len(app.notebook.tabs())):
+                            app.notebook.select(ti)
+                            app.update()
+                        _walk_zero_zh(app, lang_c, "MainWindow")
+
+                        for d_lbl, d_open in (
+                            ("Settings", app.open_settings_dialog),
+                            ("AIKey", app.open_api_key_dialog),
+                            ("BrowserBridge", app.open_browser_bridge_dialog),
+                            ("Glossary", app.open_whisper_glossary_dialog),
+                            ("KeywordSearch", app.open_keyword_search_window),
+                            ("SheetBatch", app.open_sheet_batch_window),
+                            ("LyricsAlign", app._open_lyrics_align_dialog),
+                            ("CustomASR", app.open_custom_asr_manager_dialog),
+                            ("StreamerMemory", app.open_streamer_memory_dialog),
+                            ("BatchQueue", app.open_batch_queue_window),
+                        ):
+                            _close_extra_toplevels()
+                            d_open()
+                            app.update()
+                            app.update_idletasks()
+                            for top in [w for w in app.winfo_children() if isinstance(w, tk.Toplevel) and w.winfo_exists()]:
+                                _walk_zero_zh(top, lang_c, d_lbl)
+                                # 在專名詞庫視窗驗證出廠預設群組與詞組皆已四語化
+                                if d_lbl == "Glossary" and hasattr(top, "tree"):
+                                    for iid in top.tree.get_children():
+                                        it_txt = str(top.tree.item(iid, "text") or "")
+                                        if _is_ui_leak(it_txt, lang_c):
+                                            zero_zh_fails.append(f"[{lang_c}][Glossary] tree_item={it_txt!r}")
+                                        for ci, cv in enumerate(top.tree.item(iid, "values") or ()):
+                                            if _is_ui_leak(str(cv), lang_c):
+                                                zero_zh_fails.append(f"[{lang_c}][Glossary] tree_cell[{ci}]={cv!r}")
+                            _close_extra_toplevels()
+
+                        # 驗證 VodGroupManagerDialog：出廠預設四語化 + 使用者自訂群組原樣保留
+                        import ui_tags_groups as _utg_mod
+                        _close_extra_toplevels()
+                        grp_dlg = _utg_mod.VodGroupManagerDialog(app, app)
+                        app.update()
+                        app.update_idletasks()
+                        _walk_zero_zh(grp_dlg, lang_c, "VodGroupManager")
+                        grp_texts = [str(grp_dlg.tree.item(iid, "text") or "") for iid in grp_dlg.tree.get_children()]
+                        if not any(_custom_marker_group in gt for gt in grp_texts):
+                            zero_zh_fails.append(f"[{lang_c}][VodGroupManager] 自訂群組遺失: {grp_texts!r}")
+                        for gt in grp_texts:
+                            if _custom_marker_group not in gt and _is_ui_leak(gt, lang_c):
+                                zero_zh_fails.append(f"[{lang_c}][VodGroupManager] builtin_group_leak={gt!r}")
+                        grp_dlg.destroy()
+                        app.update()
+                finally:
+                    app.vod_groups = _orig_vod_groups
+                    app.whisper_glossary_groups = _orig_gl_groups
+                    app.custom_game_tags = _orig_custom_tags
+                    app.video_var.set(_orig_video_v)
+                    app.chat_var.set(_orig_chat_v)
+                    app.sub_var.set(_orig_sub_v)
+                    app.notebook.select(0)
+                    app.ui_language_var.set(_i18n_mod.UI_LANGUAGE_LABELS[orig_lang_t3])
+                    app._apply_ui_language(save=False, force=True)
+                    _close_extra_toplevels()
+                _check(
+                    "實機四語零殘留中文稽核（全分頁＋11 大子視窗＋出廠預設四語化＋自訂內容保護）",
+                    len(zero_zh_fails) == 0,
+                    "; ".join(zero_zh_fails[:8]),
+                )
             except Exception as exc:
                 failures.append(f"step_6_four_lang_layout_audit 例外: {exc!r}")
             app.after(50, finish_smoke)

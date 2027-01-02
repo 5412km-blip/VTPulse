@@ -32139,6 +32139,253 @@ class TestProjectMapGenerator(unittest.TestCase):
         py_set = {p.relative_to(PROJECT_ROOT).as_posix() for p in pre_release_check.collect_python_source_files(PROJECT_ROOT)}
         self.assertIn("scripts/gen_project_map.py", py_set)
 
+    def test_locales_and_ui_no_spurious_blank_lines_and_card_theme_alignment(self) -> None:
+        """驗證四語語系檔無首尾換行／純空白行、AdvancedMcpDialog 無空行佔位，且卡片內元件底色對齊主題 card。"""
+        import json
+        import re
+        import tkinter as tk
+        from tkinter import ttk
+        import ui_theme
+
+        locale_names = ("zh-TW.json", "en.json", "ja.json", "ko.json")
+        locales_dir = PROJECT_ROOT / "locales"
+        loaded = {}
+        for name in locale_names:
+            data = json.loads((locales_dir / name).read_text(encoding="utf-8"))
+            loaded[name] = data
+
+        base_keys = set(loaded["zh-TW.json"].keys())
+        for name, data in loaded.items():
+            self.assertEqual(set(data.keys()), base_keys, f"{name} 鍵集與 zh-TW.json 不一致")
+            for key, val in data.items():
+                if not isinstance(val, str):
+                    continue
+                self.assertFalse(
+                    val.startswith(("\n", "\r")) or val.endswith(("\n", "\r")),
+                    f"{name} [{key}] 含有開頭或結尾換行：{val!r}",
+                )
+                self.assertIsNone(
+                    re.search(r"\n[ \t]+\n", val),
+                    f"{name} [{key}] 含有純空白行：{val!r}",
+                )
+
+        mcp_ui_keys = (
+            "mcp_adv.allow_stop_checkbox",
+            "mcp_adv.allow_pipeline_checkbox",
+            "mcp_adv.allow_pipeline_desc",
+            "mcp_adv.allow_stop_reapply_hint",
+            "mcp_adv.allow_pipeline_reapply_hint",
+            "mcp_adv.optional_banner",
+            "mcp_adv.server_privacy_note",
+            "mcp_adv.client_experimental_note",
+        )
+        for name, data in loaded.items():
+            for key in mcp_ui_keys:
+                val = str(data.get(key, ""))
+                self.assertNotIn("\n", val, f"{name} [{key}] 不應包含硬換行：{val!r}")
+                self.assertEqual(val, val.strip(), f"{name} [{key}] 不應有首尾多餘空白：{val!r}")
+
+        # 驗證 ui_theme 在森野大地主題下，LabelFrame 卡片內部的 ttk 元件底色完全對齊 card
+        root = tk.Tk()
+        root.withdraw()
+        try:
+            pal = ui_theme.apply_theme(root, "森野大地（Earth Tone）")
+            lf = ttk.LabelFrame(root, text="Card")
+            lf.pack(fill="x")
+            inner_f = ttk.Frame(lf)
+            inner_f.pack(fill="x")
+            chk = ttk.Checkbutton(lf, text="Option")
+            chk.pack(anchor="w")
+            rb = ttk.Radiobutton(inner_f, text="Radio")
+            rb.pack(anchor="w")
+            lbl = ttk.Label(lf, text="Normal")
+            lbl.pack(anchor="w")
+            muted_lbl = ttk.Label(lf, text="Muted", style="Muted.TLabel")
+            muted_lbl.pack(anchor="w")
+
+            ui_theme.style_tk_widget_tree(root, pal)
+            style = ttk.Style(root)
+
+            self.assertEqual(inner_f.cget("style"), "CardInner.TFrame")
+            self.assertEqual(chk.cget("style"), "Card.TCheckbutton")
+            self.assertEqual(rb.cget("style"), "Card.TRadiobutton")
+            self.assertEqual(lbl.cget("style"), "Card.TLabel")
+            self.assertEqual(muted_lbl.cget("style"), "CardMuted.TLabel")
+            for st_name in (
+                "CardInner.TFrame",
+                "Card.TCheckbutton",
+                "Card.TRadiobutton",
+                "Card.TLabel",
+                "CardMuted.TLabel",
+            ):
+                self.assertEqual(style.lookup(st_name, "background"), pal["card"], f"{st_name} 底色未對齊 card")
+
+            # 驗證 create_scrollable_readonly_text 不因尾端換行或 +1 多出一格空行
+            _outer, ro_txt, _sb = ui_theme.create_scrollable_readonly_text(
+                root,
+                "line1\nline2\nline3\n",
+                min_lines=2,
+                max_lines=10,
+                width=40,
+            )
+            self.assertEqual(int(ro_txt.cget("height")), 3)
+            self.assertEqual(ro_txt.get("1.0", "end-1c"), "line1\nline2\nline3")
+
+            # 驗證 AdvancedMcpDialog._set_notice_label 空字串不佔位、非空才顯示、清空即收起
+            import ui_dialogs
+
+            notice_var = tk.StringVar(value="")
+            notice_lbl = ttk.Label(lf, textvariable=notice_var)
+            self.assertEqual(notice_lbl.winfo_manager(), "")
+            ui_dialogs.AdvancedMcpDialog._set_notice_label(None, notice_lbl, notice_var, "  ", chk)
+            self.assertEqual(notice_lbl.winfo_manager(), "")
+            ui_dialogs.AdvancedMcpDialog._set_notice_label(None, notice_lbl, notice_var, "⚠️ 請重新寫入", chk)
+            self.assertEqual(notice_lbl.winfo_manager(), "pack")
+            self.assertEqual(notice_var.get(), "⚠️ 請重新寫入")
+            ui_dialogs.AdvancedMcpDialog._set_notice_label(None, notice_lbl, notice_var, "", chk)
+            self.assertEqual(notice_lbl.winfo_manager(), "")
+            self.assertEqual(notice_var.get(), "")
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_builtin_defaults_four_lang_localization_dedup_and_custom_preserve(self) -> None:
+        """永久守門測試：出廠預設群組／標籤／詞庫／詞語／快捷鍵方案四語化、防重複與自訂內容保護。"""
+        import i18n
+        import models
+        import trim_shortcuts
+
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        tw_only_re = i18n._TW_ONLY_FOR_JA_RE
+
+        try:
+            # 1. 所有出廠預設分類群組（含多層路徑）四語轉換、反查歸併與自訂子節點保護
+            builtin_groups = [str(g["name"]) for g in models.DEFAULT_VOD_GROUPS]
+            self.assertEqual(builtin_groups, ["主播", "雜談精華", "歌回", "遊戲實況"])
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                seen_canon = set()
+                for gname in builtin_groups:
+                    disp = i18n.localize_builtin_name("vod_group", gname)
+                    self.assertTrue(disp.strip())
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(disp), f"vod_group[{gname}] 在 {lang} 殘留中文: {disp!r}")
+                    else:
+                        self.assertIsNone(tw_only_re.search(disp), f"vod_group[{gname}] 在 ja 含繁中獨有字: {disp!r}")
+                    # 反查必須回到同一個 Canonical Key，絕不重複建立多語言版本
+                    canon = i18n.canonicalize_builtin_name("vod_group", disp)
+                    self.assertEqual(canon, gname)
+                    seen_canon.add(canon)
+                self.assertEqual(len(seen_canon), len(builtin_groups))
+
+                # 多層路徑中自訂主播名原樣保留，只有內建父層「主播」轉語系
+                custom_path = "主播 / 自訂主播名_Custom"
+                loc_path = i18n.localize_builtin_path("vod_group", custom_path)
+                self.assertTrue(loc_path.endswith(" / 自訂主播名_Custom"), f"{lang}: {loc_path!r}")
+                self.assertFalse(loc_path.startswith("主播 / "))
+                self.assertEqual(i18n.canonicalize_builtin_path("vod_group", loc_path), custom_path)
+
+            # 2. 所有出廠預設標籤四語化與反查防重複
+            builtin_tags = ["雜談", "歌回", "恐遊", "聯動", "企劃", "凸待", "會限", "快打旋風6", "工作台", "繪圖", "抽獎"]
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                for tg in builtin_tags:
+                    disp = i18n.localize_builtin_name("tag", tg)
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(disp), f"tag[{tg}] 在 {lang} 殘留中文: {disp!r}")
+                    else:
+                        self.assertIsNone(tw_only_re.search(disp), f"tag[{tg}] 在 ja 含繁中獨有字: {disp!r}")
+                    self.assertEqual(i18n.canonicalize_builtin_name("tag", disp), tg)
+
+            # 3. 出廠預設詞庫群組與出廠預設日常詞組四語化 + 自訂詞條不被覆蓋
+            builtin_gl = [str(g["name"]) for g in models.DEFAULT_WHISPER_GLOSSARY_GROUPS]
+            default_terms = str(models.DEFAULT_WHISPER_GLOSSARY_GROUPS[0]["terms"])
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                for gname in builtin_gl:
+                    disp = i18n.localize_builtin_name("glossary_group", gname)
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(disp), f"glossary[{gname}] 在 {lang} 殘留中文: {disp!r}")
+                    else:
+                        self.assertIsNone(tw_only_re.search(disp), f"glossary[{gname}] 在 ja 含繁中獨有字: {disp!r}")
+                    self.assertEqual(i18n.canonicalize_builtin_name("glossary_group", disp), gname)
+                loc_terms = i18n.localize_builtin_glossary_terms(default_terms)
+                if lang in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(loc_terms), f"預設詞組在 {lang} 殘留中文: {loc_terms!r}")
+                else:
+                    self.assertIsNone(tw_only_re.search(loc_terms), f"預設詞組在 ja 含繁中獨有字: {loc_terms!r}")
+                self.assertEqual(i18n.canonicalize_builtin_glossary_terms(loc_terms), default_terms)
+
+                # 使用者自訂詞條（即使只多加一個詞）一律原樣保留絕不覆蓋
+                custom_terms = "SC, 歌回, 我的自訂梗詞"
+                self.assertEqual(i18n.localize_builtin_glossary_terms(custom_terms), custom_terms)
+                self.assertEqual(i18n.canonicalize_builtin_glossary_terms(custom_terms), custom_terms)
+
+            # 4. 剪輯快捷鍵方案名稱四語化與反查
+            for lang in ("en", "ja", "ko"):
+                i18n.set_language(lang)
+                for preset in trim_shortcuts.ALL_PRESET_NAMES:
+                    disp = i18n.localize_builtin_name("shortcut_preset", preset)
+                    if lang in ("en", "ko"):
+                        self.assertIsNone(cjk_re.search(disp), f"preset[{preset}] 在 {lang} 殘留中文: {disp!r}")
+                    self.assertEqual(i18n.canonicalize_builtin_name("shortcut_preset", disp), preset)
+
+            # 5. 使用者四語自訂名稱原樣保留，絕不誤改
+            for custom_name in ("我的專屬分類", "My Custom Folder", "推し活まとめ", "최애 방송 모음"):
+                for cat in ("vod_group", "tag", "glossary_group"):
+                    for lang in ("zh-TW", "en", "ja", "ko"):
+                        i18n.set_language(lang)
+                        self.assertEqual(i18n.localize_builtin_name(cat, custom_name), custom_name)
+                        self.assertEqual(i18n.canonicalize_builtin_name(cat, custom_name), custom_name)
+
+            # 6. 啟動／高頻日誌語句自然正確（禁止生硬逐詞拼接）
+            i18n.set_language("en")
+            cfg_log = i18n.t("log.autoloaded_config", name="config.json")
+            cache_log = i18n.t("log.loaded_whisper_cache", count=142)
+            self.assertNotIn("auto loaded last save param", cfg_log.lower())
+            self.assertNotIn("loaded 142 item", cache_log.lower())
+            self.assertIsNone(cjk_re.search(cfg_log))
+            self.assertIsNone(cjk_re.search(cache_log))
+            ag_log = i18n.t("log.auto_group_created_subfolder", path="Streamers / Cygnus ch. 熙歌")
+            self.assertIn("Cygnus ch. 熙歌", ag_log)
+            self.assertNotIn("熙 song", ag_log)
+            mem_pending = i18n.t("memory.meme_pending")
+            self.assertIsNone(cjk_re.search(mem_pending))
+            self.assertNotIn("auto萃", mem_pending)
+        finally:
+            i18n.set_language("zh-TW")
+
+    def test_locales_placeholder_alignment_and_zero_tw_only_in_ja(self) -> None:
+        """永久守門測試：四語語系檔 100% 鍵數與佔位符一致、ja 無繁中獨有字形、en/ko 非白名單零中文。"""
+        import i18n
+
+        loc_dir = PROJECT_ROOT / "locales"
+        ph_re = re.compile(r"\{([a-zA-Z0-9_]+)(?:[:!][^}]*)?\}")
+        cjk_re = re.compile(r"[\u4e00-\u9fff]")
+        tw_only_re = i18n._TW_ONLY_FOR_JA_RE
+        cats = {
+            code: json.loads((loc_dir / f"{code}.json").read_text(encoding="utf-8"))
+            for code in i18n.SUPPORTED_LANGUAGES
+        }
+        zh_keys = set(cats["zh-TW"].keys())
+        for code in ("en", "ja", "ko"):
+            self.assertEqual(set(cats[code].keys()), zh_keys, f"{code}.json 鍵集合與 zh-TW.json 不一致")
+            for k, zh_val in cats["zh-TW"].items():
+                v = cats[code][k]
+                self.assertEqual(
+                    set(ph_re.findall(v)),
+                    set(ph_re.findall(zh_val)),
+                    f"{code}.json 鍵 {k} 佔位符與 zh-TW 不一致：{v!r} vs {zh_val!r}",
+                )
+                if k in i18n.VTUBER_PRESERVE_ORIGINAL_KEYS:
+                    continue
+                if code in ("en", "ko"):
+                    self.assertIsNone(cjk_re.search(v), f"{code}.json 鍵 {k} 殘留中文：{v!r}")
+                elif code == "ja":
+                    self.assertIsNone(tw_only_re.search(v), f"ja.json 鍵 {k} 含繁中獨有字形：{v!r}")
+
 
 if __name__ == "__main__":
     unittest.main()

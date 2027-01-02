@@ -543,8 +543,45 @@ def tr_text(raw_text: str, *, _allow_log_fallback: bool = True, _lang: Optional[
             "ja": f"保存済み配信 {a} 件・切り抜き {b} 本",
             "ko": f"저장된 방송 {a}개, 클립 {b}개",
         }.get(lang, raw_text)
+    m_gl_cnt = re.match(
+        r"^目前共啟用 (\d+) 個自訂專有名詞（將自動與本場主播名合併餵給 Whisper）$",
+        stripped,
+    )
+    if m_gl_cnt:
+        n = m_gl_cnt.group(1)
+        return {
+            "en": f"{n} custom glossary terms enabled (auto-merged with streamer name for Whisper)",
+            "ja": f"現在 {n} 個の固有名詞が有効です（配信者名と自動で統合して Whisper に渡します）",
+            "ko": f"현재 {n}개의 사용자 지정 용어 활성화됨 (스트리머 이름과 함께 Whisper에 자동 반영)",
+        }.get(lang, raw_text)
+    m_br_run = re.match(r"^狀態：運作中，監聽 ([^。]+)。?$", stripped)
+    if m_br_run:
+        addr = m_br_run.group(1)
+        return {
+            "en": f"Status: Running, listening on {addr}.",
+            "ja": f"状態：稼働中（{addr} で待機中）。",
+            "ko": f"상태: 실행 중 ({addr} 수신 대기).",
+        }.get(lang, raw_text)
+    if stripped == "彈幕：無（自動啟用音軌突波備援）":
+        return {
+            "en": "Chat: None (audio-spike fallback enabled)",
+            "ja": "チャット：なし（音声スパイク検出に自動切替）",
+            "ko": "채팅: 없음 (오디오 피크 자동 대체 활성화)",
+        }.get(lang, raw_text)
     if stripped.startswith("彈幕："):
         rest = stripped[3:]
+        if "｜CC字幕：" in rest:
+            c_part, s_part = rest.split("｜CC字幕：", 1)
+            c_disp = (
+                {"en": "None (audio-spike fallback enabled)", "ja": "なし（音声スパイク検出に自動切替）", "ko": "없음 (오디오 피크 자동 대체)"}.get(lang, c_part)
+                if c_part == "無（自動啟用音軌突波備援）"
+                else c_part
+            )
+            return {
+                "en": f"Chat: {c_disp} | CC Subtitles: {s_part}",
+                "ja": f"チャット：{c_disp}｜CC字幕：{s_part}",
+                "ko": f"채팅: {c_disp} | CC 자막: {s_part}",
+            }.get(lang, raw_text)
         pfx = {"en": "Chat: ", "ja": "チャット：", "ko": "채팅: "}.get(lang, "彈幕：")
         return f"{pfx}{rest}"
     if stripped.startswith("直播："):
@@ -893,6 +930,294 @@ def tr_log(msg: str) -> str:
     return out
 
 
+# ── 內建出廠預設項目四語集中對照表（Canonical Key ↔ 四語顯示名） ─────────────
+# 設計原則：
+# 1. 內部資料結構與 config.json 一律保存 Canonical（舊版繁中基準名），完全向下相容既有設定與直播庫。
+# 2. UI 層顯示時透過 localize_builtin_name / localize_builtin_path 依目前語系即時轉換。
+# 3. UI 層寫回或篩選時透過 canonicalize_builtin_name / canonicalize_builtin_path 還原為 Canonical，
+#    確保切換語言時絕不重複建立多個不同語言版本的預設資料夾／分類／標籤／詞庫。
+# 4. 凡不在下表內的使用者自訂名稱（或使用者改名後的新名稱）一律原樣保留，絕不覆蓋或翻譯。
+
+BUILTIN_DEFAULTS_I18N: Dict[str, Dict[str, Dict[str, str]]] = {
+    "vod_group": {
+        "主播": {
+            "zh-TW": "主播",
+            "en": "Streamers",
+            "ja": "配信者",
+            "ko": "스트리머",
+        },
+        "雜談精華": {
+            "zh-TW": "雜談精華",
+            "en": "Chatting Highlights",
+            "ja": "雑談切り抜き",
+            "ko": "잡담 하이라이트",
+        },
+        "歌回": {
+            "zh-TW": "歌回",
+            "en": "Karaoke",
+            "ja": "歌枠",
+            "ko": "노래방",
+        },
+        "遊戲實況": {
+            "zh-TW": "遊戲實況",
+            "en": "Gaming",
+            "ja": "ゲーム実況",
+            "ko": "게임 방송",
+        },
+    },
+    "tag": {
+        "雜談": {
+            "zh-TW": "雜談",
+            "en": "Chatting",
+            "ja": "雑談",
+            "ko": "잡담",
+        },
+        "歌回": {
+            "zh-TW": "歌回",
+            "en": "Karaoke",
+            "ja": "歌枠",
+            "ko": "노래방",
+        },
+        "恐遊": {
+            "zh-TW": "恐遊",
+            "en": "Horror",
+            "ja": "ホラゲー",
+            "ko": "공포게임",
+        },
+        "聯動": {
+            "zh-TW": "聯動",
+            "en": "Collab",
+            "ja": "コラボ",
+            "ko": "합방",
+        },
+        "連動": {
+            "zh-TW": "連動",
+            "en": "Collab",
+            "ja": "コラボ",
+            "ko": "합방",
+        },
+        "企劃": {
+            "zh-TW": "企劃",
+            "en": "Special Event",
+            "ja": "企画",
+            "ko": "기획",
+        },
+        "凸待": {
+            "zh-TW": "凸待",
+            "en": "Call-in",
+            "ja": "凸待ち",
+            "ko": "돌발 통화",
+        },
+        "會限": {
+            "zh-TW": "會限",
+            "en": "Members-Only",
+            "ja": "メン限",
+            "ko": "멤버십 전용",
+        },
+        "快打旋風6": {
+            "zh-TW": "快打旋風6",
+            "en": "Street Fighter 6",
+            "ja": "スト6",
+            "ko": "스트리트 파이터 6",
+        },
+        "工作台": {
+            "zh-TW": "工作台",
+            "en": "Study / Work",
+            "ja": "作業枠",
+            "ko": "작업 방송",
+        },
+        "繪圖": {
+            "zh-TW": "繪圖",
+            "en": "Drawing",
+            "ja": "お絵描き",
+            "ko": "그림 방송",
+        },
+        "抽獎": {
+            "zh-TW": "抽獎",
+            "en": "Giveaway",
+            "ja": "抽選",
+            "ko": "추첨",
+        },
+    },
+    "glossary_group": {
+        "日常通用詞庫": {
+            "zh-TW": "日常通用詞庫",
+            "en": "Daily General Glossary",
+            "ja": "日常・汎用辞書",
+            "ko": "일상 공용 용어집",
+        },
+        "個人主播名詞庫": {
+            "zh-TW": "個人主播名詞庫",
+            "en": "Streamer Glossary",
+            "ja": "配信者固有名詞辞書",
+            "ko": "스트리머 고유 용어집",
+        },
+        "遊戲名詞庫": {
+            "zh-TW": "遊戲名詞庫",
+            "en": "Gaming Glossary",
+            "ja": "ゲーム用語辞書",
+            "ko": "게임 용어집",
+        },
+    },
+    "shortcut_preset": {
+        "DaVinci Resolve（達芬奇）": {
+            "zh-TW": "DaVinci Resolve（達芬奇）",
+            "en": "DaVinci Resolve",
+            "ja": "DaVinci Resolve",
+            "ko": "DaVinci Resolve",
+        },
+        "Premiere Pro（PR）": {
+            "zh-TW": "Premiere Pro（PR）",
+            "en": "Premiere Pro (PR)",
+            "ja": "Premiere Pro (PR)",
+            "ko": "Premiere Pro (PR)",
+        },
+        "Final Cut Pro（FCP）": {
+            "zh-TW": "Final Cut Pro（FCP）",
+            "en": "Final Cut Pro (FCP)",
+            "ja": "Final Cut Pro (FCP)",
+            "ko": "Final Cut Pro (FCP)",
+        },
+        "剪映（CapCut）": {
+            "zh-TW": "剪映（CapCut）",
+            "en": "CapCut",
+            "ja": "CapCut",
+            "ko": "CapCut",
+        },
+        "自訂（Custom）": {
+            "zh-TW": "自訂（Custom）",
+            "en": "Custom",
+            "ja": "カスタム",
+            "ko": "사용자 지정",
+        },
+    },
+    "palette_color": {
+        "薄荷綠": {"zh-TW": "薄荷綠", "en": "Mint Green", "ja": "ミントグリーン", "ko": "민트 그린"},
+        "櫻花粉": {"zh-TW": "櫻花粉", "en": "Sakura Pink", "ja": "さくらピンク", "ko": "사쿠라 핑크"},
+        "天空藍": {"zh-TW": "天空藍", "en": "Sky Blue", "ja": "スカイブルー", "ko": "스카이 블루"},
+        "奶油黃": {"zh-TW": "奶油黃", "en": "Cream Yellow", "ja": "クリームイエロー", "ko": "크림 옐로우"},
+        "薰衣草": {"zh-TW": "薰衣草", "en": "Lavender", "ja": "ラベンダー", "ko": "라벤더"},
+        "蜜桃橘": {"zh-TW": "蜜桃橘", "en": "Peach Orange", "ja": "ピーチオレンジ", "ko": "피치 오렌지"},
+        "水青色": {"zh-TW": "水青色", "en": "Aqua Cyan", "ja": "アクアシアン", "ko": "아쿠아 시안"},
+        "銀灰色": {"zh-TW": "銀灰色", "en": "Silver Gray", "ja": "シルバーグレー", "ko": "실버 그레이"},
+    },
+}
+
+_BUILTIN_REVERSE_MAP: Dict[str, Dict[str, str]] = {}
+for _cat, _entries in BUILTIN_DEFAULTS_I18N.items():
+    _rev: Dict[str, str] = {}
+    for _canon, _langs in _entries.items():
+        _rev[_canon] = _canon
+        _rev[_canon.lower()] = _canon
+        for _lval in _langs.values():
+            if _lval not in _rev:
+                _rev[_lval] = _canon
+            if _lval.lower() not in _rev:
+                _rev[_lval.lower()] = _canon
+    _BUILTIN_REVERSE_MAP[_cat] = _rev
+
+DEFAULT_DAILY_GLOSSARY_TERMS_BY_LANG: Dict[str, str] = {
+    "zh-TW": "SC, 歌回, 雜談, 連動, 降落, 精華",
+    "en": "Super Chat, Karaoke, Chatting, Collab, Raid, Highlights",
+    "ja": "スパチャ, 歌枠, 雑談, コラボ, レイド, 切り抜き",
+    "ko": "슈퍼챗, 노래방, 잡담, 합방, 레이드, 하이라이트",
+}
+
+
+def _normalize_term_list_signature(raw_terms: str) -> Tuple[str, ...]:
+    s = str(raw_terms or "").replace("，", ",").replace("、", ",").replace("\n", ",")
+    return tuple(tok.strip().lower() for tok in s.split(",") if tok.strip())
+
+
+_DEFAULT_DAILY_GLOSSARY_SIGNATURES: Set[Tuple[str, ...]] = {
+    _normalize_term_list_signature(v) for v in DEFAULT_DAILY_GLOSSARY_TERMS_BY_LANG.values()
+}
+
+
+def is_builtin_default_glossary_terms(raw_terms: str) -> bool:
+    """判斷一段詞庫詞彙是否恰好為尚未客製化的出廠預設日常詞組（支援四語任一版本辨識）。"""
+    sig = _normalize_term_list_signature(raw_terms)
+    return bool(sig) and sig in _DEFAULT_DAILY_GLOSSARY_SIGNATURES
+
+
+def localize_builtin_glossary_terms(raw_terms: str, *, lang: Optional[str] = None) -> str:
+    """若為出廠預設詞組，依目前語系回傳對應四語版本；若使用者已自訂則原樣回傳。"""
+    if not is_builtin_default_glossary_terms(raw_terms):
+        return raw_terms
+    code = normalize_language_code(lang) if lang is not None else get_language()
+    return DEFAULT_DAILY_GLOSSARY_TERMS_BY_LANG.get(code, DEFAULT_DAILY_GLOSSARY_TERMS_BY_LANG[DEFAULT_LANGUAGE])
+
+
+def canonicalize_builtin_glossary_terms(raw_terms: str) -> str:
+    """若為任一語系的出廠預設詞組，正規化回 Canonical 預設字串儲存；自訂內容原樣保留。"""
+    if not is_builtin_default_glossary_terms(raw_terms):
+        return raw_terms
+    return DEFAULT_DAILY_GLOSSARY_TERMS_BY_LANG[DEFAULT_LANGUAGE]
+
+
+def is_builtin_name(category: str, name: str) -> bool:
+    s = str(name or "").strip()
+    if not s:
+        return False
+    rev = _BUILTIN_REVERSE_MAP.get(category)
+    return bool(rev and (s in rev or s.lower() in rev))
+
+
+def canonicalize_builtin_name(category: str, display_name: str) -> str:
+    """將內建預設項目的任一語系顯示名還原為 Canonical 名稱；非內建自訂名稱原樣回傳。"""
+    s = str(display_name or "").strip()
+    if not s:
+        return display_name
+    rev = _BUILTIN_REVERSE_MAP.get(category)
+    if not rev:
+        return display_name
+    return rev.get(s) or rev.get(s.lower()) or display_name
+
+
+def localize_builtin_name(category: str, raw_name: str, *, lang: Optional[str] = None) -> str:
+    """將內建預設項目依目標語系轉換為顯示名；非內建自訂名稱原樣回傳。"""
+    s = str(raw_name or "").strip()
+    if not s:
+        return raw_name
+    canon = canonicalize_builtin_name(category, s)
+    entries = BUILTIN_DEFAULTS_I18N.get(category)
+    if not entries or canon not in entries:
+        return raw_name
+    code = normalize_language_code(lang) if lang is not None else get_language()
+    return entries[canon].get(code, canon)
+
+
+def localize_builtin_path(
+    category: str,
+    path: str,
+    *,
+    sep: str = " / ",
+    lang: Optional[str] = None,
+) -> str:
+    """將多層群組路徑中屬於出廠預設的層級節點在地化，自訂子節點（如主播名）原樣保留。"""
+    s = str(path or "").strip()
+    if not s:
+        return path
+    parts = [p.strip() for p in s.split(sep)]
+    localized = [localize_builtin_name(category, p, lang=lang) for p in parts]
+    return sep.join(localized)
+
+
+def canonicalize_builtin_path(
+    category: str,
+    display_path: str,
+    *,
+    sep: str = " / ",
+) -> str:
+    """將多層群組顯示路徑中屬於出廠預設的層級節點正規化回 Canonical，自訂節點原樣保留。"""
+    s = str(display_path or "").strip()
+    if not s:
+        return display_path
+    parts = [p.strip() for p in s.split(sep)]
+    canon = [canonicalize_builtin_name(category, p) for p in parts]
+    return sep.join(canon)
+
+
 # ── 內部邏輯代碼正規化（嚴格分離顯示文字與核心業務邏輯） ──────────────────
 
 def normalize_song_split_code(raw_mode: str) -> str:
@@ -955,7 +1280,7 @@ def _apply_menu_i18n(menu: Any) -> None:
             mtype = menu.type(i)
             if mtype in ("command", "checkbutton", "radiobutton", "cascade"):
                 if i not in orig_map:
-                    orig_map[i] = str(menu.entrycget(i, "label") or "")
+                    orig_map[i] = to_canonical_zh(str(menu.entrycget(i, "label") or ""))
                 new_lbl = tr_text(orig_map[i])
                 if new_lbl:
                     menu.entryconfigure(i, label=new_lbl)

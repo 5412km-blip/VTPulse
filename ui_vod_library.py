@@ -7,9 +7,16 @@ from __future__ import annotations
 
 
 import os
-from i18n import tr_log, t
-
-from i18n import tr_text
+from i18n import (
+    canonicalize_builtin_name,
+    canonicalize_builtin_path,
+    localize_builtin_name,
+    localize_builtin_path,
+    t,
+    to_canonical_zh,
+    tr_log,
+    tr_text,
+)
 import re
 
 import shutil
@@ -1101,7 +1108,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.btn_merge_segments.pack(side="left", padx=(0, 8))
 
-        self.seg_info_var = tk.StringVar(value="（選取同場直播後可檢視所有側錄分段與 IN / OUT 區間；雙擊分段即可載入主畫面）")
+        self.seg_info_var = tk.StringVar(value=t("vod_lib.seg_hint"))
 
         ttk.Label(seg_ctrl, textvariable=self.seg_info_var, style="Muted.TLabel").pack(side="left")
         self.seg_merge_prog = ttk.Progressbar(seg_ctrl, mode="indeterminate", length=110)
@@ -1247,7 +1254,8 @@ class VodLibraryWindow(tk.Toplevel):
 
             visited.add(key)
 
-            disp = f"{'  ' * depth}└ {key}" if depth > 0 else key
+            loc_key = localize_builtin_path("vod_group", key)
+            disp = f"{'  ' * depth}└ {loc_key}" if depth > 0 else loc_key
 
             if disp not in names:
 
@@ -1269,27 +1277,58 @@ class VodLibraryWindow(tk.Toplevel):
 
                 names.append(n)
 
-        choices = ["全部主播", "未分類"] + names
+        prev_g_raw = re.sub(r"^\s*└\s*", "", self.group_filter_var.get()).strip()
+        prev_g_canon = canonicalize_builtin_path("vod_group", to_canonical_zh(prev_g_raw))
+        prev_t_canon = canonicalize_builtin_name("tag", to_canonical_zh(self.tag_filter_var.get()))
+
+        all_streamers_lbl = tr_text("全部主播")
+        unassigned_lbl = t("lib.uncategorized")
+        disp_names = [localize_builtin_path("vod_group", n) if "└ " not in n else n for n in names]
+        choices = [all_streamers_lbl, unassigned_lbl] + disp_names
         if self._folder_filter_active and len(self._selected_folder_filter_keys) > 1:
             choices.append(t("groups.multi_filter_label"))
 
+        self.group_filter_cb._vtp_i18n_skip = True
         self.group_filter_cb.configure(values=choices)
 
-        if self.group_filter_var.get() not in choices:
+        if self._folder_filter_active and len(self._selected_folder_filter_keys) > 1:
+            self.group_filter_var.set(t("groups.multi_filter_label"))
+        elif prev_g_canon == "未分類":
+            self.group_filter_var.set(unassigned_lbl)
+        else:
+            matched_prev = next(
+                (v for v in disp_names if canonicalize_builtin_path("vod_group", re.sub(r"^\s*└\s*", "", str(v)).strip()) == prev_g_canon),
+                "",
+            )
+            if matched_prev:
+                self.group_filter_var.set(matched_prev)
+            elif self.group_filter_var.get() not in choices:
+                self.group_filter_var.set(all_streamers_lbl)
 
-            self.group_filter_var.set("全部主播")
+        all_tags_lbl = tr_text("全部類型")
+        raw_tags = self.app.list_all_game_tags()
+        tag_choices = [all_tags_lbl] + [localize_builtin_name("tag", tg) for tg in raw_tags]
 
-
-
-        tag_choices = ["全部類型"] + self.app.list_all_game_tags()
-
+        self.tag_filter_cb._vtp_i18n_skip = True
         self.tag_filter_cb.configure(values=tag_choices)
 
-        if self.tag_filter_var.get() not in tag_choices:
-
-            self.tag_filter_var.set("全部類型")
+        if prev_t_canon in raw_tags:
+            self.tag_filter_var.set(localize_builtin_name("tag", prev_t_canon))
+        elif self.tag_filter_var.get() not in tag_choices:
+            self.tag_filter_var.set(all_tags_lbl)
 
         self._refresh_folder_tree()
+
+    def refresh_i18n(self) -> None:
+        """語系切換時即時刷新資料夾樹、篩選選單、表格儲存格與分段標籤。"""
+        try:
+            self.seg_info_var.set(t("vod_lib.seg_hint"))
+            self._refresh_group_filter_choices()
+            self._apply_filter()
+            if hasattr(self, "_current_entry"):
+                self._render_segment_tree_for_entry(self._current_entry)
+        except Exception:
+            pass
 
 
 
@@ -1355,11 +1394,11 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-            self.folder_tree.insert("", "end", iid="__all__", text=f"📂 全部直播 ({total_cnt})")
+            self.folder_tree.insert("", "end", iid="__all__", text=t("vod_lib.node_all_count", count=total_cnt))
 
             self._folder_iid_to_key["__all__"] = "__all__"
 
-            self.folder_tree.insert("", "end", iid="__unassigned__", text=f"📥 未分類 ({unassigned_cnt})")
+            self.folder_tree.insert("", "end", iid="__unassigned__", text=t("vod_lib.node_unassigned_count", count=unassigned_cnt))
 
             self._folder_iid_to_key["__unassigned__"] = "__unassigned__"
 
@@ -1397,6 +1436,8 @@ class VodLibraryWindow(tk.Toplevel):
 
                 cnt_txt = f" ({cnt})" if cnt > 0 else ""
 
+                disp_gname = localize_builtin_name("vod_group", gname)
+
                 self.folder_tree.insert(
 
                     parent_iid,
@@ -1405,7 +1446,7 @@ class VodLibraryWindow(tk.Toplevel):
 
                     iid=iid,
 
-                    text=f"📁 {gname}{cnt_txt}",
+                    text=f"📁 {disp_gname}{cnt_txt}",
 
                     tags=tags,
 
@@ -1500,7 +1541,7 @@ class VodLibraryWindow(tk.Toplevel):
         self._selected_folder_filter_keys = [key for key in keys if key]
         self._folder_filter_active = True
         if "__all__" in self._selected_folder_filter_keys:
-            self.group_filter_var.set("全部主播")
+            self.group_filter_var.set(tr_text("全部主播"))
         elif len(self._selected_folder_filter_keys) > 1:
             self.group_filter_var.set(t("groups.multi_filter_label"))
             values = list(self.group_filter_cb.cget("values") or ())
@@ -1508,11 +1549,14 @@ class VodLibraryWindow(tk.Toplevel):
                 values.append(t("groups.multi_filter_label"))
                 self.group_filter_cb.configure(values=values)
         elif self._selected_folder_filter_keys == ["__unassigned__"]:
-            self.group_filter_var.set("未分類")
+            self.group_filter_var.set(t("lib.uncategorized"))
         elif self._selected_folder_filter_keys:
             key = self._selected_folder_filter_keys[0]
             vals = list(self.group_filter_cb.cget("values") or [])
-            matched_disp = next((v for v in vals if re.sub(r"^\s*└\s*", "", str(v)).strip() == key), key)
+            matched_disp = next(
+                (v for v in vals if canonicalize_builtin_path("vod_group", re.sub(r"^\s*└\s*", "", str(v)).strip()) == key),
+                localize_builtin_path("vod_group", key),
+            )
             self.group_filter_var.set(matched_disp)
         self._apply_filter()
 
@@ -3980,11 +4024,10 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-            from i18n import to_canonical_zh
+            g_filter_clean = re.sub(r"^\s*└\s*", "", g_filter).strip()
+            g_filter_canon = canonicalize_builtin_path("vod_group", to_canonical_zh(g_filter_clean))
 
-            g_filter_canon = to_canonical_zh(g_filter)
-
-            t_filter_canon = to_canonical_zh(t_filter)
+            t_filter_canon = canonicalize_builtin_name("tag", to_canonical_zh(t_filter))
 
             if self._folder_filter_active:
                 if not folder_selection_matches_groups(self._selected_folder_filter_keys, all_s):
@@ -4053,23 +4096,24 @@ class VodLibraryWindow(tk.Toplevel):
 
             if streamers:
 
-                grp_lbl = "、".join(streamers)
+                grp_lbl = "、".join(localize_builtin_name("vod_group", s) for s in streamers)
 
             elif grp:
 
-                grp_lbl = extract_streamer_from_group_key(grp, s_root) or split_vod_group_key(grp)[1]
+                raw_s = extract_streamer_from_group_key(grp, s_root) or split_vod_group_key(grp)[1]
+                grp_lbl = localize_builtin_name("vod_group", raw_s)
 
             else:
 
-                grp_lbl = "未分類"
+                grp_lbl = t("lib.uncategorized")
 
-            up_lbl = "、".join(game_tags) if game_tags else "—"
+            up_lbl = "、".join(localize_builtin_name("tag", tg) for tg in game_tags) if game_tags else "—"
 
             seg_cnt = len(entry.segments)
 
             if seg_cnt > 1:
 
-                vid_lbl = f"{seg_cnt} 分段"
+                vid_lbl = t("vod_lib.cell_segments", count=seg_cnt)
 
             elif entry.video_path and entry.video_path.is_file():
 
@@ -4077,19 +4121,23 @@ class VodLibraryWindow(tk.Toplevel):
 
                 size_lbl = f"{gb:.2f} GB" if gb >= 0.1 else f"{entry.size_bytes / (1024 ** 2):.0f} MB"
 
-                vid_lbl = f"音訊 {size_lbl}" if entry.video_path.suffix.lower() in (".mp3", ".m4a", ".wav", ".opus") else size_lbl
+                vid_lbl = (
+                    t("vod_lib.cell_audio_size", size=size_lbl)
+                    if entry.video_path.suffix.lower() in (".mp3", ".m4a", ".wav", ".opus")
+                    else size_lbl
+                )
 
             elif entry.is_external and entry.video_path:
 
-                vid_lbl = "（檔案遺失）"
+                vid_lbl = t("vod_lib.cell_missing")
 
             else:
 
-                vid_lbl = "（無原片）"
+                vid_lbl = tr_text("（無原片）")
 
-            chat_lbl = "有" if entry.chat_path else "無"
+            chat_lbl = t("vod_lib.cell_yes") if entry.chat_path else t("vod_lib.cell_no")
 
-            clip_lbl = f"{len(entry.clip_files)} 支" if entry.clip_files else "-"
+            clip_lbl = t("vod_lib.cell_clips", count=len(entry.clip_files)) if entry.clip_files else "-"
 
             dt_lbl = time.strftime("%Y-%m-%d %H:%M", time.localtime(entry.mtime)) if entry.mtime > 0 else "-"
 
@@ -4255,7 +4303,7 @@ class VodLibraryWindow(tk.Toplevel):
 
             desc = format_vod_segment_label(idx, seg)
 
-            st = "存在" if p.is_file() else "檔案遺失"
+            st = t("vod_lib.seg_status_exists") if p.is_file() else t("vod_lib.seg_status_missing")
 
             self.seg_tree.insert("", "end", iid=str(idx - 1), values=(f"{idx:02d}", desc, p.name, st))
 
@@ -4665,7 +4713,11 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
-            self.after(0, _apply)
+            try:
+                if self.winfo_exists():
+                    self.after(0, _apply)
+            except (tk.TclError, RuntimeError):
+                pass
 
 
 
