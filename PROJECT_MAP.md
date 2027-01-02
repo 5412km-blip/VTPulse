@@ -4,8 +4,8 @@
 
 <!-- AUTO-MAP:START -->
 ## 專案速覽
-- **版本與環境**：`v1.0.0`｜Python 3.9.9–3.13（標準庫優先）｜正式 Python 模組 `49` 支（共 `116,654` 行）｜測試檔 `8` 支
-- **四語語系鍵數（`locales/*.json`）**：zh-TW: `2107`／en: `2107`／ja: `2107`／ko: `2107`
+- **版本與環境**：`v1.0.1`｜Python 3.9.9–3.13（標準庫優先）｜正式 Python 模組 `50` 支（共 `118,648` 行）｜測試檔 `8` 支
+- **四語語系鍵數（`locales/*.json`）**：zh-TW: `2108`／en: `2108`／ja: `2108`／ko: `2108`
 
 ## 頂層目錄樹
 ```text
@@ -20,7 +20,7 @@
 ├── scripts/  # 專案地圖產生與開源發版自檢腳本
 ├── tests/  # 離線回歸、GUI 煙霧、連動與瀏覽器插件測試套件
 ├── 00_* Launch Tool.*  # 三平台啟動腳本（3 檔）
-└── *.py (47 支頂層模組) + README / AI_CONTEXT / LICENSE / requirements*.txt
+└── *.py (48 支頂層模組) + README / AI_CONTEXT / LICENSE / requirements*.txt
 ```
 
 ## 分組模組職責表
@@ -28,11 +28,11 @@
 ### 核心應用與介面框架
 | 路徑 | 行數 | 主要公開入口 | 職責 |
 | --- | ---: | --- | --- |
-| `converter.py` | 24403 | `ClipperApp, normalize_webp_action(), find_longer_vod_sibling()` | 主視窗 ClipperApp、五大分頁排版、平行側錄池與設定讀寫 |
+| `converter.py` | 24803 | `ClipperApp, normalize_webp_action(), find_longer_vod_sibling()` | 主視窗 ClipperApp、五大分頁排版、平行側錄池與設定讀寫 |
 | `i18n.py` | 1462 | `normalize_language_code(), detect_default_ui_language(), parse_startup_language_from_argv()` | 四語介面與日誌翻譯引擎（冪等快取與防疊字保護） |
 | `models.py` | 701 | `HighlightClip, BatchJob, GenericDownloadTask` | 精華片段、下載項目與排程資料模型定義 |
 | `progress_utils.py` | 140 | `is_transient_progress_line(), extract_progress_percent(), filter_ytdlp_tail_lines()` | 共用進度行判定、百分比解析與 yt-dlp 日誌去洗版 |
-| `ui_theme.py` | 2171 | `drag_multi_select_indices(), enable_drag_multi_select(), resolve_theme_name()` | 六套四字主題引擎、高 DPI 視窗置中與共用 UI 工具 |
+| `ui_theme.py` | 2297 | `drag_multi_select_indices(), enable_drag_multi_select(), resolve_theme_name()` | 六套四字主題引擎、高 DPI 視窗置中與共用 UI 工具 |
 | `version.py` | 554 | `UpdateCheckResult, sanitize_update_error_message(), parse_semver()` | 單一來源版號與唯讀 GitHub Releases 更新檢查 |
 | `windows_tray.py` | 224 | `WindowsTrayIcon` | Windows 系統匣背景常駐圖示與右鍵選單控制 |
 
@@ -41,7 +41,7 @@
 | --- | ---: | --- | --- |
 | `bot.py` | 7150 | `DownloadCancelledError, DownloadPausedForLiveError, LiveRangeBlockedError` | yt-dlp 下載核心、優雅停止權杖、側錄封裝與熱點預篩 |
 | `duplicate_guard.py` | 280 | `next_compound_prefix(), find_existing_generic_file(), predict_media_ext()` | 下載與切片重複媒體防護與比對檢查 |
-| `media_ops.py` | 3370 | `read_subtitle_window(), clear_media_whisper_cache(), transcribe_with_whisper()` | FFmpeg／FFprobe 媒體處理、同場歸庫、分軌與 PCM RMS |
+| `media_ops.py` | 3547 | `read_subtitle_window(), clear_media_whisper_cache(), transcribe_with_whisper()` | FFmpeg／FFprobe 媒體處理、同場歸庫、分軌與 PCM RMS |
 | `nle_export.py` | 401 | `compute_clip_bounds(), build_clip_comment(), read_video_range_offset_sec()` | 剪輯時間軸匯出（FCPXML／EDL／XML） |
 | `public_extractors.py` | 999 | `is_douyin_url(), is_instagram_url(), is_facebook_url()` | 公開社群貼文圖片、GIF 與多媒體網址解析器 |
 | `song_detector.py` | 1362 | `DetectedSongSegment, format_default_song_title(), is_default_song_placeholder_title()` | 歌回聲學偵測、段落切分與雙截圖歌詞補救 |
@@ -87,7 +87,7 @@
 | `ui_sheet_batch.py` | 2726 | `SheetBatchWindow, translate_sheet_status(), translate_sheet_mode()` | 試算表批次排程、空降預覽與狀態操作介面 |
 | `ui_tags_groups.py` | 2042 | `VodGroupManagerDialog, VodTagsEditDialog, is_group_descendant_or_self()` | 標籤防重複歸併與階層分類群組管理視窗 |
 | `ui_vocal_sep.py` | 1301 | `SepQueueItem, VocalSeparatorTab, resolve_output_mode_from_flags()` | 分頁 2 人聲／背景音分離與 OBS 多音軌抽取介面 |
-| `ui_vod_library.py` | 4970 | `VodLibraryWindow, folder_selection_matches_groups(), collect_managed_vod_delete_targets()` | 本機直播庫、關聯分段歸併與受管安全刪除介面 |
+| `ui_vod_library.py` | 5347 | `VodLibraryWindow, resolve_vod_entry_thumbnail_source(), folder_selection_matches_groups()` | 本機直播庫、關聯分段歸併與受管安全刪除介面 |
 | `ui_voiceprints.py` | 1366 | `VoiceprintLibraryDialog` | 主播聲紋庫管理與樣本片段擷取視窗 |
 
 ### 橋接、MCP、更新與環境
@@ -109,7 +109,12 @@
 | `rust_core/src/lib.rs` | 982 | `analyze_yt_chat_dynamic(), analyze_yt_chat_file(), parse_chat_entries()` | PyO3 Rust 加速核心（熱點統計、波形計算與彈幕解析） |
 | `scripts/gen_project_map.py` | 1174 | `is_excluded_from_map(), render_auto_map(), build_project_map_content()` | 專案地圖自動掃描產生器與同步比對工具 |
 | `scripts/pre_release_check.py` | 1077 | `is_excluded_from_release(), collect_release_files(), detect_unsafe_links()` | 開源釋出前防洩漏自檢、F821 檢查與乾淨 ZIP 打包 |
-| `tests/`（彙整） | 37365 | 7 `.py` + 1 `.js` | 離線回歸、GUI 煙霧、連動、直播庫與瀏覽器插件測試 |
+| `tests/`（彙整） | 37990 | 7 `.py` + 1 `.js` | 離線回歸、GUI 煙霧、連動、直播庫與瀏覽器插件測試 |
+
+### 其他／新增模組
+| 路徑 | 行數 | 主要公開入口 | 職責 |
+| --- | ---: | --- | --- |
+| `thumbnail_cache.py` | 914 | `ThumbnailManager, normalize_thumb_path_key(), normalize_seek_sec()` | VTPulse 列內小縮圖生成與磁碟快取模組（支援圖片／GIF／影片／資料夾／音檔，相容 Py… |
 <!-- AUTO-MAP:END -->
 
 ## 核心資料流

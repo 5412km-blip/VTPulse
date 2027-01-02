@@ -1317,6 +1317,36 @@ def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]
         background=[("active", p["secondary_hover"])],
     )
 
+    # 含列內小縮圖的歷史清單專屬 Treeview 樣式（rowheight=54，不影響其他分頁預設列高）
+    style.configure(
+        "MediaThumb.Treeview",
+        background=p["tree_bg"],
+        fieldbackground=p["tree_bg"],
+        foreground=p["fg"],
+        bordercolor=p["border"],
+        borderwidth=1,
+        rowheight=54,
+        font=FONT_BODY,
+    )
+    style.map(
+        "MediaThumb.Treeview",
+        background=[("selected", p["sel_bg"])],
+        foreground=[("selected", p["sel_fg"])],
+    )
+    style.configure(
+        "MediaThumb.Treeview.Heading",
+        background=p["tree_heading_bg"],
+        foreground=p["fg"],
+        bordercolor=p["border"],
+        relief="flat",
+        font=FONT_BODY_BOLD,
+        padding=(6, 5),
+    )
+    style.map(
+        "MediaThumb.Treeview.Heading",
+        background=[("active", p["secondary_hover"])],
+    )
+
     # 捲軸、進度條與分隔線
     style.configure(
         "TScrollbar",
@@ -1351,16 +1381,17 @@ def apply_theme(root: tk.Tk, theme_name: Optional[str] = None) -> Dict[str, Any]
 
 
 def center_window_on_parent(win: tk.Toplevel, parent: Optional[tk.Misc] = None) -> None:
-    """將子視窗／彈窗精準置中於主視窗或螢幕正中央（自動略過 tooltip overrideredirect）。"""
+    """將子視窗／彈窗精準置中於主視窗或螢幕正中央（自動納入外框標題列高度，略過 tooltip overrideredirect）。"""
     try:
         if win.overrideredirect():
             return
         win.update_idletasks()
         work_left, work_top, work_right, work_bottom = get_screen_work_area(win)
+        frame_w, frame_h = get_window_frame_extents(win)
         work_w = max(1, work_right - work_left)
         work_h = max(1, work_bottom - work_top)
-        limit_w = max(1, int(work_w * 0.92))
-        limit_h = max(1, int(work_h * 0.88))
+        limit_w = max(1, min(int(work_w * 0.92), work_w - frame_w - 24))
+        limit_h = max(1, min(int(work_h * 0.88), work_h - frame_h - 28))
         w = max(win.winfo_width(), win.winfo_reqwidth())
         h = max(win.winfo_height(), win.winfo_reqheight())
         w = min(w, limit_w)
@@ -1369,10 +1400,36 @@ def center_window_on_parent(win: tk.Toplevel, parent: Optional[tk.Misc] = None) 
             parent_bounds = (parent.winfo_rootx(), parent.winfo_rooty(), parent.winfo_width(), parent.winfo_height())
         else:
             parent_bounds = None
-        w, h, px, py = calculate_centered_geometry(w, h, (work_left, work_top, work_right, work_bottom), parent_bounds)
+        w, h, px, py = calculate_centered_geometry(
+            w,
+            h,
+            (work_left, work_top, work_right, work_bottom),
+            parent_bounds,
+            frame_extents=(frame_w, frame_h),
+            bottom_margin=16,
+        )
         win.geometry(f"{w}x{h}+{px}+{py}")
     except Exception:
         pass
+
+
+def get_window_frame_extents(win: Optional[tk.Misc] = None) -> Tuple[int, int]:
+    """估算視窗外框尺寸 (frame_w, frame_h)（含 Windows 標題列與邊框，與 Tk 邏輯像素基準一致）。"""
+    _ = win
+    if os.name == "nt":
+        try:
+            user32 = ctypes.windll.user32
+            # SM_CYCAPTION=4, SM_CXSIZEFRAME=32, SM_CYSIZEFRAME=33, SM_CXPADDEDBORDER=92
+            caption_h = int(user32.GetSystemMetrics(4) or 0)
+            size_x = int(user32.GetSystemMetrics(32) or 0)
+            size_y = int(user32.GetSystemMetrics(33) or 0)
+            padded = int(user32.GetSystemMetrics(92) or 0)
+            frame_w = 2 * (size_x + padded)
+            frame_h = caption_h + 2 * (size_y + padded)
+            return max(8, min(40, frame_w)), max(28, min(64, frame_h))
+        except Exception:
+            pass
+    return 16, 38
 
 
 def calculate_centered_geometry(
@@ -1381,37 +1438,99 @@ def calculate_centered_geometry(
     work_area: Tuple[int, int, int, int],
     parent_bounds: Optional[Tuple[int, int, int, int]] = None,
     margin: int = 12,
+    *,
+    frame_extents: Tuple[int, int] = (0, 0),
+    bottom_margin: Optional[int] = None,
 ) -> Tuple[int, int, int, int]:
-    """Clamp requested dimensions to the work area and center within parent or work area."""
+    """Clamp requested client dimensions to the work area (accounting for outer frame) and center cleanly."""
     left, top, right, bottom = work_area
-    available_w = max(1, right - left - margin * 2)
-    available_h = max(1, bottom - top - margin * 2)
+    frame_w = max(0, int(frame_extents[0]))
+    frame_h = max(0, int(frame_extents[1]))
+    b_margin = margin if bottom_margin is None else max(margin, int(bottom_margin))
+    available_w = max(1, right - left - frame_w - margin * 2)
+    available_h = max(1, bottom - top - frame_h - margin - b_margin)
     width = min(max(1, int(width)), available_w)
     height = min(max(1, int(height)), available_h)
+    total_w = width + frame_w
+    total_h = height + frame_h
     if parent_bounds is not None:
         parent_x, parent_y, parent_w, parent_h = parent_bounds
         x = parent_x + (parent_w - width) // 2
         y = parent_y + (parent_h - height) // 2
     else:
-        x = left + (right - left - width) // 2
-        y = top + (bottom - top - height) // 2
-    x = max(left + margin, min(x, right - width - margin))
-    y = max(top + margin, min(y, bottom - height - margin))
+        x = left + (right - left - total_w) // 2
+        y = top + (bottom - top - total_h) // 2
+    x = max(left + margin, min(x, max(left + margin, right - total_w - margin)))
+    y = max(top + margin, min(y, max(top + margin, bottom - total_h - b_margin)))
     return width, height, x, y
 
 
+def calculate_main_window_geometry(
+    work_area: Tuple[int, int, int, int],
+    frame_extents: Tuple[int, int] = (16, 38),
+) -> Tuple[int, int, int, int, int, int]:
+    """依目前螢幕工作區與外框尺寸計算主視窗初始 (win_w, win_h, pos_x, pos_y, min_w, min_h)。"""
+    work_left, work_top, work_right, work_bottom = work_area
+    frame_w = max(0, int(frame_extents[0]))
+    frame_h = max(0, int(frame_extents[1]))
+    work_w = max(1, work_right - work_left)
+    work_h = max(1, work_bottom - work_top)
+    avail_w = max(1, work_w - frame_w - 32)
+    avail_h = max(1, work_h - frame_h - 32)
+    win_w = min(max(1120, int(work_w * 0.78)), max(800, avail_w))
+    win_h = min(max(820, int(work_h * 0.84)), max(560, avail_h))
+    win_w = min(win_w, max(1, work_w - frame_w - 24))
+    win_h = min(win_h, max(1, work_h - frame_h - 24))
+    total_w = win_w + frame_w
+    total_h = win_h + frame_h
+    pos_x = work_left + max(12, (work_w - total_w) // 2)
+    pos_y = work_top + max(12, (work_h - total_h) // 2)
+    pos_x = max(work_left + 12, min(pos_x, max(work_left + 12, work_right - total_w - 12)))
+    pos_y = max(work_top + 12, min(pos_y, max(work_top + 12, work_bottom - total_h - 12)))
+    min_w = min(920, max(760, avail_w))
+    min_h = min(700, max(520, avail_h))
+    return win_w, win_h, pos_x, pos_y, min_w, min_h
+
+
 def get_screen_work_area(win: tk.Misc) -> Tuple[int, int, int, int]:
-    """回傳目前主螢幕工作區 (left, top, right, bottom)，排除 Windows 工作列。"""
+    """回傳視窗所在螢幕的工作區 (left, top, right, bottom)，排除 Windows 工作列。"""
     if os.name == "nt":
         class _RECT(ctypes.Structure):
             _fields_ = [("left", ctypes.c_long), ("top", ctypes.c_long), ("right", ctypes.c_long), ("bottom", ctypes.c_long)]
+
+        class _MONITORINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", ctypes.c_ulong),
+                ("rcMonitor", _RECT),
+                ("rcWork", _RECT),
+                ("dwFlags", ctypes.c_ulong),
+            ]
+
+        user32 = ctypes.windll.user32
         try:
-            rect = _RECT()
-            if ctypes.windll.user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
-                return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+            hwnd = int(win.winfo_id() or 0) if win is not None else 0
+            if hwnd:
+                # MONITOR_DEFAULTTONEAREST = 2
+                hmon = user32.MonitorFromWindow(ctypes.c_void_p(hwnd), ctypes.c_ulong(2))
+                if hmon:
+                    mi = _MONITORINFO()
+                    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+                    if user32.GetMonitorInfoW(ctypes.c_void_p(hmon), ctypes.byref(mi)):
+                        rc = mi.rcWork
+                        if rc.right > rc.left and rc.bottom > rc.top:
+                            return int(rc.left), int(rc.top), int(rc.right), int(rc.bottom)
         except Exception:
             pass
-    return 0, 0, int(win.winfo_screenwidth()), int(win.winfo_screenheight())
+        try:
+            rect = _RECT()
+            if user32.SystemParametersInfoW(0x0030, 0, ctypes.byref(rect), 0):
+                if rect.right > rect.left and rect.bottom > rect.top:
+                    return int(rect.left), int(rect.top), int(rect.right), int(rect.bottom)
+        except Exception:
+            pass
+    sw = int(win.winfo_screenwidth())
+    sh = int(win.winfo_screenheight())
+    return 0, 0, sw, max(480, sh - 48)
 
 
 def create_scrollable_frame(parent: tk.Misc) -> Tuple[ttk.Frame, ttk.Frame, tk.Canvas, ttk.Scrollbar]:
@@ -1605,10 +1724,11 @@ def install_toplevel_auto_prepare() -> None:
                     self.update_idletasks()
                     if not getattr(self, "_vtp_preserve_position", False) and not self.overrideredirect():
                         work_left, work_top, work_right, work_bottom = get_screen_work_area(self)
+                        frame_w, frame_h = get_window_frame_extents(self)
                         work_w = max(1, work_right - work_left)
                         work_h = max(1, work_bottom - work_top)
-                        limit_w = max(1, int(work_w * 0.90))
-                        limit_h = max(1, int(work_h * 0.85))
+                        limit_w = max(1, min(int(work_w * 0.90), work_w - frame_w - 24))
+                        limit_h = max(1, min(int(work_h * 0.85), work_h - frame_h - 28))
                         w = max(self.winfo_reqwidth(), self.winfo_width())
                         h = max(self.winfo_reqheight(), self.winfo_height())
                         overflow = w > limit_w or h > limit_h
@@ -1621,14 +1741,20 @@ def install_toplevel_auto_prepare() -> None:
                             except Exception:
                                 pass
                         parent = self.master
-                        if parent is not None and parent.winfo_exists() and parent.winfo_viewable():
-                            x = parent.winfo_rootx() + (parent.winfo_width() - w) // 2
-                            y = parent.winfo_rooty() + (parent.winfo_height() - h) // 2
-                        else:
-                            x = work_left + (work_right - work_left - w) // 2
-                            y = work_top + (work_bottom - work_top - h) // 2
-                        x = max(work_left + 12, min(x, work_right - w - 12))
-                        y = max(work_top + 12, min(y, work_bottom - h - 12))
+                        parent_bounds = (
+                            (parent.winfo_rootx(), parent.winfo_rooty(), parent.winfo_width(), parent.winfo_height())
+                            if (parent is not None and parent.winfo_exists() and parent.winfo_viewable())
+                            else None
+                        )
+                        w, h, x, y = calculate_centered_geometry(
+                            w,
+                            h,
+                            (work_left, work_top, work_right, work_bottom),
+                            parent_bounds,
+                            margin=12,
+                            frame_extents=(frame_w, frame_h),
+                            bottom_margin=16,
+                        )
                         super().geometry(f"{w}x{h}+{x}+{y}")
                     self._vtp_prepared = True
                 super().deiconify()

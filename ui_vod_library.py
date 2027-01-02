@@ -34,7 +34,22 @@ import hashlib
 import copy
 
 import tkinter as tk
-from ui_theme import bind_tree_standard_shortcuts, create_scrollable_readonly_text, enable_drag_multi_select
+from ui_theme import (
+    bind_tree_standard_shortcuts,
+    create_scrollable_readonly_text,
+    enable_drag_multi_select,
+    get_theme_palette,
+)
+from thumbnail_cache import (
+    AUDIO_EXTS,
+    ThumbnailManager,
+    VIDEO_EXTS,
+    classify_media_kind,
+    find_local_cover_image,
+    get_placeholder_png_bytes,
+    make_thumb_request_key,
+    normalize_thumb_path_key,
+)
 from ui_tags_groups import (
     _FolderTreeDragHelper,
     VodGroupManagerDialog,
@@ -109,13 +124,118 @@ from typing import (
 
     Callable,
 
+    Dict,
+
     List,
 
     Optional,
 
     Sequence,
 
+    Tuple,
+
 )
+
+
+def resolve_vod_entry_thumbnail_source(
+    entry: LocalVodEntry,
+    downloads_dir: Optional[Path] = None,
+) -> Tuple[Optional[Path], str]:
+    """
+    純本機解析直播條目縮圖來源（嚴絕連網抓圖）：
+    1. 優先尋找該場直播同目錄／同名前綴的現成本機封面圖（.webp/.jpg/.jpeg/.png）。
+    2. 無封面時取第一個存在且非空的本機影片檔（原片、側錄或外部匯入影片）。
+    3. 僅有純音檔回傳 (audio_path, 'audio')；無任何實體檔與封面時回傳 (None, 'video') 顯示占位圖。
+    """
+    base_dl = Path(downloads_dir) if downloads_dir is not None else (_APP_ROOT_DIR / "downloads")
+    stem_hints: List[str] = []
+    search_dirs: List[Path] = []
+    dedicated_dirs: List[Path] = []
+
+    if entry.video_path is not None:
+        if entry.video_path.stem:
+            stem_hints.append(entry.video_path.stem)
+        search_dirs.append(entry.video_path.parent)
+
+    if entry.info_path is not None:
+        st = entry.info_path.name
+        if st.lower().endswith(".info.json"):
+            st = st[:-10]
+        else:
+            st = entry.info_path.stem
+        if st:
+            stem_hints.append(st)
+        search_dirs.append(entry.info_path.parent)
+
+    if entry.chat_path is not None:
+        st = entry.chat_path.name
+        if st.lower().endswith(".live_chat.json"):
+            st = st[:-15]
+        else:
+            st = entry.chat_path.stem
+        if st:
+            stem_hints.append(st)
+        search_dirs.append(entry.chat_path.parent)
+
+    if entry.folder_name and not entry.is_external:
+        stem_hints.append(entry.folder_name)
+        vod_dir = base_dl / entry.folder_name
+        if vod_dir.is_dir():
+            search_dirs.append(vod_dir)
+            dedicated_dirs.append(vod_dir)
+
+    for seg in (entry.segments or []):
+        if not isinstance(seg, dict):
+            continue
+        sp_raw = str(seg.get("path") or "").strip()
+        if not sp_raw:
+            continue
+        sp = Path(sp_raw)
+        if sp.stem:
+            stem_hints.append(sp.stem)
+        parent_dir = sp.parent
+        search_dirs.append(parent_dir)
+        try:
+            if not entry.is_external and parent_dir.is_dir() and parent_dir.resolve() != base_dl.resolve():
+                if str(parent_dir.resolve()).casefold().startswith(str(base_dl.resolve()).casefold() + os.sep):
+                    dedicated_dirs.append(parent_dir)
+        except OSError:
+            pass
+
+    cover = find_local_cover_image(
+        search_dirs,
+        stem_hints=stem_hints,
+        allow_any_in_dedicated_dirs=dedicated_dirs,
+    )
+    if cover is not None:
+        return cover, "image"
+
+    # 2. 退回第一個存在且非空的本機影片檔
+    video_candidates: List[Path] = []
+    if entry.video_path is not None:
+        video_candidates.append(entry.video_path)
+    for seg in (entry.segments or []):
+        if isinstance(seg, dict):
+            sp_raw = str(seg.get("path") or "").strip()
+            if sp_raw:
+                video_candidates.append(Path(sp_raw))
+
+    audio_fallback: Optional[Path] = None
+    for cand in video_candidates:
+        try:
+            if not cand.is_file() or cand.stat().st_size <= 0:
+                continue
+        except OSError:
+            continue
+        ext = cand.suffix.lower()
+        if ext in VIDEO_EXTS:
+            return cand, "video"
+        if ext in AUDIO_EXTS and audio_fallback is None:
+            audio_fallback = cand
+
+    if audio_fallback is not None:
+        return audio_fallback, "audio"
+    return None, "video"
 
 def folder_selection_matches_groups(
     selected_keys: Sequence[str],
@@ -583,25 +703,35 @@ def collect_managed_vod_delete_targets(
             if isinstance(seg, dict) and str(seg.get("path") or "").strip()
         ]
         safe_clip_dirs: List[Path] = []
-        if cb_safe and cb_root is not None:
+        safe_clip_dir_keys: set = set()
+
+        def _add_safe_clip_dir(cand_clip: Path) -> None:
             if (
-                e.clip_dir
-                and not _is_symlink_or_reparse_point(e.clip_dir)
-                and e.clip_dir.is_dir()
-                and _is_safe_managed_subdir(e.clip_dir, cb_root)
-                and e.clip_dir.name not in shared_names
+                not cand_clip
+                or _is_symlink_or_reparse_point(cand_clip)
+                or not cand_clip.is_dir()
+                or not _is_safe_managed_subdir(cand_clip, cb_root)
+                or cand_clip.name in shared_names
             ):
-                safe_clip_dirs.append(e.clip_dir)
+                return
+            ck = _path_cf_key(cand_clip)
+            if ck not in safe_clip_dir_keys:
+                safe_clip_dir_keys.add(ck)
+                safe_clip_dirs.append(cand_clip)
+
+        if cb_safe and cb_root is not None:
+            if e.clip_dir:
+                _add_safe_clip_dir(e.clip_dir)
+            for cf in (e.clip_files or []):
+                try:
+                    if cf.parent != cb_root:
+                        _add_safe_clip_dir(cf.parent)
+                except OSError:
+                    continue
             for sub_dl in managed_dl_folders:
                 if sub_dl.name in shared_names:
                     continue
-                cand_clip = cb_root / sub_dl.name
-                if (
-                    not _is_symlink_or_reparse_point(cand_clip)
-                    and cand_clip.is_dir()
-                    and _is_safe_managed_subdir(cand_clip, cb_root)
-                ):
-                    safe_clip_dirs.append(cand_clip)
+                _add_safe_clip_dir(cb_root / sub_dl.name)
 
         if mode == "video_only":
             if e.video_path and not _is_symlink_or_reparse_point(e.video_path) and e.video_path.is_file() and _is_inside_downloads(e.video_path):
@@ -932,8 +1062,6 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.vod_tree.heading("updated", text="最後更新")
 
-
-
         self.vod_tree.column("group", width=118, anchor="center", stretch=False)
 
         self.vod_tree.column("game_tags", width=135, anchor="w", stretch=False)
@@ -1006,8 +1134,17 @@ class VodLibraryWindow(tk.Toplevel):
 
         c_cols = ("idx", "start", "end", "dur", "title", "summary")
 
-        self.clip_tree = ttk.Treeview(clip_box, columns=c_cols, show="headings", height=9, selectmode="extended")
+        self.clip_tree = ttk.Treeview(
+            clip_box,
+            columns=c_cols,
+            show="tree headings",
+            height=9,
+            selectmode="extended",
+            style="MediaThumb.Treeview",
+        )
         enable_drag_multi_select(self.clip_tree)
+
+        self.clip_tree.heading("#0", text="縮圖", anchor="center")
 
         self.clip_tree.heading("idx", text="#")
 
@@ -1021,7 +1158,7 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.clip_tree.heading("summary", text="前因 / 爆點摘要")
 
-
+        self.clip_tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
 
         self.clip_tree.column("idx", width=36, anchor="center", stretch=False)
 
@@ -1031,9 +1168,9 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.clip_tree.column("dur", width=56, anchor="center", stretch=False)
 
-        self.clip_tree.column("title", width=290, anchor="w")
+        self.clip_tree.column("title", width=240, minwidth=120, anchor="w")
 
-        self.clip_tree.column("summary", width=340, anchor="w")
+        self.clip_tree.column("summary", width=298, minwidth=140, anchor="w")
 
 
 
@@ -1121,8 +1258,17 @@ class VodLibraryWindow(tk.Toplevel):
 
         s_cols = ("idx", "desc", "filename", "status")
 
-        self.seg_tree = ttk.Treeview(seg_box, columns=s_cols, show="headings", height=7, selectmode="extended")
+        self.seg_tree = ttk.Treeview(
+            seg_box,
+            columns=s_cols,
+            show="tree headings",
+            height=7,
+            selectmode="extended",
+            style="MediaThumb.Treeview",
+        )
         enable_drag_multi_select(self.seg_tree)
+
+        self.seg_tree.heading("#0", text="縮圖", anchor="center")
 
         self.seg_tree.heading("idx", text="#")
 
@@ -1132,11 +1278,13 @@ class VodLibraryWindow(tk.Toplevel):
 
         self.seg_tree.heading("status", text="狀態")
 
+        self.seg_tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
+
         self.seg_tree.column("idx", width=36, anchor="center", stretch=False)
 
-        self.seg_tree.column("desc", width=330, anchor="w")
+        self.seg_tree.column("desc", width=280, minwidth=140, anchor="w")
 
-        self.seg_tree.column("filename", width=360, anchor="w")
+        self.seg_tree.column("filename", width=318, minwidth=140, anchor="w")
 
         self.seg_tree.column("status", width=86, anchor="center", stretch=False)
 
@@ -1151,6 +1299,10 @@ class VodLibraryWindow(tk.Toplevel):
         self.seg_tree.bind("<Double-1>", lambda _e: self._load_selected_segment_to_main())
 
         self.seg_tree.bind("<Button-3>", self._on_segment_right_click)
+
+        self.seg_tree.bind("<Control-a>", lambda _e: (self.seg_tree.selection_set(self.seg_tree.get_children()), "break")[1])
+
+        self.seg_tree.bind("<Control-A>", lambda _e: (self.seg_tree.selection_set(self.seg_tree.get_children()), "break")[1])
 
         self._current_segments: List[dict[str, Any]] = []
 
@@ -3289,6 +3441,7 @@ class VodLibraryWindow(tk.Toplevel):
         if hasattr(self.app, "_unload_media_for_deleted_targets"):
             if self.app._unload_media_for_deleted_targets(pre_targets, [e.folder_name for e in entries]) is False:
                 return
+        VodLibraryWindow._invalidate_lib_thumbnails(self, pre_targets)
 
         removed_keys: List[str] = []
         deleted_paths: List[Path] = []
@@ -3663,6 +3816,7 @@ class VodLibraryWindow(tk.Toplevel):
         if hasattr(self.app, "_unload_media_for_deleted_targets"):
             if self.app._unload_media_for_deleted_targets(targets, folder_names) is False:
                 return
+        VodLibraryWindow._invalidate_lib_thumbnails(self, targets)
 
         ok_cnt = 0
         deleted_paths: List[Path] = []
@@ -3858,6 +4012,7 @@ class VodLibraryWindow(tk.Toplevel):
         if hasattr(self.app, "_unload_media_for_deleted_targets"):
             if self.app._unload_media_for_deleted_targets(targets, []) is False:
                 return
+        VodLibraryWindow._invalidate_lib_thumbnails(self, targets)
 
         ok_cnt = 0
         failed: List[str] = list(rejected_unsafe)
@@ -4056,6 +4211,8 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
+        prev_folder = self._current_entry.folder_name if self._current_entry is not None else ""
+
         for item in self.vod_tree.get_children():
 
             self.vod_tree.delete(item)
@@ -4161,7 +4318,14 @@ class VodLibraryWindow(tk.Toplevel):
 
         if self._filtered_entries:
 
-            self.vod_tree.selection_set("0")
+            keep_iid = "0"
+            if prev_folder:
+                for i_keep, e_keep in enumerate(self._filtered_entries):
+                    if e_keep.folder_name == prev_folder:
+                        keep_iid = str(i_keep)
+                        break
+
+            self.vod_tree.selection_set(keep_iid)
 
             self._on_vod_select()
 
@@ -4267,6 +4431,10 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
+        row_maps = getattr(self, "_vod_thumb_row_keys", None)
+        if isinstance(row_maps, dict):
+            row_maps.setdefault("seg", {}).clear()
+
         for item in self.seg_tree.get_children():
 
             self.seg_tree.delete(item)
@@ -4305,7 +4473,12 @@ class VodLibraryWindow(tk.Toplevel):
 
             st = t("vod_lib.seg_status_exists") if p.is_file() else t("vod_lib.seg_status_missing")
 
-            self.seg_tree.insert("", "end", iid=str(idx - 1), values=(f"{idx:02d}", desc, p.name, st))
+            iid = str(idx - 1)
+
+            self.seg_tree.insert("", "end", iid=iid, values=(f"{idx:02d}", desc, p.name, st))
+
+            seg_kind = classify_media_kind(p)
+            self._attach_lib_row_thumbnail("seg", self.seg_tree, iid, p if p.is_file() else None, seg_kind)
 
         if hasattr(self, "detail_nb"):
 
@@ -4586,7 +4759,179 @@ class VodLibraryWindow(tk.Toplevel):
 
 
 
+    def _get_lib_thumb_manager(self) -> ThumbnailManager:
+        getter = getattr(self.app, "_get_thumb_manager", None)
+        if callable(getter):
+            return getter()
+        mgr = getattr(self, "_local_thumb_manager", None)
+        if mgr is None:
+            mgr = ThumbnailManager()
+            self._local_thumb_manager = mgr
+        return mgr
+
+    def _get_lib_placeholder_photo(self, kind: str) -> Optional[tk.PhotoImage]:
+        if not hasattr(self, "tk"):
+            return None
+        cache: Optional[Dict[Tuple[str, bool], tk.PhotoImage]] = getattr(self, "_vod_thumb_placeholders", None)
+        if cache is None:
+            cache = {}
+            self._vod_thumb_placeholders = cache
+        is_dark = bool(get_theme_palette().get("is_dark", False))
+        key = (kind, is_dark)
+        photo = cache.get(key)
+        if photo is not None:
+            return photo
+        try:
+            photo = tk.PhotoImage(master=self, data=get_placeholder_png_bytes(kind, is_dark=is_dark))
+            cache[key] = photo
+            return photo
+        except (tk.TclError, RuntimeError, AttributeError):
+            return None
+
+    def _invalidate_lib_thumbnails(self, paths: Sequence[Path]) -> None:
+        if not paths:
+            return
+        app_obj = getattr(self, "app", None)
+        app_inv = getattr(app_obj, "_invalidate_thumbnails_for_paths", None) if app_obj is not None else None
+        if callable(app_inv):
+            try:
+                app_inv(paths)
+            except Exception:
+                pass
+        else:
+            local_mgr = getattr(self, "_local_thumb_manager", None)
+            if local_mgr is not None:
+                try:
+                    local_mgr.invalidate_many(paths)
+                except Exception:
+                    pass
+        photo_map: Optional[Dict[str, tk.PhotoImage]] = getattr(self, "_vod_thumb_photos", None)
+        if not photo_map:
+            return
+        for p in paths:
+            try:
+                tkey = normalize_thumb_path_key(Path(p))
+            except Exception:
+                continue
+            prefix_dir = tkey.rstrip("\\/") + os.sep
+            prefix_ts = tkey + "@t="
+            for k in [
+                k for k in list(photo_map.keys())
+                if k == tkey or k.startswith(prefix_ts) or k.startswith(prefix_dir)
+            ]:
+                photo_map.pop(k, None)
+
+    def _attach_lib_row_thumbnail(
+        self,
+        bucket: str,
+        tree: ttk.Treeview,
+        iid: str,
+        source_path: Optional[Path],
+        fallback_kind: str = "video",
+    ) -> None:
+        """為本機直播庫主清單／切片清單掛載列內縮圖（先占位後非同步回填，視窗關閉或列變更自動作廢）。"""
+        if not hasattr(self, "tk") or not hasattr(tree, "winfo_exists") or getattr(self, "_vod_window_closed", False):
+            return
+        row_maps: Optional[Dict[str, Dict[str, str]]] = getattr(self, "_vod_thumb_row_keys", None)
+        if row_maps is None:
+            row_maps = {"vod": {}, "clip": {}}
+            self._vod_thumb_row_keys = row_maps
+        bmap = row_maps.setdefault(bucket, {})
+
+        photo_map: Optional[Dict[str, tk.PhotoImage]] = getattr(self, "_vod_thumb_photos", None)
+        if photo_map is None:
+            photo_map = {}
+            self._vod_thumb_photos = photo_map
+
+        req_key = make_thumb_request_key(source_path) if source_path is not None else ""
+        bmap[iid] = req_key
+
+        if req_key and req_key in photo_map and fallback_kind in ("image", "video"):
+            try:
+                if tree.exists(iid):
+                    tree.item(iid, image=photo_map[req_key])
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+
+        ph = self._get_lib_placeholder_photo(fallback_kind)
+        if ph is not None:
+            try:
+                if tree.exists(iid):
+                    tree.item(iid, image=ph)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        if source_path is None or fallback_kind not in ("image", "video"):
+            return
+
+        is_dark = bool(get_theme_palette().get("is_dark", False))
+        mgr = self._get_lib_thumb_manager()
+
+        def _on_ready(done_key: str, png_bytes: bytes, is_placeholder: bool) -> None:
+            if getattr(self, "_vod_window_closed", False):
+                return
+
+            def _apply() -> None:
+                if getattr(self, "_vod_window_closed", False):
+                    return
+                try:
+                    if not self.winfo_exists() or not tree.winfo_exists() or not tree.exists(iid):
+                        return
+                except (tk.TclError, RuntimeError):
+                    return
+                if bmap.get(iid) != done_key:
+                    return
+                if is_placeholder:
+                    ph_now = self._get_lib_placeholder_photo(fallback_kind)
+                    if ph_now is not None:
+                        try:
+                            tree.item(iid, image=ph_now)
+                        except (tk.TclError, RuntimeError):
+                            pass
+                    return
+                photo = photo_map.get(done_key)
+                if photo is None:
+                    try:
+                        if len(photo_map) >= 400:
+                            oldest = next(iter(photo_map), None)
+                            if oldest is not None:
+                                photo_map.pop(oldest, None)
+                        photo = tk.PhotoImage(master=self, data=png_bytes)
+                        photo_map[done_key] = photo
+                    except (tk.TclError, RuntimeError):
+                        return
+                try:
+                    if tree.exists(iid) and bmap.get(iid) == done_key:
+                        tree.item(iid, image=photo)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            try:
+                self.after(0, _apply)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        mgr.request_thumbnail(source_path, _on_ready, is_dark=is_dark)
+
+    def refresh_theme(self) -> None:
+        """主題切換時同步刷新下方精華切片與關聯錄影占位縮圖配色。"""
+        if getattr(self, "_vod_window_closed", False):
+            return
+        try:
+            if not self.winfo_exists():
+                return
+            if self._current_entry is not None:
+                self._render_clip_tree_for_entry(self._current_entry)
+                self._render_segment_tree_for_entry(self._current_entry)
+        except Exception:
+            pass
+
     def _render_clip_tree_for_entry(self, entry: LocalVodEntry) -> None:
+
+        row_maps = getattr(self, "_vod_thumb_row_keys", None)
+        if isinstance(row_maps, dict):
+            row_maps.setdefault("clip", {}).clear()
 
         for item in self.clip_tree.get_children():
 
@@ -4638,6 +4983,9 @@ class VodLibraryWindow(tk.Toplevel):
             else:
 
                 self.clip_tree.insert("", "end", iid=str(pos), values=(f"{pos + 1:02d}", "-", "-", "-", cf.name, tr_log("讀取中...")))
+
+            cf_kind = classify_media_kind(cf)
+            self._attach_lib_row_thumbnail("clip", self.clip_tree, str(pos), cf if cf.is_file() else None, cf_kind)
 
 
 
@@ -4869,9 +5217,26 @@ class VodLibraryWindow(tk.Toplevel):
 
             return
 
-        first_clip = next((cf for cf in (entry.clip_files or []) if cf.is_file()), None)
+        selected_clip: Optional[Path] = None
+        if hasattr(self, "clip_tree"):
+            c_sel = self.clip_tree.selection()
+            if c_sel:
+                try:
+                    c_pos = int(c_sel[0])
+                    if 0 <= c_pos < len(self._current_clips):
+                        cand = self._current_clips[c_pos][0]
+                        if cand.is_file():
+                            selected_clip = cand
+                except (TypeError, ValueError):
+                    selected_clip = None
 
-        clip_dir = entry.clip_dir if entry.clip_dir.is_dir() else (first_clip.parent if first_clip else None)
+        first_clip = selected_clip or next((cf for cf in (entry.clip_files or []) if cf.is_file()), None)
+
+        clip_dir = (
+            first_clip.parent
+            if first_clip is not None
+            else (entry.clip_dir if entry.clip_dir.is_dir() else None)
+        )
 
         if not self._reveal_in_file_manager(first_clip, fallback_dir=clip_dir):
 
@@ -4955,6 +5320,18 @@ class VodLibraryWindow(tk.Toplevel):
 
     def _on_close(self) -> None:
 
+        self._vod_window_closed = True
+        local_mgr = getattr(self, "_local_thumb_manager", None)
+        if local_mgr is not None:
+            self._local_thumb_manager = None
+            try:
+                local_mgr.shutdown()
+            except Exception:
+                pass
+        for attr in ("_vod_thumb_photos", "_vod_thumb_placeholders", "_vod_thumb_row_keys"):
+            obj = getattr(self, attr, None)
+            if isinstance(obj, dict):
+                obj.clear()
         pending_id = getattr(self, "_library_focus_refresh_id", None)
         if pending_id is not None:
             self._library_focus_refresh_id = None

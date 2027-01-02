@@ -32387,5 +32387,630 @@ class TestProjectMapGenerator(unittest.TestCase):
                     self.assertIsNone(tw_only_re.search(v), f"ja.json 鍵 {k} 含繁中獨有字形：{v!r}")
 
 
+class TestInlineThumbnails(unittest.TestCase):
+    """分頁 4／分頁 5 列內小縮圖生成、磁碟快取、防鎖檔與互動相容性離線回歸測試。"""
+
+    def test_image_thumbnail_generation_zero_file_lock_and_deletable(self) -> None:
+        import thumbnail_cache
+
+        sample_png = thumbnail_cache.get_placeholder_png_bytes("image", is_dark=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "thumbs"
+            img_path = tmp_path / "sample_pic.png"
+            img_path.write_bytes(sample_png)
+
+            mgr = thumbnail_cache.ThumbnailManager(cache_dir=cache_dir, max_cache_files=10)
+            try:
+                png_bytes, is_ph = mgr.get_or_create_thumbnail_bytes(img_path, is_dark=False)
+                self.assertTrue(png_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+                # 若本機有 Pillow 或 FFmpeg 應產出真實縮圖並寫入磁碟快取
+                if not is_ph:
+                    self.assertEqual(len(list(cache_dir.glob("*.png"))), 1)
+                # Windows 零鎖檔驗證：生成縮圖後應能立即直接刪除原圖
+                img_path.unlink()
+                self.assertFalse(img_path.exists())
+                mgr.invalidate_thumbnail(img_path)
+                self.assertEqual(len(list(cache_dir.glob("*.png"))), 0)
+            finally:
+                mgr.shutdown()
+
+    def test_folder_item_picks_first_image_or_video(self) -> None:
+        import thumbnail_cache
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "post_album"
+            folder.mkdir()
+            (folder / "readme.txt").write_text("info", encoding="utf-8")
+            vid = folder / "01_clip.mp4"
+            vid.write_bytes(b"fake-video")
+            img_b = folder / "02_b.jpg"
+            img_b.write_bytes(b"fake-jpg")
+            img_a = folder / "01_a.png"
+            img_a.write_bytes(thumbnail_cache.get_placeholder_png_bytes("image", is_dark=False))
+
+            # 優先選取排序第一張圖片
+            self.assertEqual(thumbnail_cache.find_folder_preview_target(folder), img_a)
+
+            # 移除所有圖片後應退回挑選第一個影片
+            img_a.unlink()
+            img_b.unlink()
+            self.assertEqual(thumbnail_cache.find_folder_preview_target(folder), vid)
+
+            # 空資料夾應回傳 None 並產出資料夾占位圖
+            vid.unlink()
+            self.assertIsNone(thumbnail_cache.find_folder_preview_target(folder))
+            mgr = thumbnail_cache.ThumbnailManager(cache_dir=Path(tmp) / "cache")
+            try:
+                data, is_ph = mgr.get_or_create_thumbnail_bytes(folder, is_dark=True)
+                self.assertTrue(is_ph)
+                self.assertTrue(data.startswith(b"\x89PNG\r\n\x1a\n"))
+            finally:
+                mgr.shutdown()
+
+    def test_video_ffmpeg_uses_create_no_window_and_falls_back_to_placeholder(self) -> None:
+        import subprocess
+        import thumbnail_cache
+
+        valid_png = thumbnail_cache.get_placeholder_png_bytes("video", is_dark=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            vid = tmp_path / "demo.mp4"
+            vid.write_bytes(b"fake-mp4-data")
+            cache_dir = tmp_path / "thumbs"
+
+            calls = []
+
+            def _fake_run_ok(cmd, **kwargs):
+                calls.append((cmd, kwargs))
+                return subprocess.CompletedProcess(cmd, 0, stdout=valid_png, stderr=b"")
+
+            mgr = thumbnail_cache.ThumbnailManager(
+                cache_dir=cache_dir,
+                ffmpeg_bin_getter=lambda: "ffmpeg.exe",
+            )
+            try:
+                with mock.patch("thumbnail_cache.subprocess.run", side_effect=_fake_run_ok):
+                    out_bytes, is_ph = mgr.get_or_create_thumbnail_bytes(vid, is_dark=False)
+                self.assertFalse(is_ph)
+                self.assertEqual(out_bytes, valid_png)
+                self.assertEqual(len(calls), 1)
+                cmd0, kw0 = calls[0]
+                self.assertIn("-ss", cmd0)
+                self.assertIn("00:00:01", cmd0)
+                self.assertFalse(kw0.get("shell", False))
+                if os.name == "nt":
+                    self.assertEqual(kw0.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+
+                # 失敗案例：先試 00:00:01，失敗再退回 00:00:00，兩次皆失敗則優雅退回占位圖
+                vid_bad = tmp_path / "corrupt.mp4"
+                vid_bad.write_bytes(b"corrupt")
+                fail_calls = []
+
+                def _fake_run_fail(cmd, **kwargs):
+                    fail_calls.append((cmd, kwargs))
+                    return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"error")
+
+                with mock.patch("thumbnail_cache.subprocess.run", side_effect=_fake_run_fail):
+                    fb_bytes, fb_is_ph = mgr.get_or_create_thumbnail_bytes(vid_bad, is_dark=True)
+                self.assertTrue(fb_is_ph)
+                self.assertTrue(fb_bytes.startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual(len(fail_calls), 2)
+                self.assertIn("00:00:01", fail_calls[0][0])
+                self.assertIn("00:00:00", fail_calls[1][0])
+            finally:
+                mgr.shutdown()
+
+    def test_disk_cache_hit_and_max_limit_eviction(self) -> None:
+        import subprocess
+        import thumbnail_cache
+
+        valid_png = thumbnail_cache.get_placeholder_png_bytes("video", is_dark=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "thumbs"
+            vid = tmp_path / "cached.mp4"
+            vid.write_bytes(b"cached-video")
+
+            mgr = thumbnail_cache.ThumbnailManager(
+                cache_dir=cache_dir,
+                max_cache_files=3,
+                ffmpeg_bin_getter=lambda: "ffmpeg.exe",
+            )
+            try:
+                with mock.patch(
+                    "thumbnail_cache.subprocess.run",
+                    return_value=subprocess.CompletedProcess(["ffmpeg"], 0, stdout=valid_png, stderr=b""),
+                ) as run_mock:
+                    b1, ph1 = mgr.get_or_create_thumbnail_bytes(vid)
+                    self.assertFalse(ph1)
+                    self.assertEqual(run_mock.call_count, 1)
+
+                    # 第二次應直接命中磁碟快取，不再呼叫 FFmpeg
+                    mgr._mem_cache.clear()
+                    b2, ph2 = mgr.get_or_create_thumbnail_bytes(vid)
+                    self.assertFalse(ph2)
+                    self.assertEqual(b2, b1)
+                    self.assertEqual(run_mock.call_count, 1)
+
+                # 寫入 5 張快取圖並設定遞增 mtime，驗證 max_cache_files=3 淘汰最舊 2 張
+                for fp in list(cache_dir.glob("*.png")):
+                    fp.unlink()
+                names = [f"item_{i}.png" for i in range(5)]
+                base_t = 1_700_000_000
+                for idx, name in enumerate(names):
+                    fp = cache_dir / name
+                    fp.write_bytes(valid_png)
+                    os.utime(fp, (base_t + idx * 10, base_t + idx * 10))
+
+                removed = mgr.prune_disk_cache()
+                self.assertEqual(removed, 2)
+                remaining = sorted(p.name for p in cache_dir.glob("*.png"))
+                self.assertEqual(remaining, ["item_2.png", "item_3.png", "item_4.png"])
+            finally:
+                mgr.shutdown()
+
+    def test_treeview_inline_thumb_column_and_more_click_delete_flow(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+        from types import SimpleNamespace
+        import thumbnail_cache
+        import ui_theme
+
+        root = tk.Tk()
+        try:
+            root.geometry("700x260+20+20")
+            ui_theme.apply_theme(root, ui_theme.DEFAULT_THEME_NAME)
+            style = ttk.Style(root)
+            self.assertEqual(int(style.lookup("MediaThumb.Treeview", "rowheight")), 54)
+            self.assertEqual(int(style.lookup("Treeview", "rowheight")), 26)
+
+            cols = ("idx", "status", "file", "url", "more")
+            tree = ttk.Treeview(root, columns=cols, show="tree headings", height=3, style="MediaThumb.Treeview")
+            tree.heading("#0", text="縮圖", anchor="center")
+            tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
+            tree.column("idx", width=36, minwidth=30, anchor="center", stretch=False)
+            tree.column("status", width=66, minwidth=56, anchor="center", stretch=False)
+            tree.column("file", width=200, minwidth=110, anchor="w")
+            tree.column("url", width=180, minwidth=80, anchor="w")
+            tree.column("more", width=34, minwidth=28, anchor="center", stretch=False)
+            tree.pack(fill="both", expand=True)
+            root.update()
+            root.update_idletasks()
+
+            ph = tk.PhotoImage(master=root, data=thumbnail_cache.get_placeholder_png_bytes("image", is_dark=False))
+            tree.insert("", "end", iid="0", image=ph, values=("01", "已完成", "test.png", "https://example.com", "⋮"))
+            root.update()
+            root.update_idletasks()
+
+            bbox = tree.bbox("0", "more")
+            self.assertTrue(bbox and bbox[2] > 0, f"more 欄 bbox 無效：{bbox}")
+            cx = bbox[0] + bbox[2] // 2
+            cy = bbox[1] + bbox[3] // 2
+            self.assertEqual(tree.identify_column(cx), "#5")
+            self.assertEqual(tree.identify_row(cy), "0")
+
+            # 驗證 _on_generic_tree_click 與 _on_media_tree_click 點擊 ⋮ 欄仍正常彈出選單
+            shown = []
+            dummy_app = SimpleNamespace(
+                generic_tree=tree,
+                media_tree=tree,
+                _generic_context_top_actions=lambda _c: [],
+                _generic_sel_open_folder=lambda: None,
+                _generic_sel_copy_url=lambda: None,
+                _generic_sel_open_url=lambda: None,
+                _generic_sel_delete=lambda: None,
+                _media_sel_open_folder=lambda: None,
+                _media_sel_copy_url=lambda: None,
+                _media_sel_open_url=lambda: None,
+                _media_sel_delete=lambda: None,
+                _show_item_context_menu=lambda *a, **kw: shown.append(len(a)),
+            )
+            ev = SimpleNamespace(x=cx, y=cy)
+            self.assertEqual(converter.ClipperApp._on_generic_tree_click(dummy_app, ev), "break")
+            self.assertEqual(converter.ClipperApp._on_media_tree_click(dummy_app, ev), "break")
+            self.assertEqual(len(shown), 2)
+
+            # 驗證刪除流程會同步釋放縮圖快取且成功刪除原檔
+            with tempfile.TemporaryDirectory() as tmp:
+                f_img = Path(tmp) / "del_me.png"
+                f_img.write_bytes(thumbnail_cache.get_placeholder_png_bytes("image", is_dark=False))
+                mgr = thumbnail_cache.ThumbnailManager(cache_dir=Path(tmp) / "cache")
+                try:
+                    mgr.get_or_create_thumbnail_bytes(f_img)
+                    tkey = thumbnail_cache.normalize_thumb_path_key(f_img)
+                    del_app = SimpleNamespace(
+                        _thumb_manager=mgr,
+                        _thumb_photos_by_path={tkey: ph},
+                        _media_dl_history=[("已完成", "https://example.com", f_img)],
+                        _url_map_by_path={},
+                        log_media=lambda _m: None,
+                        _get_selected_media_entries=lambda: [("0", "已完成", "https://example.com", f_img)],
+                        _clear_media_preview_if_needed=lambda paths=None: converter.ClipperApp._clear_media_preview_if_needed(del_app, paths),
+                        _action_delete_paths=lambda paths, _log: [p.unlink() or p for p in paths if p.exists()],
+                        _sync_folder_history=lambda _tab, force=True: False,
+                        _save_download_history=lambda: None,
+                    )
+                    converter.ClipperApp._media_sel_delete(del_app)
+                    self.assertFalse(f_img.exists())
+                    self.assertNotIn(tkey, del_app._thumb_photos_by_path)
+                finally:
+                    mgr.shutdown()
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_seek_sec_cache_keys_fast_seek_before_input_and_fallback(self) -> None:
+        import subprocess
+        import thumbnail_cache
+
+        valid_png = thumbnail_cache.get_placeholder_png_bytes("video", is_dark=False)
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cache_dir = tmp_path / "thumbs"
+            vid = tmp_path / "long_stream.mp4"
+            vid.write_bytes(b"fake-4hr-stream")
+
+            mgr = thumbnail_cache.ThumbnailManager(
+                cache_dir=cache_dir,
+                ffmpeg_bin_getter=lambda: "ffmpeg.exe",
+            )
+            try:
+                # 1. 不同時間點產生獨立快取鍵，且 0.5s 精度內共用同一快取檔
+                c1 = mgr._compute_cache_file(vid, seek_sec=10.1)
+                c2 = mgr._compute_cache_file(vid, seek_sec=10.2)
+                c3 = mgr._compute_cache_file(vid, seek_sec=95.0)
+                self.assertEqual(c1, c2)
+                self.assertNotEqual(c1, c3)
+
+                # 2. FFmpeg 必須將 -ss 置於 -i 之前且帶入 CREATE_NO_WINDOW、shell=False
+                calls = []
+
+                def _fake_ok(cmd, **kwargs):
+                    calls.append((cmd, kwargs))
+                    return subprocess.CompletedProcess(cmd, 0, stdout=valid_png, stderr=b"")
+
+                with mock.patch("thumbnail_cache.subprocess.run", side_effect=_fake_ok):
+                    b_a, ph_a = mgr.get_or_create_thumbnail_bytes(vid, seek_sec=123.4)
+                    b_b, ph_b = mgr.get_or_create_thumbnail_bytes(vid, seek_sec=456.0)
+                self.assertFalse(ph_a)
+                self.assertFalse(ph_b)
+                self.assertEqual(len(calls), 2)
+                for cmd, kw in calls:
+                    self.assertLess(cmd.index("-ss"), cmd.index("-i"), f"-ss 必須位於 -i 之前：{cmd}")
+                    self.assertFalse(kw.get("shell", False))
+                    if os.name == "nt":
+                        self.assertEqual(kw.get("creationflags"), getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))
+                self.assertEqual(len(list(cache_dir.glob("*.png"))), 2)
+
+                # 3. 失效清理不指定 seek_sec 時一次移除該檔全部時間點磁碟快取
+                mgr.invalidate_thumbnail(vid)
+                self.assertEqual(len(list(cache_dir.glob("*.png"))), 0)
+
+                # 4. 超出片長抽幀失敗時自動退回 00:00:00，再失敗則退回主題占位圖
+                fail_cmds = []
+
+                def _fake_oob(cmd, **kwargs):
+                    fail_cmds.append(cmd)
+                    if "00:00:00" in cmd:
+                        return subprocess.CompletedProcess(cmd, 0, stdout=valid_png, stderr=b"")
+                    return subprocess.CompletedProcess(cmd, 1, stdout=b"", stderr=b"eof")
+
+                with mock.patch("thumbnail_cache.subprocess.run", side_effect=_fake_oob):
+                    b_fb, ph_fb = mgr.get_or_create_thumbnail_bytes(vid, seek_sec=99999.0)
+                self.assertFalse(ph_fb)
+                self.assertEqual(len(fail_cmds), 2)
+                self.assertIn("00:00:00", fail_cmds[1])
+            finally:
+                mgr.shutdown()
+
+    def test_vod_library_thumbnail_priority_and_folder_tree_compact_rowheight(self) -> None:
+        import inspect
+        import tkinter as tk
+        from tkinter import ttk
+        from models import LocalVodEntry
+        import ui_theme
+        import ui_vod_library
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_dir = Path(tmp) / "downloads"
+            vod_dir = dl_dir / "20260101_test_vod"
+            vod_dir.mkdir(parents=True)
+            mp4 = vod_dir / "stream.mp4"
+            mp4.write_bytes(b"mp4-content")
+            cover = vod_dir / "stream.webp"
+            cover.write_bytes(b"webp-content")
+
+            entry = LocalVodEntry(
+                folder_name="20260101_test_vod",
+                title="測試直播",
+                video_path=mp4,
+                chat_path=None,
+                clip_dir=Path(tmp) / "clips",
+                clip_files=[],
+                mtime=1.0,
+            )
+            # 1. 有本機封面圖時優先命中封面
+            src, kind = ui_vod_library.resolve_vod_entry_thumbnail_source(entry, downloads_dir=dl_dir)
+            self.assertEqual(src, cover)
+            self.assertEqual(kind, "image")
+
+            # 2. 無封面時退回本機影片檔抽幀
+            cover.unlink()
+            src2, kind2 = ui_vod_library.resolve_vod_entry_thumbnail_source(entry, downloads_dir=dl_dir)
+            self.assertEqual(src2, mp4)
+            self.assertEqual(kind2, "video")
+
+            # 3. 免載原片無實體檔且無封面時回傳 (None, "video") 走占位圖
+            mp4.unlink()
+            entry_no_file = LocalVodEntry(
+                folder_name="20260101_test_vod",
+                title="免載原片",
+                video_path=None,
+                chat_path=None,
+                clip_dir=Path(tmp) / "clips",
+                clip_files=[],
+                mtime=1.0,
+            )
+            src3, kind3 = ui_vod_library.resolve_vod_entry_thumbnail_source(entry_no_file, downloads_dir=dl_dir)
+            self.assertIsNone(src3)
+            self.assertEqual(kind3, "video")
+
+        # 4. 確認 ui_vod_library.py 中 vod_tree 與 folder_tree 維持預設緊湊列高，下方 clip_tree 與 seg_tree 套用 MediaThumb.Treeview
+        src_code = inspect.getsource(ui_vod_library.VodLibraryWindow)
+        self.assertIn('self.folder_tree = ttk.Treeview(folder_box, show="tree", selectmode="extended")', src_code)
+        self.assertIn('self.vod_tree = ttk.Treeview(vod_box, columns=v_cols, show="headings", height=8, selectmode="extended")', src_code)
+        self.assertNotIn('self.folder_tree = ttk.Treeview(folder_box, show="tree", selectmode="extended", style="MediaThumb.Treeview")', src_code)
+        self.assertIn('self.clip_tree = ttk.Treeview(', src_code)
+        self.assertIn('self.seg_tree = ttk.Treeview(', src_code)
+        self.assertEqual(src_code.count('style="MediaThumb.Treeview"'), 2)
+
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            ui_theme.apply_theme(root, ui_theme.DEFAULT_THEME_NAME)
+            st = ttk.Style(root)
+            self.assertEqual(int(st.lookup("Treeview", "rowheight")), 26)
+            self.assertEqual(int(st.lookup("MediaThumb.Treeview", "rowheight")), 54)
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_step2_clips_attribution_across_merged_vod_and_live_folders(self) -> None:
+        """重現實機情境：同場 stream_key 含完整 VOD 夾與側錄夾，Step 2 輸出於任一 sanitize 切片夾均 100% 歸戶且絕不混入他場。"""
+        from media_ops import compute_stream_key, scan_local_vod_library
+        from models import resolve_clip_subfolder
+        import ui_vod_library
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root_p = Path(tmp)
+            dl_dir = root_p / "downloads"
+            clips_dir = root_p / "clips"
+            vod_fname = "【 #中國語配信#2 】練習用中文自我介紹的羊羊【 #HTHMOCO 】"
+            live_key = "ext_練習用中文自我介紹的羊羊_HTHMOCO__2026-12-23_23_25_live_df19"
+            vod_url = "https://www.youtube.com/watch?v=hthmoco1234"
+            expected_sk = compute_stream_key(vod_url)
+
+            # 建立完整 VOD 資料夾與 .info.json
+            vod_sub = dl_dir / vod_fname
+            vod_sub.mkdir(parents=True)
+            vod_mp4 = vod_sub / f"{vod_fname}.mp4"
+            vod_mp4.write_bytes(b"full-vod-bytes")
+            (vod_sub / f"{vod_fname}.info.json").write_text(
+                json.dumps({"title": vod_fname, "uploader": "HTHMOCO", "webpage_url": vod_url}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+
+            # 建立同場側錄紀錄（模擬 external_vod_records 同 stream_key）
+            live_sub = dl_dir / "HTHMOCO_live"
+            live_sub.mkdir(parents=True)
+            live_mkv = live_sub / "HTHMOCO_2026-12-23_23_25_live_df19.mkv"
+            live_mkv.write_bytes(b"live-mkv-bytes")
+            ext_records = {
+                live_key: {
+                    "video_path": str(live_mkv),
+                    "custom_title": vod_fname,
+                    "custom_uploader": "HTHMOCO",
+                    "source_url": vod_url,
+                    "stream_key": expected_sk,
+                    "added_at": 1700000000.0,
+                    "segments": [{"path": str(live_mkv), "kind": "live_record", "recorded_at": 1700000000.0}],
+                }
+            }
+
+            # Step 2 輸出切片至 sanitize 後的側錄切片夾，以及另一支至 VOD 切片夾
+            step2_live_out = resolve_clip_subfolder(clips_dir, vod_folder_name=live_key)
+            step2_live_out.mkdir(parents=True)
+            clip_live = step2_live_out / "06_012345_012430_intro.mp4"
+            clip_live.write_bytes(b"clip-from-live-key")
+
+            step2_vod_out = resolve_clip_subfolder(clips_dir, vod_folder_name=vod_fname)
+            step2_vod_out.mkdir(parents=True)
+            clip_vod = step2_vod_out / "01_000100_000200_open.mp4"
+            clip_vod.write_bytes(b"clip-from-vod-folder")
+
+            # 建立完全無關的他場直播與其切片，確保絕不混入
+            other_sub = dl_dir / "other_unrelated_stream"
+            other_sub.mkdir(parents=True)
+            (other_sub / "other_unrelated_stream.mp4").write_bytes(b"other-vod")
+            other_clips = clips_dir / "other_unrelated_stream"
+            other_clips.mkdir(parents=True)
+            other_clip = other_clips / "01_000010_000020_other.mp4"
+            other_clip.write_bytes(b"other-clip")
+
+            entries = scan_local_vod_library(dl_dir, clips_dir, external_records=ext_records)
+            # 應僅有 2 張卡片（合併後的目標直播 ＋ 他場直播），零重複孤兒切片卡
+            self.assertEqual(len(entries), 2, [e.folder_name for e in entries])
+
+            target_entry = next(e for e in entries if e.stream_key == expected_sk)
+            other_entry = next(e for e in entries if e.folder_name == "other_unrelated_stream")
+
+            target_clip_names = sorted(p.name for p in target_entry.clip_files)
+            self.assertEqual(target_clip_names, [clip_vod.name, clip_live.name])
+            self.assertNotIn(other_clip.name, target_clip_names)
+            self.assertEqual([p.name for p in other_entry.clip_files], [other_clip.name])
+
+            # 驗證 clips_only 刪除目標涵蓋目標場次兩個切片夾，絕不動到他場切片夾
+            del_targets = ui_vod_library.collect_managed_vod_delete_targets(
+                [target_entry], dl_dir, "clips_only", clips_base=clips_dir
+            )
+            del_resolved = {p.resolve() for p in del_targets}
+            self.assertIn(step2_live_out.resolve(), del_resolved)
+            self.assertIn(step2_vod_out.resolve(), del_resolved)
+            self.assertNotIn(other_clips.resolve(), del_resolved)
+
+    def test_tab1_clip_tree_seek_offset_hscroll_and_dynamic_summary_width(self) -> None:
+        import tkinter as tk
+        from tkinter import ttk
+        from types import SimpleNamespace
+        from models import HighlightClip
+        import ui_theme
+
+        # 1. 驗證 peak_sec / 中點與 _range_offset_sec 換算邏輯
+        c_peak = HighlightClip(is_highlight=True, start_time=100.0, end_time=140.0, title="A", reason="R", peak_sec=128.0)
+        self.assertAlmostEqual(converter.compute_clip_thumbnail_seek_sec(c_peak, 0.0), 128.0)
+        self.assertAlmostEqual(converter.compute_clip_thumbnail_seek_sec(c_peak, 100.0), 28.0)
+        self.assertAlmostEqual(converter.compute_clip_thumbnail_seek_sec(c_peak, 200.0), 0.0)
+
+        c_mid = HighlightClip(is_highlight=True, start_time=60.0, end_time=90.0, title="B", reason="R", peak_sec=None)
+        self.assertAlmostEqual(converter.compute_clip_thumbnail_seek_sec(c_mid, 10.0), 65.0)
+
+        # 2. 驗證分頁 1 候選清單具 #0 縮圖欄、水平捲軸與動態撐寬觸發可橫向捲動
+        root = tk.Tk()
+        try:
+            root.geometry("720x260+20+20")
+            ui_theme.apply_theme(root, ui_theme.DEFAULT_THEME_NAME)
+            box = ttk.Frame(root)
+            box.pack(fill="both", expand=True)
+            box.columnconfigure(0, weight=1)
+            box.rowconfigure(0, weight=1)
+
+            cols = ("idx", "start", "end", "dur", "cast", "title", "summary")
+            tree = ttk.Treeview(box, columns=cols, show="tree headings", height=4, style="MediaThumb.Treeview")
+            tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
+            tree.column("idx", width=36, anchor="center", stretch=False)
+            tree.column("start", width=72, anchor="center", stretch=False)
+            tree.column("end", width=72, anchor="center", stretch=False)
+            tree.column("dur", width=54, anchor="center", stretch=False)
+            tree.column("cast", width=112, anchor="center", stretch=False)
+            tree.column("title", width=220, minwidth=140, anchor="w", stretch=False)
+            tree.column("summary", width=280, minwidth=180, anchor="w", stretch=False)
+            hs = ttk.Scrollbar(box, orient="horizontal", command=tree.xview)
+            tree.configure(xscrollcommand=hs.set)
+            tree.grid(row=0, column=0, sticky="nsew")
+            hs.grid(row=1, column=0, sticky="ew")
+
+            long_reason = "這是一段非常詳細的前因與爆點摘要，用來驗證水平捲軸與動態欄寬能完整呈現長文字而不被截斷。" * 4
+            tree.insert("", "end", iid="0", values=("01", "00:01:40", "00:02:20", "40s", "主播A", "長標題測試", long_reason))
+            root.update()
+
+            dummy = SimpleNamespace(tk=root.tk, clip_tree=tree)
+            _tw, sw = converter.ClipperApp._autosize_clip_tree_text_columns(dummy, ["長標題測試"], [long_reason])
+            root.update()
+            self.assertGreater(sw, 500)
+            self.assertLessEqual(sw, 1600)
+            x0, x1 = tree.xview()
+            self.assertEqual(x0, 0.0)
+            self.assertLess(x1, 1.0, f"長摘要未觸發水平可捲動狀態：xview={(x0, x1)}")
+            self.assertTrue(bool(tree.cget("xscrollcommand")))
+        finally:
+            try:
+                root.destroy()
+            except Exception:
+                pass
+
+    def test_window_frame_aware_centering_and_top_right_clamp(self) -> None:
+        """驗證主視窗、calculate_centered_geometry 與 _fit_dialog_to_content 在 1080p／筆電／125% 縮放下皆納入外框高且不貼底。"""
+        from types import SimpleNamespace
+        import ui_theme
+
+        frame_w, frame_h = 16, 38
+        cases = [
+            ("1080p", (0, 0, 1920, 1032)),
+            ("1366x768", (0, 0, 1366, 720)),
+            ("125pct", (0, 0, 1536, 816)),
+        ]
+        for label, rc_work in cases:
+            wl, wt, wr, wb = rc_work
+            win_w, win_h, px, py, min_w, min_h = ui_theme.calculate_main_window_geometry(rc_work, (frame_w, frame_h))
+            self.assertGreaterEqual(py, wt + 12, f"{label}: pos_y={py}")
+            self.assertLessEqual(py + win_h + frame_h, wb - 12, f"{label}: bottom={py + win_h + frame_h} > {wb - 12}")
+            top_gap = py - wt
+            bot_gap = wb - (py + win_h + frame_h)
+            self.assertLessEqual(abs(top_gap - bot_gap), 1, f"{label}: top={top_gap}, bot={bot_gap}")
+            self.assertLessEqual(min_h, win_h, f"{label}: min_h={min_h} > win_h={win_h}")
+            self.assertLessEqual(min_w, win_w, f"{label}: min_w={min_w} > win_w={win_w}")
+
+            # calculate_centered_geometry（高內容彈窗）
+            cw, ch, cx, cy = ui_theme.calculate_centered_geometry(
+                720, 950, rc_work, None, margin=12, frame_extents=(frame_w, frame_h), bottom_margin=16
+            )
+            self.assertGreaterEqual(cy, wt + 12, f"{label}: cy={cy}")
+            self.assertLessEqual(cy + ch + frame_h, wb - 16, f"{label}: bottom={cy + ch + frame_h} > {wb - 16}")
+            self.assertGreaterEqual(cx, wl + 12)
+            self.assertLessEqual(cx + cw + frame_w, wr - 12)
+
+            # _fit_dialog_to_content（置中與 top_right 空降微調）
+            class _FakeWin:
+                def __init__(self, rw: int, rh: int) -> None:
+                    self._rw = rw
+                    self._rh = rh
+                    self._vtp_styled = True
+                    self._vtp_i18n_applied = True
+                    self.geom = ""
+                    self.shown = False
+
+                def update_idletasks(self) -> None:
+                    pass
+
+                def winfo_reqwidth(self) -> int:
+                    return self._rw
+
+                def winfo_reqheight(self) -> int:
+                    return self._rh
+
+                def resizable(self, *_a: Any) -> None:
+                    pass
+
+                def minsize(self, *_a: Any) -> None:
+                    pass
+
+                def geometry(self, g: str) -> None:
+                    self.geom = g
+
+                def deiconify(self) -> None:
+                    self.shown = True
+
+            fake_app = SimpleNamespace(winfo_exists=lambda: False, winfo_viewable=lambda: False)
+            with mock.patch.object(converter, "get_screen_work_area", return_value=rc_work), mock.patch.object(
+                converter, "get_window_frame_extents", return_value=(frame_w, frame_h)
+            ):
+                tall_win = _FakeWin(640, 820)
+                converter.ClipperApp._fit_dialog_to_content(
+                    fake_app, tall_win, min_w=480, max_w=720, min_h=240, max_h=820
+                )
+                m = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", tall_win.geom)
+                self.assertIsNotNone(m, tall_win.geom)
+                dw, dh, dx, dy = (int(m.group(i)) for i in (1, 2, 3, 4))
+                self.assertGreaterEqual(dy, wt + 12, f"{label}: dy={dy}")
+                self.assertLessEqual(dy + dh + frame_h, wb - 16, f"{label}: dialog bottom={dy + dh + frame_h}")
+
+                # 空降微調 top_right 契約
+                tr_win = _FakeWin(420, 260)
+                converter.ClipperApp._fit_dialog_to_content(
+                    fake_app, tr_win, min_w=380, max_w=520, min_h=200, max_h=420, position="top_right"
+                )
+                m2 = re.match(r"^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$", tr_win.geom)
+                self.assertIsNotNone(m2, tr_win.geom)
+                tw, th, tx, ty = (int(m2.group(i)) for i in (1, 2, 3, 4))
+                self.assertEqual(tx, wr - (tw + frame_w) - 20)
+                self.assertEqual(ty, wt + 88)
+                self.assertLessEqual(ty + th + frame_h, wb - 16)
+
+
 if __name__ == "__main__":
     unittest.main()

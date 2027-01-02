@@ -838,9 +838,12 @@ from ui_theme import (
     THEME_ORDER,
     apply_theme,
     bind_tree_standard_shortcuts,
+    calculate_main_window_geometry,
     collect_droppable_paths,
     enable_drag_multi_select,
     get_screen_work_area,
+    get_theme_palette,
+    get_window_frame_extents,
     install_external_file_drop,
     install_toplevel_auto_prepare,
     uninstall_external_file_drop,
@@ -852,6 +855,35 @@ from ui_theme import (
     create_scrollable_frame,
     create_scrollable_readonly_text,
 )
+from thumbnail_cache import (
+    AUDIO_EXTS,
+    ThumbnailManager,
+    VIDEO_EXTS,
+    classify_media_kind,
+    find_local_cover_image,
+    get_placeholder_png_bytes,
+    make_thumb_request_key,
+    normalize_thumb_path_key,
+)
+
+
+def compute_clip_thumbnail_seek_sec(clip: HighlightClip, range_offset_sec: float = 0.0) -> float:
+    """計算候選精華於本機影片中的抽幀秒數（優先 peak_sec，否則取中點，並扣除局部下載偏移夾限 >= 0）。"""
+    start_sec = float(getattr(clip, "start_time", 0.0) or 0.0)
+    end_sec = float(getattr(clip, "end_time", start_sec) or start_sec)
+    lo = min(start_sec, end_sec)
+    hi = max(start_sec, end_sec)
+    raw_sec = (lo + hi) / 2.0
+    peak_raw = getattr(clip, "peak_sec", None)
+    if peak_raw is not None:
+        try:
+            peak_val = float(peak_raw)
+            if lo <= peak_val <= hi:
+                raw_sec = peak_val
+        except (TypeError, ValueError):
+            pass
+    offset = max(0.0, float(range_offset_sec or 0.0))
+    return max(0.0, raw_sec - offset)
 
 _SRT_SUPPORTED_EXTS = frozenset({
     ".mp4", ".mkv", ".mov", ".webm", ".flv", ".ts", ".m4v", ".avi",
@@ -1363,14 +1395,11 @@ class ClipperApp(tk.Tk):
         # 建立所有 UI 元件期間先隱藏視窗，避免 Windows 逐元件重繪拖慢啟動 2 秒以上
         self.withdraw()
         self.title(tr_text("VTPulse - VTuber 直播精華自動擷取 & 全平台影片下載系統"))
-        sw = self.winfo_screenwidth()
-        sh = self.winfo_screenheight()
-        win_w = min(max(1120, int(sw * 0.78)), max(920, sw - 40))
-        win_h = min(max(860, int(sh * 0.86)), max(720, sh - 60))
-        pos_x = max(0, (sw - win_w) // 2)
-        pos_y = max(0, (sh - win_h) // 2)
+        work_area = get_screen_work_area(self)
+        frame_extents = get_window_frame_extents(self)
+        win_w, win_h, pos_x, pos_y, min_w, min_h = calculate_main_window_geometry(work_area, frame_extents)
         self.geometry(f"{win_w}x{win_h}+{pos_x}+{pos_y}")
-        self.minsize(920, 720)
+        self.minsize(min_w, min_h)
 
         self.clusters: List[HotspotCluster] = []
         self.clips: List[HighlightClip] = []
@@ -2314,10 +2343,20 @@ class ClipperApp(tk.Tk):
 
         tree_box = ttk.Frame(clip_frame)
         tree_box.pack(fill="both", expand=True, padx=6, pady=(0, 2))
+        tree_box.columnconfigure(0, weight=1)
+        tree_box.rowconfigure(0, weight=1)
 
         cols = ("idx", "start", "end", "dur", "cast", "title", "summary")
-        self.clip_tree = ttk.Treeview(tree_box, columns=cols, show="headings", height=6, selectmode="extended")
+        self.clip_tree = ttk.Treeview(
+            tree_box,
+            columns=cols,
+            show="tree headings",
+            height=6,
+            selectmode="extended",
+            style="MediaThumb.Treeview",
+        )
         enable_drag_multi_select(self.clip_tree)
+        self.clip_tree.heading("#0", text="縮圖", anchor="center")
         self.clip_tree.heading("idx", text="#")
         self.clip_tree.heading("start", text="起點")
         self.clip_tree.heading("end", text="終點")
@@ -2326,19 +2365,36 @@ class ClipperApp(tk.Tk):
         self.clip_tree.heading("title", text="精華標題")
         self.clip_tree.heading("summary", text="前因 / 爆點摘要")
 
-        self.clip_tree.column("idx", width=36, anchor="center", stretch=False)
-        self.clip_tree.column("start", width=72, anchor="center", stretch=False)
-        self.clip_tree.column("end", width=72, anchor="center", stretch=False)
-        self.clip_tree.column("dur", width=54, anchor="center", stretch=False)
-        self.clip_tree.column("cast", width=112, anchor="center", stretch=False)
-        self.clip_tree.column("title", width=250, anchor="w")
-        self.clip_tree.column("summary", width=340, anchor="w")
+        self.clip_tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
+        self.clip_tree.column("idx", width=36, minwidth=30, anchor="center", stretch=False)
+        self.clip_tree.column("start", width=72, minwidth=64, anchor="center", stretch=False)
+        self.clip_tree.column("end", width=72, minwidth=64, anchor="center", stretch=False)
+        self.clip_tree.column("dur", width=54, minwidth=46, anchor="center", stretch=False)
+        self.clip_tree.column("cast", width=112, minwidth=80, anchor="center", stretch=False)
+        self.clip_tree.column("title", width=220, minwidth=140, anchor="w", stretch=False)
+        self.clip_tree.column("summary", width=280, minwidth=180, anchor="w", stretch=False)
         self.clip_tree.tag_configure("song", background="#fdf2f8")
 
         tree_scroll = ttk.Scrollbar(tree_box, orient="vertical", command=self.clip_tree.yview)
-        self.clip_tree.configure(yscrollcommand=tree_scroll.set)
-        self.clip_tree.pack(side="left", fill="both", expand=True)
-        tree_scroll.pack(side="right", fill="y")
+        tree_hscroll = ttk.Scrollbar(tree_box, orient="horizontal", command=self.clip_tree.xview)
+        self.clip_tree_hscroll = tree_hscroll
+        self.clip_tree.configure(yscrollcommand=tree_scroll.set, xscrollcommand=tree_hscroll.set)
+        self.clip_tree.grid(row=0, column=0, sticky="nsew")
+        tree_scroll.grid(row=0, column=1, sticky="ns")
+        tree_hscroll.grid(row=1, column=0, sticky="ew")
+
+        def _on_clip_tree_shift_wheel(event: tk.Event) -> str:
+            try:
+                delta = int(getattr(event, "delta", 0) or 0)
+                if delta:
+                    step = -1 if delta > 0 else 1
+                    units = max(1, abs(delta) // 120) * 3 * step
+                    self.clip_tree.xview_scroll(units, "units")
+            except tk.TclError:
+                pass
+            return "break"
+
+        self.clip_tree.bind("<Shift-MouseWheel>", _on_clip_tree_shift_wheel)
 
         self._clip_drag_anchor: Optional[int] = None
         self._clip_drag_start_xy: tuple[int, int] = (0, 0)
@@ -2693,16 +2749,25 @@ class ClipperApp(tk.Tk):
         )
 
         h_cols = ("idx", "status", "file", "url", "more")
-        self.generic_tree = ttk.Treeview(h_box, columns=h_cols, show="headings", height=3, selectmode="extended")
+        self.generic_tree = ttk.Treeview(
+            h_box,
+            columns=h_cols,
+            show="tree headings",
+            height=3,
+            selectmode="extended",
+            style="MediaThumb.Treeview",
+        )
+        self.generic_tree.heading("#0", text="縮圖", anchor="center")
         self.generic_tree.heading("idx", text="#")
         self.generic_tree.heading("status", text="狀態")
         self.generic_tree.heading("file", text="儲存檔案 / 資料夾")
         self.generic_tree.heading("url", text="來源網址")
         self.generic_tree.heading("more", text="⋮")
+        self.generic_tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
         self.generic_tree.column("idx", width=36, minwidth=30, anchor="center", stretch=False)
         self.generic_tree.column("status", width=66, minwidth=56, anchor="center", stretch=False)
-        self.generic_tree.column("file", width=300, minwidth=155, anchor="w")
-        self.generic_tree.column("url", width=280, minwidth=85, anchor="w")
+        self.generic_tree.column("file", width=250, minwidth=130, anchor="w")
+        self.generic_tree.column("url", width=230, minwidth=85, anchor="w")
         self.generic_tree.column("more", width=34, minwidth=28, anchor="center", stretch=False)
 
         h_scroll = ttk.Scrollbar(h_box, orient="vertical", command=self.generic_tree.yview)
@@ -2995,7 +3060,9 @@ class ClipperApp(tk.Tk):
             self._check_loaded_media_existence()
 
     def _clear_media_preview_if_needed(self, deleted_paths: Optional[Sequence[Path]] = None) -> None:
-        """釋放分頁 5 圖片預覽區參照（避免 Windows 檔案鎖定或殘留已刪圖片縮圖）。"""
+        """釋放分頁 5 圖片預覽區參照與對應縮圖快取（避免 Windows 檔案鎖定或殘留已刪圖片縮圖）。"""
+        if deleted_paths:
+            ClipperApp._invalidate_thumbnails_for_paths(self, deleted_paths)
         cur_preview = getattr(self, "_media_preview_path", None)
         if cur_preview is None and not hasattr(self, "media_preview_label"):
             return
@@ -3433,6 +3500,7 @@ class ClipperApp(tk.Tk):
             new_path = Path(info["new_path"])
             old_key = str(info.get("old_key") or "")
             new_key = str(info.get("new_key") or "")
+            ClipperApp._invalidate_thumbnails_for_paths(self, [old_path])
             remap_history_records_for_moved_folder(old_path, new_path, hist_list, self._url_map_by_path)
             hist_changed = True
             with ClipperApp._get_media_folder_lock(self):
@@ -3450,6 +3518,7 @@ class ClipperApp(tk.Tk):
             moved_pairs = list(info.get("moved") or [])
             del_key = str(info.get("key") or "")
             if moved_pairs:
+                ClipperApp._invalidate_thumbnails_for_paths(self, [old_p for old_p, _new_p in moved_pairs])
                 remap_history_records_for_moved_files(moved_pairs, hist_list, self._url_map_by_path)
                 hist_changed = True
                 if norm == "image":
@@ -3465,6 +3534,7 @@ class ClipperApp(tk.Tk):
         elif action == "deleted_permanent":
             deleted_files = list(info.get("deleted_files") or [])
             del_key = str(info.get("key") or "")
+            ClipperApp._invalidate_thumbnails_for_paths(self, deleted_files or [Path(info["path"])])
             if norm == "image":
                 self._clear_media_preview_if_needed(deleted_files or [Path(info["path"])])
             if deleted_files:
@@ -3514,6 +3584,7 @@ class ClipperApp(tk.Tk):
         failures.extend(batch_failures)
 
         if moved_pairs:
+            ClipperApp._invalidate_thumbnails_for_paths(self, [old_p for old_p, _new_p in moved_pairs])
             remap_history_records_for_moved_files(moved_pairs, hist_list, self._url_map_by_path)
             if norm == "image":
                 for old_p, new_p in moved_pairs:
@@ -3534,6 +3605,156 @@ class ClipperApp(tk.Tk):
                 failures,
             )
 
+    def _get_thumb_manager(self) -> ThumbnailManager:
+        mgr = getattr(self, "_thumb_manager", None)
+        if mgr is None:
+            mgr = ThumbnailManager()
+            self._thumb_manager = mgr
+        return mgr
+
+    def _get_thumb_placeholder_photo(self, kind: str) -> Optional[tk.PhotoImage]:
+        if not hasattr(self, "tk"):
+            return None
+        cache: Optional[Dict[tuple[str, bool], tk.PhotoImage]] = getattr(self, "_thumb_placeholder_photos", None)
+        if cache is None:
+            cache = {}
+            self._thumb_placeholder_photos = cache
+        is_dark = bool(get_theme_palette().get("is_dark", False))
+        key = (kind, is_dark)
+        photo = cache.get(key)
+        if photo is not None:
+            return photo
+        try:
+            png_bytes = get_placeholder_png_bytes(kind, is_dark=is_dark)
+            photo = tk.PhotoImage(master=self, data=png_bytes)
+            cache[key] = photo
+            return photo
+        except (tk.TclError, RuntimeError, AttributeError):
+            return None
+
+    def _invalidate_thumbnails_for_paths(self, paths: Sequence[Path]) -> None:
+        if not paths:
+            return
+        mgr = getattr(self, "_thumb_manager", None)
+        if mgr is not None:
+            try:
+                mgr.invalidate_many(paths)
+            except Exception:
+                pass
+        photo_map: Optional[Dict[str, tk.PhotoImage]] = getattr(self, "_thumb_photos_by_path", None)
+        if not photo_map:
+            return
+        for p in paths:
+            try:
+                tkey = normalize_thumb_path_key(Path(p))
+            except Exception:
+                continue
+            prefix = tkey.rstrip("\\/") + os.sep
+            prefix_ts = tkey + "@t="
+            for k in [
+                k for k in list(photo_map.keys())
+                if k == tkey or k.startswith(prefix_ts) or k.startswith(prefix)
+            ]:
+                photo_map.pop(k, None)
+
+    def _attach_row_thumbnail(
+        self,
+        tab: str,
+        tree: ttk.Treeview,
+        iid: str,
+        fpath: Optional[Path],
+        *,
+        seek_sec: Optional[float] = None,
+        fallback_kind: Optional[str] = None,
+    ) -> None:
+        """為分頁 1／4／5 清單列掛載列內小縮圖（先掛占位圖，背景完成後經 after(0) 安全回填）。"""
+        if not hasattr(self, "tk") or not hasattr(tree, "winfo_exists"):
+            return
+        row_maps: Optional[Dict[str, Dict[str, str]]] = getattr(self, "_thumb_tree_row_path", None)
+        if row_maps is None:
+            row_maps = {"generic": {}, "media": {}, "clips": {}}
+            self._thumb_tree_row_path = row_maps
+        tab_map = row_maps.setdefault(tab, {})
+
+        photo_map: Optional[Dict[str, tk.PhotoImage]] = getattr(self, "_thumb_photos_by_path", None)
+        if photo_map is None:
+            photo_map = {}
+            self._thumb_photos_by_path = photo_map
+
+        kind = classify_media_kind(fpath) if fpath is not None else (fallback_kind or "missing")
+        eff_seek = seek_sec if kind == "video" else None
+        req_key = make_thumb_request_key(fpath, eff_seek) if (fpath and str(fpath) not in ("", ".")) else ""
+        tab_map[iid] = req_key
+
+        cached_photo = photo_map.get(req_key) if req_key else None
+        if cached_photo is not None and kind != "missing":
+            try:
+                if tree.exists(iid):
+                    tree.item(iid, image=cached_photo)
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+
+        placeholder = ClipperApp._get_thumb_placeholder_photo(self, fallback_kind or kind)
+        if placeholder is not None:
+            try:
+                if tree.exists(iid):
+                    tree.item(iid, image=placeholder)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        if fpath is None or kind in ("missing", "audio") or getattr(self, "_shutdown_started", False):
+            return
+
+        is_dark = bool(get_theme_palette().get("is_dark", False))
+        mgr = ClipperApp._get_thumb_manager(self)
+
+        def _on_thumb_ready(done_key: str, png_bytes: bytes, is_placeholder: bool) -> None:
+            if getattr(self, "_shutdown_started", False):
+                return
+
+            def _apply() -> None:
+                if getattr(self, "_shutdown_started", False):
+                    return
+                try:
+                    if not tree.winfo_exists() or not tree.exists(iid):
+                        return
+                except (tk.TclError, RuntimeError):
+                    return
+                if tab_map.get(iid) != done_key:
+                    return
+                if is_placeholder:
+                    ph = ClipperApp._get_thumb_placeholder_photo(self, fallback_kind or kind)
+                    if ph is not None:
+                        try:
+                            tree.item(iid, image=ph)
+                        except (tk.TclError, RuntimeError):
+                            pass
+                    return
+                photo = photo_map.get(done_key)
+                if photo is None:
+                    try:
+                        if len(photo_map) >= 500:
+                            oldest = next(iter(photo_map), None)
+                            if oldest is not None:
+                                photo_map.pop(oldest, None)
+                        photo = tk.PhotoImage(master=self, data=png_bytes)
+                        photo_map[done_key] = photo
+                    except (tk.TclError, RuntimeError):
+                        return
+                try:
+                    if tree.exists(iid) and tab_map.get(iid) == done_key:
+                        tree.item(iid, image=photo)
+                except (tk.TclError, RuntimeError):
+                    pass
+
+            try:
+                self.after(0, _apply)
+            except (tk.TclError, RuntimeError):
+                pass
+
+        mgr.request_thumbnail(fpath, _on_thumb_ready, is_dark=is_dark, seek_sec=eff_seek)
+
     def _render_filtered_media_history_tree(self, tab: str) -> None:
         """依左側 MediaFolderTreePanel 目前多選節點（聯集）即時重繪右側下載歷史 Treeview。"""
         if tab == "generic":
@@ -3548,6 +3769,10 @@ class ClipperApp(tk.Tk):
             folder_keys = getattr(self, "_media_history_folder_keys", [])
         if tree is None:
             return
+
+        row_maps = getattr(self, "_thumb_tree_row_path", None)
+        if isinstance(row_maps, dict):
+            row_maps.setdefault(tab, {}).clear()
 
         selected_keys = panel.get_selected_keys() if panel is not None else [BUILTIN_ALL_KEY]
         for item in tree.get_children():
@@ -3568,12 +3793,14 @@ class ClipperApp(tk.Tk):
             else:
                 disp_name = p.name if p and p.name else "-"
             disp_status = t("tab4.status_moved_tab1") if status == TAB4_MOVED_TO_TAB1_STATUS else tr_text(status)
+            iid = str(full_idx)
             tree.insert(
                 "",
                 "end",
-                iid=str(full_idx),
+                iid=iid,
                 values=(f"{row_no:02d}", disp_status, disp_name, url or t("media_folder.local_existing_file"), "⋮"),
             )
+            ClipperApp._attach_row_thumbnail(self, tab, tree, iid, p)
 
     def _sync_folder_history(self, tab: str, force: bool = True) -> bool:
         """掃描指定分頁的儲存位置根目錄與實體子資料夾，同步左側資料夾樹、下拉選單與下載歷史。"""
@@ -3820,7 +4047,9 @@ class ClipperApp(tk.Tk):
         items = self._get_selected_generic_entries()
         if not items:
             return
-        deleted_set = {_download_history_path_key(p) for p in self._action_delete_paths([it[3] for it in items], self.log_generic)}
+        target_paths = [it[3] for it in items]
+        ClipperApp._invalidate_thumbnails_for_paths(self, target_paths)
+        deleted_set = {_download_history_path_key(p) for p in self._action_delete_paths(target_paths, self.log_generic)}
         if not deleted_set:
             return
         _mark_deleted_download_history(self._generic_dl_history, deleted_set)
@@ -4186,7 +4415,9 @@ class ClipperApp(tk.Tk):
         self._generic_history_folder_keys.append("")
         def _ins() -> None:
             disp = f"📁 {fpath.name}" if fpath.is_dir() else (fpath.name if fpath.name else "-")
-            self.generic_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
+            iid = str(idx)
+            self.generic_tree.insert("", "end", iid=iid, values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
+            ClipperApp._attach_row_thumbnail(self, "generic", self.generic_tree, iid, fpath)
         _ins()
 
     def _record_raw_log_line(self, box: Any, raw_msg: str) -> None:
@@ -4259,6 +4490,13 @@ class ClipperApp(tk.Tk):
         theme_name = resolve_theme_name(to_canonical_zh(self.ui_theme_var.get()))
         self.ui_theme_var.set(tr_text(theme_name))
         apply_theme(self, theme_name)
+        try:
+            self._render_filtered_media_history_tree("generic")
+            self._render_filtered_media_history_tree("media")
+            if hasattr(self, "clip_tree") and getattr(self, "clips", None):
+                self._refresh_clip_tree(sync_sheet=False, save_draft=False)
+        except Exception:
+            pass
         for child in self.winfo_children():
             if isinstance(child, tk.Toplevel):
                 refresh_th = getattr(child, "refresh_theme", None)
@@ -4552,10 +4790,11 @@ class ClipperApp(tk.Tk):
             pass
         win.update_idletasks()
         work_left, work_top, work_right, work_bottom = get_screen_work_area(win)
+        frame_w, frame_h = get_window_frame_extents(win)
         work_w = max(1, work_right - work_left)
         work_h = max(1, work_bottom - work_top)
-        limit_w = max(1, int(work_w * 0.90))
-        limit_h = max(1, int(work_h * 0.85))
+        limit_w = max(1, min(int(work_w * 0.90), work_w - frame_w - 24))
+        limit_h = max(1, min(int(work_h * 0.85), work_h - frame_h - 28))
         req_content_w = win.winfo_reqwidth() + 16
         req_content_h = win.winfo_reqheight() + 14
         overflow = req_content_w > limit_w or req_content_h > limit_h
@@ -4567,19 +4806,21 @@ class ClipperApp(tk.Tk):
             win.minsize(min(min_w, req_w), min(min_h, req_h))
         except Exception:
             pass
+        total_w = req_w + frame_w
+        total_h = req_h + frame_h
         if position == "top_right":
-            px = work_right - req_w - 20
+            px = work_right - total_w - 20
             py = work_top + 88
-            px = max(work_left + 12, min(px, work_right - req_w - 12))
-            py = max(work_top + 12, min(py, work_bottom - req_h - 12))
+            px = max(work_left + 12, min(px, max(work_left + 12, work_right - total_w - 12)))
+            py = max(work_top + 12, min(py, max(work_top + 12, work_bottom - total_h - 16)))
         elif self.winfo_exists() and self.winfo_viewable():
             px = self.winfo_rootx() + (self.winfo_width() - req_w) // 2
             py = self.winfo_rooty() + (self.winfo_height() - req_h) // 2
         else:
-            px = work_left + (work_right - work_left - req_w) // 2
-            py = work_top + (work_bottom - work_top - req_h) // 2
-        px = max(work_left + 12, min(px, max(work_left + 12, work_right - req_w - 12)))
-        py = max(work_top + 12, min(py, max(work_top + 12, work_bottom - req_h - 12)))
+            px = work_left + (work_w - total_w) // 2
+            py = work_top + (work_h - total_h) // 2
+        px = max(work_left + 12, min(px, max(work_left + 12, work_right - total_w - 12)))
+        py = max(work_top + 12, min(py, max(work_top + 12, work_bottom - total_h - 16)))
         win.geometry(f"{req_w}x{req_h}+{px}+{py}")
         try:
             win._vtp_prepared = True
@@ -6800,16 +7041,25 @@ class ClipperApp(tk.Tk):
         )
 
         mh_cols = ("idx", "status", "file", "url", "more")
-        self.media_tree = ttk.Treeview(mh_box, columns=mh_cols, show="headings", height=6, selectmode="extended")
+        self.media_tree = ttk.Treeview(
+            mh_box,
+            columns=mh_cols,
+            show="tree headings",
+            height=6,
+            selectmode="extended",
+            style="MediaThumb.Treeview",
+        )
+        self.media_tree.heading("#0", text="縮圖", anchor="center")
         self.media_tree.heading("idx", text="#")
         self.media_tree.heading("status", text="狀態")
         self.media_tree.heading("file", text="儲存檔案")
         self.media_tree.heading("url", text="來源網址")
         self.media_tree.heading("more", text="⋮")
+        self.media_tree.column("#0", width=92, minwidth=88, anchor="center", stretch=False)
         self.media_tree.column("idx", width=36, minwidth=30, anchor="center", stretch=False)
         self.media_tree.column("status", width=66, minwidth=56, anchor="center", stretch=False)
-        self.media_tree.column("file", width=260, minwidth=130, anchor="w")
-        self.media_tree.column("url", width=240, minwidth=85, anchor="w")
+        self.media_tree.column("file", width=210, minwidth=110, anchor="w")
+        self.media_tree.column("url", width=195, minwidth=80, anchor="w")
         self.media_tree.column("more", width=34, minwidth=28, anchor="center", stretch=False)
 
         mh_scroll = ttk.Scrollbar(mh_box, orient="vertical", command=self.media_tree.yview)
@@ -6859,7 +7109,9 @@ class ClipperApp(tk.Tk):
         self._media_history_folder_keys.append("")
         def _ins() -> None:
             disp = f"📁 {fpath.name}" if fpath.is_dir() else (fpath.name if fpath.name else "-")
-            self.media_tree.insert("", "end", iid=str(idx), values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
+            iid = str(idx)
+            self.media_tree.insert("", "end", iid=iid, values=(f"{idx + 1:02d}", status, disp, url, "⋮"))
+            ClipperApp._attach_row_thumbnail(self, "media", self.media_tree, iid, fpath)
         _ins()
 
     def _get_selected_media_entries(self) -> List[tuple[str, str, str, Path]]:
@@ -11359,7 +11611,90 @@ class ClipperApp(tk.Tk):
             active_prof["rows"] = [r.to_dict() for r in rows]
             save_sheet_profiles(pdata, profiles_path)
 
+    def _resolve_tab1_clip_thumb_source(self) -> tuple[Optional[Path], str]:
+        """解析分頁 1 目前載入媒體的縮圖來源（本機影片檔優先；免載原片模式退回同場本機封面或占位圖，嚴絕連網）。"""
+        v_raw = self.video_var.get().strip() if hasattr(self, "video_var") else ""
+        vp: Optional[Path] = Path(v_raw) if v_raw else None
+        if vp is not None:
+            try:
+                if vp.is_file() and vp.stat().st_size > 0 and vp.suffix.lower() in VIDEO_EXTS:
+                    return vp, "video"
+            except OSError:
+                pass
+
+        search_dirs: List[Path] = []
+        dedicated_dirs: List[Path] = []
+        stem_hints: List[str] = []
+        if vp is not None:
+            if vp.stem:
+                stem_hints.append(vp.stem)
+            search_dirs.append(vp.parent)
+        c_raw = self.chat_var.get().strip() if hasattr(self, "chat_var") else ""
+        if c_raw:
+            cp = Path(c_raw)
+            st = cp.name[:-15] if cp.name.lower().endswith(".live_chat.json") else cp.stem
+            if st:
+                stem_hints.append(st)
+            search_dirs.append(cp.parent)
+        vod_folder = str(getattr(self, "_current_vod_folder", "") or "").strip()
+        if vod_folder:
+            stem_hints.append(vod_folder)
+            vod_dir = Path(__file__).resolve().parent / "downloads" / vod_folder
+            if vod_dir.is_dir():
+                search_dirs.append(vod_dir)
+                dedicated_dirs.append(vod_dir)
+
+        cover = find_local_cover_image(
+            search_dirs,
+            stem_hints=stem_hints,
+            allow_any_in_dedicated_dirs=dedicated_dirs,
+        )
+        if cover is not None:
+            return cover, "image"
+        if vp is not None:
+            try:
+                if vp.is_file() and vp.suffix.lower() in AUDIO_EXTS:
+                    return vp, "audio"
+            except OSError:
+                pass
+        return None, "video"
+
+    def _autosize_clip_tree_text_columns(
+        self,
+        titles: Sequence[str],
+        summaries: Sequence[str],
+    ) -> tuple[int, int]:
+        """依實際最長標題與前因／爆點摘要像素寬度動態調整欄寬（觸發水平捲軸完整閱讀）。"""
+        title_w = 220
+        summary_w = 280
+        tree = getattr(self, "clip_tree", None)
+        if not hasattr(self, "tk") or tree is None or not hasattr(tree, "winfo_exists"):
+            return title_w, summary_w
+        try:
+            from tkinter import font as tkfont
+
+            style = ttk.Style(self)
+            fspec = style.lookup("MediaThumb.Treeview", "font") or "TkDefaultFont"
+            try:
+                fnt = tkfont.nametofont(str(fspec))
+            except Exception:
+                fnt = tkfont.Font(root=tree, font=fspec)
+            if titles:
+                max_t = max((fnt.measure(str(s or "")) for s in titles), default=0)
+                title_w = max(220, min(480, max_t + 28))
+            if summaries:
+                max_s = max((fnt.measure(str(s or "")) for s in summaries), default=0)
+                summary_w = max(280, min(1600, max_s + 32))
+            tree.column("title", width=title_w)
+            tree.column("summary", width=summary_w)
+        except Exception:
+            pass
+        return title_w, summary_w
+
     def _refresh_clip_tree(self, sync_sheet: bool = True, save_draft: bool = True) -> None:
+        row_maps = getattr(self, "_thumb_tree_row_path", None)
+        if isinstance(row_maps, dict):
+            row_maps.setdefault("clips", {}).clear()
         for item in self.clip_tree.get_children():
             self.clip_tree.delete(item)
         default_streamers, _ = self.get_vod_meta_tags(
@@ -11367,6 +11702,10 @@ class ClipperApp(tk.Tk):
             title=self.vod_title_var.get().strip(),
             uploader=self._current_vod_uploader,
         )
+        src_path, src_kind = ClipperApp._resolve_tab1_clip_thumb_source(self)
+        range_offset = max(0.0, float(getattr(self, "_range_offset_sec", 0.0) or 0.0))
+        all_titles: List[str] = []
+        all_summaries: List[str] = []
         for idx, clip in enumerate(self.clips):
             dur = max(0, int(clip.end_time - clip.start_time))
             is_song = getattr(clip, "clip_type", "talk") == "song"
@@ -11376,12 +11715,15 @@ class ClipperApp(tk.Tk):
             else:
                 summary = format_clip_summary(clip)
                 disp_title = clip.title
+            all_titles.append(disp_title)
+            all_summaries.append(summary)
             eff_cast = clip.streamers if clip.streamers else default_streamers
             cast_txt = "、".join(eff_cast) if eff_cast else "—"
+            iid = str(idx)
             self.clip_tree.insert(
                 "",
                 "end",
-                iid=str(idx),
+                iid=iid,
                 values=(
                     f"{idx + 1:02d}",
                     format_seconds(int(clip.start_time)),
@@ -11393,6 +11735,21 @@ class ClipperApp(tk.Tk):
                 ),
                 tags=("song",) if is_song else (),
             )
+            seek_sec = (
+                compute_clip_thumbnail_seek_sec(clip, range_offset)
+                if (src_path is not None and src_kind == "video")
+                else None
+            )
+            ClipperApp._attach_row_thumbnail(
+                self,
+                "clips",
+                self.clip_tree,
+                iid,
+                src_path,
+                seek_sec=seek_sec,
+                fallback_kind=src_kind,
+            )
+        ClipperApp._autosize_clip_tree_text_columns(self, all_titles, all_summaries)
         self._redraw_overview_timeline()
         self._sync_ui_button_states()
         if save_draft:
@@ -18552,6 +18909,16 @@ class ClipperApp(tk.Tk):
                 pass
         self.shutting_down = True
         self._shutdown_started = True
+        thumb_mgr = getattr(self, "_thumb_manager", None)
+        if thumb_mgr is not None:
+            try:
+                thumb_mgr.shutdown()
+            except Exception:
+                pass
+        for _thumb_attr in ("_thumb_photos_by_path", "_thumb_placeholder_photos"):
+            _cache_obj = getattr(self, _thumb_attr, None)
+            if isinstance(_cache_obj, dict):
+                _cache_obj.clear()
         try:
             self._save_clips_draft()
         except Exception as exc:
@@ -22894,12 +23261,31 @@ class ClipperApp(tk.Tk):
         video_path = Path(video_str) if video_str else None
         vod_folder = str(p["vod_folder"] if "vod_folder" in p else self._current_vod_folder).strip()
         vod_title = str(p["vod_title"] if "vod_title" in p else self.vod_title_var.get()).strip()
-        return resolve_clip_subfolder(
+        primary = resolve_clip_subfolder(
             base_output_dir=base_out_dir,
             vod_folder_name=vod_folder,
             video_path=video_path,
             vod_title=vod_title,
         )
+        # 若主候選資料夾尚未有切片，且目前載入的本機影片位於 downloads/<子夾>/ 而對應切片夾已有既有切片，則沿用既有夾避免分裂
+        try:
+            has_primary_clips = primary.is_dir() and any(primary.glob("*.mp4"))
+        except OSError:
+            has_primary_clips = False
+        if not has_primary_clips and video_path is not None:
+            try:
+                dl_root = (Path(__file__).resolve().parent / "downloads").resolve()
+                vp_parent = video_path.parent.resolve()
+                if vp_parent.parent == dl_root and vp_parent.name:
+                    for alt_cand in (
+                        base_out_dir / vp_parent.name,
+                        resolve_clip_subfolder(base_output_dir=base_out_dir, vod_folder_name=vp_parent.name),
+                    ):
+                        if alt_cand != primary and alt_cand.is_dir() and any(alt_cand.glob("*.mp4")):
+                            return alt_cand
+            except (OSError, RuntimeError):
+                pass
+        return primary
 
     def _ask_duplicate_clip_mode(
         self,
@@ -23926,6 +24312,20 @@ class ClipperApp(tk.Tk):
         self._last_cut_count = cut_ok
         prog_cb(100.0, tr_log(f"Step 2 完成（輸出 {cut_ok}/{total} 支）"))
         self.log(tr_log(f"=== 全部{mode_lbl}完成（輸出 {cut_ok}/{total} 支）！ ==="))
+        if cut_ok > 0:
+            def _refresh_open_vod_lib() -> None:
+                lib_win = getattr(self, "_library_window", None)
+                if lib_win is not None:
+                    try:
+                        if lib_win.winfo_exists():
+                            lib_win.refresh_library()
+                    except Exception:
+                        pass
+
+            try:
+                self.after(0, _refresh_open_vod_lib)
+            except (tk.TclError, RuntimeError):
+                pass
         return cut_ok > 0
 
     def run_ffmpeg_cut(self) -> None:

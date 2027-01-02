@@ -220,6 +220,7 @@
   "tab4.col_qual": "畫質 / 格式",
   "tab4.col_saved": "儲存檔案 / 資料夾",
   "tab4.col_saved_short": "儲存檔案",
+  "tab4.col_thumb": "縮圖",
   "tab4.col_type": "類型",
   "tab4.col_note": "備註",
   "tab5.lf_urls": "1. 貼上圖片 / GIF 網址（支援直連圖檔、GIF、WebP 與 X / IG / Threads / FB / 微博貼文；可貼多行，開始下載自動清空）",

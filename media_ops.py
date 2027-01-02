@@ -1459,6 +1459,105 @@ def has_unmerged_recording_files(folder: Path) -> bool:
     return True
 
 
+def _collect_candidate_clip_dirs(
+    clips_base_dir: Path,
+    downloads_dir: Path,
+    *,
+    folder_names: Sequence[str] = (),
+    media_paths: Sequence[Path] = (),
+    titles: Sequence[str] = (),
+    foreign_dl_names_cf: Optional[set[str]] = None,
+) -> List[Path]:
+    """
+    依同一場直播的所有關聯資料夾名、分段／影片檔所在 downloads 子目錄與主檔名（含 Step 2 同套
+    sanitize_download_title() 轉換結果），彙整所有屬於該場的 clips/ 候選子資料夾並依序去重。
+    """
+    try:
+        dl_root_resolved = downloads_dir.resolve()
+    except OSError:
+        dl_root_resolved = downloads_dir
+    try:
+        cb_root_resolved = clips_base_dir.resolve()
+    except OSError:
+        cb_root_resolved = clips_base_dir
+
+    out: List[Path] = []
+    seen: set[str] = set()
+    foreign_cf = foreign_dl_names_cf or set()
+
+    def _add_dir_name(raw_name: str, *, allow_foreign_dl: bool = True) -> None:
+        s = str(raw_name or "").replace("\x00", "").strip()
+        if not s or s in (".", ".."):
+            return
+        variants: List[str] = []
+        if "/" not in s and "\\" not in s:
+            variants.append(s)
+        safe = sanitize_download_title(s).replace("\x00", "").strip()
+        if safe and safe not in variants and "/" not in safe and "\\" not in safe:
+            variants.append(safe)
+        for name in variants:
+            if not allow_foreign_dl and name.casefold() in foreign_cf:
+                continue
+            cand = clips_base_dir / name
+            try:
+                cand_res = cand.resolve()
+                if cand_res == cb_root_resolved or cand_res.parent != cb_root_resolved:
+                    continue
+                ck = os.path.normcase(str(cand_res)).casefold()
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if ck not in seen:
+                seen.add(ck)
+                out.append(cand)
+
+    for fn in folder_names:
+        _add_dir_name(fn, allow_foreign_dl=True)
+
+    for mp in media_paths:
+        if mp is None:
+            continue
+        try:
+            mp_parent_res = mp.parent.resolve()
+            if mp_parent_res.parent == dl_root_resolved and mp_parent_res.name:
+                _add_dir_name(mp_parent_res.name, allow_foreign_dl=True)
+        except (OSError, RuntimeError, ValueError):
+            pass
+        if mp.stem:
+            _add_dir_name(mp.stem, allow_foreign_dl=False)
+
+    for ttl in titles:
+        _add_dir_name(ttl, allow_foreign_dl=False)
+
+    return out
+
+
+def _scan_clips_from_candidate_dirs(
+    cand_clip_dirs: Sequence[Path],
+    default_clip_dir: Path,
+) -> tuple[Path, List[Path], set[str]]:
+    """掃描所有候選 clips/ 子資料夾，回傳 (主 clip_dir, 去重排序後的 clip_files, 命中的子目錄名集合)。"""
+    clip_files_map: dict[str, Path] = {}
+    chosen_clip_dir = default_clip_dir
+    chosen_has_mp4 = bool(chosen_clip_dir.is_dir() and any(chosen_clip_dir.glob("*.mp4")))
+    claimed_names_cf: set[str] = set()
+
+    for cd in cand_clip_dirs:
+        if not cd.is_dir():
+            continue
+        found_cfs = sorted(cd.glob("*.mp4"))
+        if found_cfs:
+            claimed_names_cf.add(cd.name.casefold())
+            if not chosen_has_mp4:
+                chosen_clip_dir = cd
+                chosen_has_mp4 = True
+            for cf in found_cfs:
+                clip_files_map[_norm_file_key(cf)] = cf
+        else:
+            claimed_names_cf.add(cd.name.casefold())
+
+    return chosen_clip_dir, sorted(clip_files_map.values(), key=lambda p: p.name.casefold()), claimed_names_cf
+
+
 def scan_local_vod_library(
     downloads_dir: Path,
     clips_base_dir: Path,
@@ -1469,15 +1568,12 @@ def scan_local_vod_library(
     掃描本機 downloads/ 與 clips/ 目錄，整合所有舊直播與其對應的已切精華清單（依最新修改時間排序）。
     即使原片已刪除但 clips/ 仍有切片，或是已下載原片尚未切片，皆會完整列出。
     """
-    folder_names: set[str] = set()
+    dl_folder_names: set[str] = set()
     if downloads_dir.is_dir():
         for d in downloads_dir.iterdir():
             if d.is_dir() and not d.name.startswith("_dl_"):
-                folder_names.add(d.name)
-    if clips_base_dir.is_dir():
-        for d in clips_base_dir.iterdir():
-            if d.is_dir() and not d.name.startswith("ext_"):
-                folder_names.add(d.name)
+                dl_folder_names.add(d.name)
+    all_dl_names_cf = {n.casefold() for n in dl_folder_names}
 
     entries: List[LocalVodEntry] = []
     external_records = external_records or {}
@@ -1561,36 +1657,21 @@ def scan_local_vod_library(
             continue
 
         clip_dir = clips_base_dir / key
-        cand_clip_dirs: List[Path] = [clip_dir]
-        try:
-            dl_root_resolved = downloads_dir.resolve()
-        except OSError:
-            dl_root_resolved = downloads_dir
-        media_parents: List[Path] = [video_path.parent]
+        media_paths_ext: List[Path] = [video_path]
         for seg in segs:
             raw_sp = str(seg.get("path") or "").strip() if isinstance(seg, Mapping) else ""
             if raw_sp:
-                media_parents.append(Path(raw_sp).parent)
-        for mp in media_parents:
-            try:
-                mp_res = mp.resolve()
-                if mp_res.parent == dl_root_resolved and mp_res.name:
-                    alt_cd = clips_base_dir / mp_res.name
-                    if alt_cd not in cand_clip_dirs:
-                        cand_clip_dirs.append(alt_cd)
-            except (OSError, RuntimeError):
-                continue
-        clip_files_map: dict[str, Path] = {}
-        chosen_clip_dir = clip_dir
-        for cd in cand_clip_dirs:
-            if cd.is_dir():
-                found_cfs = sorted(cd.glob("*.mp4"))
-                if found_cfs and (not chosen_clip_dir.is_dir() or not list(chosen_clip_dir.glob("*.mp4"))):
-                    chosen_clip_dir = cd
-                for cf in found_cfs:
-                    clip_files_map[_norm_file_key(cf)] = cf
-        clip_dir = chosen_clip_dir
-        clip_files = sorted(clip_files_map.values(), key=lambda p: p.name.casefold())
+                media_paths_ext.append(Path(raw_sp))
+        ext_title_hint = str(raw_record.get("custom_title") or "").strip()
+        cand_clip_dirs = _collect_candidate_clip_dirs(
+            clips_base_dir,
+            downloads_dir,
+            folder_names=[key],
+            media_paths=media_paths_ext,
+            titles=[ext_title_hint] if ext_title_hint else (),
+            foreign_dl_names_cf=all_dl_names_cf - {key.casefold()},
+        )
+        clip_dir, clip_files, _ = _scan_clips_from_candidate_dirs(cand_clip_dirs, clip_dir)
         if registered_live and not explicit_import:
             existing_segs = []
             for seg in segs:
@@ -1718,7 +1799,7 @@ def scan_local_vod_library(
             external_records.pop(stale_key, None)
     external_keys = {str(key) for key in external_records if str(key).strip()}
 
-    for fname in folder_names:
+    for fname in dl_folder_names:
         if fname in external_keys:
             continue
         dl_dir = downloads_dir / fname
@@ -1809,7 +1890,16 @@ def scan_local_vod_library(
             uploader = str(override.get("custom_uploader") or uploader)
             note = str(override.get("note") or "")
 
-        clip_files: List[Path] = sorted(clip_dir.glob("*.mp4")) if clip_dir.is_dir() else []
+        disk_media_paths = list(video_files) if video_files else ([video_path] if video_path is not None else [])
+        disk_cand_clip_dirs = _collect_candidate_clip_dirs(
+            clips_base_dir,
+            downloads_dir,
+            folder_names=[fname],
+            media_paths=disk_media_paths,
+            titles=[title] if title and title != fname else (),
+            foreign_dl_names_cf=all_dl_names_cf - {fname.casefold()},
+        )
+        clip_dir, clip_files, _ = _scan_clips_from_candidate_dirs(disk_cand_clip_dirs, clip_dir)
         for cf in clip_files:
             try:
                 mtime = max(mtime, cf.stat().st_mtime)
@@ -1875,6 +1965,93 @@ def scan_local_vod_library(
         )
 
     entries = _merge_duplicate_vod_entries(entries, downloads_dir=downloads_dir)
+
+    # 合併後二次聚合掃描：確保同場 stream_key 歸併後所有關聯資料夾名、分段主檔名與 sanitize 名稱的切片完整收錄
+    claimed_clip_dirs_cf: set[str] = set()
+    for ent in entries:
+        ent_media: List[Path] = []
+        if ent.video_path is not None:
+            ent_media.append(ent.video_path)
+        for seg in (ent.segments or []):
+            if isinstance(seg, Mapping):
+                raw_sp = str(seg.get("path") or "").strip()
+                if raw_sp:
+                    ent_media.append(Path(raw_sp))
+        ent_dl_names: set[str] = {ent.folder_name.casefold()}
+        for mp in ent_media:
+            try:
+                if mp.parent.resolve().parent == downloads_dir.resolve():
+                    ent_dl_names.add(mp.parent.name.casefold())
+            except (OSError, RuntimeError, ValueError):
+                pass
+        post_cands = _collect_candidate_clip_dirs(
+            clips_base_dir,
+            downloads_dir,
+            folder_names=[ent.folder_name, ent.clip_dir.name] if ent.clip_dir else [ent.folder_name],
+            media_paths=ent_media,
+            titles=[ent.title] if ent.title else (),
+            foreign_dl_names_cf=all_dl_names_cf - ent_dl_names,
+        )
+        new_clip_dir, new_clip_files, claimed_now = _scan_clips_from_candidate_dirs(post_cands, ent.clip_dir)
+        claimed_clip_dirs_cf.update(claimed_now)
+        if ent.clip_files or new_clip_files:
+            merged_cf_map: dict[str, Path] = {}
+            for cf in list(ent.clip_files or []) + list(new_clip_files):
+                merged_cf_map[_norm_file_key(cf)] = cf
+                try:
+                    if cf.parent.resolve().parent == clips_base_dir.resolve():
+                        claimed_clip_dirs_cf.add(cf.parent.name.casefold())
+                except (OSError, RuntimeError):
+                    pass
+            ent.clip_files = sorted(merged_cf_map.values(), key=lambda p: p.name.casefold())
+            if not (ent.clip_dir.is_dir() and any(ent.clip_dir.glob("*.mp4"))) and new_clip_dir.is_dir():
+                ent.clip_dir = new_clip_dir
+            for cf in ent.clip_files:
+                try:
+                    ent.mtime = max(float(ent.mtime or 0.0), cf.stat().st_mtime)
+                except OSError:
+                    pass
+
+    # 最後補收「原片已刪、僅剩 clips/ 切片」且未被任何場次認領的歷史切片資料夾
+    if clips_base_dir.is_dir():
+        for cd in sorted(clips_base_dir.iterdir(), key=lambda p: p.name.casefold()):
+            if not cd.is_dir() or cd.name.startswith("ext_"):
+                continue
+            cname = cd.name
+            if cname in external_keys or cname.casefold() in claimed_clip_dirs_cf or cname.casefold() in all_dl_names_cf:
+                continue
+            orphan_clips = sorted(cd.glob("*.mp4"))
+            if not orphan_clips:
+                continue
+            o_mtime = 0.0
+            for cf in orphan_clips:
+                try:
+                    o_mtime = max(o_mtime, cf.stat().st_mtime)
+                except OSError:
+                    pass
+            override = entry_overrides.get(cname, {})
+            o_title = str(override.get("custom_title") or cname) if isinstance(override, Mapping) else cname
+            o_uploader = str(override.get("custom_uploader") or "") if isinstance(override, Mapping) else ""
+            o_note = str(override.get("note") or "") if isinstance(override, Mapping) else ""
+            entries.append(
+                LocalVodEntry(
+                    folder_name=cname,
+                    title=o_title,
+                    video_path=None,
+                    chat_path=None,
+                    clip_dir=cd,
+                    clip_files=orphan_clips,
+                    mtime=o_mtime,
+                    size_bytes=0,
+                    uploader=o_uploader,
+                    note=o_note,
+                    info_path=None,
+                    stream_key="",
+                    source_url="",
+                    segments=[],
+                )
+            )
+
     entries.sort(key=lambda e: e.mtime, reverse=True)
     return entries
 
