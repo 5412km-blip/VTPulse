@@ -257,7 +257,9 @@
     .eyebrow {
       display: inline-flex;
       align-items: center;
+      justify-content: center;
       gap: 8px;
+      max-width: 100%;
       background: var(--wave-tint);
       border: 1px solid rgba(56, 189, 248, 0.32);
       color: var(--wave-soft);
@@ -265,16 +267,29 @@
       border-radius: var(--radius-pill);
       font-size: 0.86rem;
       font-weight: 600;
+      line-height: 1.45;
+      text-align: center;
+      white-space: normal;
     }
 
     .hero h1 {
       margin: 0 auto 18px;
-      max-width: 880px;
+      max-width: 920px;
       font-size: clamp(2rem, 4.6vw, 3.35rem);
       line-height: 1.22;
       font-weight: 800;
       letter-spacing: -0.015em;
       text-wrap: balance;
+    }
+
+    html[lang="en"] .hero h1 {
+      max-width: 980px;
+      font-size: clamp(1.85rem, 4.1vw, 3rem);
+    }
+
+    html[lang="ko"] .hero h1,
+    html[lang="ko"] .hero-subtitle {
+      word-break: keep-all;
     }
 
     .hero h1 .accent {
@@ -286,15 +301,17 @@
 
     .hero-subtitle {
       margin: 0 auto 30px;
-      max-width: 780px;
-      font-size: clamp(1.02rem, 1.9vw, 1.18rem);
+      margin-inline: auto;
+      max-width: 740px;
+      font-size: clamp(1rem, 1.85vw, 1.14rem);
+      font-weight: 400;
       color: var(--text-secondary);
       line-height: 1.72;
+      text-wrap: balance;
     }
 
-    .hero-subtitle strong {
-      color: var(--wave-foam);
-      font-weight: 600;
+    .desktop-only {
+      display: inline;
     }
 
     .cta-group {
@@ -978,6 +995,22 @@
       }
     }
 
+    @media (max-width: 768px) {
+      .desktop-only {
+        display: none;
+      }
+      .eyebrow {
+        font-size: 0.82rem;
+        padding: 6px 13px;
+      }
+      .hero-subtitle {
+        max-width: 100%;
+        padding-inline: 8px;
+        line-height: 1.7;
+        text-wrap: balance;
+      }
+    }
+
     @media (max-width: 560px) {
       .container {
         padding: 0 15px;
@@ -1038,6 +1071,23 @@
         padding: 22px 18px;
       }
     }
+
+    @media (max-width: 480px) {
+      .eyebrow {
+        font-size: 0.78rem;
+        padding: 6px 12px;
+      }
+      .hero h1 {
+        font-size: clamp(1.36rem, 6.4vw, 1.78rem);
+        line-height: 1.32;
+        letter-spacing: -0.015em;
+      }
+      .hero-subtitle {
+        font-size: 0.96rem;
+        padding-inline: 6px;
+        line-height: 1.7;
+      }
+    }
   </style>
 </head>
 <body>
@@ -1071,10 +1121,10 @@
       <div class="container">
         <div class="hero-emblem-wrap">
           <img class="hero-app-icon" src="./icon.png" alt="VTPulse" width="54" height="54">
-          <div class="eyebrow" data-i18n="hero_eyebrow">🌊 專為 VTuber 烤肉剪輯師打造的本機一條龍工作台</div>
+          <div class="eyebrow" data-i18n="hero_eyebrow">專為直播烤肉剪輯師打造的本機工作台</div>
         </div>
-        <h1 data-i18n-html="hero_title">把數小時找點與上字幕，<br>濃縮成<span class="accent">一鍵剪輯創作節奏</span></h1>
-        <p class="hero-subtitle" data-i18n-html="hero_subtitle"><strong>VTuber 直播精華自動剪輯</strong>、<strong>多路抗損毀側錄</strong>、<strong>BS-RoFormer 人聲分離</strong>、<strong>本機 GPU 字幕</strong>與 <strong>FCPXML／EDL 時間軸匯出</strong>一條龍——免敲終端機指令，解壓雙擊即刻開工。</p>
+        <h1 data-i18n-html="hero_title">把數小時找點與上字幕，<br>濃縮成<span class="accent">輕鬆剪輯</span>的創作節奏</h1>
+        <p class="hero-subtitle" data-i18n-html="hero_subtitle">不再為了幾分鐘的精華去下載數小時原片，告別繁瑣的人聲雜音與手工聽打。<br class="desktop-only">從抓點、分離音軌到產出字幕，一站式處理剪輯需求——免敲指令，即刻開工。</p>
 
         <div class="cta-group">
           <a class="btn btn-primary" href="https://github.com/5412km-blip/VTPulse/releases/latest" target="_blank" rel="noopener noreferrer">
@@ -1351,9 +1401,9 @@
           nav_features: "核心功能",
           nav_update: "安心更新",
           nav_feedback: "回饋與支援",
-          hero_eyebrow: "🌊 專為 VTuber 烤肉剪輯師打造的本機一條龍工作台",
-          hero_title: "把數小時找點與上字幕，<br>濃縮成<span class=\"accent\">一鍵剪輯創作節奏</span>",
-          hero_subtitle: "<strong>VTuber 直播精華自動剪輯</strong>、<strong>多路抗損毀側錄</strong>、<strong>BS-RoFormer 人聲分離</strong>、<strong>本機 GPU 字幕</strong>與 <strong>FCPXML／EDL 時間軸匯出</strong>一條龍——免敲終端機指令，解壓雙擊即刻開工。",
+          hero_eyebrow: "專為直播烤肉剪輯師打造的本機工作台",
+          hero_title: "把數小時找點與上字幕，<br>濃縮成<span class=\"accent\">輕鬆剪輯</span>的創作節奏",
+          hero_subtitle: "不再為了幾分鐘的精華去下載數小時原片，告別繁瑣的人聲雜音與手工聽打。<br class=\"desktop-only\">從抓點、分離音軌到產出字幕，一站式處理剪輯需求——免敲指令，即刻開工。",
           cta_download: "下載最新版（ZIP）",
           cta_github: "GitHub 原始碼",
           download_hint: "💡 <strong>不懂 GitHub 也沒關係：</strong>點擊上方橘色按鈕後，往下滑到 <strong>Assets</strong> 點選 <code>VTPulse-x.x.x.zip</code> 即可直接下載（免註冊帳號）。所有系統皆下載同一個 ZIP，請勿選擇 <code>Source code</code>。",
@@ -1446,9 +1496,9 @@
           nav_features: "Core Features",
           nav_update: "Safe Updates",
           nav_feedback: "Feedback & Support",
-          hero_eyebrow: "🌊 All-in-One Local Studio Built for VTuber Clippers & Editors",
-          hero_title: "Turn Hours of VOD Scrubbing &amp; Subtitling<br>into a <span class=\"accent\">One-Click Editing Flow</span>",
-          hero_subtitle: "<strong>Automated VTuber highlight clipping</strong>, <strong>multi-stream crash-safe recording</strong>, <strong>BS-RoFormer vocal separation</strong>, <strong>local GPU SRT subtitles</strong>, and <strong>FCPXML / EDL timeline export</strong> in one desktop app — zero terminal commands required.",
+          hero_eyebrow: "Local Workbench Built for Livestream Clippers",
+          hero_title: "Turn hours of scrubbing and subtitling <br>into an <span class=\"accent\">effortless clipping</span> workflow",
+          hero_subtitle: "Stop downloading hours of raw VODs just for a few minutes of highlights, and say goodbye to tedious vocal cleanup and manual transcribing.<br class=\"desktop-only\"> From spotting moments and separating stems to generating subtitles, handle your entire clipping workflow in one place—no CLI needed, ready to roll.",
           cta_download: "Download Latest (ZIP)",
           cta_github: "GitHub Source",
           download_hint: "💡 <strong>New to GitHub?</strong> Click the orange button above, scroll down to <strong>Assets</strong>, and click <code>VTPulse-x.x.x.zip</code> to download directly (no account required). Every OS uses the same ZIP — do not pick <code>Source code</code>.",
@@ -1541,9 +1591,9 @@
           nav_features: "主な機能",
           nav_update: "安心アップデート",
           nav_feedback: "フィードバック",
-          hero_eyebrow: "🌊 VTuber 切り抜き師のために作られたローカル完結スタジオ",
-          hero_title: "何時間もの見どころ探しと字幕作成を、<br><span class=\"accent\">ワンクリックの快適ワークフロー</span>へ",
-          hero_subtitle: "<strong>VTuber 配信の見どころ自動切り抜き</strong>、<strong>複数枠の破損耐性リアルタイム録画</strong>、<strong>BS-RoFormer ボーカル分離</strong>、<strong>ローカル GPU 字幕生成</strong>、<strong>FCPXML／EDL タイムライン出力</strong>まで一気通貫。コマンド入力不要ですぐに使えます。",
+          hero_eyebrow: "配信切り抜き師のためのローカル作業環境",
+          hero_title: "何時間もの見どころ探しと字幕作成を、<br><span class=\"accent\">軽快な切り抜き</span>の制作リズムへ",
+          hero_subtitle: "数分の見どころのために何時間ものアーカイブを丸ごと落とす手間も、面倒なBGM・雑音処理や文字起こしも不要です。<br class=\"desktop-only\">見どころ抽出から音源分離・字幕生成までをワンストップで完結——コマンド不要で、すぐ制作を始められます。",
           cta_download: "最新版をダウンロード（ZIP）",
           cta_github: "GitHub ソースコード",
           download_hint: "💡 <strong>GitHub が初めての方へ：</strong>上のオレンジのボタンを開き、ページ下部の <strong>Assets</strong> にある <code>VTPulse-x.x.x.zip</code> をクリックするだけで直接ダウンロードできます（登録・ログイン不要）。OS を問わず同じ ZIP です（<code>Source code</code> は選ばないでください）。",
@@ -1636,9 +1686,9 @@
           nav_features: "핵심 기능",
           nav_update: "안심 업데이트",
           nav_feedback: "피드백 및 지원",
-          hero_eyebrow: "🌊 VTuber 클리퍼·편집자를 위해 설계된 로컬 올인원 스튜디오",
-          hero_title: "수시간 걸리던 하이라이트 탐색과 자막 작업을<br><span class=\"accent\">원클릭 편집 워크플로</span>로 단축하세요",
-          hero_subtitle: "<strong>VTuber 방송 하이라이트 자동 컷 편집</strong>, <strong>다중 방송 손상 방지 녹화</strong>, <strong>BS-RoFormer 보컬 분리</strong>, <strong>로컬 GPU 자막 생성</strong>, <strong>FCPXML / EDL 타임라인 내보내기</strong>까지 — 명령어 입력 없이 압축만 풀고 바로 시작하세요.",
+          hero_eyebrow: "라이브 클립 편집자를 위한 로컬 워크스페이스",
+          hero_title: "몇 시간씩 걸리던 구간 탐색과 자막 작업을,<br><span class=\"accent\">손쉬운 클립 편집</span>의 작업 리듬으로",
+          hero_subtitle: "몇 분짜리 하이라이트를 위해 몇 시간짜리 원본을 통째로 받거나, 번거로운 잡음 제거와 수동 받아쓰기에 매달리지 마세요.<br class=\"desktop-only\"> 구간 탐색부터 음원 분리, 자막 생성까지 한 번에 해결——명령어 입력 없이 바로 편집을 시작하세요.",
           cta_download: "최신 버전 다운로드 (ZIP)",
           cta_github: "GitHub 소스 코드",
           download_hint: "💡 <strong>GitHub가 처음이어도 괜찮아요:</strong> 위 주황색 버튼을 누른 뒤 페이지 맨 아래 <strong>Assets</strong>에서 <code>VTPulse-x.x.x.zip</code>만 클릭하면 로그인 없이 바로 다운로드됩니다. 모든 OS가 동일한 ZIP을 사용하며 <code>Source code</code>는 선택하지 마세요.",
