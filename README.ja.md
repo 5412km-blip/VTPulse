@@ -86,6 +86,14 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 
 ---
 
+## 免責事項および著作権について
+
+- 本ツールは、正当な利用権限のあるコンテンツの切り抜き制作支援・個人利用・学習研究を目的としています。
+- YouTube・Twitch・X・Instagram・Bilibili 等の各プラットフォーム利用規約、関連する著作権法、ならびに各配信者・VTuber 事務所の二次創作・切り抜きガイドラインは利用者ご自身の責任で遵守してください。
+- 無断での営利再配布や、有料メンバーシップ・DRM 等のアクセス制限を回避する用途には使用しないでください。利用者の行為により生じた問題について、開発者は一切の責任を負いません。
+
+---
+
 ## ライセンスと謝辞
 
 本プロジェクトは **MIT License** で公開されています（[LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)（繁体字中国語））。[yt-dlp](https://github.com/yt-dlp/yt-dlp)、[FFmpeg](https://ffmpeg.org/)、[faster-whisper](https://github.com/SYSTRAN/faster-whisper)、[whisper.cpp](https://github.com/ggerganov/whisper.cpp)、[Const-me/Whisper](https://github.com/Const-me/Whisper)、[python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator)、[BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training)、[HTDemucs](https://github.com/facebookresearch/demucs)、[Cohere Transcribe](https://huggingface.co/CohereLabs)、[PySide6](https://doc.qt.io/qtforpython-6/) など多くのオープンソースプロジェクトに感謝いたします。

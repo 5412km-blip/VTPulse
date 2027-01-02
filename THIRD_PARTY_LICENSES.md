@@ -75,9 +75,13 @@ Whisper GPU 一鍵安裝會依主 `.venv` 內的 CTranslate2 版本，按需從 
 | **requests** | https://github.com/psf/requests | Apache License 2.0 | HTTP 網路相容層（`chat-downloader` 等核心依賴） |
 | **websocket-client** | https://github.com/websocket-client/websocket-client | Apache License 2.0 | WebSocket 連線相容層（CDP 與即時串流依賴） |
 | **faster-whisper** | https://github.com/SYSTRAN/faster-whisper | MIT License | NVIDIA GPU / CPU 高速語音轉錄與字級時間軸 |
+| **PyAV (`av`)** | https://github.com/PyAV-Org/PyAV | BSD 3-Clause License | `faster-whisper` 音訊解碼相容依賴（`requirements.txt` 鎖定 `av<19`） |
+| **Silero VAD** | https://github.com/snakers4/silero-vad | MIT License | 語音端點偵測（VAD），由 `faster-whisper` 與轉錄管線呼叫以過濾靜音段 |
 | **OpenAI Whisper** | https://github.com/openai/whisper | MIT License | 語音辨識模型架構與開源權重 |
 | **PySide6 (Qt for Python)** | https://wiki.qt.io/Qt_for_Python | LGPL v3 | 選配之 60fps 硬體加速剪裁預覽視窗（未安裝時自動退回內建 Tkinter） |
+| **Pillow (`PIL`)** | https://github.com/python-pillow/Pillow | MIT-CMU License | 選配圖片縮圖解碼加速（`thumbnail_cache.py` 軟匯入；未安裝時自動由 FFmpeg／純標準庫處理） |
 | **PyO3 / maturin** | https://github.com/PyO3/pyo3 | Apache-2.0 / MIT | 選配編譯本專案自製之 `rust_core` 加速擴充模組（未編譯時自動降級為純 Python） |
+| **serde_json** | https://github.com/serde-rs/json | MIT / Apache-2.0 | `rust_core` 彈幕 JSON 高速解析核心依賴（`rust_core/Cargo.toml`） |
 | **uv** | https://github.com/astral-sh/uv | Apache-2.0 / MIT | 選配快速建立獨立 AI 隔離環境（`bin/cohere_transcribe/`、`bin/audio_separator/`、`bin/custom_asr/`） |
 | **Cohere Transcribe 2 (2B / 450M Nano)** | https://huggingface.co/CohereLabs/cohere-transcribe-2.0 | Apache License 2.0 | 選配隔離語音轉錄後端（透過獨立隔離子行程於 `bin/cohere_transcribe/` 呼叫，未安裝時自動無縫退回 Whisper） |
 | **NVIDIA CUDA Runtime / cuBLAS / cuDNN / NVJitLink wheels** | https://pypi.org/project/nvidia-cublas-cu12/ | NVIDIA 專有授權（依套件與版本的授權文件為準） | Whisper GPU 加速按需下載至 `bin/cuda_runtime/`；不安裝到主 `.venv`，亦不包含於原始碼與釋出包 |
@@ -95,7 +99,7 @@ Whisper GPU 一鍵安裝會依主 `.venv` 內的 CTranslate2 版本，按需從 
 
 ## 四、社群素材與語音致謝（Community Material & Voice Acknowledgments）
 
-- **社群素材與語音致謝**：感謝 X 使用者 **彼得與狼（@tn604000）** 建置的 [灰妲語音博物館（dada-vtuber-button.vercel.app）](https://dada-vtuber-button.vercel.app) 提供片段參考，並感謝語音本尊 **灰妲（[@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa)）**。相關音效僅作本機趣味彩蛋致謝用途，非官方背書；若權利人有調整或移除需求，請透過 Issue／聯絡管道告知。
+- **社群素材與語音致謝**：感謝 X 使用者 **彼得與狼（@tn604000）** 建置的 [灰妲語音博物館（dada-vtuber-button.vercel.app）](https://dada-vtuber-button.vercel.app) 提供片段參考，並感謝語音本尊 **灰妲（[@ReLiveDaDa](https://www.youtube.com/@ReLiveDaDa)）**。相關音效（`assets/sfx/`）僅作本機趣味彩蛋致謝用途，**不適用本專案之 MIT License 授權**，所有語音權利均歸原權利人所有且不代表官方背書；若權利人有任何調整或移除需求，請透過 Issue／聯絡管道告知，我們將立即配合處理。
 
 ---
 

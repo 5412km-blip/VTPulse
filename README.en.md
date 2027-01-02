@@ -103,6 +103,14 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 
 ---
 
+## Disclaimer & Copyright Notice
+
+- VTPulse is intended strictly for personal clipping workflows, research, and content you are legally authorized to use.
+- Users are solely responsible for complying with the Terms of Service of each platform (YouTube, Twitch, X, Instagram, Bilibili, etc.), applicable copyright laws, and the derivative-work / clipping guidelines of individual creators and VTuber agencies.
+- Do not use this tool for unauthorized commercial redistribution or to bypass paywalls, DRM, or access restrictions. The maintainers assume no liability for how individual users operate this software.
+
+---
+
 ## License & Acknowledgments
 
 Licensed under the **MIT License** — see [LICENSE](LICENSE) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (Traditional Chinese). Built with gratitude on [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggerganov/whisper.cpp), [Const-me/Whisper](https://github.com/Const-me/Whisper), [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator), [BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training), [HTDemucs](https://github.com/facebookresearch/demucs), [Cohere Transcribe](https://huggingface.co/CohereLabs), and [PySide6](https://doc.qt.io/qtforpython-6/).

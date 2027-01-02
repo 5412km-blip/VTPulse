@@ -151,6 +151,14 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 
 ---
 
+## 免責與著作權聲明（Disclaimer & Copyright）
+
+- 本工具僅供個人合法授權內容之剪輯輔助、學習研究與工作流程自動化使用。
+- 使用者須自行遵守各影音平台（YouTube、Twitch、X、Instagram、Bilibili 等）之服務條款、所在地著作權法規，以及各創作者／VTuber 事務所之二次創作與剪輯規範。
+- 請勿將本工具用於未經授權的營利再散布，或用於規避付費會員、DRM 數位版權保護與平台存取限制；開發者不對使用者之個人使用行為負責。
+
+---
+
 ## 授權與開源致謝（License & Acknowledgments）
 
 本專案採用 **MIT License** 授權釋出，詳見 [LICENSE](LICENSE)。

@@ -86,6 +86,14 @@ python scripts/pre_release_check.py --export-zip release_vtpulse_src.zip
 
 ---
 
+## 면책 조항 및 저작권 안내
+
+- 본 도구는 정당한 이용 권한이 있는 콘텐츠의 클립 편집 보조, 개인 학습 및 연구 목적으로만 제공됩니다.
+- 사용자는 YouTube, Twitch, X, Instagram, Bilibili 등 각 플랫폼의 서비스 약관, 관련 저작권법 및 각 크리에이터·VTuber 소속사의 2차 창작·클립 가이드라인을 직접 준수해야 합니다.
+- 무단 영리 재배포나 유료 멤버십·DRM 보호 우회 등의 용도로 사용하지 마세요. 사용자의 개별 행위에 대해 개발자는 책임을 지지 않습니다.
+
+---
+
 ## 라이선스 및 감사
 
 본 프로젝트는 **MIT License** 로 배포됩니다([LICENSE](LICENSE) / [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) (번체 중국어)). [yt-dlp](https://github.com/yt-dlp/yt-dlp), [FFmpeg](https://ffmpeg.org/), [faster-whisper](https://github.com/SYSTRAN/faster-whisper), [whisper.cpp](https://github.com/ggerganov/whisper.cpp), [Const-me/Whisper](https://github.com/Const-me/Whisper), [python-audio-separator](https://github.com/nomadkaraoke/python-audio-separator), [BS-RoFormer / Mel-Band RoFormer](https://github.com/ZFTurbo/Music-Source-Separation-Training), [HTDemucs](https://github.com/facebookresearch/demucs), [Cohere Transcribe](https://huggingface.co/CohereLabs), [PySide6](https://doc.qt.io/qtforpython-6/) 등 오픈소스 프로젝트에 감사드립니다.
